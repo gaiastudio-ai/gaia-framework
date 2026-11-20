@@ -930,8 +930,10 @@ _assert_availability_identity() {
   [ -n "$att_af" ] || fail "attestation block missing from add-feature SKILL.md"
 
   # Both must contain the built-in Artifact list call reference
+  # shellcheck disable=SC2016 # Markdown backticks are matched literally (grep -F / sed address); no expansion intended
   grep -qF 'Artifact `list`' <<<"$att_ux" \
     || fail "edit-ux attestation block should reference built-in Artifact list call"
+  # shellcheck disable=SC2016 # Markdown backticks are matched literally (grep -F / sed address); no expansion intended
   grep -qF 'Artifact `list`' <<<"$att_af" \
     || fail "add-feature attestation block should reference built-in Artifact list call"
 
@@ -988,8 +990,10 @@ _extract_designsync_clause() {
   [ -n "$art_dr" ] || fail "design-review artifact routing clause not found"
 
   # Artifact clause must reference the built-in Artifact list call
+  # shellcheck disable=SC2016 # Markdown backticks are matched literally (grep -F / sed address); no expansion intended
   grep -qF 'Artifact `list` call' <<<"$art_cux" \
     || fail "create-ux artifact clause must reference the built-in Artifact list call"
+  # shellcheck disable=SC2016 # Markdown backticks are matched literally (grep -F / sed address); no expansion intended
   grep -qF 'Artifact `list` call' <<<"$art_dr" \
     || fail "design-review artifact clause must reference the built-in Artifact list call"
 
@@ -1026,8 +1030,10 @@ _extract_designsync_clause() {
   [ -n "$section_dr" ] || fail "availability section not found in design-review"
 
   # Pin the exact surface-read sentence
+  # shellcheck disable=SC2016 # Markdown backticks are matched literally (grep -F / sed address); no expansion intended
   grep -qF 'Read `design_system_project.surface` from the design record' <<<"$section_cux" \
     || fail "create-ux must contain the exact surface-read sentence"
+  # shellcheck disable=SC2016 # Markdown backticks are matched literally (grep -F / sed address); no expansion intended
   grep -qF 'Read `design_system_project.surface` from the design record' <<<"$section_dr" \
     || fail "design-review must contain the exact surface-read sentence"
 }
@@ -1044,6 +1050,7 @@ _extract_designsync_clause() {
 
   # Pin the full missing bullet line (timeout, tool not found, etc.)
   local missing_bullet
+  # shellcheck disable=SC2016 # Markdown backticks are matched literally (grep -F / sed address); no expansion intended
   missing_bullet='- `missing` — the call failed for any other reason (timeout, tool not found, etc.).'
   grep -qF -- "$missing_bullet" <<<"$section_cux" \
     || fail "create-ux must contain the exact missing bullet with timeout and tool not found"
@@ -1052,9 +1059,13 @@ _extract_designsync_clause() {
 
   # timeout must NOT appear in the available or unauthorized bullets
   local avail_bullet_cux avail_bullet_dr unauth_bullet_cux unauth_bullet_dr
+  # shellcheck disable=SC2016 # Markdown backticks are matched literally (grep -F / sed address); no expansion intended
   avail_bullet_cux="$(grep -F '`available`' <<<"$section_cux" | grep '^- ' || true)"
+  # shellcheck disable=SC2016 # Markdown backticks are matched literally (grep -F / sed address); no expansion intended
   avail_bullet_dr="$(grep -F '`available`' <<<"$section_dr" | grep '^- ' || true)"
+  # shellcheck disable=SC2016 # Markdown backticks are matched literally (grep -F / sed address); no expansion intended
   unauth_bullet_cux="$(grep -F '`unauthorized`' <<<"$section_cux" | grep '^- ' || true)"
+  # shellcheck disable=SC2016 # Markdown backticks are matched literally (grep -F / sed address); no expansion intended
   unauth_bullet_dr="$(grep -F '`unauthorized`' <<<"$section_dr" | grep '^- ' || true)"
 
   if grep -qF 'timeout' <<<"$avail_bullet_cux"; then
@@ -1071,8 +1082,10 @@ _extract_designsync_clause() {
   fi
 
   # On missing, the section must halt (not warn)
+  # shellcheck disable=SC2016 # Markdown backticks are matched literally (grep -F / sed address); no expansion intended
   grep -qF 'On `missing`, halt.' <<<"$section_cux" \
     || fail "create-ux must halt on missing (exact wording)"
+  # shellcheck disable=SC2016 # Markdown backticks are matched literally (grep -F / sed address); no expansion intended
   grep -qF 'On `missing`, halt.' <<<"$section_dr" \
     || fail "design-review must halt on missing (exact wording)"
 
@@ -1162,29 +1175,37 @@ _extract_designsync_clause() {
   surface_sentence="$(grep -F 'design_system_project.surface' <<<"$section" | head -1)"
   [ -n "$surface_sentence" ] || fail "surface-read sentence not found in availability section"
 
+  # shellcheck disable=SC2016 # Markdown backticks are matched literally (grep -F / sed address); no expansion intended
   grep -qF 'default `artifact` when no record exists' <<<"$surface_sentence" \
     || fail "surface-read sentence must state no-record default is artifact"
+  # shellcheck disable=SC2016 # Markdown backticks are matched literally (grep -F / sed address); no expansion intended
   grep -qF 'v1 records default to `designsync`' <<<"$surface_sentence" \
     || fail "surface-read sentence must state v1 records default to designsync"
 
   # --- Missing halt: "(or no record)" on artifact branch, not on designsync ---
   local missing_para
+  # shellcheck disable=SC2016 # Markdown backticks are matched literally (grep -F / sed address); no expansion intended
   missing_para="$(printf '%s\n' "$section" | sed -n '/On.*`missing`.*halt/,/^$/p')" || true
   [ -n "$missing_para" ] || fail "missing halt paragraph not found"
 
+  # shellcheck disable=SC2016 # Markdown backticks are matched literally (grep -F / sed address); no expansion intended
   grep -qF 'For `artifact` (or no record):' <<<"$missing_para" \
     || fail "missing halt must attach (or no record) to the artifact branch"
+  # shellcheck disable=SC2016 # Markdown backticks are matched literally (grep -F / sed address); no expansion intended
   if grep -qF 'For `designsync` (or no record)' <<<"$missing_para"; then
     fail "missing halt must NOT attach (or no record) to the designsync branch"
   fi
 
   # --- Unauthorized halt: "(or no record)" on artifact branch, not on designsync ---
   local unauth_para
+  # shellcheck disable=SC2016 # Markdown backticks are matched literally (grep -F / sed address); no expansion intended
   unauth_para="$(printf '%s\n' "$section" | sed -n '/On.*`unauthorized`.*halt/,/^$/p')" || true
   [ -n "$unauth_para" ] || fail "unauthorized halt paragraph not found"
 
+  # shellcheck disable=SC2016 # Markdown backticks are matched literally (grep -F / sed address); no expansion intended
   grep -qF 'For `artifact` (or no record):' <<<"$unauth_para" \
     || fail "unauthorized halt must attach (or no record) to the artifact branch"
+  # shellcheck disable=SC2016 # Markdown backticks are matched literally (grep -F / sed address); no expansion intended
   if grep -qF 'For `designsync` (or no record)' <<<"$unauth_para"; then
     fail "unauthorized halt must NOT attach (or no record) to the designsync branch"
   fi

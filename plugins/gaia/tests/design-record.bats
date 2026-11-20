@@ -4601,6 +4601,7 @@ EOF
 
 @test "transition with integration-source fail-closed passes schema validation" {
   assert_script_exists
+  # shellcheck source=/dev/null # the path is built from $SCRIPTS_DIR at run time and is not followed without -x
   source "$SCRIPTS_DIR/lib/validate-artifact-schema.sh"
 
   run "$SCRIPT" init --reference test --discovered-via "project-artifacts"
@@ -4619,6 +4620,7 @@ EOF
 
 @test "existing attested and probed records still validate after fail-closed addition" {
   assert_script_exists
+  # shellcheck source=/dev/null # the path is built from $SCRIPTS_DIR at run time and is not followed without -x
   source "$SCRIPTS_DIR/lib/validate-artifact-schema.sh"
 
   # Test attested
