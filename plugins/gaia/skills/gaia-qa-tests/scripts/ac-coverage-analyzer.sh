@@ -141,7 +141,17 @@ _seen_ac_ids=""
 while IFS= read -r line; do
   # Extract the text between the first ** pair (the bold label).
   _bold_text="$(printf '%s' "$line" | sed -n 's/^- \[[ xX]\] \*\*\([^*]*\)\*\*.*/\1/p')"
-  [ -n "$_bold_text" ] || continue
+  if [ -z "$_bold_text" ]; then
+    # The label contains '*' or its bold is never closed. Never drop the
+    # line silently: take the text up to the last closing ** (labels with
+    # '*'), else everything after the opening ** (unclosed bold), and let
+    # the id checks below classify it.
+    _bold_text="$(printf '%s' "$line" | sed -n 's/^- \[[ xX]\] \*\*\(.\{1,\}\)\*\*.*/\1/p')"
+    if [ -z "$_bold_text" ]; then
+      _bold_text="$(printf '%s' "$line" | sed -n 's/^- \[[ xX]\] \*\*\(.\{1,\}\)/\1/p')"
+    fi
+    [ -n "$_bold_text" ] || continue
+  fi
 
   # Take the leading token matching AC followed by at least one id character
   # as the id. Decorated forms like "AC2 — Export works:" or "AC1 (P0):"
@@ -523,7 +533,7 @@ while IFS="$(printf '\t')" read -r ac_id is_edge has_gwt ac_text; do
   #   standalone position: (^|[^[:alnum:]])ID([^[:alnum:]]|$)
   # This prevents an uppercase letter after the id from matching at a
   # standalone position (e.g. AC1B from start-of-string must not credit AC1).
-  ac_id_re="$(printf '%s' "$ac_id" | sed 's/-/[-_]/g')"
+  ac_id_re="$(printf '%s' "$ac_id" | sed 's/[-_]/[-_]/g')"
   primary_re="[a-z]${ac_id_re}([^[:alnum:]]|[A-Z]|$)|(^|[^[:alnum:]])${ac_id_re}([^[:alnum:]]|$)"
 
   # Compute fallback phrase words (G/W/T content words)
@@ -561,7 +571,9 @@ _PATTERNS_FINAL="$_WORKDIR/patterns-final"
 while IFS="$(printf '\t')" read -r _pid _pre _pfb _pedge _pgw _pww _ptw; do
   [ -n "$_pid" ] || continue
   _excl=""
-  while IFS="$(printf '\t')" read -r _oid _dummy _d2 _d3 _d4 _d5 _d6; do
+  # Every parsed id counts, including ids skipped for lacking Given/When/Then:
+  # a longer id must protect the shorter one whether or not it is matchable.
+  while IFS="$(printf '\t')" read -r _oid _oedge _ogwt _otext; do
     [ -n "$_oid" ] || continue
     if [ "$_oid" != "$_pid" ]; then
       case "$_oid" in
@@ -575,7 +587,7 @@ while IFS="$(printf '\t')" read -r _pid _pre _pfb _pedge _pgw _pww _ptw; do
           ;;
       esac
     fi
-  done < "$_PATTERNS"
+  done < "$_AC_LIST"
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "$_pid" "$_pre" "$_pfb" "$_pedge" "$_pgw" "$_pww" "$_ptw" "$_excl" \
     >> "$_PATTERNS_FINAL"
@@ -665,7 +677,7 @@ function phrase_match(phrase, nident,    n, _pw, i, pair_re) {
 # position where a longer AC id actually starts. Returns 1 to reject.
 # Checks (a) the id-like continuation pattern [-_][0-9] and (b) known
 # exclusion suffixes from longer story AC ids.
-function boundary_reject(s, a_idx,    id_start, after_pos, after_text, suf_n, _suf, i) {
+function boundary_reject(s, a_idx,    id_start, after_pos, after_text, suf_n, _suf, i, _c1, _c2, _nsuf, _nafter) {
   # The AC id always starts with "A". If the match region starts with "A",
   # the leading anchor was ^ (zero-width); otherwise the leading anchor
   # consumed one character.
@@ -677,15 +689,24 @@ function boundary_reject(s, a_idx,    id_start, after_pos, after_text, suf_n, _s
   after_pos = id_start + ac_id_len[a_idx]
   after_text = substr(s, after_pos)
 
-  # (a) Reject if the text after the id starts with [-_] followed by a digit
-  if (match(after_text, /^[-_][0-9]/)) return 1
+  # (a) Reject if the text after the id starts with [-_] followed by a digit.
+  #     Character tests, not match(): match() would overwrite RSTART, which
+  #     the caller uses to advance past a rejected occurrence.
+  _c1 = substr(after_text, 1, 1)
+  _c2 = substr(after_text, 2, 1)
+  if ((_c1 == "-" || _c1 == "_") && _c2 ~ /^[0-9]$/) return 1
 
   # (b) Reject if the text after the id starts with a known suffix from a
-  #     longer story AC id (e.g. AC1 with suffix "-extra" from AC1-extra)
+  #     longer story AC id (e.g. AC1 with suffix "-extra" from AC1-extra).
+  #     "-" and "_" are equivalent on both sides, as in the primary match.
   if (ac_excl[a_idx] != "") {
+    _nafter = after_text
+    gsub(/_/, "-", _nafter)
     suf_n = split(ac_excl[a_idx], _suf, "|")
     for (i = 1; i <= suf_n; i++) {
-      if (index(after_text, _suf[i]) == 1) return 1
+      _nsuf = _suf[i]
+      gsub(/_/, "-", _nsuf)
+      if (index(_nafter, _nsuf) == 1) return 1
     }
   }
 

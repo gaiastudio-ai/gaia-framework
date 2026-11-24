@@ -2559,3 +2559,224 @@ STORY
   echo "$output" | jq -e '.ac_results[] | select(.ac_id == "AC1") | .status == "MET"'
   echo "$output" | jq -e '.status == "passed"'
 }
+
+# ---------------------------------------------------------------------------
+# Criterion-id boundaries, separators and label parsing: a rejected match never
+# hangs the analyzer, "-" and "_" are equivalent when rejecting a longer id,
+# and no criterion line is dropped without a finding.
+# ---------------------------------------------------------------------------
+
+@test "boundary: a rejected longer-id match in a test name does not hang the analyzer" {
+  local analyzer="$BATS_TEST_DIRNAME/../skills/gaia-qa-tests/scripts/ac-coverage-analyzer.sh"
+  _write_story_fixture "$TEST_TMP/story-h1.md" "$_FK99" \
+    '- [ ] **AC1:** Given a user, when they submit the form, then the data is saved.' \
+    '- [ ] **AC1-extra:** Given a report, when it is complete, then it is emailed to the user.'
+  mkdir -p "$TEST_TMP/tests-h1"
+  _write_bats_fixture "$TEST_TMP/tests-h1/$_FK99-test.bats" "AC1-extra report emailed"
+  run timeout -k 2 20 "$analyzer" --story-file "$TEST_TMP/story-h1.md" \
+    --story-key "$_FK99" --test-dir "$TEST_TMP/tests-h1" --stack bash-dev
+  [ "$status" -eq 0 ]
+  echo "$output" | jq -e '.ac_results[] | select(.ac_id == "AC1") | .status == "NOT MET"'
+  echo "$output" | jq -e '.ac_results[] | select(.ac_id == "AC1-extra") | .status == "MET"'
+  echo "$output" | jq -e '[.findings[] | select(.blocking == true)] | length > 0'
+}
+
+@test "boundary: a rejected camelCase longer-id match does not hang the analyzer" {
+  local analyzer="$BATS_TEST_DIRNAME/../skills/gaia-qa-tests/scripts/ac-coverage-analyzer.sh"
+  _write_story_fixture "$TEST_TMP/story-h2.md" "$_FK99" \
+    '- [ ] **AC1:** Given a user, when they submit the form, then the data is saved.' \
+    '- [ ] **AC1B:** Given a report, when it is complete, then it is emailed to the user.'
+  mkdir -p "$TEST_TMP/tests-h2"
+  _write_bats_fixture "$TEST_TMP/tests-h2/$_FK99-test.bats" "testAC1B report emailed"
+  run timeout -k 2 20 "$analyzer" --story-file "$TEST_TMP/story-h2.md" \
+    --story-key "$_FK99" --test-dir "$TEST_TMP/tests-h2" --stack bash-dev
+  [ "$status" -eq 0 ]
+  echo "$output" | jq -e '.ac_results[] | select(.ac_id == "AC1") | .status == "NOT MET"'
+  echo "$output" | jq -e '.ac_results[] | select(.ac_id == "AC1B") | .status == "MET"'
+  echo "$output" | jq -e '[.findings[] | select(.blocking == true)] | length > 0'
+}
+
+@test "boundary: a rejected longer-id match in a file path does not hang the analyzer" {
+  local analyzer="$BATS_TEST_DIRNAME/../skills/gaia-qa-tests/scripts/ac-coverage-analyzer.sh"
+  _write_story_fixture "$TEST_TMP/story-h3.md" "$_FK99" \
+    '- [ ] **AC1:** Given a user, when they submit the form, then the data is saved.' \
+    '- [ ] **AC1-extra:** Given a report, when it is complete, then it is emailed to the user.'
+  mkdir -p "$TEST_TMP/tests-h3"
+  _write_bats_fixture "$TEST_TMP/tests-h3/$_FK99-AC1-extra.bats" "$_FK99 unrelated"
+  run timeout -k 2 20 "$analyzer" --story-file "$TEST_TMP/story-h3.md" \
+    --story-key "$_FK99" --test-dir "$TEST_TMP/tests-h3" --stack bash-dev
+  [ "$status" -eq 0 ]
+  echo "$output" | jq -e '.ac_results[] | select(.ac_id == "AC1") | .status == "NOT MET"'
+  echo "$output" | jq -e '.ac_results[] | select(.ac_id == "AC1-extra") | .status == "MET"'
+  echo "$output" | jq -e '[.findings[] | select(.blocking == true)] | length > 0'
+}
+
+@test "separator: an underscore test name for a hyphenated longer id does not credit the shorter id" {
+  local collector="$BATS_TEST_DIRNAME/../skills/gaia-qa-tests/scripts/phase3a-collect.sh"
+  local outdir="$TEST_TMP/out-s1" ar="$TEST_TMP/out-s1/analysis-results.json"
+  mkdir -p "$outdir"
+  _write_story_fixture "$TEST_TMP/story-s1.md" "$_FK99" \
+    '- [ ] **AC1:** Given a user, when they submit the form, then the data is saved.' \
+    '- [ ] **AC1-extra:** Given a report, when it is complete, then it is emailed to the user.'
+  mkdir -p "$TEST_TMP/tests-s1"
+  _write_bats_fixture "$TEST_TMP/tests-s1/$_FK99-test.bats" "AC1_extra report emailed"
+  run timeout -k 2 20 "$collector" --story-key "$_FK99" --story-file "$TEST_TMP/story-s1.md" \
+    --output-dir "$outdir" --test-dir "$TEST_TMP/tests-s1" --stack bash-dev
+  [ "$status" -eq 0 ]
+  [ -f "$ar" ]
+  jq -e '.checks[] | select(.name == "ac-coverage") | .ac_results[] | select(.ac_id == "AC1") | .status == "NOT MET"' < "$ar"
+  jq -e '.checks[] | select(.name == "ac-coverage") | .ac_results[] | select(.ac_id == "AC1-extra") | .status == "MET"' < "$ar"
+  write_findings "$TEST_TMP/f-s1.json" '[]'
+  run timeout -k 2 20 "$SCRIPT" --analysis-results "$ar" --llm-findings "$TEST_TMP/f-s1.json"
+  [ "$status" -eq 0 ]
+  [ "$output" != "APPROVE" ]
+}
+
+@test "separator: a Python test for a hyphenated longer id does not credit the shorter id" {
+  local collector="$BATS_TEST_DIRNAME/../skills/gaia-qa-tests/scripts/phase3a-collect.sh"
+  local outdir="$TEST_TMP/out-s2" ar="$TEST_TMP/out-s2/analysis-results.json"
+  mkdir -p "$outdir"
+  _write_story_fixture "$TEST_TMP/story-s2.md" "$_FK99" \
+    '- [ ] **AC1:** Given a user, when they submit the form, then the data is saved.' \
+    '- [ ] **AC1-extra:** Given a report, when it is complete, then it is emailed to the user.'
+  # The story key is a path segment so the Python test is attributed to the story.
+  mkdir -p "$TEST_TMP/tests-s2/$_FK99"
+  printf 'def test_AC1_extra_report_emailed():\n    pass\n' > "$TEST_TMP/tests-s2/$_FK99/test_report.py"
+  run timeout -k 2 20 "$collector" --story-key "$_FK99" --story-file "$TEST_TMP/story-s2.md" \
+    --output-dir "$outdir" --test-dir "$TEST_TMP/tests-s2" --stack python-dev
+  [ "$status" -eq 0 ]
+  [ -f "$ar" ]
+  jq -e '.checks[] | select(.name == "ac-coverage") | .ac_results[] | select(.ac_id == "AC1") | .status == "NOT MET"' < "$ar"
+  jq -e '.checks[] | select(.name == "ac-coverage") | .ac_results[] | select(.ac_id == "AC1-extra") | .status == "MET"' < "$ar"
+  write_findings "$TEST_TMP/f-s2.json" '[]'
+  run timeout -k 2 20 "$SCRIPT" --analysis-results "$ar" --llm-findings "$TEST_TMP/f-s2.json"
+  [ "$status" -eq 0 ]
+  [ "$output" != "APPROVE" ]
+}
+
+@test "separator: a hyphenated test name for an underscored longer id does not credit the shorter id" {
+  local collector="$BATS_TEST_DIRNAME/../skills/gaia-qa-tests/scripts/phase3a-collect.sh"
+  local outdir="$TEST_TMP/out-s3" ar="$TEST_TMP/out-s3/analysis-results.json"
+  mkdir -p "$outdir"
+  _write_story_fixture "$TEST_TMP/story-s3.md" "$_FK99" \
+    '- [ ] **AC1:** Given a user, when they submit the form, then the data is saved.' \
+    '- [ ] **AC1_extra:** Given a report, when it is complete, then it is emailed to the user.'
+  mkdir -p "$TEST_TMP/tests-s3"
+  _write_bats_fixture "$TEST_TMP/tests-s3/$_FK99-test.bats" "AC1-extra report emailed"
+  run timeout -k 2 20 "$collector" --story-key "$_FK99" --story-file "$TEST_TMP/story-s3.md" \
+    --output-dir "$outdir" --test-dir "$TEST_TMP/tests-s3" --stack bash-dev
+  [ "$status" -eq 0 ]
+  [ -f "$ar" ]
+  jq -e '.checks[] | select(.name == "ac-coverage") | .ac_results[] | select(.ac_id == "AC1") | .status == "NOT MET"' < "$ar"
+  jq -e '.checks[] | select(.name == "ac-coverage") | .ac_results[] | select(.ac_id == "AC1_extra") | .status == "MET"' < "$ar"
+  write_findings "$TEST_TMP/f-s3.json" '[]'
+  run timeout -k 2 20 "$SCRIPT" --analysis-results "$ar" --llm-findings "$TEST_TMP/f-s3.json"
+  [ "$status" -eq 0 ]
+  [ "$output" != "APPROVE" ]
+}
+
+@test "labels: a criterion whose bold label contains an asterisk is not dropped" {
+  local collector="$BATS_TEST_DIRNAME/../skills/gaia-qa-tests/scripts/phase3a-collect.sh"
+  local outdir="$TEST_TMP/out-l1" ar="$TEST_TMP/out-l1/analysis-results.json"
+  mkdir -p "$outdir"
+  _write_story_fixture "$TEST_TMP/story-l1.md" "$_FK99" \
+    '- [ ] **AC1:** Given a user, when they submit the form, then the data is saved.' \
+    '- [ ] **AC*2:** Given a report, when it is complete, then it is emailed to the user.'
+  mkdir -p "$TEST_TMP/tests-l1"
+  _write_bats_fixture "$TEST_TMP/tests-l1/$_FK99-test.bats" "AC1 saves form data"
+  run timeout -k 2 20 "$collector" --story-key "$_FK99" --story-file "$TEST_TMP/story-l1.md" \
+    --output-dir "$outdir" --test-dir "$TEST_TMP/tests-l1" --stack bash-dev
+  [ "$status" -eq 0 ]
+  [ -f "$ar" ]
+  jq -e '.checks[] | select(.name == "ac-coverage") | .ac_results[] | select(.ac_id == "AC1") | .status == "MET"' < "$ar"
+  jq -e '.checks[] | select(.name == "ac-coverage") | [.ac_results[] | select(.ac_id == "AC*2")] | length == 1' < "$ar"
+  jq -e '.checks[] | select(.name == "ac-coverage") | [.findings[] | select(.blocking == true)] | length > 0' < "$ar"
+  write_findings "$TEST_TMP/f-l1.json" '[]'
+  run timeout -k 2 20 "$SCRIPT" --analysis-results "$ar" --llm-findings "$TEST_TMP/f-l1.json"
+  [ "$status" -eq 0 ]
+  [ "$output" != "APPROVE" ]
+}
+
+@test "labels: a criterion with an asterisk later in its label is not dropped" {
+  local collector="$BATS_TEST_DIRNAME/../skills/gaia-qa-tests/scripts/phase3a-collect.sh"
+  local outdir="$TEST_TMP/out-l2" ar="$TEST_TMP/out-l2/analysis-results.json"
+  mkdir -p "$outdir"
+  _write_story_fixture "$TEST_TMP/story-l2.md" "$_FK99" \
+    '- [ ] **AC1:** Given a user, when they submit the form, then the data is saved.' \
+    '- [ ] **AC2 handles * glob:** Given a report, when it is complete, then it is emailed to the user.'
+  mkdir -p "$TEST_TMP/tests-l2"
+  _write_bats_fixture "$TEST_TMP/tests-l2/$_FK99-test.bats" "AC1 saves form data"
+  run timeout -k 2 20 "$collector" --story-key "$_FK99" --story-file "$TEST_TMP/story-l2.md" \
+    --output-dir "$outdir" --test-dir "$TEST_TMP/tests-l2" --stack bash-dev
+  [ "$status" -eq 0 ]
+  [ -f "$ar" ]
+  jq -e '.checks[] | select(.name == "ac-coverage") | .ac_results[] | select(.ac_id == "AC1") | .status == "MET"' < "$ar"
+  jq -e '.checks[] | select(.name == "ac-coverage") | .ac_results[] | select(.ac_id == "AC2") | .status == "NOT MET"' < "$ar"
+  jq -e '.checks[] | select(.name == "ac-coverage") | [.findings[] | select(.blocking == true)] | length > 0' < "$ar"
+  write_findings "$TEST_TMP/f-l2.json" '[]'
+  run timeout -k 2 20 "$SCRIPT" --analysis-results "$ar" --llm-findings "$TEST_TMP/f-l2.json"
+  [ "$status" -eq 0 ]
+  [ "$output" != "APPROVE" ]
+}
+
+@test "labels: a criterion whose bold label is never closed is not dropped" {
+  local collector="$BATS_TEST_DIRNAME/../skills/gaia-qa-tests/scripts/phase3a-collect.sh"
+  local outdir="$TEST_TMP/out-l3" ar="$TEST_TMP/out-l3/analysis-results.json"
+  mkdir -p "$outdir"
+  _write_story_fixture "$TEST_TMP/story-l3.md" "$_FK99" \
+    '- [ ] **AC1:** Given a user, when they submit the form, then the data is saved.' \
+    '- [ ] **AC2: Given a report, when it is complete, then it is emailed to the user.'
+  mkdir -p "$TEST_TMP/tests-l3"
+  _write_bats_fixture "$TEST_TMP/tests-l3/$_FK99-test.bats" "AC1 saves form data"
+  run timeout -k 2 20 "$collector" --story-key "$_FK99" --story-file "$TEST_TMP/story-l3.md" \
+    --output-dir "$outdir" --test-dir "$TEST_TMP/tests-l3" --stack bash-dev
+  [ "$status" -eq 0 ]
+  [ -f "$ar" ]
+  jq -e '.checks[] | select(.name == "ac-coverage") | .ac_results[] | select(.ac_id == "AC1") | .status == "MET"' < "$ar"
+  jq -e '.checks[] | select(.name == "ac-coverage") | .ac_results[] | select(.ac_id == "AC2") | .status == "NOT MET"' < "$ar"
+  jq -e '.checks[] | select(.name == "ac-coverage") | [.findings[] | select(.blocking == true)] | length > 0' < "$ar"
+  write_findings "$TEST_TMP/f-l3.json" '[]'
+  run timeout -k 2 20 "$SCRIPT" --analysis-results "$ar" --llm-findings "$TEST_TMP/f-l3.json"
+  [ "$status" -eq 0 ]
+  [ "$output" != "APPROVE" ]
+}
+
+@test "labels: an asterisk label without Given/When/Then stays a non-blocking skip" {
+  local collector="$BATS_TEST_DIRNAME/../skills/gaia-qa-tests/scripts/phase3a-collect.sh"
+  local outdir="$TEST_TMP/out-l4" ar="$TEST_TMP/out-l4/analysis-results.json"
+  mkdir -p "$outdir"
+  _write_story_fixture "$TEST_TMP/story-l4.md" "$_FK99" \
+    '- [ ] **AC1:** Given a user, when they submit the form, then the data is saved.' \
+    '- [ ] **AC*2:** this criterion has no structure'
+  mkdir -p "$TEST_TMP/tests-l4"
+  _write_bats_fixture "$TEST_TMP/tests-l4/$_FK99-test.bats" "AC1 saves form data"
+  run timeout -k 2 20 "$collector" --story-key "$_FK99" --story-file "$TEST_TMP/story-l4.md" \
+    --output-dir "$outdir" --test-dir "$TEST_TMP/tests-l4" --stack bash-dev
+  [ "$status" -eq 0 ]
+  [ -f "$ar" ]
+  jq -e '.checks[] | select(.name == "ac-coverage") | .ac_results[] | select(.ac_id == "AC1") | .status == "MET"' < "$ar"
+  jq -e '.checks[] | select(.name == "ac-coverage") | .ac_results[] | select(.ac_id == "AC*2") | .status == "skipped"' < "$ar"
+  jq -e '.checks[] | select(.name == "ac-coverage") | [.findings[] | select(.rule == "ac-quality") | select(.message | test("AC[*]2"))] | length > 0 and all(.blocking == false)' < "$ar"
+  jq -e '.checks[] | select(.name == "ac-coverage") | [.findings[] | select(.blocking == true)] | length == 0' < "$ar"
+}
+
+@test "boundary: a longer id without Given/When/Then still keeps its tests from crediting the shorter id" {
+  local collector="$BATS_TEST_DIRNAME/../skills/gaia-qa-tests/scripts/phase3a-collect.sh"
+  local outdir="$TEST_TMP/out-u1" ar="$TEST_TMP/out-u1/analysis-results.json"
+  mkdir -p "$outdir"
+  _write_story_fixture "$TEST_TMP/story-u1.md" "$_FK99" \
+    '- [ ] **AC1:** Given a user, when they submit the form, then the data is saved.' \
+    '- [ ] **AC1-extra:** no structure here'
+  mkdir -p "$TEST_TMP/tests-u1"
+  _write_bats_fixture "$TEST_TMP/tests-u1/$_FK99-test.bats" "AC1-extra report emailed"
+  run timeout -k 2 20 "$collector" --story-key "$_FK99" --story-file "$TEST_TMP/story-u1.md" \
+    --output-dir "$outdir" --test-dir "$TEST_TMP/tests-u1" --stack bash-dev
+  [ "$status" -eq 0 ]
+  [ -f "$ar" ]
+  jq -e '.checks[] | select(.name == "ac-coverage") | .ac_results[] | select(.ac_id == "AC1") | .status == "NOT MET"' < "$ar"
+  jq -e '.checks[] | select(.name == "ac-coverage") | .ac_results[] | select(.ac_id == "AC1-extra") | .status == "skipped"' < "$ar"
+  write_findings "$TEST_TMP/f-u1.json" '[]'
+  run timeout -k 2 20 "$SCRIPT" --analysis-results "$ar" --llm-findings "$TEST_TMP/f-u1.json"
+  [ "$status" -eq 0 ]
+  [ "$output" != "APPROVE" ]
+}
