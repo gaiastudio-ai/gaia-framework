@@ -1026,3 +1026,150 @@ _spawn_stub='
   [[ "$next_out" != *"dispatch story="* ]] \
     || { printf 'next dispatched a story when all are done:\n%s\n' "$next_out" >&2; return 1; }
 }
+
+# ---------------------------------------------------------------------------
+# Merged-not-done re-queue: record merged while sprint yaml says review,
+# audit stub confirms not done, next re-dispatches the story.
+# ---------------------------------------------------------------------------
+
+@test "recording merged on a not-done story re-queues it and next dispatches again" {
+  _source_orch
+
+  local repo yaml flock_dir
+  repo="$(_mk_repo "$TEST_TMP/repo-mndq")"
+  yaml="$(_mk_yaml_with_titles "$TEST_TMP/sprint-mndq.yaml" \
+    "K1:1:Alpha:review")"
+  flock_dir="$(_ensure_flock)" || { printf 'no flock provider (flock binary or python3 shim) available\n' >&2; return 1; }
+
+  export GAIA_SESSION_DIR="$TEST_TMP/session-mndq"
+  mkdir -p "$GAIA_SESSION_DIR"
+  local shim_dir="$TEST_TMP/bin-mndq"
+  _mk_dispatch_shim "$shim_dir"
+
+  # Audit stub: exit 4 means "merged but NOT done" (the offending-key signal).
+  local audit_stub="$TEST_TMP/bin-mndq/audit-stub"
+  cat > "$audit_stub" <<'STUB'
+#!/usr/bin/env bash
+exit 4
+STUB
+  chmod +x "$audit_stub"
+
+  # A minimal project-config with a promotion chain so _ppo_resolve_target_branch
+  # returns a non-empty value and _ppo_is_merged_not_done can run the audit.
+  local cfg_dir="$TEST_TMP/cfg-mndq/.gaia/config"
+  mkdir -p "$cfg_dir"
+  cat > "$cfg_dir/project-config.yaml" <<'CFG'
+ci_cd:
+  promotion_chain:
+    - branch: staging
+CFG
+  export PROJECT_ROOT="$TEST_TMP/cfg-mndq"
+
+  export PATH="${flock_dir}:${shim_dir}:$PATH"
+  export GAIA_PPO_DISPATCH_CMD="true"
+  export GAIA_PPO_AUDIT_CMD="$audit_stub"
+  export BATS_TEST_FILENAME="${BATS_TEST_FILENAME}"
+
+  # 1. Plan
+  bash -c ". '$ORCH' && ppo_plan --repo '$repo' --yaml '$yaml' --slots 2" >/dev/null 2>&1
+
+  # 2. Next — dispatches K1
+  local next1
+  next1="$(GAIA_SESSION_DIR="$GAIA_SESSION_DIR" bash -c "
+    . '$ORCH'
+    ${_spawn_stub}
+    ppo_next
+  " 2>&1)"
+  [[ "$next1" == *"dispatch story=K1"* ]] \
+    || { printf 'first next did not dispatch K1:\n%s\n' "$next1" >&2; return 1; }
+
+  # 3. Record outcome=merged — audit stub exits 4 so the orchestrator sees
+  #    merged-not-done and re-queues the story.
+  local rec_out
+  rec_out="$(GAIA_SESSION_DIR="$GAIA_SESSION_DIR" \
+    PROJECT_ROOT="$TEST_TMP/cfg-mndq" \
+    GAIA_PPO_AUDIT_CMD="$audit_stub" \
+    bash -c ". '$ORCH' && ppo_record_outcome K1 merged" 2>&1)"
+  [[ "$rec_out" == *"event=story_merged_not_done story=K1"* ]] \
+    || { printf 'record did not emit story_merged_not_done:\n%s\n' "$rec_out" >&2; return 1; }
+  [[ "$rec_out" == *"outcome=resume-requeued"* ]] \
+    || { printf 'record did not emit resume-requeued:\n%s\n' "$rec_out" >&2; return 1; }
+
+  # 4. Next again — K1 should be re-dispatched from the pending queue.
+  local next2
+  next2="$(GAIA_SESSION_DIR="$GAIA_SESSION_DIR" \
+    PROJECT_ROOT="$TEST_TMP/cfg-mndq" \
+    GAIA_PPO_AUDIT_CMD="$audit_stub" \
+    bash -c "
+    . '$ORCH'
+    ${_spawn_stub}
+    ppo_next
+  " 2>&1)"
+  [[ "$next2" == *"dispatch story=K1"* ]] \
+    || { printf 'second next did not re-dispatch K1:\n%s\n' "$next2" >&2; return 1; }
+}
+
+# ---------------------------------------------------------------------------
+# Done story in a later phase: plan skips it, next dispatches only live
+# stories once the earlier phase completes.
+# ---------------------------------------------------------------------------
+
+@test "done story in phase 2 is skipped while live sibling is dispatched after phase 1 completes" {
+  _source_orch
+
+  local repo yaml flock_dir
+  repo="$(_mk_repo "$TEST_TMP/repo-dph2")"
+  yaml="$(_mk_yaml_with_titles "$TEST_TMP/sprint-dph2.yaml" \
+    "K1:1:Alpha" "K2:1:Beta" "K3:2:Gamma:done" "K4:2:Delta")"
+  flock_dir="$(_ensure_flock)" || { printf 'no flock provider (flock binary or python3 shim) available\n' >&2; return 1; }
+
+  export GAIA_SESSION_DIR="$TEST_TMP/session-dph2"
+  mkdir -p "$GAIA_SESSION_DIR"
+  local shim_dir="$TEST_TMP/bin-dph2"
+  _mk_dispatch_shim "$shim_dir"
+  export PATH="${flock_dir}:${shim_dir}:$PATH"
+  export GAIA_PPO_DISPATCH_CMD="true"
+  export BATS_TEST_FILENAME="${BATS_TEST_FILENAME}"
+
+  # 1. Plan — K3 (done) should be skipped at plan time.
+  local plan_out
+  plan_out="$(bash -c ". '$ORCH' && ppo_plan --repo '$repo' --yaml '$yaml' --slots 2" 2>&1)"
+  [[ "$plan_out" == *"event=story_skipped story=K3 reason=already-done"* ]] \
+    || { printf 'plan did not emit story_skipped for K3:\n%s\n' "$plan_out" >&2; return 1; }
+
+  # 2. Next — dispatches K1 and K2 from phase 1.
+  local next1
+  next1="$(GAIA_SESSION_DIR="$GAIA_SESSION_DIR" bash -c "
+    . '$ORCH'
+    ${_spawn_stub}
+    ppo_next
+  " 2>&1)"
+  [[ "$next1" == *"dispatch story=K1"* ]] \
+    || { printf 'next did not dispatch K1:\n%s\n' "$next1" >&2; return 1; }
+  [[ "$next1" == *"dispatch story=K2"* ]] \
+    || { printf 'next did not dispatch K2:\n%s\n' "$next1" >&2; return 1; }
+  [[ "$next1" != *"dispatch story=K3"* ]] \
+    || { printf 'next dispatched done story K3 in phase 1:\n%s\n' "$next1" >&2; return 1; }
+
+  # 3. Record K1 and K2 as done to drain phase 1.
+  GAIA_SESSION_DIR="$GAIA_SESSION_DIR" \
+    bash -c ". '$ORCH' && ppo_record_outcome K1 done" >/dev/null 2>&1
+  GAIA_SESSION_DIR="$GAIA_SESSION_DIR" \
+    bash -c ". '$ORCH' && ppo_record_outcome K2 done" >/dev/null 2>&1
+
+  # 4. Next — phase 1 is drained, phase 2 starts; K4 dispatched, K3 absent.
+  local next2
+  next2="$(GAIA_SESSION_DIR="$GAIA_SESSION_DIR" bash -c "
+    . '$ORCH'
+    ${_spawn_stub}
+    ppo_next
+  " 2>&1)"
+  [[ "$next2" == *"event=phase_complete phase=1"* ]] \
+    || { printf 'next did not emit phase_complete for phase 1:\n%s\n' "$next2" >&2; return 1; }
+  [[ "$next2" == *"event=phase_start phase=2"* ]] \
+    || { printf 'next did not emit phase_start for phase 2:\n%s\n' "$next2" >&2; return 1; }
+  [[ "$next2" == *"dispatch story=K4"* ]] \
+    || { printf 'next did not dispatch K4 in phase 2:\n%s\n' "$next2" >&2; return 1; }
+  [[ "$next2" != *"dispatch story=K3"* ]] \
+    || { printf 'next dispatched done story K3 in phase 2:\n%s\n' "$next2" >&2; return 1; }
+}
