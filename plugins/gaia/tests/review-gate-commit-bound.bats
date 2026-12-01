@@ -232,10 +232,11 @@ YAML
   local story
   story="$(_seed_story_3col "$PROJECT_PATH" "E900-S12")"
 
+  # Use a full 40-char hex SHA so short-prefix normalization is bypassed.
   run "${PLUGIN_ROOT}/scripts/review-gate-check.sh" \
-    --bind-head "abcd1234" --ci-sha none --story "$story"
+    --bind-head "abcd1234abcd1234abcd1234abcd1234abcd1234" --ci-sha none --story "$story"
   [ "$status" -ne 0 ]
-  grep -qi 'pending\|stale' <<< "$output"
+  [[ "$output" == *"PENDING"* ]]
 }
 
 @test "bind-head: CI SHA mismatch produces not COMPLETE" {
@@ -553,7 +554,7 @@ STORY
     --story E900-S8 --row "Code Review" --from "$sha_a" --to "$sha_b" \
     --evidence "fabricated"
   [ "$status" -ne 0 ]
-  grep -qi 'refuse' <<< "$output"
+  [[ "$output" == *"caller-supplied evidence is refused"* ]]
 }
 
 @test "carry-forward refuses FAILED row" {
@@ -655,7 +656,7 @@ STORY
   run bash "${PLUGIN_ROOT}/scripts/review-gate.sh" carry-forward \
     --story E900-S23 --row "Code Review" --from "$sha_a" --to "$sha_b"
   [ "$status" -ne 0 ]
-  grep -qi 'scope\|overlap\|re-run' <<< "$output"
+  [[ "$output" == *"includes files in scope"* ]]
 }
 
 @test "carry-forward: --from with argument injection refused, no file created" {
@@ -738,7 +739,7 @@ STORY
   run bash "${PLUGIN_ROOT}/scripts/review-gate.sh" carry-forward \
     --story E900-S30 --row "Code Review" --from "$sha_a" --to "$sha_b"
   [ "$status" -ne 0 ]
-  grep -qi 'no scope globs configured\|fail.*closed' <<< "$output"
+  [[ "$output" == *"no scope globs configured"* ]]
 }
 
 @test "carry-forward: glob **/*.sh matches deep path overlap" {
@@ -1660,6 +1661,7 @@ YAML
   run bash "${PLUGIN_ROOT}/scripts/review-gate.sh" carry-forward \
     --story E900-S64 --row "Code Review" --from "$sha_a" --to "$sha_b"
   [ "$status" -ne 0 ]
+  [[ "$output" == *"invalid scope glob pattern"* ]]
 }
 
 # ---------------------------------------------------------------------------
@@ -1882,7 +1884,7 @@ STORY
   chmod 644 "$PROJECT_PATH/.gaia/config/project-config.yaml"
   # Unreadable config → fail closed → ci-sha none refused.
   [ "$status" -ne 0 ]
-  grep -qi 'not accepted when CI is configured\|blocked' <<< "$output"
+  [[ "$output" == *"not accepted when CI is configured"* ]]
 }
 
 @test "ci-sha none refused when config is garbled binary" {
@@ -1917,7 +1919,7 @@ STORY
     --bind-head "$sha" --ci-sha none --story "$story"
   # Garbled config → fail closed → ci-sha none refused.
   [ "$status" -ne 0 ]
-  grep -qi 'not accepted when CI is configured\|blocked' <<< "$output"
+  [[ "$output" == *"not accepted when CI is configured"* ]]
 }
 
 @test "ci-sha none refused when promotion chain entry has name before id" {
@@ -1958,7 +1960,7 @@ YAML
     --bind-head "$sha" --ci-sha none --story "$story"
   # promotion_chain with entries → CI configured → none refused.
   [ "$status" -ne 0 ]
-  grep -qi 'not accepted when CI is configured\|blocked' <<< "$output"
+  [[ "$output" == *"not accepted when CI is configured"* ]]
 }
 
 @test "ci-sha none refused with flow-mapped ci_cd" {
@@ -1993,7 +1995,7 @@ YAML
   run bash "${PLUGIN_ROOT}/scripts/review-gate-check.sh" \
     --bind-head "$sha" --ci-sha none --story "$story"
   [ "$status" -ne 0 ]
-  grep -qi 'not accepted when CI is configured\|blocked' <<< "$output"
+  [[ "$output" == *"not accepted when CI is configured"* ]]
 }
 
 @test "ci-sha none refused when GAIA_SHARED_CONFIG has CI" {
@@ -2041,7 +2043,7 @@ YAML
   unset GAIA_SHARED_CONFIG
   # Shared config has CI → none refused.
   [ "$status" -ne 0 ]
-  grep -qi 'not accepted when CI is configured\|blocked' <<< "$output"
+  [[ "$output" == *"not accepted when CI is configured"* ]]
 }
 
 @test "ci-sha none refused with quoted ci_cd key" {
@@ -2079,7 +2081,7 @@ YAML
     --bind-head "$sha" --ci-sha none --story "$story"
   # Quoted key → promotion_chain present → fail closed.
   [ "$status" -ne 0 ]
-  grep -qi 'not accepted when CI is configured\|blocked' <<< "$output"
+  [[ "$output" == *"not accepted when CI is configured"* ]]
 }
 
 # ---------------------------------------------------------------------------
@@ -2496,7 +2498,7 @@ YAML
   unset GAIA_SHARED_CONFIG
   # Unreadable shared config → fail closed → none refused.
   [ "$status" -ne 0 ]
-  grep -qi 'not accepted when CI is configured\|blocked' <<< "$output"
+  [[ "$output" == *"not accepted when CI is configured"* ]]
 }
 
 # ---------------------------------------------------------------------------
@@ -2538,7 +2540,7 @@ YAML
   run bash "${PLUGIN_ROOT}/scripts/review-gate-check.sh" \
     --bind-head "$sha" --ci-sha none --story "$story"
   [ "$status" -ne 0 ]
-  grep -qi 'not accepted when CI is configured\|blocked' <<< "$output"
+  [[ "$output" == *"not accepted when CI is configured"* ]]
 }
 
 # ---------------------------------------------------------------------------
@@ -2655,7 +2657,7 @@ YAML
   run bash "${PLUGIN_ROOT}/scripts/review-gate.sh" carry-forward \
     --story E900-S93 --row "Code Review" --from "$sha_a" --to "$sha_b"
   [ "$status" -ne 0 ]
-  grep -qi 'non-empty string\|refusing\|fail closed' <<< "$output"
+  [[ "$output" == *"every item must be a non-empty string"* ]]
 }
 
 @test "carry-forward: nested list item in scope_globs is refused (fail closed)" {
@@ -2686,7 +2688,7 @@ YAML
   run bash "${PLUGIN_ROOT}/scripts/review-gate.sh" carry-forward \
     --story E900-S94 --row "Code Review" --from "$sha_a" --to "$sha_b"
   [ "$status" -ne 0 ]
-  grep -qi 'non-empty string\|refusing\|fail closed' <<< "$output"
+  [[ "$output" == *"every item must be a non-empty string"* ]]
 }
 
 @test "carry-forward: numeric item in scope_globs is refused (fail closed)" {
@@ -2717,7 +2719,7 @@ YAML
   run bash "${PLUGIN_ROOT}/scripts/review-gate.sh" carry-forward \
     --story E900-S95 --row "Code Review" --from "$sha_a" --to "$sha_b"
   [ "$status" -ne 0 ]
-  grep -qi 'non-empty string\|refusing\|fail closed' <<< "$output"
+  [[ "$output" == *"every item must be a non-empty string"* ]]
 }
 
 @test "carry-forward: boolean item in scope_globs is refused (fail closed)" {
@@ -2748,7 +2750,7 @@ YAML
   run bash "${PLUGIN_ROOT}/scripts/review-gate.sh" carry-forward \
     --story E900-S96 --row "Code Review" --from "$sha_a" --to "$sha_b"
   [ "$status" -ne 0 ]
-  grep -qi 'non-empty string\|refusing\|fail closed' <<< "$output"
+  [[ "$output" == *"every item must be a non-empty string"* ]]
 }
 
 @test "carry-forward: null item in scope_globs is refused (fail closed)" {
@@ -2779,7 +2781,7 @@ YAML
   run bash "${PLUGIN_ROOT}/scripts/review-gate.sh" carry-forward \
     --story E900-S97 --row "Code Review" --from "$sha_a" --to "$sha_b"
   [ "$status" -ne 0 ]
-  grep -qi 'non-empty string\|refusing\|fail closed\|no scope globs' <<< "$output"
+  [[ "$output" == *"every item must be a non-empty string"* ]]
 }
 
 @test "carry-forward: empty string item in scope_globs is refused (fail closed)" {
@@ -2810,7 +2812,7 @@ YAML
   run bash "${PLUGIN_ROOT}/scripts/review-gate.sh" carry-forward \
     --story E900-S98 --row "Code Review" --from "$sha_a" --to "$sha_b"
   [ "$status" -ne 0 ]
-  grep -qi 'non-empty string\|refusing\|fail closed\|no scope globs' <<< "$output"
+  [[ "$output" == *"every item must be a non-empty string"* ]]
 }
 
 @test "carry-forward: whitespace-only string item in scope_globs is refused" {
@@ -2841,7 +2843,7 @@ YAML
   run bash "${PLUGIN_ROOT}/scripts/review-gate.sh" carry-forward \
     --story E900-S99 --row "Code Review" --from "$sha_a" --to "$sha_b"
   [ "$status" -ne 0 ]
-  grep -qi 'non-empty string\|refusing\|fail closed\|no scope globs' <<< "$output"
+  [[ "$output" == *"every item must be a non-empty string"* ]]
 }
 
 # ---------------------------------------------------------------------------
@@ -5488,4 +5490,269 @@ YAML
   [ "$status" -ne 0 ]
   [[ "$output" == *".gaia/config"* ]] || [[ "$output" == *"refusing"* ]]
   [ ! -f "$tmproot/captured-sha" ]
+}
+
+# ---------------------------------------------------------------------------
+# Edge-case hardening: auto-bound SHA warning on non-git update
+# ---------------------------------------------------------------------------
+
+@test "update in non-git workspace emits auto-bound SHA warning on stderr" {
+  # In a non-git workspace the auto-bound SHA resolves to 'none'. The script
+  # should emit an advisory warning on stderr so the caller is aware that
+  # the SHA column will record 'none' rather than a real commit.
+  local non_git="${TEST_TMP}/non-git-warn"
+  mkdir -p "$non_git/docs/implementation-artifacts"
+  export PROJECT_PATH="$non_git"
+  local story="$non_git/docs/implementation-artifacts/E900-S800-test.md"
+  cat > "$story" <<'STORY'
+---
+template: 'story'
+key: "E900-S800"
+title: "Test Story"
+status: review
+---
+## Review Gate
+
+| Review | Status | Report | Reviewed SHA |
+|--------|--------|--------|--------------|
+| Code Review | UNVERIFIED | — |  |
+| QA Tests | UNVERIFIED | — |  |
+| Security Review | UNVERIFIED | — |  |
+| Test Automation | UNVERIFIED | — |  |
+| Test Review | UNVERIFIED | — |  |
+| Performance Review | UNVERIFIED | — |  |
+
+> Story moves to `done` only when ALL reviews show PASSED.
+STORY
+  run bash "${PLUGIN_ROOT}/scripts/review-gate.sh" update \
+    --story E900-S800 --gate "Code Review" --verdict PASSED \
+    --report-missing-reason "test fixture"
+  [ "$status" -eq 0 ]
+  # The warning must appear on stderr (captured by bats `run`).
+  [[ "$output" == *"auto-bound SHA is 'none'"* ]]
+}
+
+@test "update with explicit --sha none suppresses auto-bound warning" {
+  # When the caller explicitly passes --sha none the auto-bound advisory
+  # should NOT appear — the caller already knows what they are doing.
+  local non_git="${TEST_TMP}/non-git-explicit"
+  mkdir -p "$non_git/docs/implementation-artifacts"
+  export PROJECT_PATH="$non_git"
+  local story="$non_git/docs/implementation-artifacts/E900-S801-test.md"
+  cat > "$story" <<'STORY'
+---
+template: 'story'
+key: "E900-S801"
+title: "Test Story"
+status: review
+---
+## Review Gate
+
+| Review | Status | Report | Reviewed SHA |
+|--------|--------|--------|--------------|
+| Code Review | UNVERIFIED | — |  |
+| QA Tests | UNVERIFIED | — |  |
+| Security Review | UNVERIFIED | — |  |
+| Test Automation | UNVERIFIED | — |  |
+| Test Review | UNVERIFIED | — |  |
+| Performance Review | UNVERIFIED | — |  |
+
+> Story moves to `done` only when ALL reviews show PASSED.
+STORY
+  run bash "${PLUGIN_ROOT}/scripts/review-gate.sh" update \
+    --story E900-S801 --gate "Code Review" --verdict PASSED \
+    --sha none --report-missing-reason "test fixture"
+  [ "$status" -eq 0 ]
+  # The auto-bound warning must NOT appear.
+  [[ "$output" != *"auto-bound SHA is 'none'"* ]]
+}
+
+# ---------------------------------------------------------------------------
+# Edge-case hardening: carry-forward empty --evidence value
+# ---------------------------------------------------------------------------
+
+@test "carry-forward refuses empty --evidence value with diagnostic" {
+  _init_git "$PROJECT_PATH"
+  local sha_a sha_b
+  sha_a="$(git -C "$PROJECT_PATH" rev-parse HEAD)"
+  printf 'v2\n' > "$PROJECT_PATH/README.md"
+  git -C "$PROJECT_PATH" add . && git -C "$PROJECT_PATH" commit -q -m "B"
+  sha_b="$(git -C "$PROJECT_PATH" rev-parse HEAD)"
+  local story
+  story="$(_seed_story_4col "$PROJECT_PATH" "E900-S802" "$sha_a")"
+  git -C "$PROJECT_PATH" add . && git -C "$PROJECT_PATH" commit -q -m "story"
+  _write_scope_config "$PROJECT_PATH" "code-review" "nonexistent/**"
+
+  # Pass --evidence with an explicitly empty string.
+  run bash "${PLUGIN_ROOT}/scripts/review-gate.sh" carry-forward \
+    --story E900-S802 --row "Code Review" --from "$sha_a" --to "$sha_b" \
+    --evidence ""
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"must not be empty"* ]]
+}
+
+# ---------------------------------------------------------------------------
+# Edge-case hardening: bind-head short prefix normalization
+# ---------------------------------------------------------------------------
+
+@test "bind-head: short 7-char prefix normalized to COMPLETE" {
+  _init_git "$PROJECT_PATH"
+  local sha_full
+  sha_full="$(git -C "$PROJECT_PATH" rev-parse HEAD)"
+  local sha_short="${sha_full:0:7}"
+  local story
+  story="$(_seed_story_4col "$PROJECT_PATH" "E900-S803" "$sha_full")"
+
+  # Passing the short 7-char prefix should still resolve and produce COMPLETE.
+  run "${PLUGIN_ROOT}/scripts/review-gate-check.sh" \
+    --bind-head "$sha_short" --ci-sha none --story "$story"
+  [ "$status" -eq 0 ]
+  grep -qi 'complete' <<< "$output"
+}
+
+@test "bind-head: deadbeef1234 refused with does not resolve" {
+  _init_git "$PROJECT_PATH"
+  local sha_full
+  sha_full="$(git -C "$PROJECT_PATH" rev-parse HEAD)"
+  local story
+  story="$(_seed_story_4col "$PROJECT_PATH" "E900-S804" "$sha_full")"
+
+  # A 12-hex string that does not exist in the repo should be refused.
+  run "${PLUGIN_ROOT}/scripts/review-gate-check.sh" \
+    --bind-head "deadbeef1234" --ci-sha none --story "$story"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"does not resolve"* ]]
+}
+
+@test "bind-head: ambiguous short prefix is refused" {
+  # Create a temporary repo and generate commits until two SHAs share a 4-hex
+  # prefix, then confirm the script refuses the ambiguous prefix.
+  local repo="${TEST_TMP}/ambig-repo"
+  mkdir -p "$repo"
+  _init_git "$repo"
+  export PROJECT_PATH="$repo"
+
+  # Build a prefix -> SHA mapping via bounded loop (bash 3.2 safe).
+  local seen=" "
+  local collision_prefix=""
+  local i
+  for i in $(seq 1 2000); do
+    printf 'n%d\n' "$i" > "$repo/file.txt"
+    git -C "$repo" add file.txt
+    git -C "$repo" commit -q -m "n$i"
+    local sha
+    sha="$(git -C "$repo" rev-parse HEAD)"
+    local prefix="${sha:0:4}"
+    case "$seen" in
+      *" ${prefix} "*)
+        collision_prefix="$prefix"
+        break
+        ;;
+    esac
+    seen="${seen}${prefix} "
+  done
+
+  if [ -z "$collision_prefix" ]; then
+    # No collision found in 2000 commits — extremely unlikely but fail clearly.
+    echo "FAIL: could not produce a 4-hex prefix collision in 2000 commits" >&2
+    return 1
+  fi
+
+  # Seed a story with the full HEAD.
+  local sha_head
+  sha_head="$(git -C "$repo" rev-parse HEAD)"
+  local story
+  story="$(_seed_story_4col "$repo" "E900-S805" "$sha_head")"
+
+  run "${PLUGIN_ROOT}/scripts/review-gate-check.sh" \
+    --bind-head "$collision_prefix" --ci-sha none --story "$story"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"ambiguous"* ]]
+}
+
+@test "bind-head: 7-char prefix with non-git PROJECT_PATH refused" {
+  local non_git="${TEST_TMP}/non-git-resolve"
+  mkdir -p "$non_git/docs/implementation-artifacts"
+  export PROJECT_PATH="$non_git"
+  local story="$non_git/docs/implementation-artifacts/E900-S806-test.md"
+  cat > "$story" <<'STORY'
+---
+template: 'story'
+key: "E900-S806"
+title: "Test Story"
+status: review
+---
+## Review Gate
+
+| Review | Status | Report | Reviewed SHA |
+|--------|--------|--------|--------------|
+| Code Review | PASSED | cr.md | abcdef0 |
+| QA Tests | PASSED | qa.md | abcdef0 |
+| Security Review | PASSED | sec.md | abcdef0 |
+| Test Automation | PASSED | ta.md | abcdef0 |
+| Test Review | PASSED | tr.md | abcdef0 |
+| Performance Review | PASSED | perf.md | abcdef0 |
+
+> Story moves to `done` only when ALL reviews show PASSED.
+STORY
+  run "${PLUGIN_ROOT}/scripts/review-gate-check.sh" \
+    --bind-head "abcdef0" --ci-sha none --story "$story"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"does not resolve"* ]]
+}
+
+# ---------------------------------------------------------------------------
+# Edge-case hardening: scope_globs input validation
+# ---------------------------------------------------------------------------
+
+@test "carry-forward: brace glob in scope refused with diagnostic" {
+  _init_git "$PROJECT_PATH"
+  mkdir -p "$PROJECT_PATH/src"
+  printf 'v1\n' > "$PROJECT_PATH/src/main.sh"
+  git -C "$PROJECT_PATH" add . && git -C "$PROJECT_PATH" commit -q -m "A"
+  local sha_a
+  sha_a="$(git -C "$PROJECT_PATH" rev-parse HEAD)"
+  printf 'v2\n' > "$PROJECT_PATH/src/main.sh"
+  git -C "$PROJECT_PATH" add . && git -C "$PROJECT_PATH" commit -q -m "B"
+  local sha_b
+  sha_b="$(git -C "$PROJECT_PATH" rev-parse HEAD)"
+  local story
+  story="$(_seed_story_4col "$PROJECT_PATH" "E900-S807" "$sha_a")"
+  git -C "$PROJECT_PATH" add . && git -C "$PROJECT_PATH" commit -q -m "story"
+  # Write a scope config with a brace-expansion glob.
+  _write_scope_config "$PROJECT_PATH" "code-review" 'src/{main,x}.sh'
+
+  run bash "${PLUGIN_ROOT}/scripts/review-gate.sh" carry-forward \
+    --story E900-S807 --row "Code Review" --from "$sha_a" --to "$sha_b"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"brace expansion"* ]]
+}
+
+@test "carry-forward: numeric item in scope_globs refused with diagnostic" {
+  _init_git "$PROJECT_PATH"
+  printf 'v1\n' > "$PROJECT_PATH/README.md"
+  git -C "$PROJECT_PATH" add . && git -C "$PROJECT_PATH" commit -q -m "A"
+  local sha_a
+  sha_a="$(git -C "$PROJECT_PATH" rev-parse HEAD)"
+  printf 'v2\n' > "$PROJECT_PATH/README.md"
+  git -C "$PROJECT_PATH" add . && git -C "$PROJECT_PATH" commit -q -m "B"
+  local sha_b
+  sha_b="$(git -C "$PROJECT_PATH" rev-parse HEAD)"
+  local story
+  story="$(_seed_story_4col "$PROJECT_PATH" "E900-S808" "$sha_a")"
+  git -C "$PROJECT_PATH" add . && git -C "$PROJECT_PATH" commit -q -m "story"
+  # Write config where scope_globs has a numeric element (YAML integer).
+  mkdir -p "$PROJECT_PATH/.gaia/config"
+  cat > "$PROJECT_PATH/.gaia/config/project-config.yaml" <<'YAML'
+review_gate:
+  scope_globs:
+    code-review:
+      - 42
+YAML
+  export PROJECT_CONFIG="$PROJECT_PATH/.gaia/config/project-config.yaml"
+
+  run bash "${PLUGIN_ROOT}/scripts/review-gate.sh" carry-forward \
+    --story E900-S808 --row "Code Review" --from "$sha_a" --to "$sha_b"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"every item must be a non-empty string"* ]]
 }
