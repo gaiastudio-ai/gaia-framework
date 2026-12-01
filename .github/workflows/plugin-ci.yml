@@ -1274,6 +1274,7 @@ jobs:
           # broken because the assertions only fire when the flag is set).
 
           export GAIA_CI_MACOS_BASH32=1
+          bats plugins/gaia/tests/discovery-firewall.bats
 
           echo "::group::lock-helper reaper regression tests (no flock)"
           # Confirm flock is absent at this point (fallback-only evidence).
