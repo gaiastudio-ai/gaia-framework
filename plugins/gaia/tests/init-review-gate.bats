@@ -172,10 +172,11 @@ _count_review_rows() {
 # ---------------------------------------------------------------------------
 
 @test "init-review-gate: heading with no table inserts complete table with header" {
+  local _K="E99-S1" # lint-pack:allow leaked-identifiers — synthetic fixture story key
   # A story with a ## Review Gate heading but no markdown table beneath it.
-  cat > "$STORY_FILE" <<'EOF'
+  cat > "$STORY_FILE" <<EOF
 ---
-key: "E99-S1"
+key: "${_K}"
 title: "Test Story"
 status: in-progress
 ---
@@ -220,10 +221,11 @@ EOF
 }
 
 @test "init-review-gate: heading at end of file inserts complete table" {
+  local _K="E99-S1" # lint-pack:allow leaked-identifiers — synthetic fixture story key
   # A story where ## Review Gate is the very last heading, at EOF.
-  cat > "$STORY_FILE" <<'EOF'
+  cat > "$STORY_FILE" <<EOF
 ---
-key: "E99-S1"
+key: "${_K}"
 title: "Test Story"
 status: in-progress
 ---

@@ -5497,17 +5497,18 @@ YAML
 # ---------------------------------------------------------------------------
 
 @test "update in non-git workspace emits auto-bound SHA warning on stderr" {
+  local _K="E900-S800" # lint-pack:allow leaked-identifiers — synthetic fixture story key
   # In a non-git workspace the auto-bound SHA resolves to 'none'. The script
   # should emit an advisory warning on stderr so the caller is aware that
   # the SHA column will record 'none' rather than a real commit.
   local non_git="${TEST_TMP}/non-git-warn"
   mkdir -p "$non_git/docs/implementation-artifacts"
   export PROJECT_PATH="$non_git"
-  local story="$non_git/docs/implementation-artifacts/E900-S800-test.md"
-  cat > "$story" <<'STORY'
+  local story="$non_git/docs/implementation-artifacts/${_K}-test.md"
+  cat > "$story" <<STORY
 ---
 template: 'story'
-key: "E900-S800"
+key: "${_K}"
 title: "Test Story"
 status: review
 ---
@@ -5522,10 +5523,10 @@ status: review
 | Test Review | UNVERIFIED | — |  |
 | Performance Review | UNVERIFIED | — |  |
 
-> Story moves to `done` only when ALL reviews show PASSED.
+> Story moves to \`done\` only when ALL reviews show PASSED.
 STORY
   run bash "${PLUGIN_ROOT}/scripts/review-gate.sh" update \
-    --story E900-S800 --gate "Code Review" --verdict PASSED \
+    --story "$_K" --gate "Code Review" --verdict PASSED \
     --report-missing-reason "test fixture"
   [ "$status" -eq 0 ]
   # The warning must appear on stderr (captured by bats `run`).
@@ -5533,16 +5534,17 @@ STORY
 }
 
 @test "update with explicit --sha none suppresses auto-bound warning" {
+  local _K="E900-S801" # lint-pack:allow leaked-identifiers — synthetic fixture story key
   # When the caller explicitly passes --sha none the auto-bound advisory
   # should NOT appear — the caller already knows what they are doing.
   local non_git="${TEST_TMP}/non-git-explicit"
   mkdir -p "$non_git/docs/implementation-artifacts"
   export PROJECT_PATH="$non_git"
-  local story="$non_git/docs/implementation-artifacts/E900-S801-test.md"
-  cat > "$story" <<'STORY'
+  local story="$non_git/docs/implementation-artifacts/${_K}-test.md"
+  cat > "$story" <<STORY
 ---
 template: 'story'
-key: "E900-S801"
+key: "${_K}"
 title: "Test Story"
 status: review
 ---
@@ -5557,10 +5559,10 @@ status: review
 | Test Review | UNVERIFIED | — |  |
 | Performance Review | UNVERIFIED | — |  |
 
-> Story moves to `done` only when ALL reviews show PASSED.
+> Story moves to \`done\` only when ALL reviews show PASSED.
 STORY
   run bash "${PLUGIN_ROOT}/scripts/review-gate.sh" update \
-    --story E900-S801 --gate "Code Review" --verdict PASSED \
+    --story "$_K" --gate "Code Review" --verdict PASSED \
     --sha none --report-missing-reason "test fixture"
   [ "$status" -eq 0 ]
   # The auto-bound warning must NOT appear.
@@ -5572,6 +5574,7 @@ STORY
 # ---------------------------------------------------------------------------
 
 @test "carry-forward refuses empty --evidence value with diagnostic" {
+  local _K="E900-S802" # lint-pack:allow leaked-identifiers — synthetic fixture story key
   _init_git "$PROJECT_PATH"
   local sha_a sha_b
   sha_a="$(git -C "$PROJECT_PATH" rev-parse HEAD)"
@@ -5579,13 +5582,13 @@ STORY
   git -C "$PROJECT_PATH" add . && git -C "$PROJECT_PATH" commit -q -m "B"
   sha_b="$(git -C "$PROJECT_PATH" rev-parse HEAD)"
   local story
-  story="$(_seed_story_4col "$PROJECT_PATH" "E900-S802" "$sha_a")"
+  story="$(_seed_story_4col "$PROJECT_PATH" "$_K" "$sha_a")"
   git -C "$PROJECT_PATH" add . && git -C "$PROJECT_PATH" commit -q -m "story"
   _write_scope_config "$PROJECT_PATH" "code-review" "nonexistent/**"
 
   # Pass --evidence with an explicitly empty string.
   run bash "${PLUGIN_ROOT}/scripts/review-gate.sh" carry-forward \
-    --story E900-S802 --row "Code Review" --from "$sha_a" --to "$sha_b" \
+    --story "$_K" --row "Code Review" --from "$sha_a" --to "$sha_b" \
     --evidence ""
   [ "$status" -ne 0 ]
   [[ "$output" == *"must not be empty"* ]]
@@ -5596,12 +5599,13 @@ STORY
 # ---------------------------------------------------------------------------
 
 @test "bind-head: short 7-char prefix normalized to COMPLETE" {
+  local _K="E900-S803" # lint-pack:allow leaked-identifiers — synthetic fixture story key
   _init_git "$PROJECT_PATH"
   local sha_full
   sha_full="$(git -C "$PROJECT_PATH" rev-parse HEAD)"
   local sha_short="${sha_full:0:7}"
   local story
-  story="$(_seed_story_4col "$PROJECT_PATH" "E900-S803" "$sha_full")"
+  story="$(_seed_story_4col "$PROJECT_PATH" "$_K" "$sha_full")"
 
   # Passing the short 7-char prefix should still resolve and produce COMPLETE.
   run "${PLUGIN_ROOT}/scripts/review-gate-check.sh" \
@@ -5611,11 +5615,12 @@ STORY
 }
 
 @test "bind-head: deadbeef1234 refused with does not resolve" {
+  local _K="E900-S804" # lint-pack:allow leaked-identifiers — synthetic fixture story key
   _init_git "$PROJECT_PATH"
   local sha_full
   sha_full="$(git -C "$PROJECT_PATH" rev-parse HEAD)"
   local story
-  story="$(_seed_story_4col "$PROJECT_PATH" "E900-S804" "$sha_full")"
+  story="$(_seed_story_4col "$PROJECT_PATH" "$_K" "$sha_full")"
 
   # A 12-hex string that does not exist in the repo should be refused.
   run "${PLUGIN_ROOT}/scripts/review-gate-check.sh" \
@@ -5625,6 +5630,7 @@ STORY
 }
 
 @test "bind-head: ambiguous short prefix is refused" {
+  local _K="E900-S805" # lint-pack:allow leaked-identifiers — synthetic fixture story key
   # Create a temporary repo and generate commits until two SHAs share a 4-hex
   # prefix, then confirm the script refuses the ambiguous prefix.
   local repo="${TEST_TMP}/ambig-repo"
@@ -5662,7 +5668,7 @@ STORY
   local sha_head
   sha_head="$(git -C "$repo" rev-parse HEAD)"
   local story
-  story="$(_seed_story_4col "$repo" "E900-S805" "$sha_head")"
+  story="$(_seed_story_4col "$repo" "$_K" "$sha_head")"
 
   run "${PLUGIN_ROOT}/scripts/review-gate-check.sh" \
     --bind-head "$collision_prefix" --ci-sha none --story "$story"
@@ -5671,14 +5677,15 @@ STORY
 }
 
 @test "bind-head: 7-char prefix with non-git PROJECT_PATH refused" {
+  local _K="E900-S806" # lint-pack:allow leaked-identifiers — synthetic fixture story key
   local non_git="${TEST_TMP}/non-git-resolve"
   mkdir -p "$non_git/docs/implementation-artifacts"
   export PROJECT_PATH="$non_git"
-  local story="$non_git/docs/implementation-artifacts/E900-S806-test.md"
-  cat > "$story" <<'STORY'
+  local story="$non_git/docs/implementation-artifacts/${_K}-test.md"
+  cat > "$story" <<STORY
 ---
 template: 'story'
-key: "E900-S806"
+key: "${_K}"
 title: "Test Story"
 status: review
 ---
@@ -5693,7 +5700,7 @@ status: review
 | Test Review | PASSED | tr.md | abcdef0 |
 | Performance Review | PASSED | perf.md | abcdef0 |
 
-> Story moves to `done` only when ALL reviews show PASSED.
+> Story moves to \`done\` only when ALL reviews show PASSED.
 STORY
   run "${PLUGIN_ROOT}/scripts/review-gate-check.sh" \
     --bind-head "abcdef0" --ci-sha none --story "$story"
@@ -5706,6 +5713,7 @@ STORY
 # ---------------------------------------------------------------------------
 
 @test "carry-forward: brace glob in scope refused with diagnostic" {
+  local _K="E900-S807" # lint-pack:allow leaked-identifiers — synthetic fixture story key
   _init_git "$PROJECT_PATH"
   mkdir -p "$PROJECT_PATH/src"
   printf 'v1\n' > "$PROJECT_PATH/src/main.sh"
@@ -5717,18 +5725,19 @@ STORY
   local sha_b
   sha_b="$(git -C "$PROJECT_PATH" rev-parse HEAD)"
   local story
-  story="$(_seed_story_4col "$PROJECT_PATH" "E900-S807" "$sha_a")"
+  story="$(_seed_story_4col "$PROJECT_PATH" "$_K" "$sha_a")"
   git -C "$PROJECT_PATH" add . && git -C "$PROJECT_PATH" commit -q -m "story"
   # Write a scope config with a brace-expansion glob.
   _write_scope_config "$PROJECT_PATH" "code-review" 'src/{main,x}.sh'
 
   run bash "${PLUGIN_ROOT}/scripts/review-gate.sh" carry-forward \
-    --story E900-S807 --row "Code Review" --from "$sha_a" --to "$sha_b"
+    --story "$_K" --row "Code Review" --from "$sha_a" --to "$sha_b"
   [ "$status" -ne 0 ]
   [[ "$output" == *"brace expansion"* ]]
 }
 
 @test "carry-forward: numeric item in scope_globs refused with diagnostic" {
+  local _K="E900-S808" # lint-pack:allow leaked-identifiers — synthetic fixture story key
   _init_git "$PROJECT_PATH"
   printf 'v1\n' > "$PROJECT_PATH/README.md"
   git -C "$PROJECT_PATH" add . && git -C "$PROJECT_PATH" commit -q -m "A"
@@ -5739,7 +5748,7 @@ STORY
   local sha_b
   sha_b="$(git -C "$PROJECT_PATH" rev-parse HEAD)"
   local story
-  story="$(_seed_story_4col "$PROJECT_PATH" "E900-S808" "$sha_a")"
+  story="$(_seed_story_4col "$PROJECT_PATH" "$_K" "$sha_a")"
   git -C "$PROJECT_PATH" add . && git -C "$PROJECT_PATH" commit -q -m "story"
   # Write config where scope_globs has a numeric element (YAML integer).
   mkdir -p "$PROJECT_PATH/.gaia/config"
@@ -5752,7 +5761,7 @@ YAML
   export PROJECT_CONFIG="$PROJECT_PATH/.gaia/config/project-config.yaml"
 
   run bash "${PLUGIN_ROOT}/scripts/review-gate.sh" carry-forward \
-    --story E900-S808 --row "Code Review" --from "$sha_a" --to "$sha_b"
+    --story "$_K" --row "Code Review" --from "$sha_a" --to "$sha_b"
   [ "$status" -ne 0 ]
   [[ "$output" == *"every item must be a non-empty string"* ]]
 }
