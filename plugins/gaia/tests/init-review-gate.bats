@@ -166,3 +166,89 @@ _count_review_rows() {
   grep -Fq "## Estimate" "$STORY_FILE"
   grep -Fq "## Definition of Done" "$STORY_FILE"
 }
+
+# ---------------------------------------------------------------------------
+# Edge-case hardening: heading with no table
+# ---------------------------------------------------------------------------
+
+@test "init-review-gate: heading with no table inserts complete table with header" {
+  local _K="E99-S1" # lint-pack:allow leaked-identifiers — synthetic fixture story key
+  # A story with a ## Review Gate heading but no markdown table beneath it.
+  cat > "$STORY_FILE" <<EOF
+---
+key: "${_K}"
+title: "Test Story"
+status: in-progress
+---
+
+# Story: Test Story
+
+## Acceptance Criteria
+
+- [ ] AC1
+
+## Review Gate
+
+## Estimate
+
+- **Points:** 1
+EOF
+  run "$INIT_SCRIPT" "$STORY_FILE"
+  [ "$status" -eq 0 ]
+  # 4-column header must be present.
+  grep -Fq '| Review | Status | Report | Reviewed SHA |' "$STORY_FILE"
+  # Separator row must be present.
+  grep -qE '^\|[-]+\|[-]+\|[-]+\|[-]+\|' "$STORY_FILE"
+  # All 6 canonical rows must be present with absent fourth column.
+  for r in "Code Review" "QA Tests" "Security Review" "Test Automation" "Test Review" "Performance Review"; do
+    grep -Fq "| $r |" "$STORY_FILE" || {
+      echo "missing canonical row: $r" >&2
+      cat "$STORY_FILE" >&2
+      return 1
+    }
+  done
+  # Each row must have 4 columns (the 4th with 'absent' or empty).
+  local row_count
+  row_count="$(_count_review_rows "$STORY_FILE")"
+  [ "$row_count" = "6" ]
+  # The blank line between the table and the next heading must exist.
+  # Find the line number of the last table row and the next heading.
+  local last_row_line next_heading_line
+  last_row_line="$(grep -n '| Performance Review |' "$STORY_FILE" | tail -1 | cut -d: -f1)"
+  next_heading_line="$(grep -n '^## Estimate' "$STORY_FILE" | head -1 | cut -d: -f1)"
+  # There should be at least one blank line between them.
+  [ "$((next_heading_line - last_row_line))" -ge 2 ]
+}
+
+@test "init-review-gate: heading at end of file inserts complete table" {
+  local _K="E99-S1" # lint-pack:allow leaked-identifiers — synthetic fixture story key
+  # A story where ## Review Gate is the very last heading, at EOF.
+  cat > "$STORY_FILE" <<EOF
+---
+key: "${_K}"
+title: "Test Story"
+status: in-progress
+---
+
+# Story: Test Story
+
+## Acceptance Criteria
+
+- [ ] AC1
+
+## Review Gate
+EOF
+  run "$INIT_SCRIPT" "$STORY_FILE"
+  [ "$status" -eq 0 ]
+  # Table must be present.
+  grep -Fq '| Review | Status | Report |' "$STORY_FILE"
+  # All 6 canonical rows.
+  local row_count
+  row_count="$(_count_review_rows "$STORY_FILE")"
+  [ "$row_count" = "6" ]
+  # Logged count matches rows inserted (look for stderr from the script).
+  # The count of "seeded" / "inserted" rows in the output should equal 6.
+  local seeded
+  seeded="$(echo "$output" | grep -oE '[0-9]+ (row|missing|seeded|inserted)' | head -1 | grep -oE '^[0-9]+')" || seeded=""
+  [ "$seeded" = "6" ]
+}

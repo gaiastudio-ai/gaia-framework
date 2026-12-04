@@ -208,6 +208,35 @@ main() {
     die "--bind-head must be a hex SHA (4-40 hex chars), got '$bind_head'"
   fi
 
+  # Normalize short SHA prefixes (4-39 hex chars) to a full 40-character SHA
+  # via git rev-parse --verify. Full 40-char SHAs are compared directly.
+  # Ambiguous or unresolvable prefixes are refused (fail closed).
+  local _bh_len=${#bind_head}
+  if [ "$_bh_len" -lt 40 ]; then
+    local _bh_pp="${PROJECT_PATH:-.}"
+    if ! git -C "$_bh_pp" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      die "--bind-head '$bind_head' is a short prefix but PROJECT_PATH does not resolve to a git repository — the prefix does not resolve to a commit"
+    fi
+    # rev-parse --verify writes the full SHA to stdout on success and
+    # nothing on failure, so stderr can be captured via 2>&1 when stdout
+    # is redirected to a variable first.
+    local _bh_full _bh_err _bh_rc=0
+    _bh_full="$(git -C "$_bh_pp" rev-parse --verify "${bind_head}^{commit}" 2>/dev/null)" || _bh_rc=$?
+    if [ "$_bh_rc" -ne 0 ]; then
+      # Re-run to capture the diagnostic (stderr only on failure).
+      _bh_err="$(git -C "$_bh_pp" rev-parse --verify "${bind_head}^{commit}" 2>&1)" || true
+      case "$_bh_err" in
+        *[Aa]mbiguous*)
+          die "--bind-head '$bind_head' is ambiguous — multiple objects match this prefix"
+          ;;
+        *)
+          die "--bind-head '$bind_head' does not resolve to a commit in the repository"
+          ;;
+      esac
+    fi
+    bind_head="$_bh_full"
+  fi
+
   # Validate --ci-sha: "none" only allowed in no-CI mode.
   if [ "$ci_sha" = "none" ]; then
     if _has_ci_configured; then

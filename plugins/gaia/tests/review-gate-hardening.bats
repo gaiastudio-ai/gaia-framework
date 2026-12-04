@@ -881,6 +881,145 @@ _check_legacy_path_write_step() {
   return 0
 }
 
+# ---------------------------------------------------------------------------
+# Report-path relativization
+# ---------------------------------------------------------------------------
+
+@test "absolute report under PROJECT_ROOT stored as relative path" {
+  # Set PROJECT_ROOT to a known root, place the report under it, but run from
+  # a different CWD. The stored Report cell should be relativized.
+  local root="${TEST_TMP}/proj-root"
+  mkdir -p "$root/docs/implementation-artifacts" "$root/reviews"
+  export PROJECT_PATH="$root"
+  export PROJECT_ROOT="$root"
+
+  # Recreate story file inside the project root.
+  STORY_KEY="E900-S1" # lint-pack:allow leaked-identifiers — synthetic fixture story key
+  STORY_FILE="$root/docs/implementation-artifacts/${STORY_KEY}-fixture.md"
+  _write_story_file "$STORY_FILE" "$STORY_KEY"
+
+  local abs_report="$root/reviews/code-review-report.md"
+  _write_report "$abs_report"
+
+  # Run from a CWD outside the project root.
+  pushd /tmp >/dev/null
+  run bash "$SCRIPT" update \
+    --story "$STORY_KEY" \
+    --gate "Code Review" \
+    --verdict PASSED \
+    --report "$abs_report"
+  popd >/dev/null
+  [ "$status" -eq 0 ]
+
+  # The Report cell must be relative (no leading /).
+  local cr_line
+  cr_line="$(grep '| Code Review |' "$STORY_FILE")"
+  [[ "$cr_line" == *"reviews/code-review-report.md"* ]]
+  [[ "$cr_line" != *"$root"* ]]
+
+  # The PASSED verdict was actually written.
+  [[ "$cr_line" == *"PASSED"* ]]
+
+  # Mirror hook still runs (test-artifacts-mirror not broken by relativization).
+  # For non-test-execution gates the mirror is a no-op, so just confirm no crash.
+}
+
+@test "report path stored as-is when roots unset with advisory notice" {
+  # Unset all root variables — the script cannot relativize and should store
+  # the absolute path as-is, with an advisory on stderr.
+  unset PROJECT_ROOT CLAUDE_PROJECT_ROOT GAIA_PROJECT_ROOT
+
+  local abs_report="$TEST_TMP/abs-report.md"
+  _write_report "$abs_report"
+
+  run bash "$SCRIPT" update \
+    --story "$STORY_KEY" \
+    --gate "Code Review" \
+    --verdict PASSED \
+    --report "$abs_report"
+  [ "$status" -eq 0 ]
+
+  # The Report cell must contain the absolute path unchanged.
+  local cr_line
+  cr_line="$(grep '| Code Review |' "$STORY_FILE")"
+  [[ "$cr_line" == *"$abs_report"* ]]
+
+  # Advisory notice about relativization.
+  [[ "$output" == *"storing absolute report path"* ]]
+  [[ "$output" == *"set PROJECT_ROOT to enable relativization"* ]]
+}
+
+@test "relative report path stored unchanged with no notice" {
+  # A relative path should be stored verbatim — no relativization notice.
+  local rel_report="reviews/my-report.md"
+  mkdir -p "$TEST_TMP/reviews"
+  _write_report "$TEST_TMP/$rel_report"
+
+  # The report must exist on disk for proof-of-exec. Set PROJECT_PATH and
+  # PROJECT_ROOT to TEST_TMP, run from TEST_TMP so the relative path resolves.
+  export PROJECT_PATH="$TEST_TMP"
+  export PROJECT_ROOT="$TEST_TMP"
+  STORY_FILE="$ART/${STORY_KEY}-fixture.md"
+  _write_story_file "$STORY_FILE" "$STORY_KEY"
+
+  # Pass a genuinely relative --report (no leading /) with CWD arranged so
+  # the proof-of-execution existence check finds the file.
+  pushd "$TEST_TMP" >/dev/null
+  run bash "$SCRIPT" update \
+    --story "$STORY_KEY" \
+    --gate "Code Review" \
+    --verdict PASSED \
+    --report "$rel_report"
+  popd >/dev/null
+  [ "$status" -eq 0 ]
+
+  local cr_line
+  cr_line="$(grep '| Code Review |' "$STORY_FILE")"
+  # The stored path must be exactly the relative string.
+  [[ "$cr_line" == *"| $rel_report |"* ]]
+  # Must NOT contain the absolute TEST_TMP prefix.
+  [[ "$cr_line" != *"$TEST_TMP"* ]]
+  # No relativization notice should appear.
+  [[ "$output" != *"storing absolute report path"* ]]
+  [[ "$output" != *"outside known root"* ]]
+}
+
+@test "absolute report outside root stored as-is with advisory" {
+  # Report is under an absolute path that is NOT under PROJECT_ROOT.
+  local root="${TEST_TMP}/proj-root-outside"
+  mkdir -p "$root/docs/implementation-artifacts"
+  export PROJECT_PATH="$root"
+  export PROJECT_ROOT="$root"
+
+  STORY_KEY="E900-S1" # lint-pack:allow leaked-identifiers — synthetic fixture story key
+  STORY_FILE="$root/docs/implementation-artifacts/${STORY_KEY}-fixture.md"
+  _write_story_file "$STORY_FILE" "$STORY_KEY"
+
+  # Place the report outside the root.
+  local outside_report="${TEST_TMP}/outside-reports/code-review.md"
+  mkdir -p "$(dirname "$outside_report")"
+  _write_report "$outside_report"
+
+  run bash "$SCRIPT" update \
+    --story "$STORY_KEY" \
+    --gate "Code Review" \
+    --verdict PASSED \
+    --report "$outside_report"
+  [ "$status" -eq 0 ]
+
+  # The Report cell must contain the absolute path as-is.
+  local cr_line
+  cr_line="$(grep '| Code Review |' "$STORY_FILE")"
+  [[ "$cr_line" == *"$outside_report"* ]]
+
+  # Advisory notice about being outside the root.
+  [[ "$output" == *"outside known root"* ]]
+}
+
+# ---------------------------------------------------------------------------
+# Legacy path guard tests
+# ---------------------------------------------------------------------------
+
 @test "five review skill Legacy path blocks instruct writing llm-findings.json" {
   local skills_dir="$BATS_TEST_DIRNAME/../skills"
   local skill

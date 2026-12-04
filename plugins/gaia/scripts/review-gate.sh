@@ -79,6 +79,10 @@ set -euo pipefail
 LC_ALL=C
 export LC_ALL
 
+# Capture the caller's PROJECT_ROOT / CLAUDE_PROJECT_ROOT BEFORE the
+# fall-back rewrite below. Used for report-path relativization (update).
+_CALLER_ROOT="${PROJECT_ROOT:-${CLAUDE_PROJECT_ROOT:-}}"
+
 # Canonical state-tree root. Code-tree paths use PROJECT_PATH.
 PROJECT_ROOT="${PROJECT_ROOT:-${CLAUDE_PROJECT_ROOT:-${PROJECT_PATH:-}}}"
 
@@ -391,6 +395,18 @@ Subcommands:
                     record (review-gate-carry.jsonl) with the carry evidence
                     before rebinding the row. Requires scope_globs to be
                     configured for the row in project-config.yaml.
+
+                    Scope glob validation: each pattern is checked before
+                    it reaches git. Brace expansion ({a,b}) is refused
+                    because git pathspecs do not expand braces — the
+                    pattern would silently match nothing, letting an
+                    in-scope change through. POSIX bracket expressions
+                    ([:class:], [=equiv=], [.collating.]) inside a
+                    character class are refused because git's wildmatch
+                    handles only the 12 standard POSIX class names; a
+                    misspelled name silently matches nothing. Unclosed
+                    bracket classes, reversed ranges and trailing
+                    backslashes are likewise refused.
 
 Flags:
   --story <key>      Story key (required for all subcommands).
@@ -1352,6 +1368,7 @@ main() {
         ;;
       --evidence)
         [ $# -ge 2 ] || die "--evidence requires a value"
+        [ -n "$2" ] || die "--evidence value must not be empty"
         carry_evidence="$2"; shift 2
         ;;
       --started-at)
@@ -1639,6 +1656,13 @@ main() {
         else
           resolved_sha="none"
         fi
+        # Advisory warning when auto-binding yields 'none' — the caller is
+        # working outside any git work tree (supported first-class workspace).
+        # An explicit --sha none suppresses this (sha_given == 1 above).
+        if [ "$resolved_sha" = "none" ]; then
+          printf '%s: auto-bound SHA is '\''none'\'' (PROJECT_PATH is not inside a git work tree); pass --sha <commit> to bind explicitly\n' \
+            "$SCRIPT_NAME" >&2
+        fi
       else
         # Explicit --sha: validate table-safety and hex format.
         _validate_table_value "--sha" "$resolved_sha"
@@ -1684,12 +1708,43 @@ main() {
         fi
       fi
 
+      # Relativize --report path for the value stored in the table. The
+      # original report_path is kept absolute for proof-of-execution checks
+      # and the test-artifacts mirror. Only the value written to the table
+      # (report_value) is relativized. Relative --report inputs are stored
+      # unchanged with no notice. Applies only to --report, not to
+      # --report-missing-reason text.
+      local report_value="${report_path:-}"
+      if [ -n "$report_value" ]; then
+        case "$report_value" in
+          /*)
+            # Absolute path — attempt relativization.
+            if [ -n "$_CALLER_ROOT" ]; then
+              # Strip trailing slash from root for clean prefix matching.
+              local _cr="${_CALLER_ROOT%/}"
+              case "$report_value" in
+                "${_cr}"/*)
+                  report_value="${report_value#"${_cr}"/}"
+                  ;;
+                *)
+                  printf '%s: storing absolute report path as-is — outside known root (%s)\n' \
+                    "$SCRIPT_NAME" "$_CALLER_ROOT" >&2
+                  ;;
+              esac
+            else
+              printf '%s: storing absolute report path (set PROJECT_ROOT to enable relativization)\n' \
+                "$SCRIPT_NAME" >&2
+            fi
+            ;;
+        esac
+      fi
+
       # If --plan-id is present, write to the ledger (NOT the Review Gate table).
       if [ -n "$plan_id" ]; then
         ledger_write "$story_key" "$gate_name" "$plan_id" "$verdict"
       else
         # Update the story file's Review Gate table (byte-identical).
-        cmd_update "$STORY_FILE" "$gate_name" "$verdict" "${report_path:-}" "$resolved_sha"
+        cmd_update "$STORY_FILE" "$gate_name" "$verdict" "${report_value:-}" "$resolved_sha"
       fi
 
       # Test-artifacts mirror hook.
@@ -1898,11 +1953,20 @@ main() {
       if [ -z "$config_file" ] || [ ! -f "$config_file" ]; then
         die "carry-forward: cannot locate project-config.yaml — refusing (fail closed)"
       fi
+      # Capture stdout (scope globs) and stderr (diagnostics) separately.
+      # The resolver writes valid data to stdout and errors to stderr, so
+      # a tempfile is needed to hold stderr while stdout goes to config_scope.
+      local _resolver_errfile _resolver_stderr=""
+      _resolver_errfile="$(mktemp)"
       config_scope="$(bash "$resolver" --shared "$config_file" \
-        --field "review_gate.scope_globs.${gate_slug}" 2>/dev/null)" \
+        --field "review_gate.scope_globs.${gate_slug}" 2>"$_resolver_errfile")" \
         || config_scope=""
+      _resolver_stderr="$(cat "$_resolver_errfile")" || true
+      rm -f "$_resolver_errfile"
       if [ -z "$config_scope" ]; then
-        die "carry-forward: no scope globs configured for row '$carry_row' (gate slug: $gate_slug) — cannot determine file overlap; refusing (fail closed)"
+        local _diag=""
+        [ -n "$_resolver_stderr" ] && _diag=" (resolver: ${_resolver_stderr})"
+        die "carry-forward: no scope globs configured for row '$carry_row' (gate slug: $gate_slug)${_diag} — cannot determine file overlap; refusing (fail closed)"
       fi
 
       # Pre-condition 4: compute the diff and check for scope overlap.
@@ -1921,6 +1985,14 @@ main() {
       local scope_line
       while IFS= read -r scope_line; do
         [ -z "$scope_line" ] && continue
+        # Brace expansion ({a,b}) is not supported by git pathspecs — the
+        # pattern would silently match nothing and let an in-scope change
+        # through. Detect and refuse before the validator or git sees it.
+        case "$scope_line" in
+          *'{'*)
+            die "carry-forward: scope glob pattern '$scope_line' uses brace expansion, which is not supported by git pathspecs — refusing (fail closed)"
+            ;;
+        esac
         if ! _validate_glob_pattern "$scope_line"; then
           die "carry-forward: invalid scope glob pattern '$scope_line' — refusing (fail closed)"
         fi
