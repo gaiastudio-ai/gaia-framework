@@ -344,12 +344,95 @@ if [ "$ACTION_MODE" -eq 1 ]; then
   emit "APPROVE"
 fi
 
-# Required schema_version field check — skip when register-only (no analysis).
-if [ -n "$ANALYSIS" ]; then
-  if ! jq -e '(.schema_version // "") | length > 0' "$ANALYSIS" >/dev/null 2>&1; then
-    printf '%s: malformed analysis-results.json: missing schema_version\n' "$SCRIPT_NAME" >&2
-    emit "BLOCKED"
+# Two-tier schema validation — skip when register-only (no analysis) or action-mode
+# (action-mode inputs use a flat JSON shape, not the analysis-results schema).
+if [ -n "$ANALYSIS" ] && [ "$ACTION_MODE" -eq 0 ]; then
+  _vr_schema_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  _vr_schema_file="$_vr_schema_dir/../schemas/analysis-results.schema.json"
+  _vr_validator="$_vr_schema_dir/lib/validate-artifact-schema.sh"
+  _vr_schema_rc=0
+  # When the analysis path lacks a .json extension, the validator exits 2
+  # (usage error). Copy to a temp .json file to avoid a false BLOCKED.
+  _vr_analysis_path="$ANALYSIS"
+  _vr_tmp_json=""
+  case "$ANALYSIS" in
+    *.json) ;; # already has extension
+    *)
+      # Use mktemp -d for portability (BSD mktemp only randomizes trailing Xs).
+      _vr_tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/vr-analysis-XXXXXX")"
+      _vr_tmp_json="$_vr_tmp_dir/analysis.json"
+      trap 'rm -rf "${_vr_tmp_dir:-}"' EXIT
+      cp "$ANALYSIS" "$_vr_tmp_json"
+      _vr_analysis_path="$_vr_tmp_json"
+      ;;
+  esac
+  if [ -r "$_vr_validator" ] && [ -r "$_vr_schema_file" ]; then
+    # shellcheck source=lib/validate-artifact-schema.sh
+    . "$_vr_validator"
+    validate_artifact_schema "$_vr_schema_file" "$_vr_analysis_path" >/dev/null 2>&1 || _vr_schema_rc=$?
+    case "$_vr_schema_rc" in
+      0) ;; # valid — continue
+      1) # schema-invalid
+        printf '%s: malformed analysis-results.json: missing schema_version or schema-invalid\n' "$SCRIPT_NAME" >&2
+        emit "BLOCKED" ;;
+      3) # validator absent — fall through to jq structural check
+        _vr_schema_rc=3 ;;
+      *) # unexpected exit (including exit 2 usage error) -> BLOCKED
+        printf '%s: schema validator unexpected exit %d -> BLOCKED\n' "$SCRIPT_NAME" "$_vr_schema_rc" >&2
+        emit "BLOCKED" ;;
+    esac
+  else
+    _vr_schema_rc=3  # validator or schema not found — fall through to jq
   fi
+  if [ "$_vr_schema_rc" -eq 3 ]; then
+    # jq-native structural fallback. It mirrors every constraint of the
+    # analysis-results schema, including the shape of each check's findings,
+    # because the verdict rules below read those fields: a value the full
+    # validator would reject must never reach them. skill and model must also
+    # be non-empty. Any jq evaluation error is treated as invalid.
+    if ! jq -e '
+      def opt_str($k): (has($k) | not) or (.[$k] | type == "string");
+      def str_map: type == "object" and all(.[]; type == "string");
+      type == "object"
+      and .schema_version == "1.0"
+      and (.story_key | type == "string")
+      and (.story_key | test("^E[0-9]+-S[0-9]+$"))
+      and ((.skill | type == "string") and (.skill | length > 0))
+      and ((.model | type == "string") and (.model | length > 0))
+      and opt_str("skill_version")
+      and opt_str("prompt_hash")
+      and ((has("model_temperature") | not)
+           or (.model_temperature | type == "number" and . >= 0 and . <= 2))
+      and ((has("tool_versions") | not) or (.tool_versions | str_map))
+      and ((has("file_hashes") | not) or (.file_hashes | str_map))
+      and (.checks | type == "array")
+      and all(.checks[];
+        type == "object"
+        and (.name | type == "string")
+        and (.status | type == "string")
+        and (.status as $s | ["passed","failed","errored","skipped"] | index($s) != null)
+        and opt_str("scope")
+        and opt_str("skip_reason")
+        and opt_str("error_reason")
+        and ((has("findings") | not)
+             or ((.findings | type == "array")
+                 and all(.findings[];
+                   type == "object"
+                   and opt_str("file")
+                   and opt_str("severity")
+                   and opt_str("rule")
+                   and opt_str("message")
+                   and ((has("line") | not)
+                        or (.line | type == "number" and . >= 0 and floor == .))
+                   and ((has("blocking") | not) or (.blocking | type == "boolean"))
+                 )))
+      )
+    ' "$ANALYSIS" >/dev/null 2>&1; then
+      printf '%s: malformed analysis-results.json: missing schema_version or required fields\n' "$SCRIPT_NAME" >&2
+      emit "BLOCKED"
+    fi
+  fi
+  # Temp .json copy cleaned up by EXIT trap (set at mktemp -d above).
 fi
 
 # LLM findings file: fail closed on any defect. Aligned with the sibling
@@ -404,6 +487,24 @@ if [ -z "$REGISTER" ]; then
   LLM_OK=1
 fi
 
+# _vr_pred <label> <file> <filter> — evaluate a verdict predicate with jq -e.
+# Returns 0 when the filter yields true and 1 when it yields false. Any other
+# jq status (a filter that cannot be evaluated against this document, an
+# unreadable file, no output) is BLOCKED: an evaluation error is never read
+# as "no blocker found".
+_vr_pred() {
+  local _label="$1" _file="$2" _filter="$3" _rc=0
+  jq -e "$_filter" "$_file" >/dev/null 2>&1 || _rc=$?
+  case "$_rc" in
+    0) return 0 ;;
+    1) return 1 ;;
+    *)
+      printf '%s: %s predicate could not be evaluated (jq exit %d) -> BLOCKED\n' \
+        "$SCRIPT_NAME" "$_label" "$_rc" >&2
+      emit "BLOCKED" ;;
+  esac
+}
+
 # --- Execution-evidence pre-check ---
 # When --execution-evidence is provided, parse the document up front so the
 # timeout / required-failure precedence rules can be applied alongside the
@@ -424,7 +525,7 @@ fi
 # --- 1. errored check -> BLOCKED ---
 # Rules 1, 2 read from ANALYSIS; skip when register-only (no analysis).
 if [ -n "$ANALYSIS" ]; then
-if jq -e '[.checks[]? | select(.status == "errored")] | length > 0' "$ANALYSIS" >/dev/null 2>&1; then
+if _vr_pred "errored-check" "$ANALYSIS" '[.checks[]? | select(.status == "errored")] | length > 0'; then
   emit "BLOCKED"
 fi
 fi  # end of [ -n "$ANALYSIS" ] conditional (rule 1)
@@ -440,19 +541,17 @@ fi
 # Runs even without --analysis-results (register-only skills with execution
 # evidence must still honour the timed-out-suite rule).
 if [ "$EE_OK" = "1" ]; then
-  if jq -e '(.skipped == true) | not' "$EXECUTION_EVIDENCE" >/dev/null 2>&1; then
+  if _vr_pred "execution-evidence skipped" "$EXECUTION_EVIDENCE" '(.skipped == true) | not'; then
     # Reject non-object entries in suites array (strings, numbers, nulls).
-    if jq -e '[.suites[]? | select(type != "object")] | length > 0' \
-       "$EXECUTION_EVIDENCE" >/dev/null 2>&1; then
+    if _vr_pred "suite-shape" "$EXECUTION_EVIDENCE" '[.suites[]? | select(type != "object")] | length > 0'; then
       printf '%s: non-object entry in suites array -> BLOCKED\n' "$SCRIPT_NAME" >&2
       emit "BLOCKED"
     fi
     # Required-suite timeout: check presence first, then extract names.
     # The trigger (count > 0) must not depend on name extraction — a jq
     # error in the name list must never cause the rule to fall through.
-    if jq -e '[.suites[]? | select(type == "object") | select(.required != false)
-        | select((.timeout // false) == true)] | length > 0' \
-       "$EXECUTION_EVIDENCE" >/dev/null 2>&1; then
+    if _vr_pred "required-suite timeout" "$EXECUTION_EVIDENCE" '[.suites[]? | select(type == "object") | select(.required != false)
+        | select((.timeout // false) == true)] | length > 0'; then
       _timed_suites="$(jq -r '[.suites[]? | select(type == "object") | select(.required != false)
         | select((.timeout // false) == true) | (.name // "unnamed" | tostring)] | join(", ")
       ' "$EXECUTION_EVIDENCE" 2>/dev/null)" || _timed_suites="(name extraction failed)"
@@ -471,12 +570,11 @@ fi
 
 # --- 2a. execution-evidence: required-tier failure -> REQUEST_CHANGES ---
 if [ "$EE_OK" = "1" ]; then
-  if jq -e '(.skipped == true) | not' "$EXECUTION_EVIDENCE" >/dev/null 2>&1; then
+  if _vr_pred "execution-evidence skipped" "$EXECUTION_EVIDENCE" '(.skipped == true) | not'; then
     # Required-suite failure: check presence first, then extract names.
-    if jq -e '[.suites[]? | select(type == "object") | select(.required != false)
+    if _vr_pred "required-suite failure" "$EXECUTION_EVIDENCE" '[.suites[]? | select(type == "object") | select(.required != false)
         | select((.timeout // false) == false)
-        | select((.exit_code // 0) != 0)] | length > 0' \
-       "$EXECUTION_EVIDENCE" >/dev/null 2>&1; then
+        | select((.exit_code // 0) != 0)] | length > 0'; then
       _failed_suites="$(jq -r '[.suites[]? | select(type == "object") | select(.required != false)
         | select((.timeout // false) == false)
         | select((.exit_code // 0) != 0) | (.name // "unnamed" | tostring)] | join(", ")
@@ -499,7 +597,7 @@ if [ -n "$ANALYSIS" ]; then
 # resolver returned REQUEST_CHANGES even for purely advisory results. The
 # corrected form distinguishes null (use default true) from false (use
 # false): `if .blocking == null then true else .blocking end`.
-if jq -e '
+if _vr_pred "failed-blocking check" "$ANALYSIS" '
   [.checks[]?
     | select(.status == "failed")
     | select(
@@ -507,7 +605,7 @@ if jq -e '
         or any(.findings[]?; if .blocking == null then true else .blocking end)  # respect explicit false
       )
   ] | length > 0
-' "$ANALYSIS" >/dev/null 2>&1; then
+'; then
   emit "REQUEST_CHANGES"
 fi
 fi  # end of [ -n "$ANALYSIS" ] conditional (rule 2)
