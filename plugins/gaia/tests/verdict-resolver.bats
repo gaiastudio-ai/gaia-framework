@@ -2780,3 +2780,330 @@ STORY
   [ "$status" -eq 0 ]
   [ "$output" != "APPROVE" ]
 }
+
+# ===========================================================================
+# Malformed findings in a failed check: both schema tiers fail closed
+# ===========================================================================
+
+# _fallback_only_path — print a PATH under which neither ajv nor
+# python3+jsonschema is reachable, so the resolver uses its jq fallback.
+_fallback_only_path() {
+  local jq_dir="$TEST_TMP/jq-only-fb" hide_dir="$TEST_TMP/hide-python-fb"
+  mkdir -p "$jq_dir" "$hide_dir"
+  ln -sf "$(command -v jq)" "$jq_dir/jq"
+  printf '#!/usr/bin/env bash\nexit 127\n' > "$hide_dir/python3"
+  chmod +x "$hide_dir/python3"
+  printf '%s' "$hide_dir:$jq_dir:/usr/bin:/bin"
+}
+
+# Checks whose findings the schema rejects. Each one used to reach the
+# verdict rules through the fallback tier.
+_malformed_findings_cases() {
+  printf '%s\n' \
+    '[{"name":"ac-coverage","status":"failed","findings":"invalid"}]' \
+    '[{"name":"ac-coverage","status":"failed","findings":["invalid"]}]' \
+    '[{"name":"ac-coverage","status":"failed","findings":{"blocking":true}}]' \
+    '[{"name":"ac-coverage","status":"failed","findings":null}]' \
+    '[{"name":"ac-coverage","status":"failed","findings":[{"severity":"high","blocking":"false"}]}]' \
+    '[{"name":"ac-coverage","status":"failed","findings":[{"severity":"high","line":-1}]}]' \
+    '["not-a-check"]'
+}
+
+@test "resolver fallback tier: malformed findings in a failed check are BLOCKED" {
+  local narrowed checks n=0
+  narrowed="$(_fallback_only_path)"
+  run env PATH="$narrowed" bash -c 'command -v ajv'
+  [ "$status" -ne 0 ]
+  run -127 env PATH="$narrowed" python3 -c 'import jsonschema'
+  write_findings "$TEST_TMP/f.json" '[]'
+  while IFS= read -r checks; do
+    n=$((n + 1))
+    write_analysis "$TEST_TMP/a-$n.json" "$checks"
+    run --separate-stderr env PATH="$narrowed" "$SCRIPT" \
+      --analysis-results "$TEST_TMP/a-$n.json" --llm-findings "$TEST_TMP/f.json"
+    [ "$status" -eq 0 ]
+    [ "$output" = "BLOCKED" ]
+    [[ "$stderr" == *"required fields"* ]]
+  done < <(_malformed_findings_cases)
+  [ "$n" -eq 7 ]
+}
+
+@test "resolver full schema tier: the same malformed findings are BLOCKED" {
+  if ! command -v ajv >/dev/null 2>&1 && ! python3 -c 'import jsonschema' >/dev/null 2>&1; then
+    skip "no full schema validator on this host"
+  fi
+  local checks n=0
+  write_findings "$TEST_TMP/f.json" '[]'
+  while IFS= read -r checks; do
+    n=$((n + 1))
+    write_analysis "$TEST_TMP/a-$n.json" "$checks"
+    run --separate-stderr "$SCRIPT" \
+      --analysis-results "$TEST_TMP/a-$n.json" --llm-findings "$TEST_TMP/f.json"
+    [ "$status" -eq 0 ]
+    [ "$output" = "BLOCKED" ]
+    [[ "$stderr" == *"schema-invalid"* ]]
+  done < <(_malformed_findings_cases)
+  [ "$n" -eq 7 ]
+}
+
+@test "resolver fallback tier: well-formed failed checks keep their blocking verdicts" {
+  local narrowed
+  narrowed="$(_fallback_only_path)"
+  write_findings "$TEST_TMP/f.json" '[]'
+  write_analysis "$TEST_TMP/adv.json" \
+    '[{"name":"ac-coverage","status":"failed","findings":[{"severity":"warning","blocking":false,"line":3,"file":"a.bats","rule":"r","message":"m"}]}]'
+  run --separate-stderr env PATH="$narrowed" "$SCRIPT" \
+    --analysis-results "$TEST_TMP/adv.json" --llm-findings "$TEST_TMP/f.json"
+  [ "$status" -eq 0 ]
+  [ "$output" = "APPROVE" ]
+  write_analysis "$TEST_TMP/blk.json" \
+    '[{"name":"ac-coverage","status":"failed","findings":[{"severity":"warning","blocking":true}]}]'
+  run --separate-stderr env PATH="$narrowed" "$SCRIPT" \
+    --analysis-results "$TEST_TMP/blk.json" --llm-findings "$TEST_TMP/f.json"
+  [ "$status" -eq 0 ]
+  [ "$output" = "REQUEST_CHANGES" ]
+}
+
+@test "resolver: a verdict predicate jq cannot evaluate is BLOCKED, not an absent blocker" {
+  local real_jq stub="$TEST_TMP/jq-fail-stub" mark
+  real_jq="$(command -v jq)"
+  mkdir -p "$stub"
+  cat > "$stub/jq" <<STUB
+#!/usr/bin/env bash
+for a in "\$@"; do
+  case "\$a" in *"\$VR_FAIL_MARK"*) exit 5 ;; esac
+done
+exec "$real_jq" "\$@"
+STUB
+  chmod +x "$stub/jq"
+  write_analysis "$TEST_TMP/a.json" '[{"name":"tsc","status":"passed","findings":[]}]'
+  write_findings "$TEST_TMP/f.json" '[]'
+  printf '{"suites":[]}\n' > "$TEST_TMP/ee.json"
+  # Control: the stub is transparent when no filter carries the mark.
+  run env PATH="$stub:$PATH" VR_FAIL_MARK="no-filter-has-this-text" "$SCRIPT" \
+    --analysis-results "$TEST_TMP/a.json" --llm-findings "$TEST_TMP/f.json" \
+    --execution-evidence "$TEST_TMP/ee.json"
+  [ "$status" -eq 0 ]
+  [ "$output" = "APPROVE" ]
+  for mark in 'select(.status == "errored")' 'select(.status == "failed")' '(.skipped == true) | not'; do
+    run --separate-stderr env PATH="$stub:$PATH" VR_FAIL_MARK="$mark" "$SCRIPT" \
+      --analysis-results "$TEST_TMP/a.json" --llm-findings "$TEST_TMP/f.json" \
+      --execution-evidence "$TEST_TMP/ee.json"
+    [ "$status" -eq 0 ]
+    [ "$output" = "BLOCKED" ]
+    [[ "$stderr" == *"could not be evaluated"* ]]
+  done
+}
+
+# ===========================================================================
+# Any non-zero test-discovery status is an error, not a partial inventory
+# ===========================================================================
+
+_discovery_find_stub() {
+  mkdir -p "$1"
+  cat > "$1/find" <<'STUB'
+#!/usr/bin/env bash
+if [ -n "${FIND_STUB_LINE:-}" ]; then printf '%s\n' "$FIND_STUB_LINE"; fi
+printf 'find: simulated traversal error\n' >&2
+exit "${FIND_STUB_RC:-1}"
+STUB
+  chmod +x "$1/find"
+}
+
+@test "analyzer: discovery that prints a covering test then exits 1 is errored and BLOCKED" {
+  local analyzer="$BATS_TEST_DIRNAME/../skills/gaia-qa-tests/scripts/ac-coverage-analyzer.sh"
+  local collector="$BATS_TEST_DIRNAME/../skills/gaia-qa-tests/scripts/phase3a-collect.sh"
+  local stub="$TEST_TMP/find-stub-d1" tests="$TEST_TMP/tests-d1" outdir="$TEST_TMP/out-d1"
+  _discovery_find_stub "$stub"
+  mkdir -p "$tests" "$outdir"
+  _write_story_fixture "$TEST_TMP/story-d1.md" "$_FK99" \
+    '- [ ] **AC1:** Given a user, when they login, then they see the dashboard.'
+  _write_bats_fixture "$tests/$_FK99-AC1.bats" "AC1 login shows dashboard"
+  # Control: with the real find the test covers AC1.
+  run "$analyzer" --story-file "$TEST_TMP/story-d1.md" --story-key "$_FK99" \
+    --test-dir "$tests" --stack bash-dev
+  [ "$status" -eq 0 ]
+  echo "$output" | jq -e '.ac_results[] | select(.ac_id == "AC1") | .status == "MET"'
+  run --separate-stderr env PATH="$stub:$PATH" FIND_STUB_LINE="$tests/$_FK99-AC1.bats" FIND_STUB_RC=1 \
+    "$analyzer" --story-file "$TEST_TMP/story-d1.md" --story-key "$_FK99" \
+    --test-dir "$tests" --stack bash-dev
+  [ "$status" -ne 0 ]
+  [[ "$stderr" == *"test discovery failed (find exit 1)"* ]]
+  [[ "$stderr" == *"simulated traversal error"* ]]
+  run env PATH="$stub:$PATH" FIND_STUB_LINE="$tests/$_FK99-AC1.bats" FIND_STUB_RC=1 \
+    "$collector" --story-key "$_FK99" --story-file "$TEST_TMP/story-d1.md" \
+    --output-dir "$outdir" --test-dir "$tests" --stack bash-dev
+  [ "$status" -eq 0 ]
+  jq -e '.checks[0].status == "errored" and (.checks[0].error_reason | test("find exit 1"))' \
+    < "$outdir/analysis-results.json"
+  write_findings "$TEST_TMP/f-d1.json" '[]'
+  run "$SCRIPT" --analysis-results "$outdir/analysis-results.json" --llm-findings "$TEST_TMP/f-d1.json"
+  [ "$status" -eq 0 ]
+  [ "$output" = "BLOCKED" ]
+}
+
+@test "analyzer: discovery with no output and a non-timeout failure is errored and BLOCKED" {
+  local analyzer="$BATS_TEST_DIRNAME/../skills/gaia-qa-tests/scripts/ac-coverage-analyzer.sh"
+  local collector="$BATS_TEST_DIRNAME/../skills/gaia-qa-tests/scripts/phase3a-collect.sh"
+  local stub="$TEST_TMP/find-stub-d2" tests="$TEST_TMP/tests-d2" outdir="$TEST_TMP/out-d2"
+  _discovery_find_stub "$stub"
+  mkdir -p "$tests" "$outdir"
+  _write_story_fixture "$TEST_TMP/story-d2.md" "$_FK99" \
+    '- [ ] **AC1:** Given a user, when they login, then they see the dashboard.'
+  run --separate-stderr env PATH="$stub:$PATH" FIND_STUB_LINE="" FIND_STUB_RC=2 \
+    "$analyzer" --story-file "$TEST_TMP/story-d2.md" --story-key "$_FK99" \
+    --test-dir "$tests" --stack bash-dev
+  [ "$status" -ne 0 ]
+  [[ "$stderr" == *"test discovery failed (find exit 2)"* ]]
+  run env PATH="$stub:$PATH" FIND_STUB_LINE="" FIND_STUB_RC=2 \
+    "$collector" --story-key "$_FK99" --story-file "$TEST_TMP/story-d2.md" \
+    --output-dir "$outdir" --test-dir "$tests" --stack bash-dev
+  [ "$status" -eq 0 ]
+  jq -e '.checks[0].status == "errored" and (.checks[0].error_reason | test("find exit 2"))' \
+    < "$outdir/analysis-results.json"
+  write_findings "$TEST_TMP/f-d2.json" '[]'
+  run "$SCRIPT" --analysis-results "$outdir/analysis-results.json" --llm-findings "$TEST_TMP/f-d2.json"
+  [ "$status" -eq 0 ]
+  [ "$output" = "BLOCKED" ]
+}
+
+# ===========================================================================
+# Attribution ignores the checkout name and any directory above it
+# ===========================================================================
+
+_attr_story() {
+  _write_story_fixture "$1" "$_FK99" \
+    '- [ ] **AC1:** Given a user, when they submit the form, then the data is saved.' \
+    '- [ ] **AC2:** Given a user, when they log in, then they see the dashboard.'
+}
+
+_assert_attr_result() {
+  # _assert_attr_result <analyzer-json> <expected-unattributed-file>
+  echo "$1" | jq -e '.ac_results[] | select(.ac_id == "AC1") | .status == "NOT MET"'
+  echo "$1" | jq -e '.ac_results[] | select(.ac_id == "AC2") | .status == "MET"'
+  echo "$1" | jq -e --arg f "$2" '[.unattributed_tests[] | select(.file == $f)] | length == 1'
+}
+
+@test "analyzer: a story-named checkout does not attribute another story's test, absolute or relative" {
+  local analyzer="$BATS_TEST_DIRNAME/../skills/gaia-qa-tests/scripts/ac-coverage-analyzer.sh"
+  local co="$TEST_TMP/$_FK99" abs rel
+  mkdir -p "$co/tests"
+  _attr_story "$TEST_TMP/story-a1.md"
+  _write_bats_fixture "$co/tests/$_FK88-AC1.bats" "AC1 saves the data"
+  _write_bats_fixture "$co/tests/$_FK99-AC2.bats" "AC2 shows the dashboard"
+  run env GIT_CEILING_DIRECTORIES="$TEST_TMP" "$analyzer" --story-file "$TEST_TMP/story-a1.md" \
+    --story-key "$_FK99" --test-dir "$co/tests" --stack bash-dev
+  [ "$status" -eq 0 ]
+  abs="$output"
+  run env GIT_CEILING_DIRECTORIES="$TEST_TMP" bash -c 'cd "$1" && shift && exec "$@"' _ "$co" \
+    "$analyzer" --story-file "$TEST_TMP/story-a1.md" --story-key "$_FK99" --test-dir tests --stack bash-dev
+  [ "$status" -eq 0 ]
+  rel="$output"
+  _assert_attr_result "$abs" "$_FK88-AC1.bats"
+  _assert_attr_result "$rel" "$_FK88-AC1.bats"
+  [ "$(echo "$abs" | jq -S .)" = "$(echo "$rel" | jq -S .)" ]
+}
+
+@test "analyzer: inside a story-named git work tree attribution uses repository-relative paths" {
+  local analyzer="$BATS_TEST_DIRNAME/../skills/gaia-qa-tests/scripts/ac-coverage-analyzer.sh"
+  local co="$TEST_TMP/wt-$_FK99" abs rel dot
+  mkdir -p "$co/tests"
+  git init -q "$co"
+  _attr_story "$TEST_TMP/story-a2.md"
+  _write_bats_fixture "$co/tests/$_FK88-AC1.bats" "AC1 saves the data"
+  _write_bats_fixture "$co/tests/$_FK99-AC2.bats" "AC2 shows the dashboard"
+  run env GIT_CEILING_DIRECTORIES="$TEST_TMP" "$analyzer" --story-file "$TEST_TMP/story-a2.md" \
+    --story-key "$_FK99" --test-dir "$co/tests" --stack bash-dev
+  [ "$status" -eq 0 ]
+  abs="$output"
+  run env GIT_CEILING_DIRECTORIES="$TEST_TMP" bash -c 'cd "$1" && shift && exec "$@"' _ "$co" \
+    "$analyzer" --story-file "$TEST_TMP/story-a2.md" --story-key "$_FK99" --test-dir tests --stack bash-dev
+  [ "$status" -eq 0 ]
+  rel="$output"
+  run env GIT_CEILING_DIRECTORIES="$TEST_TMP" bash -c 'cd "$1" && shift && exec "$@"' _ "$co/tests" \
+    "$analyzer" --story-file "$TEST_TMP/story-a2.md" --story-key "$_FK99" --test-dir . --stack bash-dev
+  [ "$status" -eq 0 ]
+  dot="$output"
+  _assert_attr_result "$abs" "tests/$_FK88-AC1.bats"
+  [ "$(echo "$abs" | jq -S .)" = "$(echo "$rel" | jq -S .)" ]
+  [ "$(echo "$abs" | jq -S .)" = "$(echo "$dot" | jq -S .)" ]
+}
+
+# ===========================================================================
+# ts-dev: __tests__ files without a .test/.spec suffix
+# ===========================================================================
+
+@test "analyzer: ts-dev discovers __tests__ files bounded by the test root" {
+  local analyzer="$BATS_TEST_DIRNAME/../skills/gaia-qa-tests/scripts/ac-coverage-analyzer.sh"
+  local root="$TEST_TMP/ts-root" outer="$TEST_TMP/__tests__/proj"
+  _attr_story "$TEST_TMP/story-t1.md"
+  mkdir -p "$root/__tests__" "$root/src" "$outer/src"
+  printf "test('AC1 saves the submitted form', () => {});\n" > "$root/__tests__/$_FK99-form.ts"
+  printf "test('AC2 shows the dashboard', () => {});\n" > "$root/src/$_FK99-login.ts"
+  run env GIT_CEILING_DIRECTORIES="$TEST_TMP" "$analyzer" --story-file "$TEST_TMP/story-t1.md" \
+    --story-key "$_FK99" --test-dir "$root" --stack ts-dev
+  [ "$status" -eq 0 ]
+  echo "$output" | jq -e '.ac_results[] | select(.ac_id == "AC1") | .status == "MET"'
+  echo "$output" | jq -e '.ac_results[] | select(.ac_id == "AC2") | .status == "NOT MET"'
+  # A test root that is itself a __tests__ directory.
+  run env GIT_CEILING_DIRECTORIES="$TEST_TMP" "$analyzer" --story-file "$TEST_TMP/story-t1.md" \
+    --story-key "$_FK99" --test-dir "$root/__tests__" --stack ts-dev
+  [ "$status" -eq 0 ]
+  echo "$output" | jq -e '.ac_results[] | select(.ac_id == "AC1") | .status == "MET"'
+  # A __tests__ directory above the test root does not turn sources into tests.
+  printf "test('AC1 saves the submitted form', () => {});\n" > "$outer/src/$_FK99-form.ts"
+  run env GIT_CEILING_DIRECTORIES="$TEST_TMP" "$analyzer" --story-file "$TEST_TMP/story-t1.md" \
+    --story-key "$_FK99" --test-dir "$outer" --stack ts-dev
+  [ "$status" -eq 0 ]
+  echo "$output" | jq -e '.ac_results[] | select(.ac_id == "AC1") | .status == "NOT MET"'
+}
+
+# ===========================================================================
+# mobile-dev: Kotlin test identifiers
+# ===========================================================================
+
+@test "analyzer: mobile-dev credits annotated Kotlin tests end to end" {
+  local analyzer="$BATS_TEST_DIRNAME/../skills/gaia-qa-tests/scripts/ac-coverage-analyzer.sh"
+  local collector="$BATS_TEST_DIRNAME/../skills/gaia-qa-tests/scripts/phase3a-collect.sh"
+  local root="$TEST_TMP/android" kt="$TEST_TMP/android/app/src/test/kotlin" outdir="$TEST_TMP/out-k1"
+  mkdir -p "$kt" "$outdir"
+  _attr_story "$TEST_TMP/story-k1.md"
+  cat > "$kt/${_FK99}_AC1_FormTest.kt" <<'KT'
+package demo
+
+import org.junit.Test
+
+class FormTest {
+    @Test
+    fun savesTheSubmittedForm() {
+    }
+}
+KT
+  cat > "$kt/${_FK99}_LoginTest.kt" <<'KT'
+package demo
+
+class LoginTest {
+    @Test fun `AC2 shows the dashboard`() {
+    }
+
+    fun `AC3 helper is not a test`() {
+    }
+}
+KT
+  run env GIT_CEILING_DIRECTORIES="$TEST_TMP" "$collector" --story-key "$_FK99" \
+    --story-file "$TEST_TMP/story-k1.md" --output-dir "$outdir" --test-dir "$root" --stack mobile-dev
+  [ "$status" -eq 0 ]
+  jq -e '.checks[0].ac_results[] | select(.ac_id == "AC1") | .status == "MET"' < "$outdir/analysis-results.json"
+  jq -e '.checks[0].ac_results[] | select(.ac_id == "AC2") | .status == "MET"' < "$outdir/analysis-results.json"
+  write_findings "$TEST_TMP/f-k1.json" '[]'
+  run "$SCRIPT" --analysis-results "$outdir/analysis-results.json" --llm-findings "$TEST_TMP/f-k1.json"
+  [ "$status" -eq 0 ]
+  [ "$output" = "APPROVE" ]
+  # An unannotated helper whose name does not start with "test" is not a test.
+  _write_story_fixture "$TEST_TMP/story-k2.md" "$_FK99" \
+    '- [ ] **AC3:** Given a user, when they reset the password, then a mail is sent.'
+  run env GIT_CEILING_DIRECTORIES="$TEST_TMP" "$analyzer" --story-file "$TEST_TMP/story-k2.md" \
+    --story-key "$_FK99" --test-dir "$root" --stack mobile-dev
+  [ "$status" -eq 0 ]
+  echo "$output" | jq -e '.ac_results[] | select(.ac_id == "AC3") | .status == "NOT MET"'
+}

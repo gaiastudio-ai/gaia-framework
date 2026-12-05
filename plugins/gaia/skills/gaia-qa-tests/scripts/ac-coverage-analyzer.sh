@@ -12,7 +12,7 @@
 # Exit codes:
 #   0 — success (JSON check on stdout)
 #   1 — missing required argument or unrecoverable error (unknown stack,
-#       discovery timeout)
+#       any test-discovery failure, including a timeout)
 
 set -euo pipefail
 LC_ALL=C
@@ -67,6 +67,7 @@ _NDJSON_FINDINGS="$_WORKDIR/ndjson-find"
 _NDJSON_UNATTR="$_WORKDIR/ndjson-unattr"
 _PATTERNS="$_WORKDIR/patterns"
 _MATCH_OUT="$_WORKDIR/matchout"
+_FIND_ERR="$_WORKDIR/find-stderr"
 
 # ---------------------------------------------------------------------------
 # Stopwords list (shared between shell and awk)
@@ -275,49 +276,61 @@ _find_tests() {
     printf 'ac-coverage-analyzer.sh: timeout command not found; running find uncapped (bounded by --test-dir)\n' >&2
   fi
 
-  local find_rc=0
+  local find_rc=0 find_diag=""
   case "$stack" in
     ts-dev)
+      # Suffix form anywhere, plus any script file under a __tests__
+      # directory. __tests__ candidates are re-checked against the test root
+      # after discovery.
       $find_cmd "$dir" -type f \( \
         -name '*.test.ts' -o -name '*.test.tsx' -o -name '*.test.js' -o -name '*.test.jsx' \
         -o -name '*.spec.ts' -o -name '*.spec.tsx' -o -name '*.spec.js' -o -name '*.spec.jsx' \
-      \) 2>/dev/null || find_rc=$?
+        -o \( -path '*/__tests__/*' \( -name '*.ts' -o -name '*.tsx' -o -name '*.js' -o -name '*.jsx' \) \) \
+      \) 2>"$_FIND_ERR" || find_rc=$?
       ;;
     java-dev)
-      $find_cmd "$dir" -type f -path '*/src/test/*' -name '*Test.java' 2>/dev/null || find_rc=$?
+      $find_cmd "$dir" -type f -path '*/src/test/*' -name '*Test.java' 2>"$_FIND_ERR" || find_rc=$?
       ;;
     python-dev)
-      $find_cmd "$dir" -type f \( -name 'test_*.py' -o -name '*_test.py' \) 2>/dev/null || find_rc=$?
+      $find_cmd "$dir" -type f \( -name 'test_*.py' -o -name '*_test.py' \) 2>"$_FIND_ERR" || find_rc=$?
       ;;
     go-dev)
-      $find_cmd "$dir" -type f -name '*_test.go' 2>/dev/null || find_rc=$?
+      $find_cmd "$dir" -type f -name '*_test.go' 2>"$_FIND_ERR" || find_rc=$?
       ;;
     flutter-dev)
-      $find_cmd "$dir" -type f -path '*/test/*' -name '*_test.dart' 2>/dev/null || find_rc=$?
+      $find_cmd "$dir" -type f -path '*/test/*' -name '*_test.dart' 2>"$_FIND_ERR" || find_rc=$?
       ;;
     mobile-dev)
-      $find_cmd "$dir" -type f \( -name '*Tests.swift' -o -name '*Test.kt' \) 2>/dev/null || find_rc=$?
+      $find_cmd "$dir" -type f \( -name '*Tests.swift' -o -name '*Test.kt' \) 2>"$_FIND_ERR" || find_rc=$?
       ;;
     angular-dev)
       $find_cmd "$dir" -type f \( \
         -name '*.spec.ts' -o -name '*.spec.js' -o -name '*.test.ts' -o -name '*.test.js' \
-      \) 2>/dev/null || find_rc=$?
+      \) 2>"$_FIND_ERR" || find_rc=$?
       ;;
     bash-dev)
-      $find_cmd "$dir" -type f -name '*.bats' 2>/dev/null || find_rc=$?
+      $find_cmd "$dir" -type f -name '*.bats' 2>"$_FIND_ERR" || find_rc=$?
       ;;
     embedded-dev)
-      $find_cmd "$dir" -type f \( -name '*_test.c' -o -name '*_test.cpp' \) 2>/dev/null || find_rc=$?
+      $find_cmd "$dir" -type f \( -name '*_test.c' -o -name '*_test.cpp' \) 2>"$_FIND_ERR" || find_rc=$?
       ;;
     *)
       printf 'ac-coverage-analyzer.sh: unknown stack: %s (exit 1)\n' "$stack" >&2
       exit 1
       ;;
   esac
-  # Exit 124 from timeout means discovery timed out — do not silently return
-  # partial results as that would mark untested ACs as NOT MET.
-  if [ "$find_rc" -eq 124 ] && [ "$use_timeout" -eq 1 ]; then
-    printf 'ac-coverage-analyzer.sh: test discovery timed out (exit 1)\n' >&2
+  # Any non-zero discovery status fails the analyzer. A partial traversal
+  # (timeout, permission or I/O error) is never a complete test inventory:
+  # tests it missed would be reported as uncovered ACs, and tests it found
+  # before the error could still mark every AC as covered.
+  if [ "$find_rc" -ne 0 ]; then
+    if [ "$find_rc" -eq 124 ] && [ "$use_timeout" -eq 1 ]; then
+      printf 'ac-coverage-analyzer.sh: test discovery timed out (exit 1)\n' >&2
+    else
+      find_diag="$(head -n 3 "$_FIND_ERR" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')" || find_diag=""
+      printf 'ac-coverage-analyzer.sh: test discovery failed (find exit %d)%s (exit 1)\n' \
+        "$find_rc" "${find_diag:+: $find_diag}" >&2
+    fi
     exit 1
   fi
 }
@@ -354,8 +367,35 @@ _extract_identifiers() {
         | sed 's/^@test[[:space:]]*"//; s/"$//' || true
       ;;
     mobile-dev)
-      grep -oE 'func[[:space:]]+(test[A-Za-z0-9_]+)' "$file" 2>/dev/null \
-        | sed 's/^func[[:space:]]*//' || true
+      case "$file" in
+        *.kt)
+          # Kotlin: functions annotated @Test, @ParameterizedTest or
+          # @RepeatedTest (on the same or a preceding line), including
+          # backtick-quoted names, plus unannotated functions named test...
+          awk '
+            /@(org\.junit\.(jupiter\.api\.)?)?(Parameterized|Repeated)?Test([^A-Za-z0-9_]|$)/ { pending = 1 }
+            {
+              line = $0
+              if (match(line, /(^|[^A-Za-z0-9_])fun[ \t]+`[^`]+`/)) {
+                name = substr(line, RSTART, RLENGTH)
+                sub(/^[^`]*`/, "", name)
+                sub(/`$/, "", name)
+              } else if (match(line, /(^|[^A-Za-z0-9_])fun[ \t]+[A-Za-z_][A-Za-z0-9_]*/)) {
+                name = substr(line, RSTART, RLENGTH)
+                sub(/^.*[ \t]/, "", name)
+              } else {
+                next
+              }
+              if (pending || name ~ /^test/) print name
+              pending = 0
+            }
+          ' "$file" 2>/dev/null || true
+          ;;
+        *)
+          grep -oE 'func[[:space:]]+(test[A-Za-z0-9_]+)' "$file" 2>/dev/null \
+            | sed 's/^func[[:space:]]*//' || true
+          ;;
+      esac
       ;;
     embedded-dev)
       grep -oE 'void[[:space:]]+(test_[A-Za-z0-9_]+)' "$file" 2>/dev/null \
@@ -370,7 +410,57 @@ _extract_identifiers() {
 
 _test_files="$_WORKDIR/testfiles"
 
-_find_tests "$TEST_DIR" "$STACK" | sort > "$_test_files"
+_find_tests "$TEST_DIR" "$STACK" > "$_WORKDIR/testfiles-raw"
+
+# Attribution namespace. Attribution and AC path matching use a stable,
+# repository-relative path: relative to the git work tree that contains the
+# test root, or to the test root itself outside a git work tree. The name of
+# the checkout, or of any directory above it, is never part of that path, so
+# an absolute and a relative --test-dir give the same result. The physical
+# path is used only to read the file.
+_test_root_phys="$(cd "$TEST_DIR" 2>/dev/null && pwd -P)" || {
+  printf 'ac-coverage-analyzer.sh: --test-dir not accessible: %s (exit 1)\n' "$TEST_DIR" >&2
+  exit 1
+}
+_ns_prefix=""
+_repo_top=""
+if command -v git >/dev/null 2>&1; then
+  _repo_top="$(git -C "$_test_root_phys" rev-parse --show-toplevel 2>/dev/null)" || _repo_top=""
+fi
+if [ -n "$_repo_top" ]; then
+  _repo_top="$(cd "$_repo_top" 2>/dev/null && pwd -P)" || _repo_top=""
+fi
+if [ -n "$_repo_top" ]; then
+  case "$_test_root_phys" in
+    "$_repo_top"/*) _ns_prefix="${_test_root_phys#"$_repo_top"/}/" ;;
+  esac
+fi
+_test_root_base="${_test_root_phys##*/}"
+
+# One line per discovered file: physical path<TAB>namespace path.
+while IFS= read -r tf; do
+  [ -n "$tf" ] || continue
+  _rel="${tf#"$TEST_DIR"}"
+  while :; do
+    case "$_rel" in
+      /*) _rel="${_rel#/}" ;;
+      *) break ;;
+    esac
+  done
+  if [ "$STACK" = "ts-dev" ]; then
+    case "${tf##*/}" in
+      *.test.*|*.spec.*) ;;
+      *)
+        # __tests__ form: the directory must sit at or below the test root.
+        case "/$_rel" in
+          */__tests__/*) ;;
+          *) [ "$_test_root_base" = "__tests__" ] || continue ;;
+        esac
+        ;;
+    esac
+  fi
+  printf '%s\t%s\n' "$tf" "${_ns_prefix}${_rel}"
+done < "$_WORKDIR/testfiles-raw" | sort > "$_test_files"
 
 _test_file_count=0
 while IFS= read -r _; do
@@ -383,11 +473,11 @@ if [ "$_STACK_DEFAULTED" = "1" ] && [ "$_test_file_count" -eq 0 ]; then
 fi
 
 # Build pairs: file<TAB>identifier (one per line), sorted for determinism
-while IFS= read -r tf; do
+while IFS="$(printf '\t')" read -r tf ns; do
   [ -n "$tf" ] || continue
   while IFS= read -r ident; do
     [ -n "$ident" ] || continue
-    printf '%s\t%s\n' "$tf" "$ident"
+    printf '%s\t%s\n' "$ns" "$ident"
   done < <(_extract_identifiers "$tf" "$STACK")
 done < "$_test_files" | sort > "$_TEST_PAIRS"
 

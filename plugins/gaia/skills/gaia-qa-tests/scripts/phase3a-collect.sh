@@ -117,18 +117,23 @@ if [ ! -x "$ANALYZER" ]; then
   write_errored "analyzer not executable: $ANALYZER"
 fi
 
-# Discard stderr so analyzer diagnostics (stack-defaulting warnings, timeout
-# notices) do not leak into the collector's own stderr or corrupt stdout JSON.
+# Capture analyzer stderr in a private file so its diagnostics never leak
+# into the collector's own stderr or stdout JSON, and so a failure carries the
+# analyzer's last diagnostic line into the errored check.
+_ac_err_dir="$(mktemp -d "${TMPDIR:-/tmp}/ac-collect-XXXXXX")" \
+  || write_errored "could not create a temporary directory for analyzer diagnostics"
+trap 'rm -rf "${_ac_err_dir:-}"' EXIT
 analyzer_output=""
 analyzer_rc=0
 analyzer_output="$("$ANALYZER" \
   --story-file "$STORY_FILE" \
   --story-key "$STORY_KEY" \
   --test-dir "$TEST_DIR" \
-  --stack "$STACK" 2>/dev/null)" || analyzer_rc=$?
+  --stack "$STACK" 2>"$_ac_err_dir/stderr")" || analyzer_rc=$?
 
 if [ "$analyzer_rc" -ne 0 ]; then
-  write_errored "analyzer exited with code $analyzer_rc"
+  _ac_diag="$(grep -v '^[[:space:]]*$' "$_ac_err_dir/stderr" 2>/dev/null | tail -n 1 | cut -c1-300)" || _ac_diag=""
+  write_errored "analyzer exited with code $analyzer_rc${_ac_diag:+: $_ac_diag}"
 fi
 
 # Validate the analyzer output is well-formed JSON.
