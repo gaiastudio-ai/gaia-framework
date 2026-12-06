@@ -225,10 +225,23 @@ while IFS= read -r line; do
   esac
   _seen_ac_ids="${_seen_ac_ids}|${ac_id}|"
 
-  # Edge-case detection: id contains "EC" (case-insensitive)
+  # Edge-case detection: an id is an edge case only when it is exactly
+  # "AC-EC" followed by digits and at most one lowercase letter (AC-EC3,
+  # AC-EC6a), matched case-sensitively. Every other id, including ids such
+  # as AC-SEC1, is a primary AC. Letters are spelled out because a [a-z]
+  # range can match uppercase letters in some locales under bash 3.2.
   is_edge=0
-  case "$(printf '%s' "$ac_id" | tr '[:lower:]' '[:upper:]')" in
-    *EC*) is_edge=1 ;;
+  case "$ac_id" in
+    AC-EC[0-9]*)
+      _ec_rest="${ac_id#AC-EC}"
+      case "$_ec_rest" in
+        *[abcdefghijklmnopqrstuvwxyz]) _ec_rest="${_ec_rest%?}" ;;
+      esac
+      case "$_ec_rest" in
+        ''|*[!0123456789]*) ;;
+        *) is_edge=1 ;;
+      esac
+      ;;
   esac
 
   # Text after `:**` (the AC body)
