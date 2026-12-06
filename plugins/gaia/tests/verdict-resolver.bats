@@ -3107,3 +3107,135 @@ KT
   [ "$status" -eq 0 ]
   echo "$output" | jq -e '.ac_results[] | select(.ac_id == "AC3") | .status == "NOT MET"'
 }
+
+# ===========================================================================
+# Edge-case id rule: only AC-EC<digits> with at most one lowercase letter is
+# an edge case; every other id is primary, so an uncovered one blocks.
+# ===========================================================================
+
+# Helper: same as _write_story_fixture but with priority P0.
+_write_p0_story_fixture() {
+  local path="$1" key="$2"; shift 2
+  cat > "$path" <<FRONT
+---
+key: "$key"
+title: "Test story"
+status: in-progress
+priority: "P0"
+---
+
+# Story
+
+## Acceptance Criteria
+
+FRONT
+  for ac in "$@"; do
+    printf '%s\n' "$ac" >> "$path"
+  done
+}
+
+# Helper: run the analyzer on a P0 story whose AC1 is covered plus the given
+# extra AC lines (all uncovered).
+_run_edge_rule_fixture() {
+  local analyzer="$BATS_TEST_DIRNAME/../skills/gaia-qa-tests/scripts/ac-coverage-analyzer.sh"
+  _write_p0_story_fixture "$TEST_TMP/story.md" "$_FK99" \
+    '- [ ] **AC1:** Given a user, when they login, then they see the dashboard.' "$@"
+  mkdir -p "$TEST_TMP/tests"
+  _write_bats_fixture "$TEST_TMP/tests/$_FK99-test.bats" "AC1 works"
+  run "$analyzer" --story-file "$TEST_TMP/story.md" --story-key $_FK99 \
+    --test-dir "$TEST_TMP/tests" --stack bash-dev
+}
+
+# Assert: the id is NOT MET with exactly one blocking critical finding.
+_assert_primary_blocking() {
+  echo "$output" | jq -e --arg id "$1" '[.ac_results[] | select(.ac_id == $id) | .status] == ["NOT MET"]'
+  echo "$output" | jq -e --arg id "$1" '[.findings[] | select(.rule == ("ac-coverage-" + $id)) | select(.blocking == true and .severity == "critical")] | length == 1'
+}
+
+# Assert: the id is NOT MET with exactly one non-blocking warning finding.
+_assert_edge_warning() {
+  echo "$output" | jq -e --arg id "$1" '[.ac_results[] | select(.ac_id == $id) | .status] == ["NOT MET"]'
+  echo "$output" | jq -e --arg id "$1" '[.findings[] | select(.rule == ("ac-coverage-" + $id)) | select(.blocking == false and .severity == "warning")] | length == 1'
+  echo "$output" | jq -e --arg id "$1" '[.findings[] | select(.rule == ("ac-coverage-" + $id)) | select(.blocking == true)] | length == 0'
+}
+
+# Run collector then resolver on the current story fixture; sets $output.
+_run_edge_rule_pipeline() {
+  local collector="$BATS_TEST_DIRNAME/../skills/gaia-qa-tests/scripts/phase3a-collect.sh"
+  local outdir="$TEST_TMP/edge-rule-output"
+  mkdir -p "$outdir"
+  write_findings "$TEST_TMP/f.json" '[]'
+  run "$collector" --story-key $_FK99 --story-file "$TEST_TMP/story.md" \
+    --output-dir "$outdir" --test-dir "$TEST_TMP/tests" --stack bash-dev
+  [ "$status" -eq 0 ]
+  [ -f "$outdir/analysis-results.json" ]
+  run "$SCRIPT" --analysis-results "$outdir/analysis-results.json" --llm-findings "$TEST_TMP/f.json"
+}
+
+@test "analyzer: primary id containing SEC is not an edge case" {
+  _run_edge_rule_fixture '- [ ] **AC-SEC1:** Given a secret, when it is logged, then it is redacted.'
+  [ "$status" -eq 0 ]
+  echo "$output" | jq -e '.status == "failed"'
+  _assert_primary_blocking "AC-SEC1"
+}
+
+@test "analyzer: primary id containing SPEC is not an edge case" {
+  _run_edge_rule_fixture '- [ ] **AC-SPEC2:** Given a spec, when it is parsed, then it is validated.'
+  [ "$status" -eq 0 ]
+  echo "$output" | jq -e '.status == "failed"'
+  _assert_primary_blocking "AC-SPEC2"
+}
+
+@test "qa gate: uncovered SEC/SPEC primary ids resolve to REQUEST_CHANGES" {
+  _write_p0_story_fixture "$TEST_TMP/story.md" "$_FK99" \
+    '- [ ] **AC1:** Given a user, when they login, then they see the dashboard.' \
+    '- [ ] **AC-SEC1:** Given a secret, when it is logged, then it is redacted.' \
+    '- [ ] **AC-SPEC2:** Given a spec, when it is parsed, then it is validated.'
+  mkdir -p "$TEST_TMP/tests"
+  _write_bats_fixture "$TEST_TMP/tests/$_FK99-test.bats" "AC1 works"
+  _run_edge_rule_pipeline
+  [ "$status" -eq 0 ]
+  [ "$output" = "REQUEST_CHANGES" ]
+}
+
+@test "analyzer: documented edge-case id stays a non-blocking warning" {
+  _run_edge_rule_fixture '- [ ] **AC-EC2:** Given an edge input, when processed, then no crash occurs.'
+  [ "$status" -eq 0 ]
+  _assert_edge_warning "AC-EC2"
+  _run_edge_rule_pipeline
+  [ "$status" -eq 0 ]
+  [ "$output" = "APPROVE" ]
+}
+
+@test "analyzer: documented edge-case id with letter suffix stays a non-blocking warning" {
+  _run_edge_rule_fixture '- [ ] **AC-EC6a:** Given an edge input, when processed, then no crash occurs.'
+  [ "$status" -eq 0 ]
+  _assert_edge_warning "AC-EC6a"
+  _run_edge_rule_pipeline
+  [ "$status" -eq 0 ]
+  [ "$output" = "APPROVE" ]
+}
+
+@test "analyzer: edge-case id variant with underscore is primary" {
+  _run_edge_rule_fixture '- [ ] **AC_EC1:** Given an edge input, when processed, then no crash occurs.'
+  [ "$status" -eq 0 ]
+  _assert_primary_blocking "AC_EC1"
+}
+
+@test "analyzer: edge-case id variant with mixed case is primary" {
+  _run_edge_rule_fixture \
+    '- [ ] **AC-Ec1:** Given an edge input, when processed, then no crash occurs.' \
+    '- [ ] **AC-ec1:** Given another edge input, when processed, then no crash occurs.'
+  [ "$status" -eq 0 ]
+  _assert_primary_blocking "AC-Ec1"
+  _assert_primary_blocking "AC-ec1"
+}
+
+@test "analyzer: edge-case id variant with uppercase or long suffix is primary" {
+  _run_edge_rule_fixture \
+    '- [ ] **AC-EC6A:** Given an edge input, when processed, then no crash occurs.' \
+    '- [ ] **AC-EC6ab:** Given another edge input, when processed, then no crash occurs.'
+  [ "$status" -eq 0 ]
+  _assert_primary_blocking "AC-EC6A"
+  _assert_primary_blocking "AC-EC6ab"
+}
