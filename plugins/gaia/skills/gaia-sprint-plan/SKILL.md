@@ -52,7 +52,13 @@ The Setup script checks two upstream lifecycle verdicts before any step runs: a
 traceability matrix from `/gaia-trace`, and a `PASS` or `CONDITIONAL` report from
 `/gaia-readiness-check`. In strict mode (the default) a missing traceability matrix,
 or a readiness report that is missing or `FAIL`, HALTs planning with a message that
-names the bypass. Without strict mode the same conditions only warn.
+names the bypass. Exceptions in the existing Setup behavior:
+
+- Without strict mode the same conditions only warn.
+- When there is no traceability matrix, no readiness report and no overrides ledger
+  (a freshly initialised project), both gates are skipped with a log line.
+- A readiness report with no status: field is treated as a placeholder: Setup
+  warns instead of halting.
 
 The operator may bypass one of these gates explicitly:
 
@@ -66,9 +72,12 @@ The operator may bypass one of these gates explicitly:
 - Record it with the sanctioned writer, then re-run Setup with the same sprint id
   exported so the gate reads the record:
 
+  `{bypassed_skill}` is exactly the skill the operator named after `--bypass`
+  (`gaia-readiness-check` or `gaia-trace`); record one entry per bypassed gate.
+
   ```bash
   bash ${CLAUDE_PLUGIN_ROOT}/scripts/lib/lifecycle-overrides.sh append \
-    --skill gaia-readiness-check --reason "<text>" --sprint-id "{sprint_id}"
+    --skill "{bypassed_skill}" --reason "<text>" --sprint-id "{sprint_id}"
   SPRINT_ID="{sprint_id}" bash ${CLAUDE_PLUGIN_ROOT}/skills/gaia-sprint-plan/scripts/setup.sh
   ```
 

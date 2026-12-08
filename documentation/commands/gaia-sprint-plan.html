@@ -167,7 +167,10 @@
             <a href="gaia-readiness-check.html"><code>/gaia-readiness-check</code></a>
             and for a traceability matrix from <code>/gaia-trace</code>. In strict
             mode (the default) a missing or <code>FAIL</code> verdict halts planning
-            and names the bypass. To plan anyway, re-run with
+            and names the bypass. It only warns when strict mode is off, or when the
+            readiness report has no <code>status:</code> field (a placeholder). On a
+            freshly initialised project with no traceability matrix, no readiness
+            report and no bypass ledger, both gates are skipped. To plan anyway, re-run with
             <code>--bypass gaia-readiness-check --reason "&lt;text&gt;"</code> (or
             <code>--bypass gaia-trace</code>). The command never bypasses a gate by
             itself. Each bypass is appended to
