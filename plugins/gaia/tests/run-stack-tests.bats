@@ -138,9 +138,16 @@ teardown() { common_teardown; }
 # =========================================================================
 
 @test "unsupported language exits non-zero with clear message" {
-  run "$SCRIPT" --config "$TEST_TMP/project-config.yaml" "mobile"
+  cat > "$TEST_TMP/legacy.yaml" <<'YAML'
+stacks:
+  - name: legacy
+    language: cobol
+    path: src/legacy
+YAML
+  run "$SCRIPT" --config "$TEST_TMP/legacy.yaml" "legacy"
   [[ "$status" -ne 0 ]]
-  [[ "$output" == *"kotlin"* ]] || [[ "$output" == *"unsupported"* ]] || [[ "$output" == *"no default"* ]]
+  [[ "$output" == *"no default test command for language: cobol"* ]]
+  [[ "$output" == *"set test_cmd"* ]]
 }
 
 # =========================================================================
@@ -150,4 +157,118 @@ teardown() { common_teardown; }
 @test "missing stack argument exits non-zero" {
   run "$SCRIPT" --config "$TEST_TMP/project-config.yaml"
   [[ "$status" -ne 0 ]]
+}
+
+# =========================================================================
+# Language defaults in a user project
+# =========================================================================
+
+# _stacks_config: one stack per language, written to $TEST_TMP/stacks.yaml.
+_stacks_config() {
+  cat > "$TEST_TMP/stacks.yaml" <<'YAML'
+stacks:
+  - name: cli
+    language: bash
+    path: .
+  - name: android
+    language: kotlin
+    path: app
+  - name: ios
+    language: swift
+    path: ios
+  - name: rn
+    language: react-native
+    path: mobile
+  - name: core
+    language: rust
+    path: core
+  - name: svc
+    language: csharp
+    path: svc
+  - name: svc2
+    language: dotnet
+    path: svc2
+  - name: firmware
+    language: embedded
+    path: fw
+YAML
+}
+
+@test "bash default runs the project's tests/ directory, not the framework's own path" {
+  _stacks_config
+  mkdir -p "$TEST_TMP/proj/tests"
+  cd "$TEST_TMP/proj"
+  source "$SCRIPT"
+  local cmd
+  cmd="$(resolve_test_command cli "$TEST_TMP/stacks.yaml")"
+  [[ "$cmd" == "bats -r tests" ]]
+}
+
+@test "bash default uses test/ when the project has no tests/ directory" {
+  _stacks_config
+  mkdir -p "$TEST_TMP/proj/test"
+  cd "$TEST_TMP/proj"
+  source "$SCRIPT"
+  local cmd
+  cmd="$(resolve_test_command cli "$TEST_TMP/stacks.yaml")"
+  [[ "$cmd" == "bats -r test" ]]
+}
+
+@test "bash default with no test directory stops with a clear message" {
+  _stacks_config
+  mkdir -p "$TEST_TMP/proj"
+  cd "$TEST_TMP/proj"
+  run --separate-stderr "$SCRIPT" --config "$TEST_TMP/stacks.yaml" cli
+  [[ "$status" -eq 1 ]]
+  [[ "$stderr" == *"no test directory found for stack cli"* ]]
+  [[ "$stderr" == *"tests/"* ]]
+  [[ "$stderr" == *"set test_cmd"* ]]
+  [[ "$stderr" != *"executing:"* ]]
+  [[ "$stderr" != *"plugins/gaia"* ]]
+}
+
+@test "bash default runs the project's bats files and passes their exit status through" {
+  _stacks_config
+  mkdir -p "$TEST_TMP/proj/tests/unit"
+  cd "$TEST_TMP/proj"
+  printf '#!/usr/bin/env bats\n@test "ok" { true; }\n' > tests/unit/pass.bats
+  run --separate-stderr "$SCRIPT" --config "$TEST_TMP/stacks.yaml" cli
+  [[ "$status" -eq 0 ]]
+  [[ "$output" == *"ok 1 ok"* ]]
+  printf '#!/usr/bin/env bats\n@test "no" { false; }\n' > tests/unit/fail.bats
+  run --separate-stderr "$SCRIPT" --config "$TEST_TMP/stacks.yaml" cli
+  [[ "$status" -ne 0 ]]
+  [[ "$output" == *"not ok"* ]]
+}
+
+@test "kotlin default is gradle test, using the project's wrapper when present" {
+  _stacks_config
+  mkdir -p "$TEST_TMP/proj"
+  cd "$TEST_TMP/proj"
+  source "$SCRIPT"
+  [[ "$(resolve_test_command android "$TEST_TMP/stacks.yaml")" == "gradle test" ]]
+  printf '#!/bin/sh\n' > gradlew
+  chmod +x gradlew
+  [[ "$(resolve_test_command android "$TEST_TMP/stacks.yaml")" == "./gradlew test" ]]
+}
+
+@test "swift, react-native, rust and .NET stacks have defaults" {
+  _stacks_config
+  cd "$TEST_TMP"
+  source "$SCRIPT"
+  [[ "$(resolve_test_command ios "$TEST_TMP/stacks.yaml")" == "swift test" ]]
+  [[ "$(resolve_test_command rn "$TEST_TMP/stacks.yaml")" == "npm test" ]]
+  [[ "$(resolve_test_command core "$TEST_TMP/stacks.yaml")" == "cargo test" ]]
+  [[ "$(resolve_test_command svc "$TEST_TMP/stacks.yaml")" == "dotnet test" ]]
+  [[ "$(resolve_test_command svc2 "$TEST_TMP/stacks.yaml")" == "dotnet test" ]]
+}
+
+@test "embedded stack asks for test_cmd instead of guessing a runner" {
+  _stacks_config
+  cd "$TEST_TMP"
+  run --separate-stderr "$SCRIPT" --config "$TEST_TMP/stacks.yaml" firmware
+  [[ "$status" -eq 1 ]]
+  [[ "$stderr" == *"no default test command for language: embedded (stack: firmware)"* ]]
+  [[ "$stderr" == *"set test_cmd"* ]]
+  [[ "$stderr" != *"executing:"* ]]
 }
