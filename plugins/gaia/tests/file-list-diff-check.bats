@@ -372,3 +372,79 @@ SH
   [[ "$stderr" != *"all tracked files present at HEAD"* ]]
   [[ "$output" != *"file-list-divergence"* ]]
 }
+
+# --- Explicit base given as a qualified reference ---
+
+# _staging_behind_main: origin has staging and main; main has one more commit
+# that changes b.ts. The story branch starts from main and changes a.ts. The
+# repository sits in its own directory so the story file stays untracked
+# outside it.
+_staging_behind_main() {
+  git init -q --bare "$BATS_TEST_TMPDIR/origin.git"
+  git init -q -b main "$TEST_TMP/repo"
+  cd "$TEST_TMP/repo"
+  git config user.email test@example.com
+  git config user.name test
+  mkdir -p gaia-public/plugins/gaia/scripts
+  echo one > gaia-public/plugins/gaia/scripts/a.ts
+  echo two > gaia-public/plugins/gaia/scripts/b.ts
+  git add -A && git commit -q -m init
+  git branch staging
+  echo main-only > gaia-public/plugins/gaia/scripts/b.ts
+  git commit -qam main-only
+  git remote add origin "$BATS_TEST_TMPDIR/origin.git"
+  git push -q origin main staging
+  git fetch -q origin
+  git checkout -q -b feat/story
+  echo changed > gaia-public/plugins/gaia/scripts/a.ts
+  git commit -qam story
+}
+
+_STAGING_DIVERGENCE='{"warning":"file-list-divergence","reason":"divergence","missing_from_file_list":["gaia-public/plugins/gaia/scripts/b.ts"],"extra_in_file_list":["gaia-public/plugins/gaia/scripts/c.ts"]}'
+
+@test "--base origin/staging compares against staging, not a different main" {
+  _staging_behind_main
+  write_story_with_filelist
+  run --separate-stderr "$SCRIPT" --story-file "$STORY" --base origin/staging --repo "$TEST_TMP/repo"
+  [ "$status" -eq 0 ]
+  [ "$output" = "$_STAGING_DIVERGENCE" ]
+}
+
+@test "--base refs/remotes/origin/staging compares against that exact ref" {
+  _staging_behind_main
+  write_story_with_filelist
+  run --separate-stderr "$SCRIPT" --story-file "$STORY" \
+    --base refs/remotes/origin/staging --repo "$TEST_TMP/repo"
+  [ "$status" -eq 0 ]
+  [ "$output" = "$_STAGING_DIVERGENCE" ]
+}
+
+@test "--base refs/heads/staging compares against the local branch" {
+  _staging_behind_main
+  write_story_with_filelist
+  run --separate-stderr "$SCRIPT" --story-file "$STORY" \
+    --base refs/heads/staging --repo "$TEST_TMP/repo"
+  [ "$status" -eq 0 ]
+  [ "$output" = "$_STAGING_DIVERGENCE" ]
+}
+
+@test "a qualified base that does not exist skips the check instead of using another branch" {
+  _staging_behind_main
+  write_story_with_filelist
+  run --separate-stderr "$SCRIPT" --story-file "$STORY" --base origin/release --repo "$TEST_TMP/repo"
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"base ref not found: refs/remotes/origin/release"* ]]
+  [ -z "$output" ]
+}
+
+@test "a tag or commit given as the base is reported as unsupported, not replaced" {
+  _staging_behind_main
+  git tag v1 staging
+  write_story_with_filelist
+  for base in v1 refs/tags/v1 "$(git rev-parse staging)"; do
+    run --separate-stderr "$SCRIPT" --story-file "$STORY" --base "$base" --repo "$TEST_TMP/repo"
+    [ "$status" -eq 0 ]
+    [[ "$stderr" == *"unsupported base"* ]]
+    [ -z "$output" ]
+  done
+}
