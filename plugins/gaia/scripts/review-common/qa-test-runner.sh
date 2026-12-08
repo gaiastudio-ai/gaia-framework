@@ -73,9 +73,11 @@ Optional:
                       Fail closed instead of falling back: when the story's
                       tests cannot be determined (unreadable story, no or
                       empty File List, no discovered tests), when the Test
-                      Execution Bridge is enabled, or when no active tier can
-                      be narrowed, nothing is executed and the runner exits 3.
-                      Tiers that run a different test runner are recorded as
+                      Execution Bridge is enabled, when no tier is active in
+                      this context, when no active tier can be narrowed, or
+                      when a required tier runs a different test runner,
+                      nothing is executed and the runner exits 3. An optional
+                      tier that runs a different test runner is recorded as
                       skipped rather than run in full. Requires --story-file
                       and the local context.
   --code-tree <path>  Working directory for tier commands (the story worktree).
@@ -775,6 +777,8 @@ if [ -z "$TIER1_PLACEMENT" ] && [ -z "$TIER2_PLACEMENT" ] && [ -z "$TIER3_PLACEM
     emit_skipped_evidence "HARD FAIL: bridge enabled but no test_execution tier resolves"
     exit 1
   fi
+  [ "$REQUIRE_SCOPE" = "false" ] \
+    || refuse_unscoped "test_execution has no configured tier"
   info "test_execution not configured; skipping test execution"
   emit_skipped_evidence "test_execution not configured; skipping test execution"
   attach_mutation_check
@@ -798,6 +802,8 @@ done
 
 # No tier matched the context — INFO + skipped.
 if [ "${#ACTIVE_TIERS[@]}" -eq 0 ]; then
+  [ "$REQUIRE_SCOPE" = "false" ] \
+    || refuse_unscoped "no test tier matches context '$CONTEXT'"
   info "no test tier matches context '$CONTEXT'; skipping"
   emit_skipped_evidence "no test tier matches context '$CONTEXT'"
   attach_mutation_check
@@ -923,10 +929,18 @@ EOF
       if [ "${#_files[@]}" -gt 0 ]; then
         _test_paths="$(discover_story_tests "$_project_path" "${_files[@]}" || true)"
         if [ -n "$(printf '%s' "$_test_paths" | tr -d '[:space:]')" ]; then
-          # Build a bats command from the discovered test files.
+          # Build a bats command from the discovered test files. The command
+          # runs through `sh -c`, so a path holding anything beyond plain path
+          # characters is single-quoted: it reaches bats as one literal
+          # argument and is never split, globbed or run as shell syntax.
           _scoped_args=""
           while IFS= read -r _tp; do
             [ -n "$_tp" ] || continue
+            case "$_tp" in
+              *[!A-Za-z0-9_./+@%=:,-]*)
+                _tp="'$(printf '%s' "$_tp" | sed "s/'/'\\\\''/g")'"
+                ;;
+            esac
             if [ -n "$_scoped_args" ]; then
               _scoped_args="${_scoped_args} ${_tp}"
             else
@@ -957,14 +971,20 @@ EOF
   fi
 fi
 
-# Under required scope, at least one active tier must be narrowable before
-# anything runs; tiers that cannot be narrowed are skipped in the loop below.
+# Under required scope, check every active tier before anything runs. A
+# required tier that cannot be narrowed refuses the whole run: skipping it
+# would let the verdict pass without the suite the project requires. An
+# optional tier that cannot be narrowed is skipped, with the reason recorded,
+# in the loop below. At least one tier must be narrowable.
 if [ "$REQUIRE_SCOPE" = "true" ]; then
   _narrowable=0
   for _t in "${ACTIVE_TIERS[@]}"; do
     _c="$(yaml_get_tier_field "$_t" command || true)"
-    if [ -n "$_c" ] && _runs_same_runner "$_c"; then
+    [ -n "$_c" ] || continue
+    if _runs_same_runner "$_c"; then
       _narrowable=$((_narrowable + 1))
+    elif [ "$(yaml_get_tier_field "$_t" required || true)" != "false" ]; then
+      refuse_unscoped "required tier $_t runs a test runner that cannot be narrowed to the story's tests"
     fi
   done
   [ "$_narrowable" -gt 0 ] \
@@ -1022,7 +1042,7 @@ for i in $(seq 0 $((${#ACTIVE_TIERS[@]} - 1))); do
     _tier_narrowed=true
   fi
   if [ "$REQUIRE_SCOPE" = "true" ] && [ "$_tier_narrowed" = "false" ]; then
-    info "$tier runs a different test runner and cannot be narrowed; skipped under required story scope: ${cmd}"
+    info "optional $tier runs a different test runner and cannot be narrowed; skipped under required story scope: ${cmd}"
     suite_json="$(printf '{"name":%s,"command":%s,"exit_code":0,"duration_seconds":0,"pass_count":0,"fail_count":0,"timeout":false,"required":%s,"skip_reason":"not narrowed to the story tests: this tier runs a different test runner"}' \
       "$(json_str "$tier")" "$(json_str "$cmd")" "$required")"
     SUITES_JSON_PARTS+=("$suite_json")
