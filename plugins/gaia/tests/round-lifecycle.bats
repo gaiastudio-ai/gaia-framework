@@ -3833,7 +3833,7 @@ SHIMEOF
   [ "$status" -eq 0 ]
 
   local shim="$TEST_TMP/yqshim-ri-target"
-  _build_yq_shim "$shim" '.rounds[-1]'
+  _build_yq_shim "$shim" '.rounds[0]'
 
   run env PATH="$shim:$PATH" "$SCRIPT" round-info --story TEST-S1
   [ "$status" -eq 2 ]

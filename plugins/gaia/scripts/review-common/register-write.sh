@@ -19,6 +19,7 @@
 #   round-info     Read-only: print round status, SHA, versions, per-gate evidence
 #   complete-round Complete a round after all gates pass
 #   assert-round-complete  Guard: exit 0 if latest round complete or legacy
+#   abandon-round  Close a stopped or obsolete round with a recorded reason
 #   impact-assessment  Record changed files between two rounds
 #   record-scope-revision  Record a scope change decision on an open round
 #   bind-brief     Bind a correction brief to a round by path and hash
@@ -266,7 +267,7 @@ _rw_validate_structure() {
           or (.run_id == null)
           or ((.selected_gates | type) != "!!seq")
           or ((.selected_gates | length) == 0)
-          or (.status != "open" and .status != "complete" and .status != "superseded")
+          or (.status != "open" and .status != "complete" and .status != "superseded" and .status != "abandoned")
         )] | length == 0)
         and ([.rounds[] | select(
           (.carried_gates != null) and ((.carried_gates | type) != "!!seq")
@@ -1516,6 +1517,8 @@ _rw_cmd_record_run() {
   tmp="$(_rw_atomic_start "$reg_path")"
   _RW_CLEANUP_TMP="$tmp"
 
+  _rw_refuse_if_abandoned "$tmp" "$run_id" "record-run"
+
   # Compute monotonically increasing seq.
   local max_seq
   max_seq="$(yq '[.gate_runs[].seq // 0] | max // 0' "$tmp" 2>/dev/null)" || _rw_die 1 "record-run: failed to compute max seq"
@@ -1859,6 +1862,8 @@ _rw_cmd_record_round() {
   tmp="$(_rw_atomic_start "$reg_path")"
   _RW_CLEANUP_TMP="$tmp"
 
+  _rw_refuse_if_abandoned "$tmp" "$run_id" "record-round"
+
   # Idempotency: if a round with the same run_id exists, compare fields.
   export _RW_RUN_ID="$run_id"
   local existing
@@ -1994,6 +1999,7 @@ _rw_cmd_record_round_report() {
     open) ;; # allowed
     complete) _rw_abort_and_die 1 "record-round-report: cannot record evidence on a complete round" ;;
     superseded) _rw_abort_and_die 1 "record-round-report: cannot record evidence on a superseded round" ;;
+    abandoned) _rw_abort_and_die 1 "record-round-report: cannot record evidence on an abandoned round" ;;
     *) _rw_abort_and_die 1 "record-round-report: unexpected round status: $round_status" ;;
   esac
 
@@ -2084,7 +2090,19 @@ _rw_cmd_round_info() {
     target_round_json="$(yq -o=json '.rounds[] | select(.run_id == strenv(_RW_RUN_ID))' "$reg_path" 2>/dev/null)" || _rw_die 2 "round-info: failed to read round for run-id: $run_id"
     unset _RW_RUN_ID
   else
-    target_round_json="$(yq -o=json '.rounds[-1]' "$reg_path" 2>/dev/null)" || _rw_die 2 "round-info: failed to read latest round"
+    # The latest round that is not abandoned. When every round is abandoned
+    # the story behaves as if no round had been recorded.
+    local _latest_idx
+    _latest_idx="$(yq '[.rounds[] | .status] | to_entries | map(select(.value != "abandoned") | .key) | max // -1' "$reg_path" 2>/dev/null)" || _rw_die 2 "round-info: failed to locate latest round"
+    if [ -z "$_latest_idx" ] || [ "$_latest_idx" = "-1" ] || [ "$_latest_idx" = "null" ]; then
+      local _g
+      for _g in $_RW_CANONICAL_GATES; do
+        printf 'last_completed_run %s none\n' "$_g"
+      done
+      exit 1
+    fi
+    _rw_require_integer "$_latest_idx" "latest round index"
+    target_round_json="$(yq -o=json ".rounds[$_latest_idx]" "$reg_path" 2>/dev/null)" || _rw_die 2 "round-info: failed to read latest round"
   fi
   [ -n "$target_round_json" ] && [ "$target_round_json" != "null" ] || _rw_die 1 "round-info: round not found"
 
@@ -2122,10 +2140,11 @@ _rw_cmd_round_info() {
   # Compute last_completed_run for each gate.
   local _g
   for _g in $_RW_CANONICAL_GATES; do
-    # Find the latest completed gate_runs entry ordered by seq.
+    # Find the latest completed gate_runs entry ordered by seq. Runs that
+    # belong to an abandoned round are never offered for carry-forward.
     export _RW_GATE="$_g"
     local latest_run_id
-    latest_run_id="$(yq '[.gate_runs[] | select(.gate == strenv(_RW_GATE) and .outcome == "completed")] | sort_by(.seq // 0) | .[-1].run_id // ""' "$reg_path" 2>/dev/null)" || latest_run_id=""
+    latest_run_id="$(yq '([(.rounds // [])[] | select(.status == "abandoned") | .run_id]) as $ab | [.gate_runs[] | select(.gate == strenv(_RW_GATE) and .outcome == "completed") | select(.run_id as $r | ($ab | map(select(. == $r)) | length) == 0)] | sort_by(.seq // 0) | .[-1].run_id // ""' "$reg_path" 2>/dev/null)" || latest_run_id=""
     unset _RW_GATE
 
     if [ -z "$latest_run_id" ] || [ "$latest_run_id" = "null" ]; then
@@ -2198,6 +2217,7 @@ _rw_cmd_complete_round() {
 
   case "$round_status" in
     superseded) _rw_abort_and_die 1 "cannot complete a superseded round: $run_id" ;;
+    abandoned) _rw_abort_and_die 1 "cannot complete an abandoned round: $run_id" ;;
     complete) _rw_abort_and_exit ;;  # Idempotent.
   esac
 
@@ -2345,12 +2365,21 @@ _rw_cmd_assert_round_complete() {
     exit 0
   fi
 
-  # Get latest round.
+  # Get the latest round that is not abandoned. When every round is
+  # abandoned the story behaves as if no round had been recorded.
+  local latest_idx
+  latest_idx="$(yq '[.rounds[] | .status] | to_entries | map(select(.value != "abandoned") | .key) | max // -1' "$reg_path" 2>/dev/null)" || _rw_die 2 "assert-round-complete: failed to locate latest round"
+  if [ -z "$latest_idx" ] || [ "$latest_idx" = "-1" ] || [ "$latest_idx" = "null" ]; then
+    printf 'no orchestrated round\n'
+    exit 0
+  fi
+  _rw_require_integer "$latest_idx" "latest round index"
+
   local latest_status
-  latest_status="$(yq '.rounds[-1].status' "$reg_path" 2>/dev/null)" || _rw_die 2 "assert-round-complete: failed to read latest round status"
+  latest_status="$(yq ".rounds[$latest_idx].status" "$reg_path" 2>/dev/null)" || _rw_die 2 "assert-round-complete: failed to read latest round status"
 
   # Brief integrity check (on any status).
-  _rw_check_brief_integrity "$reg_path" ".rounds[-1]" || \
+  _rw_check_brief_integrity "$reg_path" ".rounds[$latest_idx]" || \
     _rw_die 1 "silently widened brief"
 
   case "$latest_status" in
@@ -2359,7 +2388,7 @@ _rw_cmd_assert_round_complete() {
       # Collect per-gate errors using the same helper that complete-round uses,
       # so the two commands can never disagree about what is incomplete.
       local latest_run_id
-      latest_run_id="$(yq '.rounds[-1].run_id' "$reg_path" 2>/dev/null)" || _rw_die 2 "assert-round-complete: failed to read latest run_id"
+      latest_run_id="$(yq ".rounds[$latest_idx].run_id" "$reg_path" 2>/dev/null)" || _rw_die 2 "assert-round-complete: failed to read latest run_id"
       [ -n "$latest_run_id" ] && [ "$latest_run_id" != "null" ] || _rw_die 2 "assert-round-complete: latest round has no run_id"
       local gate_errors
       gate_errors="$(_rw_collect_gate_errors "$reg_path" "$latest_run_id")"
@@ -2372,6 +2401,97 @@ _rw_cmd_assert_round_complete() {
     superseded) _rw_die 1 "latest round is superseded" ;;
     *) _rw_die 1 "unexpected round status: $latest_status" ;;
   esac
+}
+
+# ---------------------------------------------------------------------------
+# Subcommand: abandon-round
+# ---------------------------------------------------------------------------
+# Closes a round that was stopped part-way or whose evidence is obsolete, with
+# a recorded reason. An abandoned round accepts no further writes, its
+# evidence is never offered for carry-forward, and round readers look past it
+# to the latest round that is not abandoned. Allowed from open, complete or
+# superseded. Re-running with the same reason is a no-op; a different reason
+# is refused.
+
+_rw_cmd_abandon_round() {
+  local key="" run_id="" reason="" have_reason=0
+
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --story) [ "$#" -ge 2 ] || _rw_die 1 "--story requires a value"; key="$2"; shift 2 ;;
+      --run-id) [ "$#" -ge 2 ] || _rw_die 1 "--run-id requires a value"; run_id="$2"; shift 2 ;;
+      --reason) [ "$#" -ge 2 ] || _rw_die 1 "--reason requires a value"; reason="$2"; have_reason=1; shift 2 ;;
+      *) _rw_die 1 "abandon-round: unknown argument: $1" ;;
+    esac
+  done
+
+  [ -n "$key" ] || _rw_die 1 "abandon-round: --story is required"
+  [ -n "$run_id" ] || _rw_die 1 "abandon-round: --run-id is required"
+  [ "$have_reason" -eq 1 ] || _rw_die 1 "abandon-round: --reason is required"
+  case "$reason" in
+    *$'\n'*|*$'\r'*) _rw_die 1 "abandon-round: --reason must be a single line" ;;
+  esac
+  [ -n "${reason//[[:space:]]/}" ] || _rw_die 1 "abandon-round: --reason must not be empty"
+
+  _rw_validate_key "$key"
+  _rw_validate_round_id "$run_id"
+
+  local reg_path
+  reg_path="$(_rw_resolve_path "$key")"
+
+  acquire_lock "${reg_path}.lock" 15 8
+  _RW_CLEANUP_FD="8"
+
+  [ -f "$reg_path" ] || { release_lock 8; _RW_CLEANUP_FD=""; _rw_die 1 "abandon-round: no register for: $key"; }
+  _rw_validate_structure "$reg_path"
+
+  local tmp
+  tmp="$(_rw_atomic_start "$reg_path")"
+  _RW_CLEANUP_TMP="$tmp"
+
+  export _RW_RUN_ID="$run_id"
+  local round_status
+  round_status="$(yq '(.rounds[] | select(.run_id == strenv(_RW_RUN_ID))).status' "$tmp" 2>/dev/null)" || \
+    _rw_abort_and_die 2 "abandon-round: failed to read round status"
+  [ -n "$round_status" ] && [ "$round_status" != "null" ] || \
+    _rw_abort_and_die 1 "abandon-round: round not found for run-id: $run_id"
+
+  case "$round_status" in
+    open|complete|superseded) ;;
+    abandoned)
+      local prior_reason
+      prior_reason="$(yq '(.rounds[] | select(.run_id == strenv(_RW_RUN_ID))).abandonment.reason // ""' "$tmp" 2>/dev/null)" || prior_reason=""
+      unset _RW_RUN_ID
+      if [ "$prior_reason" = "$reason" ]; then
+        _rw_abort_and_exit  # Idempotent.
+      fi
+      _rw_abort_and_die 1 "abandon-round: round $run_id is already abandoned with a different reason"
+      ;;
+    *) _rw_abort_and_die 1 "abandon-round: unexpected round status: $round_status" ;;
+  esac
+
+  export _RW_AB_REASON="$reason" _RW_AB_PRIOR="$round_status"
+  export _RW_AB_AT
+  _RW_AB_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  yq -i '(.rounds[] | select(.run_id == strenv(_RW_RUN_ID))) |= (
+    .status = "abandoned" |
+    .abandonment = {"reason": strenv(_RW_AB_REASON), "at": strenv(_RW_AB_AT), "prior_status": strenv(_RW_AB_PRIOR)}
+  )' "$tmp" || _rw_abort_and_die 1 "abandon-round: yq write failed"
+  unset _RW_RUN_ID _RW_AB_REASON _RW_AB_PRIOR _RW_AB_AT
+
+  _rw_commit_register "$tmp" "$reg_path"
+}
+
+# Refuse a write to a round that has been abandoned.
+# Usage: _rw_refuse_if_abandoned <file> <run-id> <command>
+_rw_refuse_if_abandoned() {
+  local file="$1" rid="$2" cmd="$3" st
+  export _RW_AB_CHECK_RID="$rid"
+  st="$(yq '(.rounds // [])[] | select(.run_id == strenv(_RW_AB_CHECK_RID)) | .status' "$file" 2>/dev/null)" || st=""
+  unset _RW_AB_CHECK_RID
+  if [ "$st" = "abandoned" ]; then
+    _rw_abort_and_die 1 "$cmd: round $rid is abandoned; start a new round with a new run-id"
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -2659,6 +2779,7 @@ _rw_cmd_bind_brief() {
   case "$round_status" in
     open|complete) ;;
     superseded) _rw_abort_and_die 1 "cannot bind brief to a superseded round" ;;
+    abandoned) _rw_abort_and_die 1 "cannot bind brief to an abandoned round" ;;
     *) _rw_abort_and_die 1 "bind-brief: round not found for run-id: $run_id" ;;
   esac
 
@@ -2738,6 +2859,7 @@ _rw_cmd_supersede_brief() {
   case "$round_status" in
     open|complete) ;;
     superseded) _rw_abort_and_die 1 "cannot supersede brief on a superseded round" ;;
+    abandoned) _rw_abort_and_die 1 "cannot supersede brief on an abandoned round" ;;
     *) _rw_abort_and_die 1 "supersede-brief: round not found for run-id: $run_id" ;;
   esac
 
@@ -2831,6 +2953,8 @@ _rw_cmd_count_rounds() {
   #   Counts in every other case (fail closed).
   # open: the caller passes --current-verdict FAILED|PASSED for the round
   #   being decided; without it, escalation state and gate evidence are checked.
+  # abandoned: counts when any gate ran in the round; not counted when the
+  #   round was abandoned before any gate ran.
   local count=0
   if [ "$rounds_len" != "0" ] && [ "$rounds_len" != "null" ]; then
     local idx=0
@@ -2988,6 +3112,22 @@ _rw_cmd_count_rounds() {
             fi
           fi
           ;;
+        abandoned)
+          # An abandoned round counts as a fix cycle when any gate ran in it
+          # (a gate_runs entry or a recorded report), whatever its verdicts:
+          # abandoning a round never removes a cycle that happened. A round
+          # abandoned before any gate ran does not count.
+          export _RW_AB_RID
+          _RW_AB_RID="$(yq ".rounds[$idx].run_id" "$reg_path" 2>/dev/null)" || _RW_AB_RID=""
+          local _ab_runs _ab_reports
+          _ab_runs="$(yq '[.gate_runs[] | select(.run_id == strenv(_RW_AB_RID))] | length' "$reg_path" 2>/dev/null)" || _ab_runs="1"
+          _ab_reports="$(yq "[.rounds[$idx].selected_gates[] | select(.report_path != \"\" and .report_path != null)] | length" "$reg_path" 2>/dev/null)" || _ab_reports="1"
+          unset _RW_AB_RID
+          if { [ "$_ab_runs" != "0" ] && [ "$_ab_runs" != "null" ]; } || \
+             { [ "$_ab_reports" != "0" ] && [ "$_ab_reports" != "null" ]; }; then
+            count=$((count + 1))
+          fi
+          ;;
         # Any other status (e.g. unknown): not counted.
       esac
       idx=$((idx + 1))
@@ -3065,6 +3205,8 @@ _rw_cmd_record_escalation() {
   round_status="$(yq '(.rounds[] | select(.run_id == strenv(_RW_RUN_ID))).status' "$tmp" 2>/dev/null)" || round_status=""
   [ -n "$round_status" ] && [ "$round_status" != "null" ] || \
     _rw_abort_and_die 1 "record-escalation: round not found for run-id: $run_id"
+  [ "$round_status" != "abandoned" ] || \
+    _rw_abort_and_die 1 "record-escalation: round $run_id is abandoned"
 
   # Write escalation state.
   local ts
@@ -3122,6 +3264,8 @@ _rw_cmd_resolve_escalation() {
   local tmp
   tmp="$(_rw_atomic_start "$reg_path")"
   _RW_CLEANUP_TMP="$tmp"
+
+  _rw_refuse_if_abandoned "$tmp" "$run_id" "resolve-escalation"
 
   # Verify the round exists and has an escalation marker.
   export _RW_RUN_ID="$run_id"
@@ -3267,6 +3411,8 @@ _rw_cmd_record_accept_override() {
   round_status="$(yq '(.rounds[] | select(.run_id == strenv(_RW_RUN_ID))).status' "$tmp" 2>/dev/null)" || round_status=""
   [ -n "$round_status" ] && [ "$round_status" != "null" ] || \
     _rw_abort_and_die 1 "record-accept-override: round not found for run-id: $run_id"
+  [ "$round_status" != "abandoned" ] || \
+    _rw_abort_and_die 1 "record-accept-override: round $run_id is abandoned"
 
   # --- Security carve-out: fail closed ---
   # Block accept while any unresolved critical security finding (disposition
@@ -3551,6 +3697,7 @@ Usage:
   register-write.sh complete-round --story <key> --run-id <id> --repo <path>
       [--verdict <PASSED|FAILED>]
   register-write.sh assert-round-complete --story <key>
+  register-write.sh abandon-round --story <key> --run-id <id> --reason <text>
   register-write.sh impact-assessment --story <key> --run-id <id>
       --from-run <old-run-id> --repo <path>
   register-write.sh record-scope-revision --story <key> --run-id <id>
@@ -3599,6 +3746,7 @@ case "${1:-}" in
   round-info) shift; _rw_cmd_round_info "$@" ;;
   complete-round) shift; _rw_cmd_complete_round "$@" ;;
   assert-round-complete) shift; _rw_cmd_assert_round_complete "$@" ;;
+  abandon-round) shift; _rw_cmd_abandon_round "$@" ;;
   impact-assessment) shift; _rw_cmd_impact_assessment "$@" ;;
   record-scope-revision) shift; _rw_cmd_record_scope_revision "$@" ;;
   bind-brief) shift; _rw_cmd_bind_brief "$@" ;;
