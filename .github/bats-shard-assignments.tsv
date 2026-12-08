@@ -857,3 +857,5 @@
 5	worktree-chain-scripts.bats	62
 5	yolo-mode-sentinel.bats	1
 1	dev-story-review-before-merge.bats
+1	test-strategy-tool-coverage.bats	3
+5	robot-framework-adapter.bats	3
