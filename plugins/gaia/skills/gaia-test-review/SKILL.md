@@ -412,9 +412,20 @@ PROJECT_ROOT="$PROJECT_ROOT" "${CLAUDE_PLUGIN_ROOT}/scripts/resolve-story-file.s
 _sha="$(git -C "${STORY_WORKTREE_PATH:?STORY_WORKTREE_PATH must be set to the story worktree}" rev-parse --verify HEAD^{commit})" \
   && [ "${#_sha}" -eq 40 ] \
   || { echo "cannot resolve the story worktree HEAD from STORY_WORKTREE_PATH — refusing to record the gate" >&2; exit 1; }
+_verdict="{PASSED|FAILED}"
+# Pass execution evidence whenever this pass produced it; review-gate.sh refuses a path
+# that is not on disk and checks a PASSED verdict's evidence content. Only a FAILED
+# verdict from a pass that executed no tests may leave it out.
+_ev_args=()
+if [ -n "${EXECUTION_EVIDENCE_PATH:-}" ]; then
+  _ev_args=(--execution-evidence "$EXECUTION_EVIDENCE_PATH")
+elif [ "$_verdict" != "FAILED" ]; then
+  echo "a $_verdict Test Review verdict needs execution evidence — set EXECUTION_EVIDENCE_PATH" >&2
+  exit 1
+fi
 PROJECT_ROOT="$PROJECT_ROOT" ${CLAUDE_PLUGIN_ROOT}/scripts/review-gate.sh update --story "{story_key}" --gate "Test Review" \
-  --verdict "{PASSED|FAILED}" --sha "$_sha" --repo "$STORY_WORKTREE_PATH" --report "$REPORT_PATH" \
-  --execution-evidence "$EXECUTION_EVIDENCE_PATH"
+  --verdict "$_verdict" --sha "$_sha" --repo "$STORY_WORKTREE_PATH" --report "$REPORT_PATH" \
+  ${_ev_args[@]+"${_ev_args[@]}"}
 ```
 
 Mapping per Phase 5 table. Confirm exit code 0.
