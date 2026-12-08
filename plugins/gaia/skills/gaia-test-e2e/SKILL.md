@@ -109,7 +109,7 @@ This skill ships with three e2e adapters under `plugins/gaia/scripts/adapters/`:
 - **`cypress-e2e/`** — invokes `npx cypress run --reporter json`.
 - **`robot-framework/`** — runs the project's Robot Framework acceptance suites (those named in the `--config` argument file, else `tests/acceptance/` or `tests/robot/`) with `robot --outputdir`, reads `output.xml`, and reports each failed test as a finding. `--config` is passed as a Robot argument file. See `skills/gaia-test-strategy/knowledge/robot-framework.md`.
 
-All three honour the canonical tool adapter contract (`adapter.json`, `run.sh`, `test/contract.bats`) PLUS the e2e-specific additive flag `--target-url <url>`. The flag is exported as `PLAYWRIGHT_BASE_URL` (Playwright), passed via `--config baseUrl=<url>` (Cypress), or set as the Robot variable `${BASE_URL}` (Robot Framework) — it is never required; omission preserves the project's default config. Select an adapter with `--adapter <name>` or `test_execution.e2e.adapter` in project-config.yaml.
+All three honour the canonical tool adapter contract (`adapter.json`, `run.sh`, `test/contract.bats`) PLUS the e2e-specific additive flag `--target-url <url>`. The flag is exported as `PLAYWRIGHT_BASE_URL` (Playwright), passed via `--config baseUrl=<url>` (Cypress), or set as the Robot variable `${BASE_URL}` (Robot Framework) — it is never required; omission preserves the project's default config. Select an adapter with `--adapter <name>` or `test_execution.e2e.adapter` in project-config.yaml. An adapter that exits 0 with `status: failed` (failed tests) is recorded as a failed check with its blocking findings, which yields REQUEST_CHANGES; an adapter error or crash is an errored check, which yields BLOCKED.
 
 ## Output Contract
 

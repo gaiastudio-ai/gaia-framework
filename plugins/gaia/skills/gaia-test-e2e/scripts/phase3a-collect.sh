@@ -148,6 +148,34 @@ if [ "$check_status" = "passed" ]; then
   fi
 fi
 
+# 3b. An adapter that exits 0 may still report failed tests: per the adapter
+# run contract, status "failed" with blocking findings is a successful
+# collection. Carry that status and its findings into the check so the
+# verdict is REQUEST_CHANGES, not APPROVE. An unreadable fragment is errored.
+fragment_findings="[]"
+if [ "$check_status" = "passed" ]; then
+  fragment_file="$OUTPUT_DIR/evidence/${ADAPTER_NAME}-fragment.json"
+  frag_status=""
+  if [ -s "$fragment_file" ]; then
+    frag_status="$(jq -r '.status // ""' "$fragment_file" 2>/dev/null)" || frag_status="unreadable"
+  fi
+  case "$frag_status" in
+    ""|passed) ;;
+    failed)
+      if fragment_findings="$(jq -c '.findings | if type == "array" then . else error("findings") end' \
+          "$fragment_file" 2>/dev/null)"; then
+        check_status="failed"
+      else
+        fragment_findings="[]"
+        check_status="errored"
+        error_reason="adapter fragment has no findings array"
+      fi ;;
+    *)
+      check_status="errored"
+      error_reason="adapter fragment reports status '$frag_status'" ;;
+  esac
+fi
+
 # 4. Compose top-level analysis-results.json.
 SCHEMA_VERSION="1.0"
 SKILL_NAME="gaia-test-e2e"
@@ -165,6 +193,11 @@ if [ "$check_status" = "passed" ]; then
     --arg name "$ADAPTER_NAME" \
     --arg status "$check_status" \
     '{name: $name, scope: "project", status: $status, findings: []}')"
+elif [ "$check_status" = "failed" ]; then
+  check_obj="$(jq -nc \
+    --arg name "$ADAPTER_NAME" \
+    --argjson findings "$fragment_findings" \
+    '{name: $name, scope: "project", status: "failed", findings: $findings}')"
 elif [ "$check_status" = "skipped" ]; then
   check_obj="$(jq -nc \
     --arg name "$ADAPTER_NAME" \

@@ -40,7 +40,23 @@ robot --outputdir <private dir> --output output.xml --report NONE --log NONE \
 ```
 
 - `--config <file>` is passed as a Robot argument file (tags, variables,
-  listeners, `--pythonpath`).
+  listeners, `--pythonpath`). Listeners and library paths are executable
+  project code. The argument file may not set output locations (`--outputdir`,
+  `--output`, `--log`, `--report`, `--xunit`, `--debugfile`, their short forms
+  or abbreviations) or chain another argument file: the adapter owns its
+  private output directory and rejects such a file.
+- The run is bounded by `--timeout` (default from `adapter.json`), stopped
+  with SIGTERM and then SIGKILL to its process group. A timed-out run is an
+  error even if it wrote results. Without `timeout`, `gtimeout` or `perl` the
+  adapter refuses to run. Only the `subprocess` runtime profile is supported.
+- Outcomes: all tests run and passing is `passed`; failed tests, or a run in
+  which every test was skipped, is `failed` with blocking findings (exit 0).
+  A crash, interruption, data or option error, timeout, missing or invalid
+  `output.xml`, output with no tests, or an exit code that does not match the
+  failures in `output.xml` is `errored` (exit 1), which blocks the e2e verdict.
+- Environment: Robot inherits the caller's environment, including any
+  credentials in it, and suites, libraries and listeners can use the network.
+  The adapter does not isolate credentials or network access.
 - `--target-url <url>` becomes the Robot variable `${BASE_URL}`; suites should
   read the application URL from it.
 - `output.xml` is read for pass, fail and skip counts. Each failed test is a

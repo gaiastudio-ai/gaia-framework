@@ -2,44 +2,61 @@
 # adapters/robot-framework/run.sh — contract entry for the Robot Framework runner.
 #
 #   run.sh --input <file-list> [--config <argument-file>] [--output <path>]
-#          [--runtime-profile subprocess|container|network] [--timeout <seconds>]
-#          [--target-url <url>]
+#          [--runtime-profile subprocess] [--timeout <seconds>] [--target-url <url>]
 #
 # Runs `robot` on the .robot files named in --input (else on the suites named
 # in the --config argument file, else on tests/acceptance/ or tests/robot/),
-# writing results to a private output directory, then reads output.xml and emits the canonical
-# analysis-results fragment on stdout (or to --output):
+# writing results to a private output directory, then reads output.xml and
+# emits the canonical analysis-results fragment on stdout (or to --output):
 #
 #   { "name": "robot-framework",
 #     "status": "passed" | "failed" | "errored",
 #     "findings": [ { rule, severity, file, line, message, blocking }, ... ],
 #     "counts": { passed, failed, skipped } }
 #
-# --config is passed to robot as --argumentfile (tags, variables, listeners).
+# Outcomes:
+#   passed  — Robot exited 0 and output.xml holds at least one passed test
+#             and no failures.
+#   failed  — tests failed (one blocking finding per failed test), or every
+#             test was skipped (one blocking ROBOT-NO-TESTS-RUN finding).
+#             This is a successful collection: exit 0.
+#   errored — anything else: Robot crashed, was interrupted, rejected its data
+#             or options, timed out, wrote no or invalid output, wrote output
+#             with no tests, or exited with a code that does not match the
+#             results. Exit 1.
+#
+# --config is passed to robot as --argumentfile. It is executable project
+# configuration (listeners, --pythonpath, libraries), not inert metadata. It
+# may not set output locations: the adapter owns its private output directory.
 # --target-url is passed as the robot variable BASE_URL.
 #
+# Environment and isolation: robot inherits the caller's environment,
+# including any credentials in it, and suites, libraries and listeners can
+# reach the network. This adapter does not isolate credentials or network
+# access; run it only on suites you trust with that environment.
+#
+# Timeout: enforced with the shared bounded-execution helper (SIGTERM, then
+# SIGKILL to the process group after a grace period). When no timeout
+# mechanism is available the run fails closed.
+#
 # Exit codes:
-#   0   — all tests passed
-#   2   — one or more tests failed
-#   1   — adapter error (bad input, no suites found, robot wrote no results,
-#         unreadable output)
+#   0   — results collected (status passed or failed)
+#   1   — adapter error (status errored)
 #   127 — robot not on PATH
 
 set -euo pipefail
 LC_ALL=C
 export LC_ALL
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 NAME="robot-framework"
 INPUT=""
 CONFIG=""
 OUTPUT=""
 TARGET_URL=""
-# shellcheck disable=SC2034  # parsed for the canonical flag-form interface
 RUNTIME_PROFILE="subprocess"
-# shellcheck disable=SC2034
-TIMEOUT=900
+TIMEOUT=""
 
-# shellcheck disable=SC2034  # RUNTIME_PROFILE/TIMEOUT parsed but unused (canonical flag-form interface).
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --input) INPUT="$2"; shift 2 ;;
@@ -53,8 +70,7 @@ while [ "$#" -gt 0 ]; do
 adapters/robot-framework/run.sh — contract entry for Robot Framework.
 Usage:
   run.sh --input <file-list> [--config <argument-file>] [--output <path>]
-         [--runtime-profile subprocess|container|network] [--timeout <seconds>]
-         [--target-url <url>]
+         [--runtime-profile subprocess] [--timeout <seconds>] [--target-url <url>]
 EOF
       exit 0 ;;
     *) echo "run.sh: unknown arg: $1" >&2; exit 1 ;;
@@ -73,13 +89,6 @@ emit_fragment() {
   fi
 }
 
-TARGETS=()
-while IFS= read -r path; do
-  case "$path" in
-    *.robot) TARGETS+=("$path") ;;
-  esac
-done < "$INPUT"
-
 errored() {
   echo "run.sh: $1" >&2
   emit_fragment "$(jq -nc --arg name "$NAME" --arg err "$1" \
@@ -87,6 +96,61 @@ errored() {
       counts: {passed: 0, failed: 0, skipped: 0}}')"
   exit 1
 }
+
+# --- Validate options -------------------------------------------------------
+
+case "$RUNTIME_PROFILE" in
+  subprocess) ;;
+  container|network)
+    errored "runtime profile '$RUNTIME_PROFILE' is not supported by this adapter (subprocess only)" ;;
+  *) errored "unknown runtime profile '$RUNTIME_PROFILE'" ;;
+esac
+
+if [ -z "$TIMEOUT" ]; then
+  TIMEOUT="$(jq -r '."default-timeout-seconds" // empty' "$SCRIPT_DIR/adapter.json" 2>/dev/null || true)"
+fi
+case "$TIMEOUT" in
+  ''|*[!0-9]*|0*) errored "timeout must be a positive whole number of seconds (got '$TIMEOUT')" ;;
+esac
+
+# An argument file may not set output locations or chain another argument
+# file. Long options are checked as prefixes because Robot accepts unique
+# abbreviations (--outputd means --outputdir).
+if [ -n "$CONFIG" ]; then
+  [ -r "$CONFIG" ] || errored "argument file not readable: $CONFIG"
+  bad_opt="$(awk '
+    BEGIN {
+      n = split("--outputdir --output --log --report --xunit --debugfile --argumentfile", prot, " ")
+    }
+    {
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      if (line == "" || substr(line, 1, 1) == "#") next
+      tok = line
+      sub(/[[:space:]=].*$/, "", tok)
+      if (substr(tok, 1, 2) == "--") {
+        if (length(tok) < 3) next
+        for (i = 1; i <= n; i++) {
+          if (index(prot[i], tok) == 1) { print tok; exit }
+        }
+      } else if (tok ~ /^-[dolrxbA]/) {
+        print tok; exit
+      }
+    }
+  ' "$CONFIG")" || errored "could not read argument file: $CONFIG"
+  if [ -n "$bad_opt" ]; then
+    errored "argument file sets '$bad_opt'; the adapter owns the output location and argument files"
+  fi
+fi
+
+# --- Resolve suites ---------------------------------------------------------
+
+TARGETS=()
+while IFS= read -r path; do
+  case "$path" in
+    *.robot) TARGETS+=("$path") ;;
+  esac
+done < "$INPUT"
 
 # This is a project-scope adapter: callers such as /gaia-test-e2e pass a
 # placeholder file list. Without .robot files in the list, the suites come
@@ -107,34 +171,63 @@ if ! command -v robot >/dev/null 2>&1; then
   exit 127
 fi
 
+# Robot Framework runs on Python, so python3 is present wherever robot is.
+command -v python3 >/dev/null 2>&1 || errored "python3 is required to read output.xml"
+
+# --- Bounded execution ------------------------------------------------------
+
+if ! command -v timeout >/dev/null 2>&1 && ! command -v gtimeout >/dev/null 2>&1 \
+   && ! command -v perl >/dev/null 2>&1; then
+  errored "cannot enforce the timeout: none of timeout, gtimeout or perl is available"
+fi
+# shellcheck source=../../lib/exec-with-timeout.sh
+. "$SCRIPT_DIR/../../lib/exec-with-timeout.sh"
+
 OUTDIR="$(mktemp -d "${TMPDIR:-/tmp}/robot-framework-adapter.XXXXXX")"
 trap 'rm -rf "$OUTDIR"' EXIT
 
-ROBOT_ARGS=(--outputdir "$OUTDIR" --output output.xml --report NONE --log NONE)
+ROBOT_ARGS=()
 if [ -n "$CONFIG" ]; then
   ROBOT_ARGS+=(--argumentfile "$CONFIG")
 fi
 if [ -n "$TARGET_URL" ]; then
   ROBOT_ARGS+=(--variable "BASE_URL:$TARGET_URL")
 fi
-
-robot_rc=0
+# Output options come after the argument file so they always apply.
+ROBOT_ARGS+=(--outputdir "$OUTDIR" --output output.xml --report NONE --log NONE)
 if [ "${#TARGETS[@]}" -gt 0 ]; then
   ROBOT_ARGS+=("${TARGETS[@]}")
 fi
-robot "${ROBOT_ARGS[@]}" >"$OUTDIR/console.log" 2>&1 || robot_rc=$?
+
+robot_rc=0
+started=$SECONDS
+exec_with_timeout "$TIMEOUT" robot "${ROBOT_ARGS[@]}" >"$OUTDIR/console.log" 2>&1 || robot_rc=$?
+elapsed=$((SECONDS - started))
+
+case "$robot_rc" in
+  124|137)
+    if [ "$elapsed" -ge "$TIMEOUT" ]; then
+      errored "robot timed out after ${TIMEOUT}s and was stopped"
+    fi ;;
+esac
+case "$robot_rc" in
+  251) errored "robot printed help or version instead of running (exit 251)" ;;
+  252) errored "robot rejected its test data or options (exit 252)" ;;
+  253) errored "robot run was interrupted (exit 253)" ;;
+  254|255) errored "robot failed unexpectedly (exit $robot_rc)" ;;
+esac
 
 if [ ! -s "$OUTDIR/output.xml" ]; then
   errored "robot exited rc=$robot_rc without writing output.xml"
 fi
 
-# Robot Framework runs on Python, so python3 is present wherever robot is.
-command -v python3 >/dev/null 2>&1 || errored "python3 is required to read output.xml"
+# --- Read output.xml --------------------------------------------------------
 
 # Each test's own <status> is its direct child; the source file comes from
 # the nearest enclosing suite. Prints one JSON object with counts and the
-# failed tests.
-parsed="$(python3 -I -B - "$OUTDIR/output.xml" <<'PY'
+# failed tests, or exits 1 with the reason on stderr.
+parse_err="$OUTDIR/parse.err"
+parsed="$(python3 -I -B - "$OUTDIR/output.xml" 2>"$parse_err" <<'PY'
 import json
 import sys
 import xml.etree.ElementTree as ET
@@ -142,19 +235,25 @@ import xml.etree.ElementTree as ET
 counts = {"passed": 0, "failed": 0, "skipped": 0}
 findings = []
 
+def fail(msg):
+    sys.stderr.write(msg + "\n")
+    sys.exit(1)
+
 def walk(node, source):
     if node.tag == "suite":
         source = node.get("source") or source
     if node.tag == "test":
         status = node.find("status")
-        state = status.get("status") if status is not None else "FAIL"
+        if status is None:
+            fail("test %r has no status" % node.get("name", ""))
+        state = status.get("status")
         if state == "PASS":
             counts["passed"] += 1
         elif state == "SKIP":
             counts["skipped"] += 1
-        else:
+        elif state == "FAIL":
             counts["failed"] += 1
-            detail = (status.text or "").strip() if status is not None else ""
+            detail = (status.text or "").strip()
             message = node.get("name", "")
             if detail:
                 message += ": " + detail
@@ -170,27 +269,50 @@ def walk(node, source):
                 "message": message,
                 "blocking": True,
             })
+        else:
+            fail("test %r has unknown status %r" % (node.get("name", ""), state))
         return
     for child in node:
         walk(child, source)
 
 try:
-    walk(ET.parse(sys.argv[1]).getroot(), "")
+    root = ET.parse(sys.argv[1]).getroot()
 except ET.ParseError as exc:
-    sys.stderr.write("cannot parse output.xml: %s\n" % exc)
-    sys.exit(1)
+    fail("cannot parse output.xml: %s" % exc)
+if root.tag != "robot":
+    fail("output.xml is not Robot Framework output (root element <%s>)" % root.tag)
+walk(root, "")
+if sum(counts.values()) == 0:
+    fail("output.xml contains no tests")
 print(json.dumps({"counts": counts, "findings": findings}))
 PY
-)" || errored "could not read output.xml"
+)" || errored "invalid results: $(tr '\n' ' ' < "$parse_err")"
 
+passed="$(printf '%s' "$parsed" | jq '.counts.passed')"
 failed="$(printf '%s' "$parsed" | jq '.counts.failed')"
-status_str="passed"
-[ "$failed" -eq 0 ] || status_str="failed"
+skipped="$(printf '%s' "$parsed" | jq '.counts.skipped')"
 
-emit_fragment "$(printf '%s' "$parsed" | jq -c --arg name "$NAME" --arg status "$status_str" \
-  '{name: $name, status: $status, findings: .findings, counts: .counts}')"
+# Robot exits with the number of failed tests (250 means 250 or more).
+if [ "$robot_rc" -eq 250 ]; then
+  [ "$failed" -ge 250 ] || errored "robot exit code 250 does not match $failed failed tests in output.xml"
+elif [ "$robot_rc" -ne "$failed" ]; then
+  errored "robot exit code $robot_rc does not match $failed failed tests in output.xml"
+fi
 
 if [ "$failed" -gt 0 ]; then
-  exit 2
+  status_str="failed"
+  findings="$(printf '%s' "$parsed" | jq -c '.findings')"
+elif [ "$passed" -eq 0 ]; then
+  status_str="failed"
+  findings="$(jq -nc --argjson s "$skipped" '[{
+    rule: "ROBOT-NO-TESTS-RUN", severity: "error", file: "", line: 0,
+    message: ("all \($s) tests were skipped; no test ran"), blocking: true}]')"
+else
+  status_str="passed"
+  findings="[]"
 fi
+
+emit_fragment "$(printf '%s' "$parsed" | jq -c --arg name "$NAME" --arg status "$status_str" \
+  --argjson findings "$findings" \
+  '{name: $name, status: $status, findings: $findings, counts: .counts}')"
 exit 0

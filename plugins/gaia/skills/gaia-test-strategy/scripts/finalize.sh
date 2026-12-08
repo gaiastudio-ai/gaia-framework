@@ -9,7 +9,7 @@
 # checklist never ran.
 #
 # This adapts the gaia-test-design/scripts/finalize.sh pattern to the
-# gaia-test-strategy artifact name + the 6-item SV checklist documented
+# gaia-test-strategy artifact name + the 8-item SV checklist documented
 # in gaia-test-strategy/SKILL.md §Validation.
 #
 # Responsibilities:
@@ -20,7 +20,7 @@
 #   4. Emit a lifecycle event via lifecycle-event.sh.
 #
 # Exit codes:
-#   0 — finalize succeeded; all 6 script-verifiable items PASS (or no
+#   0 — finalize succeeded; all 8 script-verifiable items PASS (or no
 #       artifact was requested — no-artifact behaviour).
 #   1 — one or more script-verifiable checklist items FAIL; or a
 #       checkpoint/lifecycle-event failure.
@@ -28,7 +28,7 @@
 # Environment:
 #   TEST_STRATEGY_ARTIFACT  Absolute path to the test-strategy.md artifact
 #                           to validate. When set, the script runs the
-#                           6-item checklist against it. When set but the
+#                           8-item checklist against it. When set but the
 #                           file does not exist or is empty, a
 #                           "no artifact to validate" violation
 #                           is emitted and the script exits non-zero.
@@ -230,25 +230,17 @@ elif [ -n "$ARTIFACT" ] && [ -f "$ARTIFACT" ] && [ -s "$ARTIFACT" ]; then
   # `tools:`, the strategy must carry a "Tools and adapters" section that
   # names every configured provider (gate and scheduled) and states which
   # categories are not covered. Without configured tools both items pass.
-  _tc_config=""
-  for _c in "$_PROJECT_ROOT/.gaia/config/project-config.yaml" "$_PROJECT_ROOT/config/project-config.yaml"; do
-    if [ -f "$_c" ]; then _tc_config="$_c"; break; fi
-  done
+  # The configured providers come from the same checked reader the tool
+  # inventory uses, with the same project root (CLAUDE_PROJECT_ROOT, else
+  # PROJECT_ROOT, else the working directory). A config that cannot be read
+  # or parsed, or a malformed tools: entry, fails both items.
   _tc_providers=""
   _tc_read_error=""
-  if [ -n "$_tc_config" ] && grep -Eq '^tools:' "$_tc_config"; then
-    if ! command -v yq >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
-      _tc_read_error="yq and jq are required to read tools: from $_tc_config"
-    elif ! _tc_providers="$(yq -o=json '.tools // {}' "$_tc_config" 2>/dev/null | jq -r '
-        to_entries[]
-        | select(.key != "aggregation" and (.value | type) == "object")
-        | .value
-        | ((.provider // empty),
-           ((.scheduled // [])[] | if type == "string" then . else (.provider // empty) end))
-        | select(. != "")' 2>/dev/null)"; then
-      _tc_read_error="could not parse tools: in $_tc_config"
-      _tc_providers=""
-    fi
+  if _tc_out="$("$SCRIPT_DIR/configured-tools.sh" 2>&1)"; then
+    _tc_providers="$(printf '%s\n' "$_tc_out" | sed '/^#/d' | cut -f2 | sed '/^$/d')"
+  else
+    _tc_read_error="$(printf '%s' "$_tc_out" | tail -n 1)"
+    [ -n "$_tc_read_error" ] || _tc_read_error="could not read the configured tools"
   fi
 
   # Print the "Tools and adapters" section body: from its heading to the next

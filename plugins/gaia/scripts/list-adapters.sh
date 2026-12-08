@@ -61,16 +61,59 @@ fi
 # --json prints the registry as a JSON array instead of the table:
 #   [{name, category, version, provider, runtime_profile, availability,
 #     source: "built-in"|"custom", shadowed: bool}, ...]
+# --json is strict (fail closed): a missing or unreadable shipped root, a
+# project root that exists but cannot be read, or adapter metadata that is
+# not valid JSON or breaks adapter.schema.json is an error (exit 1), never a
+# silently shorter list. --strict applies the same rules to the table.
 OUTPUT_FORMAT="table"
+STRICT=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --json) OUTPUT_FORMAT="json"; shift ;;
+    --json) OUTPUT_FORMAT="json"; STRICT=1; shift ;;
+    --strict) STRICT=1; shift ;;
     -h|--help)
-      printf 'Usage: %s [--json]\n' "$prog"
+      printf 'Usage: %s [--json] [--strict]\n' "$prog"
       exit 0 ;;
     *) warn "unknown argument: $1"; exit 1 ;;
   esac
 done
+
+die() { warn "$*"; exit 1; }
+
+SCHEMA_FILE="$PLUGIN_DIR/scripts/adapters/_schema/adapter.schema.json"
+
+if [ "$STRICT" -eq 1 ]; then
+  { [ -d "$BUILTIN_ROOT" ] && [ -r "$BUILTIN_ROOT" ] && [ -x "$BUILTIN_ROOT" ]; } \
+    || die "shipped adapter root missing or unreadable: $BUILTIN_ROOT"
+  if [ -e "$CUSTOM_ROOT" ]; then
+    { [ -d "$CUSTOM_ROOT" ] && [ -r "$CUSTOM_ROOT" ] && [ -x "$CUSTOM_ROOT" ]; } \
+      || die "project adapter root exists but cannot be read: $CUSTOM_ROOT"
+  fi
+  [ -r "$SCHEMA_FILE" ] || die "adapter schema not readable: $SCHEMA_FILE"
+fi
+
+# _metadata_error <adapter-dir> — print why adapter.json is invalid, or
+# nothing when it is valid. Not JSON is always invalid; in strict mode the
+# required fields, their types and the category / runtime-profile values
+# are checked against adapter.schema.json.
+_metadata_error() {
+  local d="$1"
+  if ! jq -e 'type == "object"' "$d/adapter.json" >/dev/null 2>&1; then
+    printf 'adapter.json is not a JSON object'
+    return
+  fi
+  [ "$STRICT" -eq 1 ] || return 0
+  jq -r --slurpfile s "$SCHEMA_FILE" '
+    . as $a | $s[0] as $sc
+    | ([$sc.required[] as $k | select(($a | has($k)) | not) | "missing " + $k]
+       + (if ($a.provider | type) != "string" or $a.provider == "" then ["provider is not a name"] else [] end)
+       + (if ($sc.properties.category.enum | index($a.category)) == null
+          then ["unknown category " + ($a.category | tostring)] else [] end)
+       + (if ($sc.properties["runtime-profile"].enum | index($a["runtime-profile"])) == null
+          then ["unknown runtime-profile"] else [] end)
+       + (if ($a["file-extensions"] | type) != "array" then ["file-extensions is not a list"] else [] end))
+    | join(", ")' "$d/adapter.json" 2>/dev/null || printf 'adapter.json could not be checked'
+}
 
 # Discover adapter directories under <root>. An adapter is any direct child
 # directory whose name does not begin with '_' (the meta-directories
@@ -134,6 +177,8 @@ ROWS=()
 # Collect built-in adapters first so we know which names a custom adapter shadows.
 declare -a BUILTIN_NAMES=()
 declare -a CUSTOM_NAMES=()
+# Only custom adapters with valid metadata shadow a shipped adapter.
+declare -a VALID_CUSTOM_NAMES=()
 
 while IFS= read -r name; do
   [ -n "$name" ] || continue
@@ -156,10 +201,13 @@ _is_in() {
 for name in "${CUSTOM_NAMES[@]:-}"; do
   [ -n "$name" ] || continue
   d="$CUSTOM_ROOT/$name"
-  if ! jq -e . "$d/adapter.json" >/dev/null 2>&1; then
+  err="$(_metadata_error "$d")"
+  if [ -n "$err" ]; then
+    [ "$STRICT" -eq 0 ] || die "invalid project adapter $name: $err"
     warn "skipping malformed adapter.json under custom/: $name"
     continue
   fi
+  VALID_CUSTOM_NAMES+=("$name")
   cat="$(_read_field "$d" category)"
   ver="$(_read_field "$d" version-range)"
   prov="$(_read_field "$d" provider)"
@@ -172,7 +220,9 @@ done
 for name in "${BUILTIN_NAMES[@]:-}"; do
   [ -n "$name" ] || continue
   d="$BUILTIN_ROOT/$name"
-  if ! jq -e . "$d/adapter.json" >/dev/null 2>&1; then
+  err="$(_metadata_error "$d")"
+  [ -z "$err" ] || [ "$STRICT" -eq 0 ] || die "invalid shipped adapter $name: $err"
+  if [ -n "$err" ]; then
     warn "skipping malformed adapter.json under built-in: $name"
     continue
   fi
@@ -182,7 +232,7 @@ for name in "${BUILTIN_NAMES[@]:-}"; do
   rp="$(_read_field "$d" runtime-profile)"
   avail="$(_probe_availability "$d")"
   badge=""
-  if _is_in "$name" "${CUSTOM_NAMES[@]:-}"; then
+  if _is_in "$name" "${VALID_CUSTOM_NAMES[@]:-}"; then
     badge="[shadowed]"
   fi
   ROWS+=("${cat:-uncategorized}	$name	$ver	$prov	$rp	$avail	$badge")
