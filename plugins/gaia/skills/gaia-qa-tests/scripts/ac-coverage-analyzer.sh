@@ -423,7 +423,17 @@ _extract_identifiers() {
 
 _test_files="$_WORKDIR/testfiles"
 
-_find_tests "$TEST_DIR" "$STACK" > "$_WORKDIR/testfiles-raw"
+# Discovery always walks the physical test root, never the --test-dir string
+# as given. Every discovered path is then absolute, so the directory patterns
+# below see the same path whether --test-dir is absolute, relative, or "."
+# from inside the root. Whether a directory pattern applies is decided only
+# from the part of the path at or below the test root (see the loop below).
+_test_root_phys="$(cd "$TEST_DIR" 2>/dev/null && pwd -P)" || {
+  printf 'ac-coverage-analyzer.sh: --test-dir not accessible: %s (exit 1)\n' "$TEST_DIR" >&2
+  exit 1
+}
+
+_find_tests "$_test_root_phys" "$STACK" > "$_WORKDIR/testfiles-raw"
 
 # Attribution namespace. Attribution and AC path matching use a stable,
 # repository-relative path: relative to the git work tree that contains the
@@ -431,10 +441,6 @@ _find_tests "$TEST_DIR" "$STACK" > "$_WORKDIR/testfiles-raw"
 # the checkout, or of any directory above it, is never part of that path, so
 # an absolute and a relative --test-dir give the same result. The physical
 # path is used only to read the file.
-_test_root_phys="$(cd "$TEST_DIR" 2>/dev/null && pwd -P)" || {
-  printf 'ac-coverage-analyzer.sh: --test-dir not accessible: %s (exit 1)\n' "$TEST_DIR" >&2
-  exit 1
-}
 _ns_prefix=""
 _repo_top=""
 if command -v git >/dev/null 2>&1; then
@@ -453,25 +459,35 @@ _test_root_base="${_test_root_phys##*/}"
 # One line per discovered file: physical path<TAB>namespace path.
 while IFS= read -r tf; do
   [ -n "$tf" ] || continue
-  _rel="${tf#"$TEST_DIR"}"
+  _rel="${tf#"$_test_root_phys"}"
   while :; do
     case "$_rel" in
       /*) _rel="${_rel#/}" ;;
       *) break ;;
     esac
   done
-  if [ "$STACK" = "ts-dev" ]; then
-    case "${tf##*/}" in
-      *.test.*|*.spec.*) ;;
-      *)
-        # __tests__ form: the directory must sit at or below the test root.
-        case "/$_rel" in
-          */__tests__/*) ;;
-          *) [ "$_test_root_base" = "__tests__" ] || continue ;;
-        esac
-        ;;
-    esac
-  fi
+  # Directory forms count only when the directory sits at or below the test
+  # root, or the test root is itself that directory. A directory of the same
+  # name above the test root confers nothing.
+  case "$STACK" in
+    ts-dev)
+      case "${tf##*/}" in
+        *.test.*|*.spec.*) ;;
+        *)
+          case "/$_rel" in
+            */__tests__/*) ;;
+            *) [ "$_test_root_base" = "__tests__" ] || continue ;;
+          esac
+          ;;
+      esac
+      ;;
+    flutter-dev)
+      case "/$_rel" in
+        */test/*) ;;
+        *) [ "$_test_root_base" = "test" ] || continue ;;
+      esac
+      ;;
+  esac
   printf '%s\t%s\n' "$tf" "${_ns_prefix}${_rel}"
 done < "$_WORKDIR/testfiles-raw" | sort > "$_test_files"
 
