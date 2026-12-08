@@ -67,6 +67,37 @@ run_runner() {
       "$@"
 }
 
+# run_gate_passed <evidence>: ask the review gate to record a PASSED QA
+# verdict backed by the given execution evidence.
+run_gate_passed() {
+  local art="$TEST_TMP/docs/implementation-artifacts"
+  mkdir -p "$art"
+  cat > "$art/${STORY_KEY}-fixture.md" <<EOF
+---
+template: 'story'
+key: "${STORY_KEY}"
+status: review
+---
+
+# Story: ${STORY_KEY}
+
+## Review Gate
+
+| Review | Status | Report |
+|--------|--------|--------|
+| Code Review | UNVERIFIED | -- |
+| QA Tests | UNVERIFIED | -- |
+| Security Review | UNVERIFIED | -- |
+| Test Automation | UNVERIFIED | -- |
+| Test Review | UNVERIFIED | -- |
+| Performance Review | UNVERIFIED | -- |
+EOF
+  printf '# QA report\n' > "$TEST_TMP/qa-report.md"
+  run env PROJECT_PATH="$TEST_TMP" bash "$SCRIPTS_DIR/review-gate.sh" update \
+    --story "$STORY_KEY" --gate "QA Tests" --verdict PASSED \
+    --report "$TEST_TMP/qa-report.md" --execution-evidence "$1"
+}
+
 recorded_command() {
   jq -r '.suites[0].command' "$WORKDIR/execution-evidence.json"
 }
@@ -323,7 +354,7 @@ EOF
   [ ! -e "$FULL_MARKER" ]
 }
 
-@test "required scope: a tier with a different runner is recorded as skipped, not run" {
+@test "required scope: a required tier with a different runner refuses before anything runs" {
   make_unit alpha
   write_story "$TEST_TMP/story.md" '### File List
 
@@ -342,11 +373,171 @@ test_execution:
     timeout_seconds: 30
 EOF
   run_runner --story-file "$TEST_TMP/story.md" --require-story-scope
+  [ "$status" -eq 3 ]
+  [ ! -e "$FULL_MARKER" ]
+  [ ! -e "$OTHER_MARKER" ]
+  [[ "$stderr" == *"tier_2"* ]]
+  jq -e '.skipped == true and (.suites | length == 0)' "$WORKDIR/execution-evidence.json" >/dev/null
+  # The review gate refuses a PASSED verdict on this evidence.
+  run_gate_passed "$WORKDIR/execution-evidence.json"
+  [ "$status" -ne 0 ]
+}
+
+@test "required scope: an optional tier with a different runner is skipped explicitly" {
+  make_unit alpha
+  write_story "$TEST_TMP/story.md" '### File List
+
+- `src/alpha.sh`'
+  cat > "$TEST_TMP/project-config.yaml" <<EOF
+project_root: ${TEST_TMP}
+project_path: ${TEST_TMP}
+test_execution:
+  tier_1:
+    placement: local
+    command: "touch ${FULL_MARKER} && bats ${TEST_TMP}/all-tests/"
+    timeout_seconds: 30
+  tier_2:
+    placement: local
+    command: "touch ${OTHER_MARKER} && pytest -q"
+    timeout_seconds: 30
+    required: false
+EOF
+  run_runner --story-file "$TEST_TMP/story.md" --require-story-scope
   [ "$status" -eq 0 ]
   [ ! -e "$FULL_MARKER" ]
   [ ! -e "$OTHER_MARKER" ]
-  jq -e '.suites[0].command == "bats '"$TEST_TMP"'/tests/alpha.bats"' "$WORKDIR/execution-evidence.json" >/dev/null
-  jq -e '.suites[1].skip_reason | test("narrow")' "$WORKDIR/execution-evidence.json" >/dev/null
+  [ "$(recorded_command)" = "bats $TEST_TMP/tests/alpha.bats" ]
+  jq -e '.suites[0].required == true and .suites[0].exit_code == 0' "$WORKDIR/execution-evidence.json" >/dev/null
+  jq -e '.suites[1].required == false and (.suites[1].skip_reason | test("narrow"))' \
+    "$WORKDIR/execution-evidence.json" >/dev/null
+  # The required narrowed suite ran, so the review gate accepts PASSED.
+  run_gate_passed "$WORKDIR/execution-evidence.json"
+  [ "$status" -eq 0 ]
+}
+
+@test "required scope: one required tier that cannot be narrowed refuses even beside optional ones" {
+  make_unit alpha
+  write_story "$TEST_TMP/story.md" '### File List
+
+- `src/alpha.sh`'
+  cat > "$TEST_TMP/project-config.yaml" <<EOF
+project_root: ${TEST_TMP}
+project_path: ${TEST_TMP}
+test_execution:
+  tier_1:
+    placement: local
+    command: "touch ${FULL_MARKER} && bats ${TEST_TMP}/all-tests/"
+    timeout_seconds: 30
+  tier_2:
+    placement: local
+    command: "touch ${OTHER_MARKER} && pytest -q"
+    timeout_seconds: 30
+    required: false
+  tier_3:
+    placement: local
+    command: "touch ${OTHER_MARKER} && npx jest"
+    timeout_seconds: 30
+    required: true
+EOF
+  run_runner --story-file "$TEST_TMP/story.md" --require-story-scope
+  [ "$status" -eq 3 ]
+  [ ! -e "$FULL_MARKER" ]
+  [ ! -e "$OTHER_MARKER" ]
+  [[ "$stderr" == *"tier_3"* ]]
+  run_gate_passed "$WORKDIR/execution-evidence.json"
+  [ "$status" -ne 0 ]
+}
+
+@test "required scope: test file names are passed literally, never as shell syntax" {
+  local tree="$TEST_TMP/code tree"
+  mkdir -p "$tree/src" "$tree/tests" "$tree/all-tests"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$tree/src/alpha.sh"
+  local odd="alpha *; touch side-a; \$(touch side-b) \`touch side-c\` & it's x.bats"
+  printf '%s\n' '#!/usr/bin/env bats' > "$tree/tests/alpha.bats"
+  printf '%s\n' '@test "plain alpha" { true; }' >> "$tree/tests/alpha.bats"
+  printf '%s\n' '#!/usr/bin/env bats' > "$tree/tests/$odd"
+  printf '%s\n' '@test "odd alpha" { true; }' >> "$tree/tests/$odd"
+  # A test that the odd name could pull in if its glob were expanded.
+  printf '%s\n' '#!/usr/bin/env bats' > "$tree/tests/zeta.bats"
+  printf '%s\n' '@test "zeta" { true; }' >> "$tree/tests/zeta.bats"
+  write_story "$TEST_TMP/story.md" '### File List
+
+- `src/alpha.sh`'
+  write_full_suite_config "$TEST_TMP/project-config.yaml"
+  run_runner --story-file "$TEST_TMP/story.md" --code-tree "$tree" --require-story-scope
+  [ "$status" -eq 0 ]
+  [ ! -e "$FULL_MARKER" ]
+  local m
+  for m in side-a side-b side-c; do
+    [ ! -e "$tree/$m" ] || { echo "side effect: $tree/$m" >&2; false; }
+    [ ! -e "$TEST_TMP/$m" ] || { echo "side effect: $TEST_TMP/$m" >&2; false; }
+  done
+  jq -e '.suites[0].exit_code == 0 and .suites[0].pass_count == 2' \
+    "$WORKDIR/execution-evidence.json" >/dev/null
+}
+
+@test "required scope: no configured tiers refuses and replaces earlier evidence" {
+  printf '{"tier":"tier_1","skipped":false,"suites":[{"name":"tier_1"}]}\n' \
+    > "$WORKDIR/execution-evidence.json"
+  make_unit alpha
+  write_story "$TEST_TMP/story.md" '### File List
+
+- `src/alpha.sh`'
+  printf 'project_root: %s\nproject_path: %s\n' "$TEST_TMP" "$TEST_TMP" \
+    > "$TEST_TMP/project-config.yaml"
+  run_runner --story-file "$TEST_TMP/story.md" --require-story-scope
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"story scope required"* ]]
+  jq -e '.skipped == true and (.suites | length == 0)' "$WORKDIR/execution-evidence.json" >/dev/null
+}
+
+@test "required scope: only non-local tiers refuses without running anything" {
+  printf '{"tier":"tier_1","skipped":false,"suites":[{"name":"tier_1"}]}\n' \
+    > "$WORKDIR/execution-evidence.json"
+  make_unit alpha
+  write_story "$TEST_TMP/story.md" '### File List
+
+- `src/alpha.sh`'
+  cat > "$TEST_TMP/project-config.yaml" <<EOF
+project_root: ${TEST_TMP}
+project_path: ${TEST_TMP}
+test_execution:
+  tier_1:
+    placement: ci_pre_merge
+    command: "touch ${FULL_MARKER} && bats ${TEST_TMP}/all-tests/"
+    timeout_seconds: 30
+EOF
+  run_runner --story-file "$TEST_TMP/story.md" --require-story-scope
+  [ "$status" -eq 3 ]
+  [ ! -e "$FULL_MARKER" ]
+  [[ "$stderr" == *"story scope required"* ]]
+  jq -e '.skipped == true and (.suites | length == 0)' "$WORKDIR/execution-evidence.json" >/dev/null
+}
+
+@test "default mode still skips quietly when no tiers are configured" {
+  write_story "$TEST_TMP/story.md" '## Acceptance Criteria'
+  printf 'project_root: %s\nproject_path: %s\n' "$TEST_TMP" "$TEST_TMP" \
+    > "$TEST_TMP/project-config.yaml"
+  run_runner --story-file "$TEST_TMP/story.md"
+  [ "$status" -eq 0 ]
+  jq -e '.skipped == true' "$WORKDIR/execution-evidence.json" >/dev/null
+}
+
+@test "default mode still skips quietly when only non-local tiers exist" {
+  write_story "$TEST_TMP/story.md" '## Acceptance Criteria'
+  cat > "$TEST_TMP/project-config.yaml" <<EOF
+project_root: ${TEST_TMP}
+project_path: ${TEST_TMP}
+test_execution:
+  tier_1:
+    placement: ci_pre_merge
+    command: "touch ${FULL_MARKER} && bats ${TEST_TMP}/all-tests/"
+    timeout_seconds: 30
+EOF
+  run_runner --story-file "$TEST_TMP/story.md"
+  [ "$status" -eq 0 ]
+  [ ! -e "$FULL_MARKER" ]
+  jq -e '.skipped == true' "$WORKDIR/execution-evidence.json" >/dev/null
 }
 
 @test "required scope: refuses when no active tier can be narrowed" {
