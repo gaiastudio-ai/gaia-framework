@@ -1779,3 +1779,68 @@ JSON
   [ ! -f "$STORY_FOLDER/review-packet-1.md" ]
   [[ "$output" == *"outside evidence dir"* ]]
 }
+
+# ── Abandoned rounds are never used as the diff base ─────────────────
+
+_copy_evidence_for() {
+  local ev="$STORY_FOLDER/scanner-evidence/$1"
+  mkdir -p "$ev"
+  cp "$EVIDENCE_DIR/semgrep-fragment.sarif" "$ev/"
+  cp "$EVIDENCE_DIR/evidence-manifest.json" "$ev/"
+}
+
+_files_section() {
+  sed -n '/^## Files/,/^## CI results/p' "$1"
+}
+
+@test "a restart at the same head after an abandoned round diffs against the branch base" {
+  cat > "$REGISTER_FILE" <<YAML
+rounds:
+  - run_id: "run-1"
+    commit_sha: "$HEAD_SHA"
+    status: "abandoned"
+  - run_id: "run-2"
+    commit_sha: "$HEAD_SHA"
+    status: "open"
+YAML
+  _copy_evidence_for run-2
+
+  _run_builder --run-id run-2
+  [ "$status" -eq 0 ]
+
+  # The file keeps its round number; the base is the first-round merge-base.
+  local packet="$STORY_FOLDER/review-packet-2.md"
+  [ -f "$packet" ]
+  local expected_base
+  expected_base="$(git -C "$REPO" merge-base "$HEAD_SHA" staging)"
+  grep -q "^base_sha: $expected_base" "$packet"
+  grep -q "^head_sha: $HEAD_SHA" "$packet"
+  _files_section "$packet" | grep -q 'alpha.txt'
+  _files_section "$packet" | grep -q 'beta.txt'
+  _files_section "$packet" | grep -q 'gamma.txt'
+}
+
+@test "a round after an abandoned one diffs against the latest round that is not abandoned" {
+  cat > "$REGISTER_FILE" <<YAML
+rounds:
+  - run_id: "run-1"
+    commit_sha: "$BASE_SHA"
+    status: "complete"
+  - run_id: "run-2"
+    commit_sha: "$HEAD_SHA"
+    status: "abandoned"
+  - run_id: "run-3"
+    commit_sha: "$HEAD_SHA"
+    status: "open"
+YAML
+  _copy_evidence_for run-3
+
+  _run_builder --run-id run-3
+  [ "$status" -eq 0 ]
+
+  local packet="$STORY_FOLDER/review-packet-3.md"
+  [ -f "$packet" ]
+  grep -q "^base_sha: $BASE_SHA" "$packet"
+  _files_section "$packet" | grep -q 'alpha.txt'
+  _files_section "$packet" | grep -q 'gamma.txt'
+}
