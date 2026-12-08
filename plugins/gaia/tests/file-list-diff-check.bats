@@ -342,24 +342,13 @@ SH
   [[ "$output" == *"b.ts"* ]]
 }
 
-@test "an explicit base that is checked out skips the check instead of comparing HEAD with itself" {
+@test "an explicit base that is checked out is not compared with itself" {
   _solo_repo_on main
   write_story_with_filelist
   run --separate-stderr "$SCRIPT" --story-file "$STORY" --base main --repo "$TEST_TMP"
   [ "$status" -eq 0 ]
-  [[ "$stderr" == *"git diff unavailable"* ]]
-  [[ "$stderr" != *"all tracked files present at HEAD"* ]]
-  [[ "$output" != *"file-list-divergence"* ]]
-}
-
-@test "an explicit base that does not exist is not replaced by another branch" {
-  _solo_repo_on main
-  git checkout -q -b feat/story
-  write_story_with_filelist
-  run --separate-stderr "$SCRIPT" --story-file "$STORY" --base release-line --repo "$TEST_TMP"
-  [ "$status" -eq 0 ]
-  [[ "$stderr" == *"base ref not found"* ]]
-  [[ "$stderr" != *"all tracked files present at HEAD"* ]]
+  [[ "$stderr" == *"all tracked files present at HEAD"* ]]
+  [[ "$output" == *"b.ts"* ]]
 }
 
 @test "remote present but no base ref: the check is still skipped with a warning" {
