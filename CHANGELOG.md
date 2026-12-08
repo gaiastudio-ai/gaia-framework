@@ -9,6 +9,26 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
 
 ## [Unreleased]
 
+### QA review: bounded story-scoped test runs
+
+#### Fixed
+- The QA test runner now reads every entry of a story's File List: deeper
+  sub-headings inside the section (for example `#### New` under
+  `### File List`) no longer end it, labelled entries such as
+  `- New: <path>` yield the path, and an entry quoting several paths yields
+  each of them.
+- File List entries that start with the configured product folder's name
+  now resolve inside the code tree instead of naming a doubled path, so
+  their tests are found rather than silently replaced by the full suite.
+
+#### Added
+- `qa-test-runner.sh --require-story-scope` fails closed instead of falling
+  back to the full suite: when the story's tests cannot be determined, when
+  the Test Execution Bridge is enabled, or when no active tier can be
+  narrowed, nothing runs, a skipped evidence document records the reason,
+  and the runner exits 3. Tiers that use a different test runner are
+  recorded as skipped. The QA review's local-tier run now passes this flag.
+
 ### Stale-lock reaper safety hardening
 
 #### Changed
