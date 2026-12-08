@@ -29,6 +29,8 @@ SCRIPT_NAME="scanner-evidence.sh"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # Navigate to the plugin scripts root: review-common/security -> scripts
 PLUGIN_SCRIPTS="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# shellcheck source=SCRIPTDIR/../../lib/diff-base.sh
+. "$PLUGIN_SCRIPTS/lib/diff-base.sh" || { printf 'scanner-evidence.sh: cannot load lib/diff-base.sh\n' >&2; exit 1; }
 PROBE="$PLUGIN_SCRIPTS/tool-availability-probe.sh"
 BUILTIN_ADAPTERS="${BUILTIN_ADAPTERS_DIR:-$PLUGIN_SCRIPTS/adapters}"
 
@@ -249,29 +251,33 @@ elif [ -d "$REPO_PATH" ]; then
   # this story changed, not the whole repository.
   _story_file="$story_dir/story.md"
   if command -v git >/dev/null 2>&1 && git -C "$REPO_PATH" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    # Resolve the diff base branch from the framework's promotion chain
-    # first, then fall back to the remote default, then common names.
+    # Resolve the diff base. A configured promotion-chain branch is
+    # authoritative: only that branch is tried. Otherwise the remote default
+    # branch, then common names. Each name is tried as origin/<name> first,
+    # then as a local branch, so a project without a remote can still be
+    # reviewed (the checked-out branch is never its own base).
     _integration_branch=""
     if [ -f "$_config_file" ] && command -v yq >/dev/null 2>&1; then
       _integration_branch="$(yq -r '.ci_cd.promotion_chain[0].branch // ""' "$_config_file" 2>/dev/null)" || _integration_branch=""
     fi
-    if [ -z "$_integration_branch" ]; then
-      # Detect the default branch from the remote.
-      _integration_branch="$(git -C "$REPO_PATH" symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's|^refs/remotes/origin/||')" || _integration_branch=""
-    fi
-    if [ -z "$_integration_branch" ]; then
-      # Last resort: check common branch names.
-      for _try_branch in main master staging; do
-        if git -C "$REPO_PATH" rev-parse --verify "origin/$_try_branch" >/dev/null 2>&1; then
-          _integration_branch="$_try_branch"
-          break
-        fi
-      done
+    _base_ref=""
+    if [ -n "$_integration_branch" ]; then
+      _base_ref="$(diff_base_integration_ref "$REPO_PATH" "$_integration_branch")" || _base_ref=""
+    else
+      _remote_default="$(git -C "$REPO_PATH" symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's|^refs/remotes/origin/||')" || _remote_default=""
+      _base_ref="$(diff_base_integration_ref "$REPO_PATH" "$_remote_default" main master staging)" || _base_ref=""
     fi
     # Diff from merge base to HEAD — the story's changed files.
     _base=""
-    if [ -n "$_integration_branch" ]; then
-      _base="$(git -C "$REPO_PATH" merge-base HEAD "origin/$_integration_branch" 2>/dev/null)" || _base=""
+    if [ -n "$_base_ref" ]; then
+      _base="$(git -C "$REPO_PATH" merge-base HEAD "$_base_ref" 2>/dev/null)" || _base=""
+    elif ! diff_base_has_remote "$REPO_PATH"; then
+      # No remote and no integration branch (a first-day project): every file
+      # in the history is part of the change. Announced, never silent.
+      _base="$(diff_base_empty_tree "$REPO_PATH")" || _base=""
+      if [ -n "$_base" ]; then
+        printf '%s: no integration branch and no remote; diffing from the start of history.\n' "$SCRIPT_NAME" >&2
+      fi
     fi
     if [ -n "$_base" ]; then
       # Only include files that exist (--diff-filter=d excludes deletions).
@@ -281,7 +287,7 @@ elif [ -d "$REPO_PATH" ]; then
     # to the whole repo, which would be a performance and correctness issue.
     if [ -z "$_base" ] && [ ! -s "$_file_list_tmp" ]; then
       printf '%s: cannot resolve diff base (no integration branch found). Run is incomplete.\n' "$SCRIPT_NAME" >&2
-      printf '%s: set ci_cd.promotion_chain[0].branch in project config or ensure origin has a default branch.\n' "$SCRIPT_NAME" >&2
+      printf '%s: set ci_cd.promotion_chain[0].branch in project config, or create that branch on origin or locally.\n' "$SCRIPT_NAME" >&2
       # Write an incomplete manifest and exit 2.
       mkdir -p "$EVIDENCE_DIR"
       manifest="$(jq -nc \

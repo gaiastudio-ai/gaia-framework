@@ -33,6 +33,9 @@ LC_ALL=C
 export LC_ALL
 
 SCRIPT_NAME="file-list-diff-check.sh"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=SCRIPTDIR/lib/diff-base.sh
+. "$SCRIPT_DIR/lib/diff-base.sh" || { printf '%s: cannot load lib/diff-base.sh\n' "$SCRIPT_NAME" >&2; exit 1; }
 
 die() {
   local rc="$1"; shift
@@ -149,6 +152,15 @@ for cand in "$BASE" "origin/$BASE" "main" "master" "origin/main" "origin/master"
     break
   fi
 done
+
+if [ -z "$BASE_REF" ] && ! diff_base_has_remote .; then
+  # No remote and no integration branch (a first-day project): every file in
+  # the history is part of the change. Announced, never silent.
+  BASE_REF="$(diff_base_empty_tree .)" || BASE_REF=""
+  if [ -n "$BASE_REF" ]; then
+    printf '%s: no base branch and no remote; diffing from the start of history\n' "$SCRIPT_NAME" >&2
+  fi
+fi
 
 if [ -z "$BASE_REF" ]; then
   printf '%s: git diff unavailable — base ref not found (tried %s)\n' "$SCRIPT_NAME" "$BASE" >&2

@@ -9,6 +9,21 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
 
 ## [Unreleased]
 
+### Review gates work in a repository without a remote
+
+#### Fixed
+- Security Review scanner evidence no longer stops with "cannot resolve diff
+  base" in a project that has no remote yet. The integration branch is now
+  looked up as `origin/<branch>` first and then as a local branch, so a local
+  `main` (or the configured promotion-chain branch) is accepted. The branch
+  that is checked out is never used as its own base.
+- When a repository has no remote and no integration branch at all (a
+  first-day project), scanner evidence and the File List divergence check
+  diff from the start of history and say so on stderr, instead of failing
+  or skipping. A repository that has a remote but no resolvable base still
+  stops as before, and a configured promotion-chain branch is still the only
+  branch tried.
+
 ### Stale-lock reaper safety hardening
 
 #### Changed

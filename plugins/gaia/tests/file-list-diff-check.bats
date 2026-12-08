@@ -254,3 +254,48 @@ EOF
   [[ "$output" == *"divergence"* ]]
   [[ "$output" == *"b.ts"* ]]
 }
+
+# --- Diff base without a remote ---
+
+@test "no remote, local main: divergence is computed against the local branch" {
+  init_git_repo
+  git -C "$TEST_TMP" branch -q -m master main 2>/dev/null || true
+  write_story_with_filelist
+  run --separate-stderr "$SCRIPT" --story-file "$STORY" --repo "$TEST_TMP"
+  [ "$status" -eq 0 ]
+  [[ "$stderr" != *"base ref not found"* ]]
+  [[ "$output" == *"b.ts"* ]]
+}
+
+@test "no remote and no integration branch: divergence is computed from the start of history" {
+  cd "$TEST_TMP"
+  git init -q -b unusual-name .
+  git config user.email test@example.com
+  git config user.name test
+  mkdir -p gaia-public/plugins/gaia/scripts
+  echo one > gaia-public/plugins/gaia/scripts/a.ts
+  echo two > gaia-public/plugins/gaia/scripts/b.ts
+  git add -A && git commit -q -m init
+  write_story_with_filelist
+  run --separate-stderr "$SCRIPT" --story-file "$STORY" --repo "$TEST_TMP"
+  [ "$status" -eq 0 ]
+  [[ "$stderr" != *"base ref not found"* ]]
+  [[ "$stderr" == *"start of history"* ]]
+  [[ "$output" == *"file-list-divergence"* ]]
+  [[ "$output" == *"b.ts"* ]]
+}
+
+@test "remote present but no base ref: the check is still skipped with a warning" {
+  cd "$TEST_TMP"
+  git init -q -b unusual-name .
+  git config user.email test@example.com
+  git config user.name test
+  echo one > x.ts
+  git add -A && git commit -q -m init
+  git init --bare -q "$BATS_TEST_TMPDIR/empty-remote.git"
+  git remote add origin "$BATS_TEST_TMPDIR/empty-remote.git"
+  write_story_with_filelist
+  run --separate-stderr "$SCRIPT" --story-file "$STORY" --repo "$TEST_TMP"
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"base ref not found"* ]]
+}
