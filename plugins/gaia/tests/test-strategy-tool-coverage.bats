@@ -220,3 +220,163 @@ Not covered: dast (no deployed environment yet).')"
   grep -q 'SV-07' "$SKILL_MD"
   grep -q 'SV-08' "$SKILL_MD"
 }
+
+# ── Strict, fail-closed registry for the inventory ────────────────────
+
+_builtin_copy() {
+  # A small built-in root: two valid shipped adapters.
+  BUILTIN="$BATS_TEST_TMPDIR/builtin"
+  mkdir -p "$BUILTIN"
+  cp -R "$PLUGIN_ROOT/scripts/adapters/semgrep" "$PLUGIN_ROOT/scripts/adapters/gitleaks" "$BUILTIN/"
+}
+
+@test "list-adapters --json fails on a malformed project adapter" {
+  mkdir -p "$PROJ/.gaia/custom/adapters/broken"
+  printf '{ not json' > "$PROJ/.gaia/custom/adapters/broken/adapter.json"
+  run --separate-stderr env CUSTOM_ADAPTERS_DIR="$PROJ/.gaia/custom/adapters" \
+    "$LIST_ADAPTERS" --json
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"broken"* ]]
+}
+
+@test "list-adapters --json fails on a malformed shipped adapter" {
+  _builtin_copy
+  printf '{ not json' > "$BUILTIN/gitleaks/adapter.json"
+  run --separate-stderr env BUILTIN_ADAPTERS_DIR="$BUILTIN" \
+    CUSTOM_ADAPTERS_DIR="$PROJ/.gaia/custom/adapters" "$LIST_ADAPTERS" --json
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"gitleaks"* ]]
+}
+
+@test "list-adapters --json fails on adapter metadata that breaks the schema" {
+  _make_custom_adapter odd-tool odd not-a-category
+  run --separate-stderr env CUSTOM_ADAPTERS_DIR="$PROJ/.gaia/custom/adapters" \
+    "$LIST_ADAPTERS" --json
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"odd-tool"* ]]
+  mkdir -p "$PROJ/.gaia/custom/adapters2/no-provider"
+  printf '{"category":"sast","runtime-profile":"subprocess","default-timeout-seconds":1,
+    "file-extensions":[],"version-range":">=1","description":"x"}' \
+    > "$PROJ/.gaia/custom/adapters2/no-provider/adapter.json"
+  run --separate-stderr env CUSTOM_ADAPTERS_DIR="$PROJ/.gaia/custom/adapters2" \
+    "$LIST_ADAPTERS" --json
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"no-provider"* ]]
+}
+
+@test "list-adapters --json fails when the shipped adapter root is missing" {
+  run --separate-stderr env BUILTIN_ADAPTERS_DIR="$BATS_TEST_TMPDIR/nowhere" \
+    "$LIST_ADAPTERS" --json
+  [ "$status" -eq 1 ]
+}
+
+@test "list-adapters --json fails on a project adapter root it cannot read" {
+  [ "$(id -u)" -ne 0 ] || skip "root can read any directory"
+  mkdir -p "$PROJ/.gaia/custom/adapters"
+  chmod 000 "$PROJ/.gaia/custom/adapters"
+  run --separate-stderr env CUSTOM_ADAPTERS_DIR="$PROJ/.gaia/custom/adapters" \
+    "$LIST_ADAPTERS" --json
+  chmod 755 "$PROJ/.gaia/custom/adapters"
+  [ "$status" -eq 1 ]
+}
+
+@test "list-adapters --json accepts an absent project adapter root" {
+  run --separate-stderr env CUSTOM_ADAPTERS_DIR="$PROJ/.gaia/custom/none" \
+    "$LIST_ADAPTERS" --json
+  [ "$status" -eq 0 ]
+}
+
+@test "a malformed project adapter does not hide the shipped adapter of the same name" {
+  mkdir -p "$PROJ/.gaia/custom/adapters/semgrep"
+  printf '{ not json' > "$PROJ/.gaia/custom/adapters/semgrep/adapter.json"
+  run --separate-stderr env CUSTOM_ADAPTERS_DIR="$PROJ/.gaia/custom/adapters" \
+    "$LIST_ADAPTERS"
+  [ "$status" -eq 0 ]
+  echo "$output" | grep -E '^  semgrep ' | grep -vq 'shadowed'
+}
+
+@test "tool inventory fails when the adapter registry is invalid" {
+  _config_without_tools
+  mkdir -p "$PROJ/.gaia/custom/adapters/broken"
+  printf '{ not json' > "$PROJ/.gaia/custom/adapters/broken/adapter.json"
+  run --separate-stderr "$INVENTORY" --project-root "$PROJ"
+  [ "$status" -eq 1 ]
+}
+
+# ── Checked reading of tools: ─────────────────────────────────────────
+
+_strategy_semgrep_only() {
+  _strategy '| sast | semgrep | pre-merge gate |
+Not covered: dast (no deployed environment yet).'
+}
+
+@test "a quoted tools key is read as configured tools" {
+  cat > "$PROJ/.gaia/config/project-config.yaml" <<'YAML'
+project_name: quoted
+"tools":
+  "sast":
+    provider: semgrep
+  secrets: {provider: gitleaks}
+YAML
+  run --separate-stderr "$INVENTORY" --project-root "$PROJ"
+  [ "$status" -eq 0 ]
+  echo "$output" | grep -Eq '^\| secrets \| gitleaks \| gitleaks \|'
+  local f
+  f="$(_strategy_semgrep_only)"
+  _finalize "$f"
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"[FAIL] SV-08"*"gitleaks"* ]]
+}
+
+@test "an unparseable project config fails the inventory and the checks" {
+  printf 'tools:\n  sast: [unclosed\n' > "$PROJ/.gaia/config/project-config.yaml"
+  run --separate-stderr "$INVENTORY" --project-root "$PROJ"
+  [ "$status" -eq 1 ]
+  local f
+  f="$(_strategy NONE)"
+  _finalize "$f"
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"[FAIL] SV-07"* ]]
+}
+
+@test "a project config that cannot be read fails the inventory and the checks" {
+  [ "$(id -u)" -ne 0 ] || skip "root can read any file"
+  _config_with_tools
+  chmod 000 "$PROJ/.gaia/config/project-config.yaml"
+  run --separate-stderr "$INVENTORY" --project-root "$PROJ"
+  local inv_status="$status"
+  local f
+  f="$(_strategy NONE)"
+  _finalize "$f"
+  chmod 644 "$PROJ/.gaia/config/project-config.yaml"
+  [ "$inv_status" -eq 1 ]
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"[FAIL] SV-08"* ]]
+}
+
+@test "a tools category that is not a provider mapping is an error" {
+  cat > "$PROJ/.gaia/config/project-config.yaml" <<'YAML'
+project_name: malformed
+tools:
+  sast: semgrep
+YAML
+  run --separate-stderr "$INVENTORY" --project-root "$PROJ"
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"sast"* ]]
+  local f
+  f="$(_strategy_semgrep_only)"
+  _finalize "$f"
+  [ "$status" -eq 1 ]
+}
+
+@test "finalize reads the config of PROJECT_ROOT when run from another directory" {
+  _config_with_tools
+  local f
+  f="$(_strategy_semgrep_only)"
+  mkdir -p "$BATS_TEST_TMPDIR/elsewhere"
+  cd "$BATS_TEST_TMPDIR/elsewhere"
+  run --separate-stderr env -u CLAUDE_PROJECT_ROOT PROJECT_ROOT="$PROJ" \
+    TEST_STRATEGY_ARTIFACT="$f" bash "$FINALIZE"
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"[FAIL] SV-08"*"gitleaks"* ]]
+}

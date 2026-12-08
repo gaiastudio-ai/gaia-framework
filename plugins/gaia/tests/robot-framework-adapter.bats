@@ -45,6 +45,7 @@ done
 if [ -s "$WORK/output-fixture.xml" ] && [ -n "\$outdir" ]; then
   cp "$WORK/output-fixture.xml" "\$outdir/output.xml"
 fi
+if [ -n "\${FAKE_ROBOT_SLEEP:-}" ]; then sleep "\$FAKE_ROBOT_SLEEP"; fi
 exit $rc
 EOF
   chmod +x "$FAKEBIN/robot"
@@ -105,10 +106,11 @@ XML
   [[ "$output" == *"robot-framework"* ]]
 }
 
-@test "run reports passed, failed and skipped tests from output.xml" {
+@test "run reports failed tests as a failed check and exits 0" {
   _fake_robot "$(_output_xml)" 1
   PATH="$FAKEBIN:$PATH" run --separate-stderr "$ADAPTER/run.sh" --input "$WORK/files.txt"
-  [ "$status" -eq 2 ]
+  # Failed tests are a successful collection: exit 0, status failed.
+  [ "$status" -eq 0 ]
   echo "$output" | jq -e '.name == "robot-framework" and .status == "failed"
     and .counts == {passed: 1, failed: 1, skipped: 1}' >/dev/null
   echo "$output" | jq -e '.findings | length == 1' >/dev/null
@@ -215,4 +217,187 @@ XML
   [ -f "$PLUGIN_ROOT/skills/gaia-test-strategy/knowledge/robot-framework.md" ]
   grep -q 'Robot Framework' "$PLUGIN_ROOT/skills/gaia-test-strategy/SKILL.md"
   grep -q 'robot-framework' "$PLUGIN_ROOT/skills/gaia-test-e2e/SKILL.md"
+}
+
+# ── Outcomes that must never pass ─────────────────────────────────────
+
+_xml_tests() {
+  # _xml_tests <status>... — one test per status value
+  printf '<?xml version="1.0" encoding="UTF-8"?>\n<robot generator="Robot 7.1.1">\n'
+  printf '<suite id="s1" name="S" source="%s/suites/login.robot">\n' "$WORK"
+  local n=0 st
+  for st in "$@"; do
+    n=$((n + 1))
+    printf '<test id="s1-t%d" name="T%d" line="%d">' "$n" "$n" "$n"
+    printf '<status status="%s" start="x" elapsed="0.1">msg %d</status></test>\n' "$st" "$n"
+  done
+  printf '<status status="PASS" start="x" elapsed="0.1"/>\n</suite>\n</robot>\n'
+}
+
+_run_adapter() {
+  PATH="$FAKEBIN:$PATH" run --separate-stderr "$ADAPTER/run.sh" --input "$WORK/files.txt" "$@"
+}
+
+@test "a document that is not Robot output is an adapter error" {
+  _fake_robot '<html><body>not robot</body></html>' 0
+  _run_adapter
+  [ "$status" -eq 1 ]
+  echo "$output" | jq -e '.status == "errored"' >/dev/null
+}
+
+@test "Robot output with no tests is an adapter error" {
+  _fake_robot '<robot generator="Robot 7.1.1"><suite id="s1" name="S"/></robot>' 0
+  _run_adapter
+  [ "$status" -eq 1 ]
+  echo "$output" | jq -e '.status == "errored"' >/dev/null
+  [[ "$stderr" == *"no tests"* ]]
+}
+
+@test "a run where every test was skipped is not a pass" {
+  _fake_robot "$(_xml_tests SKIP SKIP)" 0
+  _run_adapter
+  [ "$status" -eq 0 ]
+  echo "$output" | jq -e '.status == "failed" and .counts.skipped == 2' >/dev/null
+  echo "$output" | jq -e '.findings | any(.rule == "ROBOT-NO-TESTS-RUN" and .blocking == true)' >/dev/null
+}
+
+@test "an interrupted run is an adapter error even with passing results" {
+  _fake_robot "$(_xml_tests PASS)" 253
+  _run_adapter
+  [ "$status" -eq 1 ]
+  echo "$output" | jq -e '.status == "errored"' >/dev/null
+}
+
+@test "Robot data or option errors are adapter errors even with results" {
+  _fake_robot "$(_xml_tests PASS)" 252
+  _run_adapter
+  [ "$status" -eq 1 ]
+  echo "$output" | jq -e '.status == "errored"' >/dev/null
+}
+
+@test "a zero exit code with failed tests in the results is an adapter error" {
+  _fake_robot "$(_xml_tests PASS FAIL)" 0
+  _run_adapter
+  [ "$status" -eq 1 ]
+  echo "$output" | jq -e '.status == "errored"' >/dev/null
+  [[ "$stderr" == *"does not match"* ]]
+}
+
+@test "a failure count that differs from the results is an adapter error" {
+  _fake_robot "$(_xml_tests PASS FAIL)" 3
+  _run_adapter
+  [ "$status" -eq 1 ]
+  echo "$output" | jq -e '.status == "errored"' >/dev/null
+}
+
+@test "an unknown test status is an adapter error" {
+  _fake_robot "$(_xml_tests PASS WEIRD)" 0
+  _run_adapter
+  [ "$status" -eq 1 ]
+  echo "$output" | jq -e '.status == "errored"' >/dev/null
+}
+
+# ── Bounded execution and options ─────────────────────────────────────
+
+@test "a Robot run that exceeds the timeout is stopped and reported as an error" {
+  _fake_robot "$(_xml_tests PASS)" 0
+  local start end
+  start="$(date +%s)"
+  FAKE_ROBOT_SLEEP=30 _run_adapter --timeout 1
+  end="$(date +%s)"
+  [ "$status" -ne 0 ]
+  echo "$output" | jq -e '.status == "errored"' >/dev/null
+  [[ "$stderr" == *"timed out"* ]]
+  [ $((end - start)) -lt 20 ]
+}
+
+@test "a timeout that is not a positive whole number is rejected" {
+  _fake_robot "$(_xml_tests PASS)" 0
+  _run_adapter --timeout soon
+  [ "$status" -eq 1 ]
+  [ ! -f "$ARGS_LOG" ]
+}
+
+@test "the run fails closed when no timeout mechanism is available" {
+  _fake_robot "$(_xml_tests PASS)" 0
+  # A PATH with robot, jq and python3 but no timeout, gtimeout or perl.
+  local bin="$WORK/minbin"
+  mkdir -p "$bin"
+  local t
+  for t in bash env jq python3 cat mktemp rm grep sed awk tr basename dirname head date; do
+    ln -s "$(command -v "$t")" "$bin/$t"
+  done
+  ln -s "$FAKEBIN/robot" "$bin/robot"
+  run --separate-stderr env PATH="$bin" "$ADAPTER/run.sh" --input "$WORK/files.txt"
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"cannot enforce the timeout"* ]]
+  [ ! -f "$ARGS_LOG" ]
+}
+
+@test "container and network runtime profiles are rejected" {
+  _fake_robot "$(_xml_tests PASS)" 0
+  _run_adapter --runtime-profile container
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"runtime profile"* ]]
+  _run_adapter --runtime-profile network
+  [ "$status" -eq 1 ]
+}
+
+@test "an argument file may not move the adapter's output files" {
+  _fake_robot "$(_xml_tests PASS)" 0
+  local opt
+  for opt in '--outputdir /tmp/elsewhere' '--outputd /tmp/elsewhere' '-d /tmp/elsewhere' \
+             '--output=/tmp/x.xml' '-o x.xml' '--log log.html' '--report r.html'; do
+    rm -f "$ARGS_LOG"
+    printf '%s\n' "$opt" > "$WORK/robot.args"
+    _run_adapter --config "$WORK/robot.args"
+    [ "$status" -eq 1 ] || { echo "accepted: $opt"; return 1; }
+    [ ! -f "$ARGS_LOG" ] || { echo "robot ran with: $opt"; return 1; }
+  done
+}
+
+@test "argument-file options such as --loglevel and --reporttitle are allowed" {
+  _fake_robot "$(_xml_tests PASS)" 0
+  printf -- '--loglevel DEBUG\n--reporttitle Acceptance\n--include smoke\n' > "$WORK/robot.args"
+  _run_adapter --config "$WORK/robot.args"
+  [ "$status" -eq 0 ]
+}
+
+# ── Through the probe, collector and verdict ──────────────────────────
+
+_collect() {
+  local out="$WORK/p3a"
+  mkdir -p "$out" "$WORK/proj/tests/acceptance"
+  printf '{"findings": []}\n' > "$WORK/llm.json"
+  cd "$WORK/proj"
+  PATH="$FAKEBIN:$PATH" run --separate-stderr \
+    "$PLUGIN_ROOT/skills/gaia-test-e2e/scripts/phase3a-collect.sh" \
+    --adapter-dir "$ADAPTER" --output-dir "$out"
+  [ "$status" -eq 0 ]
+  run --separate-stderr "$PLUGIN_ROOT/scripts/review-common/verdict-resolver.sh" \
+    --skill gaia-test-e2e --analysis-results "$out/analysis-results.json" \
+    --llm-findings "$WORK/llm.json"
+}
+
+@test "failed Robot tests reach the e2e verdict as REQUEST_CHANGES" {
+  _fake_robot "$(_xml_tests PASS FAIL)" 1
+  _collect
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"REQUEST_CHANGES"* ]]
+  jq -e '.checks[0].status == "failed" and (.checks[0].findings | length == 1)' \
+    "$WORK/p3a/analysis-results.json" >/dev/null
+}
+
+@test "a crashed Robot run reaches the e2e verdict as BLOCKED" {
+  _fake_robot "$(_xml_tests PASS)" 255
+  _collect
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"BLOCKED"* ]]
+}
+
+@test "a passing Robot run reaches the e2e verdict as APPROVE" {
+  _fake_robot "$(_xml_tests PASS PASS)" 0
+  _collect
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"APPROVE"* ]]
 }
