@@ -1844,3 +1844,78 @@ YAML
   _files_section "$packet" | grep -q 'alpha.txt'
   _files_section "$packet" | grep -q 'gamma.txt'
 }
+
+# ── Abandoned rounds never appear as the previous round ──────────────
+
+_prev_section() {
+  sed -n '/^## Previous round/,$p' "$1"
+}
+
+_telemetry_line() {
+  # type, round, composite verdict, total tokens
+  jq -nc --arg t "$1" --argjson r "$2" --arg v "$3" --argjson tok "$4" \
+    '{schema_version:1,type:$t,round:$r,composite_verdict:$v,
+      total_duration_ms:10,total_tokens:$tok,gates:{}}'
+}
+
+@test "the previous-round section leaves out a completed round that was later abandoned" {
+  cat > "$REGISTER_FILE" <<YAML
+rounds:
+  - run_id: "run-1"
+    commit_sha: "$HEAD_SHA"
+    status: "abandoned"
+  - run_id: "run-2"
+    commit_sha: "$HEAD_SHA"
+    status: "open"
+YAML
+  _copy_evidence_for run-2
+  {
+    _telemetry_line round-summary 1 COMPLETE 7101
+    _telemetry_line story-total 1 COMPLETE 7102
+  } > "$STORY_FOLDER/review-telemetry.jsonl"
+
+  _run_builder --run-id run-2
+  [ "$status" -eq 0 ]
+
+  local packet="$STORY_FOLDER/review-packet-2.md"
+  [ -f "$packet" ]
+  _prev_section "$packet" | grep -q 'no previous round'
+  ! _prev_section "$packet" | grep -q '7101'
+  ! _prev_section "$packet" | grep -q '7102'
+  ! _prev_section "$packet" | grep -q 'round-summary'
+  ! _prev_section "$packet" | grep -q 'story-total'
+}
+
+@test "the previous-round section shows the latest round that is not abandoned" {
+  cat > "$REGISTER_FILE" <<YAML
+rounds:
+  - run_id: "run-1"
+    commit_sha: "$BASE_SHA"
+    status: "complete"
+  - run_id: "run-2"
+    commit_sha: "$HEAD_SHA"
+    status: "abandoned"
+  - run_id: "run-3"
+    commit_sha: "$HEAD_SHA"
+    status: "open"
+YAML
+  _copy_evidence_for run-3
+  {
+    _telemetry_line round-summary 1 COMPLETE 6101
+    _telemetry_line story-total 1 COMPLETE 6102
+    _telemetry_line round-summary 2 COMPLETE 7201
+    _telemetry_line story-total 2 COMPLETE 7202
+  } > "$STORY_FOLDER/review-telemetry.jsonl"
+
+  _run_builder --run-id run-3
+  [ "$status" -eq 0 ]
+
+  local packet="$STORY_FOLDER/review-packet-3.md"
+  [ -f "$packet" ]
+  # Same round as the diff base, and the file keeps its round number.
+  grep -q "^base_sha: $BASE_SHA" "$packet"
+  _prev_section "$packet" | grep -q '"total_tokens":6101'
+  _prev_section "$packet" | grep -q '"total_tokens":6102'
+  ! _prev_section "$packet" | grep -q '7201'
+  ! _prev_section "$packet" | grep -q '7202'
+}
