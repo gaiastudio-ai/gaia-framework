@@ -46,6 +46,37 @@ The `priority_flag` field is set only by humans (via frontmatter edit in triage,
 - NEVER auto-set `priority_flag: "next-sprint"` on any story. Only humans set this flag. The skill reads and clears it only.
 - Story status MUST only be changed via `transition-story-status.sh`. Direct edits to `status:` fields in story frontmatter, sprint-status.yaml, epics-and-stories.md, story-index.yaml, or per-epic shards under `.gaia/artifacts/planning-artifacts/epics/` are FORBIDDEN.
 
+## Lifecycle gates and `--bypass`
+
+The Setup script checks two upstream lifecycle verdicts before any step runs: a
+traceability matrix from `/gaia-trace`, and a `PASS` or `CONDITIONAL` report from
+`/gaia-readiness-check`. In strict mode (the default) a missing traceability matrix,
+or a readiness report that is missing or `FAIL`, HALTs planning with a message that
+names the bypass. Without strict mode the same conditions only warn.
+
+The operator may bypass one of these gates explicitly:
+
+```
+/gaia-sprint-plan --bypass gaia-readiness-check --reason "<why planning goes ahead anyway>"
+/gaia-sprint-plan --bypass gaia-trace --reason "<why planning goes ahead anyway>"
+```
+
+- Record a bypass ONLY when the operator passed `--bypass` with a `--reason`.
+  Never record one on your own initiative to get past a HALT.
+- Record it with the sanctioned writer, then re-run Setup with the same sprint id
+  exported so the gate reads the record:
+
+  ```bash
+  bash ${CLAUDE_PLUGIN_ROOT}/scripts/lib/lifecycle-overrides.sh append \
+    --skill gaia-readiness-check --reason "<text>" --sprint-id "{sprint_id}"
+  SPRINT_ID="{sprint_id}" bash ${CLAUDE_PLUGIN_ROOT}/skills/gaia-sprint-plan/scripts/setup.sh
+  ```
+
+- The record goes to `.gaia/state/lifecycle-overrides.yaml` (skill, reason, time,
+  user, sprint). The reason must be 10 to 500 characters and the sprint id must look
+  like `sprint-<N>`. `/gaia-sprint-close` and `/gaia-retro` read the same file, so
+  the bypass stays visible after the sprint.
+
 ## Steps
 
 ### Sprint argument resolution
@@ -230,6 +261,16 @@ is actually startable. Activation is **single-path** — sprint-plan owns
 `ready-for-dev → in-progress` (the `backlog → in-progress` edge is reserved for
 pure backlog devs with `sprint_id: null`).
 
+**Run this step in the main turn.** `/gaia-create-story` and
+`/gaia-validate-story` are main-turn skills: they dispatch Val with the Agent
+tool, and after Val returns, the main turn itself runs `write-val-envelope.sh`
+and `assert-agent-envelope.sh` to record the verdict. Invoke them from this
+skill's main turn, one story at a time, never inside a dispatched subagent
+(for example an SM subagent asked to "create and validate the stories"). A
+subagent that tries to write or assert the envelope is refused by the
+permission layer, so the verdict is never recorded and the sprint cannot start.
+Subagents only return their envelope; the main turn writes it.
+
 For each selected story whose materialized status is `backlog` (skip stories
 already `ready-for-dev` — they are activation-complete):
 
@@ -263,11 +304,22 @@ manually** (`/gaia-fix-story {key}` then re-run planning). Do NOT auto-drop or
 auto-defer. The passing subset has already been transitioned; only the
 unresolved stories block the sprint start.
 
+**Write the plan document before this HALT.** The sprint-plan stub that
+`sprint-state.sh init` may have seeded must not be what the user finds. Before
+you HALT, write `.gaia/artifacts/implementation-artifacts/sprint-plan/{sprint_id}-plan.md`
+with the Step 5 content known so far: the goals, every selected story with why it
+was selected, which stories reached `ready-for-dev`, and which are still `backlog`
+with their outstanding Val findings. Then run
+`${CLAUDE_PLUGIN_ROOT}/skills/gaia-sprint-plan/scripts/plan-doc-check.sh --sprint-id {sprint_id}`
+and fix the document until it exits 0.
+
 ### Step 5 -- Sprint Plan Generation
 
 - Create the sprint plan with story assignments and execution order. Group the selected stories by the execution phase derived in Step 3, render the phases in ascending order under an explicit `Phase {n}` heading, and preserve the Step 3 selection order (priority ordering) within each phase. Every phase present in the derivation gets a heading, including the case where every story is phase 1 — a single `Phase 1` group is still rendered as a group, never flattened away. Stories inside one phase carry no ordering constraint between them: that is exactly what the grouping communicates.
 - Generate a Sprint Burndown Estimate table: `Day | Points Remaining | Stories Completing`.
 - Include: sprint goals, selected stories (ordered), velocity target, risk assessment, and a Testing Readiness section listing ONLY high-risk stories with their ATDD file status.
+- For each selected story, state in one line why it was selected (for example: `priority_flag: next-sprint`, hotfix, carry-over, a dependency of another selected story, or the sprint goal it advances). For a backlog project with many stories, also say briefly why the rest were left out (capacity, unmet dependency, goal fit).
+- Use the headings `## Goals` and `## Selected stories` for those two sections: `plan-doc-check.sh` (Step 7) reads them.
 
 ### Step 6 -- Commit Sprint via sprint-state.sh
 
@@ -419,6 +471,14 @@ When the rollover reports failures:
 - Run `mkdir -p .gaia/artifacts/implementation-artifacts/sprint-plan/` so the nested directory exists on first run.
 - Write the sprint plan document to `.gaia/artifacts/implementation-artifacts/sprint-plan/{sprint_id}-plan.md`.
 - The document includes all sections from Step 5.
+- When the file is the stub that `sprint-state.sh init` seeded (frontmatter `plan_status: stub`), replace the whole file in this run. Do not keep the `plan_status: stub` line or any `_(not written yet)_` placeholder.
+- Then run the check and HALT on a non-zero exit until the document is fixed:
+
+  ```bash
+  ${CLAUDE_PLUGIN_ROOT}/skills/gaia-sprint-plan/scripts/plan-doc-check.sh --sprint-id "{sprint_id}"
+  ```
+
+  It fails when the document is missing, still carries the stub marker or a placeholder, or has an empty `## Goals` or `## Selected stories` section.
 
 ### Step 8 -- Sprint-plan consistency check
 
@@ -436,6 +496,7 @@ individual stories:
   wall-clock) did not flag the batch — the legacy `total <= velocity` points-gate
   is NOT the capacity criterion.
 - No duplicate story keys.
+- `plan-doc-check.sh --sprint-id {sprint_id}` exits 0 (the plan document is written, not the stub).
 
 If the consistency check surfaces a committed story that is NOT `ready-for-dev`,
 that is a Step 4a contract violation — HALT and re-run Step 4a; do not log-and-

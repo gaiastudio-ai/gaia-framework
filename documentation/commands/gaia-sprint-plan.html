@@ -90,6 +90,13 @@
               <td>Off</td>
               <td>Skip the prior-close guard (Step 0) even if the previous sprint has not been closed via <a href="gaia-sprint-close.html"><code>/gaia-sprint-close</code></a>. A warning is emitted when used.</td>
             </tr>
+            <tr>
+              <td><code>--bypass &lt;skill&gt; --reason "&lt;text&gt;"</code></td>
+              <td>Option pair</td>
+              <td>No</td>
+              <td>None</td>
+              <td>Plan even though a lifecycle gate did not pass. <code>&lt;skill&gt;</code> is <code>gaia-readiness-check</code> (no <code>PASS</code> or <code>CONDITIONAL</code> readiness report) or <code>gaia-trace</code> (no traceability matrix). The reason (10 to 500 characters) is required. The bypass is recorded in <code>.gaia/state/lifecycle-overrides.yaml</code> with the skill, reason, time, user and sprint; see <a href="#lifecycle-gates">Lifecycle gates</a>.</td>
+            </tr>
           </tbody>
         </table>
       </section>
@@ -152,6 +159,28 @@
             the command halts until you resolve it via
             <a href="gaia-action-items.html"><code>/gaia-action-items</code></a>
             or explicitly override.
+          </li>
+          <li id="lifecycle-gates">
+            <strong>Lifecycle gates: readiness and traceability.</strong> Before
+            planning starts, the command checks for a <code>PASS</code> or
+            <code>CONDITIONAL</code> report from
+            <a href="gaia-readiness-check.html"><code>/gaia-readiness-check</code></a>
+            and for a traceability matrix from <code>/gaia-trace</code>. In strict
+            mode (the default) a missing or <code>FAIL</code> verdict halts planning
+            and names the bypass. To plan anyway, re-run with
+            <code>--bypass gaia-readiness-check --reason "&lt;text&gt;"</code> (or
+            <code>--bypass gaia-trace</code>). The command never bypasses a gate by
+            itself. Each bypass is appended to
+            <code>.gaia/state/lifecycle-overrides.yaml</code>, which
+            <code>/gaia-sprint-close</code> and <code>/gaia-retro</code> also read.
+          </li>
+          <li>
+            <strong>Unattended runs need permission for the framework scripts.</strong>
+            Story creation and validation record each Val verdict by running
+            <code>write-val-envelope.sh</code> and <code>assert-agent-envelope.sh</code>
+            from the main conversation. If your permission settings prompt for these
+            plugin scripts, an unattended run stops at that prompt; allow them in
+            your Claude Code permission settings before an unattended run.
           </li>
         </ul>
       </section>
@@ -339,8 +368,13 @@ This warning is shown once per session.
           <tbody>
             <tr>
               <td>Sprint plan document</td>
-              <td><code>.gaia/artifacts/implementation-artifacts/{sprint_id}-plan.md</code></td>
-              <td>Sprint goals, selected stories grouped by dependency phase in execution order, velocity target, burndown estimate.</td>
+              <td><code>.gaia/artifacts/implementation-artifacts/sprint-plan/{sprint_id}-plan.md</code></td>
+              <td>Sprint goals, selected stories grouped by dependency phase in execution order with why each was selected, velocity target, burndown estimate. <code>sprint-state.sh init</code> may seed this file as a stub (<code>plan_status: stub</code>); the command replaces it in the same run and refuses to finish while it is still a stub or has an empty Goals or Selected stories section. If planning halts because some stories could not reach <code>ready-for-dev</code>, the plan is still written first and lists those stories with their findings.</td>
+            </tr>
+            <tr>
+              <td>Lifecycle bypass record (only with <code>--bypass</code>)</td>
+              <td><code>.gaia/state/lifecycle-overrides.yaml</code></td>
+              <td>One entry per bypassed gate: skill, reason, time, user, sprint.</td>
             </tr>
             <tr>
               <td>Updated sprint tracking</td>
@@ -390,7 +424,7 @@ Committing sprint-4...
   Dependency lint: clean, no inversions.
   Priority flags cleared on E5-S12, E5-S14.
 
-Sprint plan written to .gaia/artifacts/implementation-artifacts/sprint-4-plan.md.
+Sprint plan written to .gaia/artifacts/implementation-artifacts/sprint-plan/sprint-4-plan.md.
 
 Sprint-4 summary:
   Duration: 2 weeks | Velocity: 21 | Stories: 6 | Utilization: 100%
@@ -517,6 +551,32 @@ Committing sprint-7...
           <a href="gaia-action-items.html"><code>/gaia-action-items</code></a>
           to resolve the blocking item, or re-invoke with an explicit
           override if you have acknowledged the item.
+        </p>
+
+        <h3>"no PASS/CONDITIONAL /gaia-readiness-check verdict on record"</h3>
+        <p>
+          The readiness gate halted planning. Fix the blockers and re-run
+          <a href="gaia-readiness-check.html"><code>/gaia-readiness-check</code></a>,
+          or plan anyway with
+          <code>--bypass gaia-readiness-check --reason "&lt;text&gt;"</code>. The
+          bypass is recorded in <code>.gaia/state/lifecycle-overrides.yaml</code>.
+        </p>
+
+        <h3>The sprint plan file only says "not written yet"</h3>
+        <p>
+          That is the stub seeded by <code>sprint-state.sh init</code>. A finished
+          run replaces it. If a run stopped before that, re-run
+          <code>/gaia-sprint-plan</code>; the plan step checks the file with
+          <code>plan-doc-check.sh</code> and does not finish while it is a stub.
+        </p>
+
+        <h3>Story validation stops at a permission prompt</h3>
+        <p>
+          Recording a Val verdict runs <code>write-val-envelope.sh</code> and
+          <code>assert-agent-envelope.sh</code> from the main conversation. Approve
+          them, or allow them in your permission settings before an unattended run.
+          Do not ask a subagent to create or validate the stories: a subagent cannot
+          record the verdict.
         </p>
 
         <h3>"Story has no individual file"</h3>
