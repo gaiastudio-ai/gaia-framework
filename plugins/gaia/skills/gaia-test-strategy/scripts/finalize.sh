@@ -169,8 +169,8 @@ if [ "$ARTIFACT_REQUESTED" -eq 1 ] && { [ ! -f "$ARTIFACT" ] || [ ! -s "$ARTIFAC
   printf 'Remediation: rerun /gaia-test-strategy --plan to produce .gaia/artifacts/test-artifacts/strategy/test-strategy.md, then rerun finalize.sh.\n' >&2
   CHECKLIST_STATUS=1
 elif [ -n "$ARTIFACT" ] && [ -f "$ARTIFACT" ] && [ -s "$ARTIFACT" ]; then
-  log "running 6-item checklist against $ARTIFACT"
-  printf '\nChecklist: /gaia-test-strategy (6 items — script-verifiable)\n' >&2
+  log "running 8-item checklist against $ARTIFACT"
+  printf '\nChecklist: /gaia-test-strategy (8 items — script-verifiable)\n' >&2
 
   # ---------- 0c. Producer-side test-plan.md alias ----------
   # /gaia-test-strategy --plan writes test-strategy.md but
@@ -224,6 +224,75 @@ elif [ -n "$ARTIFACT" ] && [ -f "$ARTIFACT" ] && [ -s "$ARTIFACT" ]; then
       "$([ -d "$SCAFFOLD_TEST_DIR" ] && echo pass || echo fail)"
   else
     item_check "SV-06" "Scaffold-mode test directory check (--plan mode: skipped)" pass
+  fi
+
+  # SV-07 / SV-08: tool coverage. When project-config.yaml configures
+  # `tools:`, the strategy must carry a "Tools and adapters" section that
+  # names every configured provider (gate and scheduled) and states which
+  # categories are not covered. Without configured tools both items pass.
+  _tc_config=""
+  for _c in "$_PROJECT_ROOT/.gaia/config/project-config.yaml" "$_PROJECT_ROOT/config/project-config.yaml"; do
+    if [ -f "$_c" ]; then _tc_config="$_c"; break; fi
+  done
+  _tc_providers=""
+  _tc_read_error=""
+  if [ -n "$_tc_config" ] && grep -Eq '^tools:' "$_tc_config"; then
+    if ! command -v yq >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+      _tc_read_error="yq and jq are required to read tools: from $_tc_config"
+    elif ! _tc_providers="$(yq -o=json '.tools // {}' "$_tc_config" 2>/dev/null | jq -r '
+        to_entries[]
+        | select(.key != "aggregation" and (.value | type) == "object")
+        | .value
+        | ((.provider // empty),
+           ((.scheduled // [])[] | if type == "string" then . else (.provider // empty) end))
+        | select(. != "")' 2>/dev/null)"; then
+      _tc_read_error="could not parse tools: in $_tc_config"
+      _tc_providers=""
+    fi
+  fi
+
+  # Print the "Tools and adapters" section body: from its heading to the next
+  # heading at the same or a higher level.
+  _tools_section() {
+    awk '
+      BEGIN { lvl = 0 }
+      /^#+[[:space:]]/ {
+        h = $0; sub(/[[:space:]].*/, "", h); l = length(h)
+        if (lvl > 0 && l <= lvl) { exit }
+        t = tolower($0)
+        if (lvl == 0 && l >= 2 && l <= 3 && t ~ /^#+[[:space:]]+([0-9]+(\.[0-9]+)*\.?[[:space:]]+)?tools and adapters([[:space:]]|[[:punct:]]|$)/) {
+          lvl = l; next
+        }
+      }
+      lvl > 0 { print }
+    ' "$1"
+  }
+
+  if [ -n "$_tc_read_error" ]; then
+    item_check "SV-07" "Tools and adapters section check ($_tc_read_error)" fail
+    item_check "SV-08" "Every configured tool provider named ($_tc_read_error)" fail
+  elif [ -z "$_tc_providers" ]; then
+    item_check "SV-07" "Tools and adapters section (no tools configured: skipped)" pass
+    item_check "SV-08" "Configured tool providers named (no tools configured: skipped)" pass
+  else
+    _tc_section="$(_tools_section "$ARTIFACT")"
+    if [ -n "$_tc_section" ] && printf '%s\n' "$_tc_section" | grep -Eqi 'not covered|uncovered'; then
+      item_check "SV-07" "Tools and adapters section present and states what is not covered" pass
+    else
+      item_check "SV-07" "Tools and adapters section present and states what is not covered" fail
+    fi
+    _tc_missing=""
+    while IFS= read -r _p; do
+      [ -n "$_p" ] || continue
+      if ! printf '%s\n' "$_tc_section" | grep -Fqi -- "$_p"; then
+        _tc_missing="${_tc_missing:+$_tc_missing, }$_p"
+      fi
+    done <<<"$_tc_providers"
+    if [ -z "$_tc_missing" ]; then
+      item_check "SV-08" "Every configured tool provider named in the Tools and adapters section" pass
+    else
+      item_check "SV-08" "Every configured tool provider named in the Tools and adapters section (missing: $_tc_missing)" fail
+    fi
   fi
 
   printf '\nChecklist summary: %d/%d items passed\n' "$PASSED" "$CHECKED" >&2

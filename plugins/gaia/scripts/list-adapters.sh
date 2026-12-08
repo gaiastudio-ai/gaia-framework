@@ -58,6 +58,20 @@ if ! command -v jq >/dev/null 2>&1; then
   exit 1
 fi
 
+# --json prints the registry as a JSON array instead of the table:
+#   [{name, category, version, provider, runtime_profile, availability,
+#     source: "built-in"|"custom", shadowed: bool}, ...]
+OUTPUT_FORMAT="table"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --json) OUTPUT_FORMAT="json"; shift ;;
+    -h|--help)
+      printf 'Usage: %s [--json]\n' "$prog"
+      exit 0 ;;
+    *) warn "unknown argument: $1"; exit 1 ;;
+  esac
+done
+
 # Discover adapter directories under <root>. An adapter is any direct child
 # directory whose name does not begin with '_' (the meta-directories
 # `_schema/` and helpers like `_contract-helper.bash` are skipped).
@@ -173,6 +187,22 @@ for name in "${BUILTIN_NAMES[@]:-}"; do
   fi
   ROWS+=("${cat:-uncategorized}	$name	$ver	$prov	$rp	$avail	$badge")
 done
+
+if [ "$OUTPUT_FORMAT" = "json" ]; then
+  if [ "${#ROWS[@]}" -eq 0 ]; then
+    printf '[]\n'
+    exit 0
+  fi
+  printf '%s\n' "${ROWS[@]}" | sort -t$'\t' -k1,1 -k2,2 | jq -Rsc '
+    split("\n") | map(select(length > 0) | split("\t"))
+    | map({
+        name: .[1], category: .[0], version: .[2], provider: .[3],
+        runtime_profile: .[4], availability: .[5],
+        source: (if .[6] == "[custom]" then "custom" else "built-in" end),
+        shadowed: (.[6] == "[shadowed]")
+      })'
+  exit 0
+fi
 
 if [ "${#ROWS[@]}" -eq 0 ]; then
   printf 'No adapters found.\n'

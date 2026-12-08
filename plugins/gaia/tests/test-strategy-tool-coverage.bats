@@ -141,6 +141,16 @@ _finalize() {
   echo "$output" | grep -q 'osv-scanner'
 }
 
+@test "tool inventory lists the mutation adapters and other shipped test tools" {
+  _config_without_tools
+  run --separate-stderr "$INVENTORY" --project-root "$PROJ"
+  [ "$status" -eq 0 ]
+  echo "$output" | grep -Eq '^\| mutation \| .*mutation-bash.*mutation-go'
+  echo "$output" | grep -Eq '^\| other \| .*dead-code.*grype'
+  # Release publishing is not part of a test strategy.
+  ! echo "$output" | grep -q 'publish-npm'
+}
+
 @test "tool inventory includes the project's own adapters" {
   _config_without_tools
   _make_custom_adapter house-runner house e2e-runner

@@ -26,7 +26,11 @@ teardown() { common_teardown; }
 # _fake_robot <output.xml body or NONE> <exit code>
 _fake_robot() {
   local body="$1" rc="$2"
-  printf '%s' "$body" > "$WORK/output-fixture.xml"
+  if [ "$body" = "NONE" ]; then
+    : > "$WORK/output-fixture.xml"
+  else
+    printf '%s' "$body" > "$WORK/output-fixture.xml"
+  fi
   cat > "$FAKEBIN/robot" <<EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$@" > "\$ARGS_LOG"
@@ -38,7 +42,7 @@ while [ "\$#" -gt 0 ]; do
     *) shift ;;
   esac
 done
-if [ "$body" != "NONE" ] && [ -n "\$outdir" ]; then
+if [ -s "$WORK/output-fixture.xml" ] && [ -n "\$outdir" ]; then
   cp "$WORK/output-fixture.xml" "\$outdir/output.xml"
 fi
 exit $rc
@@ -84,8 +88,8 @@ XML
 
 @test "robot-framework adapter declares an e2e runner for .robot files" {
   [ -f "$ADAPTER/adapter.json" ]
-  jq -e '.category == "e2e-runner" and .provider == "robot"
-    and (."file-extensions" | index(".robot"))
+  jq -e '.category == "e2e-runner" and .provider == "robot" and .scope == "project"
+    and ."file-extensions" == []
     and ."runtime-profile" and ."default-timeout-seconds" and ."version-range"
     and .description' "$ADAPTER/adapter.json" >/dev/null
   [ -x "$ADAPTER/run.sh" ]
@@ -136,12 +140,37 @@ XML
   grep -qx "$WORK/robot.args" "$ARGS_LOG"
 }
 
-@test "run skips cleanly when the input list has no .robot files" {
-  _fake_robot NONE 0
-  printf '%s\n' "$WORK/suites/readme.md" > "$WORK/none.txt"
-  PATH="$FAKEBIN:$PATH" run --separate-stderr "$ADAPTER/run.sh" --input "$WORK/none.txt"
+@test "run uses the project suite directory when the input names no .robot files" {
+  _fake_robot "$(_passing_xml)" 0
+  mkdir -p "$WORK/proj/tests/acceptance"
+  printf 'e2e-suite\n' > "$WORK/e2e-list.txt"
+  cd "$WORK/proj"
+  PATH="$FAKEBIN:$PATH" run --separate-stderr "$ADAPTER/run.sh" --input "$WORK/e2e-list.txt"
   [ "$status" -eq 0 ]
-  echo "$output" | jq -e '.status == "passed" and .counts == {passed: 0, failed: 0, skipped: 0}' >/dev/null
+  echo "$output" | jq -e '.status == "passed" and .counts.passed == 1' >/dev/null
+  grep -qx 'tests/acceptance' "$ARGS_LOG"
+}
+
+@test "run lets an argument file name the suites when the input names none" {
+  _fake_robot "$(_passing_xml)" 0
+  printf -- '%s\n' "$WORK/suites" > "$WORK/robot.args"
+  printf 'e2e-suite\n' > "$WORK/e2e-list.txt"
+  cd "$WORK"
+  PATH="$FAKEBIN:$PATH" run --separate-stderr "$ADAPTER/run.sh" --input "$WORK/e2e-list.txt" \
+    --config "$WORK/robot.args"
+  [ "$status" -eq 0 ]
+  grep -qx -- '--argumentfile' "$ARGS_LOG"
+}
+
+@test "run reports an error when no Robot suites can be found" {
+  _fake_robot "$(_passing_xml)" 0
+  mkdir -p "$WORK/empty"
+  printf 'e2e-suite\n' > "$WORK/e2e-list.txt"
+  cd "$WORK/empty"
+  PATH="$FAKEBIN:$PATH" run --separate-stderr "$ADAPTER/run.sh" --input "$WORK/e2e-list.txt"
+  [ "$status" -eq 1 ]
+  echo "$output" | jq -e '.status == "errored"' >/dev/null
+  [[ "$stderr" == *"no Robot Framework suites found"* ]]
   [ ! -f "$ARGS_LOG" ]
 }
 
