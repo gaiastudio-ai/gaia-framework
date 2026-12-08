@@ -139,18 +139,26 @@ _rpb_resolve_base_sha() {
   fi
 
   if [ "$this_idx" -gt 0 ]; then
-    # Round N >= 2: base = previous round's commit_sha.
-    local prev_idx=$((this_idx - 1))
-    local prev_sha
-    prev_sha="$(printf '%s' "$rounds_json" | jq -r --argjson idx "$prev_idx" '.[$idx].commit_sha')" || return 1
-    if [ -n "$prev_sha" ] && [ "$prev_sha" != "null" ]; then
-      printf '%s\n' "$prev_sha"
-      return 0
+    # Later rounds: base = commit_sha of the latest earlier round that is not
+    # abandoned. An abandoned round was never a reviewed baseline, so when no
+    # earlier round qualifies the first-round base applies. (The packet file
+    # keeps its historical round number either way.)
+    local prev_count prev_sha
+    prev_count="$(printf '%s' "$rounds_json" | jq --argjson idx "$this_idx" \
+      '[.[:$idx][] | select(.status != "abandoned")] | length')" || return 1
+    if [ "$prev_count" != "0" ]; then
+      prev_sha="$(printf '%s' "$rounds_json" | jq -r --argjson idx "$this_idx" \
+        '[.[:$idx][] | select(.status != "abandoned")] | last | .commit_sha')" || return 1
+      if [ -n "$prev_sha" ] && [ "$prev_sha" != "null" ]; then
+        printf '%s\n' "$prev_sha"
+        return 0
+      fi
+      return 1
     fi
-    return 1
   fi
 
-  # Round 1: base = merge-base with first promotion-chain branch.
+  # First round (or no earlier round that is not abandoned): base =
+  # merge-base with first promotion-chain branch.
   local head_sha
   head_sha="$(printf '%s' "$rounds_json" | jq -r --argjson idx "$this_idx" '.[$idx].commit_sha')" || return 1
 
