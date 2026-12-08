@@ -33,6 +33,9 @@ LC_ALL=C
 export LC_ALL
 
 SCRIPT_NAME="file-list-diff-check.sh"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=SCRIPTDIR/lib/diff-base.sh
+. "$SCRIPT_DIR/lib/diff-base.sh" || { printf '%s: cannot load lib/diff-base.sh\n' "$SCRIPT_NAME" >&2; exit 1; }
 
 die() {
   local rc="$1"; shift
@@ -50,14 +53,18 @@ Usage:
 
 Options:
   --story-file <path>  Path to story markdown (must contain File List section) (required)
-  --base <branch>      Git ref to diff against (default: main)
+  --base <branch>      Branch to diff against (default: main). It is tried
+                       first, then main and master, each on origin and then
+                       locally; a branch whose commit is HEAD is skipped. With
+                       no remote and none of them, all tracked files present
+                       at HEAD are compared.
   --repo <dir>         Repository root (default: current directory)
   --help               Show this help and exit 0
 EOF
 }
 
 STORY=""
-BASE="main"
+BASE=""
 REPO=""
 
 while [ "$#" -gt 0 ]; do
@@ -141,19 +148,25 @@ if ! git rev-parse --git-dir >/dev/null 2>&1; then
   exit 0
 fi
 
-# Resolve base ref. If base does not exist, try common alternatives.
+# Resolve the base (lib/diff-base.sh): --base first, then main and master,
+# each on origin and then locally. HEAD is never its own base. With no remote
+# and no base branch, the empty tree is used and the comparison covers all
+# tracked files present at HEAD (announced).
 BASE_REF=""
-for cand in "$BASE" "origin/$BASE" "main" "master" "origin/main" "origin/master"; do
-  if git rev-parse --verify --quiet "$cand" >/dev/null 2>&1; then
-    BASE_REF="$cand"
-    break
-  fi
-done
-
-if [ -z "$BASE_REF" ]; then
-  printf '%s: git diff unavailable — base ref not found (tried %s)\n' "$SCRIPT_NAME" "$BASE" >&2
-  exit 0
-fi
+_resolve_rc=0
+_resolved="$(diff_base_resolve . "" "${BASE:-main}" main master)" || _resolve_rc=$?
+case "$_resolve_rc" in
+  0)
+    BASE_REF="$(printf '%s\n' "$_resolved" | cut -f1)"
+    if [ "$(printf '%s\n' "$_resolved" | cut -f2)" = "empty-tree" ]; then
+      printf '%s: no base branch and no remote; comparing all tracked files present at HEAD\n' "$SCRIPT_NAME" >&2
+    fi
+    ;;
+  *)
+    printf '%s: git diff unavailable — %s; divergence check skipped\n' "$SCRIPT_NAME" "$_resolved" >&2
+    exit 0
+    ;;
+esac
 
 # Get the list of files changed since BASE_REF (committed + uncommitted).
 GIT_FILES_RAW="$(git diff --name-only "$BASE_REF" 2>/dev/null || true)"

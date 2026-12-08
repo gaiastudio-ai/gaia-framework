@@ -9,6 +9,28 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
 
 ## [Unreleased]
 
+### Scanner evidence and File List divergence check without a remote
+
+#### Fixed
+- Security Review scanner evidence no longer stops with "cannot resolve
+  diff base" in a project that has no remote. Each candidate branch is
+  looked up as a fully qualified remote-tracking ref and then as a local
+  branch, and the resolved commit is used directly, so a tag with the same
+  name cannot shadow the branch. A configured promotion-chain branch is
+  still the only branch tried; if it is missing, or it is the checked-out
+  commit, the run stays incomplete.
+- The File List divergence check uses the same lookup. A branch whose
+  commit is HEAD (checked out, or a detached checkout at its tip) is never
+  used as its own base, so committed files are no longer hidden.
+- Only in a repository with no remote and no usable integration branch do
+  both checks compare all tracked files present at HEAD, and they say so on
+  stderr. A failed read of the repository's remotes stops the check instead
+  of widening its scope.
+
+#### Known limitation
+- The review packet builder still needs a promotion-chain branch to find
+  its first-round base; without one it skips the packet with a warning.
+
 ### Stale-lock reaper safety hardening
 
 #### Changed
