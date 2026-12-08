@@ -376,6 +376,7 @@ core	scripts/review-common/qa/qa-bridge-integration.bats
 core	scripts/review-common/qa/qa-execution-evidence.bats
 core	scripts/review-common/qa/qa-tc-generation.bats
 core	scripts/review-common/qa/qa-tc-generator.bats
+core	scripts/review-common/qa/qa-test-runner-story-scope.bats
 core	scripts/review-common/qa/qa-test-runner.bats
 core	scripts/review-common/qa/qa-verdict-integration.bats
 core	selective-tests-workflow-wiring.bats
