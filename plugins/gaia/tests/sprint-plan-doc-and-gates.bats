@@ -158,3 +158,205 @@ write_plan() {
   grep -qF -- '--bypass' "$DOC_PAGE"
   grep -qF '.gaia/state/lifecycle-overrides.yaml' "$DOC_PAGE"
 }
+
+# ---------- plan-doc-check: section structure ----------
+
+write_raw_plan() {
+  # write_raw_plan <sprint_id> : body read from stdin, written under $ART
+  mkdir -p "$ART/sprint-plan"
+  cat > "$ART/sprint-plan/$1-plan.md"
+}
+
+@test "plan-doc-check fails when Selected stories holds only a phase subheading" {
+  write_raw_plan sprint-10 <<'PLAN'
+---
+artifact_type: sprint-plan
+---
+## Goals
+
+- ship login
+
+## Selected stories
+
+### Phase 1
+
+## Notes
+
+none
+PLAN
+  run "$CHECK" --sprint-id sprint-10
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Selected stories"* ]]
+}
+
+@test "plan-doc-check fails when Goals ends at a higher-level heading with no body" {
+  write_raw_plan sprint-11 <<'PLAN'
+## Goals
+# Appendix
+
+text that belongs to the appendix, not to Goals
+
+## Selected stories
+
+- E1-S1: first story of the login epic
+PLAN
+  run "$CHECK" --sprint-id sprint-11
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Goals"* ]]
+}
+
+@test "plan-doc-check does not count comments or separator lines as section body" {
+  write_raw_plan sprint-12 <<'PLAN'
+## Goals
+
+<!-- goals go here -->
+<!--
+  multi-line comment
+-->
+---
+***
+
+## Selected stories
+
+- E1-S1: first story of the login epic
+PLAN
+  run "$CHECK" --sprint-id sprint-12
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Goals"* ]]
+}
+
+@test "plan-doc-check passes on a real phase-grouped plan (positive control)" {
+  write_raw_plan sprint-13 <<'PLAN'
+---
+artifact_type: sprint-plan
+sprint_id: "sprint-13"
+---
+
+# Sprint plan: sprint-13
+
+## Goals
+
+- Users can sign in with email and password.
+
+## Selected stories
+
+### Phase 1
+
+- E1-S1 (3 pts): login form. Selected: sprint goal.
+
+### Phase 2
+
+- E1-S2 (2 pts): session cookie. Selected: depends on E1-S1.
+
+## Notes
+
+none
+PLAN
+  run "$CHECK" --sprint-id sprint-13
+  [ "$status" -eq 0 ]
+}
+
+@test "plan-doc-check recognises quoted stub markers" {
+  for v in '"stub"' "'stub'" 'stub   # seeded by init'; do
+    write_raw_plan sprint-14 <<PLAN
+---
+plan_status: $v
+---
+## Goals
+
+- ship login
+
+## Selected stories
+
+- E1-S1: first story
+PLAN
+    run "$CHECK" --sprint-id sprint-14
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"stub"* ]]
+  done
+}
+
+@test "plan-doc-check refuses an unreadable plan document" {
+  write_plan sprint-15 '- ship login' '- E1-S1: first story'
+  chmod 000 "$ART/sprint-plan/sprint-15-plan.md"
+  run "$CHECK" --sprint-id sprint-15
+  chmod 600 "$ART/sprint-plan/sprint-15-plan.md"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"cannot read"* ]]
+}
+
+@test "plan-doc-check refuses when its text tool fails instead of passing" {
+  write_plan sprint-16 '- ship login' '- E1-S1: first story'
+  mkdir -p "$TEST_TMP/badbin"
+  printf '#!/bin/sh\nexit 2\n' > "$TEST_TMP/badbin/awk"
+  chmod +x "$TEST_TMP/badbin/awk"
+  PATH="$TEST_TMP/badbin:$PATH" run "$CHECK" --sprint-id sprint-16
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"could not evaluate"* ]]
+}
+
+# ---------- plan-doc-check: path resolution matches sprint-state.sh ----------
+
+@test "plan-doc-check finds the init stub via PROJECT_PATH only, from another cwd" {
+  proj="$TEST_TMP/proj-pp"
+  mkdir -p "$proj/.gaia/artifacts/implementation-artifacts" "$TEST_TMP/elsewhere"
+  cd "$TEST_TMP/elsewhere"
+  unset PROJECT_ROOT CLAUDE_PROJECT_ROOT IMPLEMENTATION_ARTIFACTS
+  export PROJECT_PATH="$proj"
+  export SPRINT_STATUS_YAML="$TEST_TMP/pp-sprint-status.yaml"
+  "$CANONICAL" init --sprint-id sprint-20 >/dev/null 2>&1
+  [ -f "$proj/.gaia/artifacts/implementation-artifacts/sprint-plan/sprint-20-plan.md" ]
+  run "$CHECK" --sprint-id sprint-20
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"stub"* ]]
+}
+
+@test "plan-doc-check resolves CLAUDE_PROJECT_ROOT from another cwd" {
+  proj="$TEST_TMP/proj-cpr"
+  ART="$proj/.gaia/artifacts/implementation-artifacts"
+  write_plan sprint-21 '- ship login' '- E1-S1: first story'
+  mkdir -p "$TEST_TMP/elsewhere"
+  cd "$TEST_TMP/elsewhere"
+  unset PROJECT_ROOT PROJECT_PATH IMPLEMENTATION_ARTIFACTS
+  export CLAUDE_PROJECT_ROOT="$proj"
+  run "$CHECK" --sprint-id sprint-21
+  [ "$status" -eq 0 ]
+}
+
+@test "plan-doc-check falls back to the legacy docs/implementation-artifacts layout" {
+  proj="$TEST_TMP/proj-legacy"
+  ART="$proj/docs/implementation-artifacts"
+  write_plan sprint-22 '- ship login' '- E1-S1: first story'
+  unset CLAUDE_PROJECT_ROOT PROJECT_PATH IMPLEMENTATION_ARTIFACTS
+  export PROJECT_ROOT="$proj"
+  run "$CHECK" --sprint-id sprint-22
+  [ "$status" -eq 0 ]
+}
+
+@test "an explicit IMPLEMENTATION_ARTIFACTS wins over the project layout" {
+  proj="$TEST_TMP/proj-explicit"
+  ART="$proj/.gaia/artifacts/implementation-artifacts"
+  write_plan sprint-23 '- ship login' '- E1-S1: first story'
+  unset CLAUDE_PROJECT_ROOT PROJECT_PATH
+  export PROJECT_ROOT="$proj"
+  export IMPLEMENTATION_ARTIFACTS="$TEST_TMP/explicit-impl"
+  mkdir -p "$IMPLEMENTATION_ARTIFACTS"
+  run "$CHECK" --sprint-id sprint-23
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"$TEST_TMP/explicit-impl/sprint-plan/sprint-23-plan.md"* ]]
+}
+
+# ---------- bypass documentation precision ----------
+
+@test "SKILL.md bypass example passes the requested skill, not a fixed one" {
+  run grep -F -- '--skill "{bypassed_skill}"' "$SKILL_MD"
+  [ "$status" -eq 0 ]
+  run grep -F -- '--skill gaia-readiness-check --reason' "$SKILL_MD"
+  [ "$status" -ne 0 ]
+}
+
+@test "SKILL.md and docs page name the cases where the gates only warn or skip" {
+  grep -qF 'no status: field' "$SKILL_MD"
+  grep -qF 'no overrides ledger' "$SKILL_MD"
+  grep -qF 'no <code>status:</code> field' "$DOC_PAGE"
+}
