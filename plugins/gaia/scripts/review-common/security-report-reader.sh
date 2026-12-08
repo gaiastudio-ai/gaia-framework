@@ -85,21 +85,38 @@ fi
 # Report security gate state from the latest round
 # ---------------------------------------------------------------------------
 
+# The latest round that is not abandoned. An abandoned round's evidence is
+# void, so when every round is abandoned the story has no round.
 rounds_len="$(yq '.rounds | length // 0' "$reg_path" 2>/dev/null)" || rounds_len="0"
-if [ "$rounds_len" = "0" ] || [ "$rounds_len" = "null" ]; then
+latest_idx=""
+if [ "$rounds_len" != "0" ] && [ "$rounds_len" != "null" ]; then
+  latest_idx="$(yq '[.rounds[] | .status] | to_entries | map(select(.value != "abandoned") | .key) | max // -1' "$reg_path" 2>/dev/null)" || \
+    _sr_die 1 "cannot read round statuses: $reg_path (fail closed)"
+  case "$latest_idx" in
+    ''|null|-1) latest_idx="" ;;
+    *[!0-9]*) _sr_die 1 "unexpected round index: $latest_idx (fail closed)" ;;
+  esac
+fi
+if [ -z "$latest_idx" ]; then
   printf 'security_gate_state no_round\n'
 else
   # Check the latest round's security gate for a completed report.
-  sec_report="$(yq '.rounds[-1].selected_gates[] | select(.gate == "security-review") | .report_path // ""' "$reg_path" 2>/dev/null)" || sec_report=""
-  sec_in_round="$(yq '[.rounds[-1].selected_gates[] | select(.gate == "security-review")] | length' "$reg_path" 2>/dev/null)" || sec_in_round="0"
+  sec_report="$(yq ".rounds[$latest_idx].selected_gates[] | select(.gate == \"security-review\") | .report_path // \"\"" "$reg_path" 2>/dev/null)" || sec_report=""
+  sec_in_round="$(yq "[.rounds[$latest_idx].selected_gates[] | select(.gate == \"security-review\")] | length" "$reg_path" 2>/dev/null)" || sec_in_round="0"
 
   if [ "$sec_in_round" = "0" ] || [ "$sec_in_round" = "null" ]; then
     # Follow the full carry chain to find a completed security assessment.
-    hop_run="$(yq '.rounds[-1].carried_gates[] | select(.gate == "security-review") | .from_run // ""' "$reg_path" 2>/dev/null)" || hop_run=""
+    hop_run="$(yq ".rounds[$latest_idx].carried_gates[] | select(.gate == \"security-review\") | .from_run // \"\"" "$reg_path" 2>/dev/null)" || hop_run=""
     found_assessed=""
     hops=0
     while [ -n "$hop_run" ] && [ "$hop_run" != "null" ] && [ "$hops" -lt 10 ]; do
       export _SR_FROM_RUN="$hop_run"
+      # A carry through an abandoned round is never an assessment.
+      hop_status="$(yq '[.rounds[] | select(.run_id == strenv(_SR_FROM_RUN)) | .status] | .[0] // ""' "$reg_path" 2>/dev/null)" || \
+        _sr_die 1 "cannot read carry source status: $reg_path (fail closed)"
+      if [ "$hop_status" = "abandoned" ]; then
+        unset _SR_FROM_RUN; break
+      fi
       hop_report="$(yq '(.rounds[] | select(.run_id == strenv(_SR_FROM_RUN))).selected_gates[] | select(.gate == "security-review") | .report_path // ""' "$reg_path" 2>/dev/null)" || hop_report=""
       if [ -n "$hop_report" ] && [ "$hop_report" != "null" ]; then
         hop_outcome="$(yq '[.gate_runs[] | select(.run_id == strenv(_SR_FROM_RUN) and .gate == "security-review" and .outcome == "completed")] | length' "$reg_path" 2>/dev/null)" || hop_outcome="0"
@@ -120,7 +137,7 @@ else
     fi
   elif [ -n "$sec_report" ] && [ "$sec_report" != "null" ]; then
     # Check gate_runs outcome — errored is not assessed.
-    latest_rid="$(yq '.rounds[-1].run_id' "$reg_path" 2>/dev/null)" || latest_rid=""
+    latest_rid="$(yq ".rounds[$latest_idx].run_id" "$reg_path" 2>/dev/null)" || latest_rid=""
     export _SR_RID="$latest_rid"
     sec_outcome="$(yq '[.gate_runs[] | select(.run_id == strenv(_SR_RID) and .gate == "security-review" and .outcome == "completed")] | length' "$reg_path" 2>/dev/null)" || sec_outcome="0"
     unset _SR_RID
