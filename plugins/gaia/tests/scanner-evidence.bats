@@ -524,28 +524,214 @@ SH
   [ "$status" -ne 0 ]
 }
 
-# --- No base resolution exits incomplete ---
+# --- Diff base resolution ---
 
-@test "scanner evidence: no integration branch exits 2 with incomplete manifest" {
-  # Create a standalone repo (no remote) with no matching branch names.
-  local solo_repo="$WORK_TMP/solo"
-  mkdir -p "$solo_repo"
-  cd "$solo_repo"
-  git init -q -b unusual-name
-  printf 'test\n' > file.txt
-  git add -A && git -c user.email=a@b -c user.name=a commit -qm init
-  cd - >/dev/null
+# _capture_adapter: the semgrep stub records the file list it receives.
+_capture_adapter() {
+  cat > "$STUB_ADAPTERS/semgrep/run.sh" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+OUTPUT=""
+FILE_LIST=""
+while [ "\$#" -gt 0 ]; do
+  case "\$1" in --output) OUTPUT="\$2"; shift 2 ;; --input) FILE_LIST="\$2"; shift 2 ;; *) shift ;; esac
+done
+if [ -n "\$FILE_LIST" ]; then cp "\$FILE_LIST" "$WORK_TMP/received-files.txt"; fi
+frag='{"name":"semgrep","status":"passed","findings":[]}'
+if [ -n "\$OUTPUT" ]; then printf '%s\n' "\$frag" > "\$OUTPUT"; else printf '%s\n' "\$frag"; fi
+exit 0
+SH
+  chmod +x "$STUB_ADAPTERS/semgrep/run.sh"
+}
 
-  # No promotion_chain in config, no origin, no common branch names.
+# _solo_repo <dir> <initial branch>: a repository with no remote and one commit.
+_solo_repo() {
+  mkdir -p "$1"
+  git -C "$1" init -q -b "$2"
+  printf 'base\n' > "$1/base.txt"
+  git -C "$1" add -A && git -C "$1" -c user.email=a@b -c user.name=a commit -qm init
+}
+
+# _story_commit <dir>: a story branch with one committed change (story.py).
+_story_commit() {
+  git -C "$1" checkout -q -b feat-local
+  printf 'story\n' > "$1/story.py"
+  git -C "$1" add -A && git -C "$1" -c user.email=a@b -c user.name=a commit -qm "story change"
+}
+
+# _failing_remote_git: a git wrapper whose `git remote` read fails.
+_failing_remote_git() {
+  local real
+  real="$(command -v git)"
+  mkdir -p "$WORK_TMP/failgit"
+  cat > "$WORK_TMP/failgit/git" <<SH
+#!/usr/bin/env bash
+for a in "\$@"; do
+  if [ "\$a" = remote ]; then echo "fatal: injected remote read failure" >&2; exit 128; fi
+done
+exec "$real" "\$@"
+SH
+  chmod +x "$WORK_TMP/failgit/git"
+}
+
+_unconfigured() { printf 'project_name: test\n' > "$CONFIG_DIR/project-config.yaml"; }
+
+@test "scanner evidence: a local integration branch is the diff base when there is no remote" {
+  local solo="$WORK_TMP/solo"
+  _solo_repo "$solo" main
+  _story_commit "$solo"
+  _capture_adapter
+
+  PATH="$WORK_TMP/fakebin:$PATH" \
+    run --separate-stderr "$SCANNER_EVIDENCE" --story E999-S1 --run-id localmain1 --repo "$solo"
+  [ "$status" -eq 0 ]
+  jq -e '.complete == true' "$output"
+  # Only the story's own change is scanned, not the base branch content.
+  [ "$(cat "$WORK_TMP/received-files.txt")" = "story.py" ]
+}
+
+@test "scanner evidence: a local integration branch is found without a promotion chain" {
+  local solo="$WORK_TMP/solo"
+  _solo_repo "$solo" master
+  _story_commit "$solo"
+  _unconfigured
+  _capture_adapter
+
+  PATH="$WORK_TMP/fakebin:$PATH" \
+    run --separate-stderr "$SCANNER_EVIDENCE" --story E999-S1 --run-id localmaster1 --repo "$solo"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$WORK_TMP/received-files.txt")" = "story.py" ]
+}
+
+@test "scanner evidence: a tag with the base branch's name does not hide the story change" {
+  local solo="$WORK_TMP/solo"
+  _solo_repo "$solo" main
+  _story_commit "$solo"
+  # A tag named like the base branch, pointing at the story head.
+  git -C "$solo" tag main
+  _capture_adapter
+
+  PATH="$WORK_TMP/fakebin:$PATH" \
+    run --separate-stderr "$SCANNER_EVIDENCE" --story E999-S1 --run-id tagmain1 --repo "$solo"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$WORK_TMP/received-files.txt")" = "story.py" ]
+}
+
+@test "scanner evidence: no remote and no integration branch scans all tracked files at HEAD" {
+  local solo="$WORK_TMP/solo"
+  _solo_repo "$solo" unusual-name
+  _unconfigured
+  _capture_adapter
+
+  PATH="$WORK_TMP/fakebin:$PATH" \
+    run --separate-stderr "$SCANNER_EVIDENCE" --story E999-S1 --run-id nobase1 --repo "$solo"
+  [ "$status" -eq 0 ]
+  jq -e '.complete == true' "$output"
+  [ "$(cat "$WORK_TMP/received-files.txt")" = "base.txt" ]
+  # The wider scope is announced, never silent.
+  [[ "$stderr" == *"all tracked files present at HEAD"* ]]
+}
+
+@test "scanner evidence: an unconfigured checked-out main is never its own diff base" {
+  local solo="$WORK_TMP/solo"
+  _solo_repo "$solo" main
+  _unconfigured
+  _capture_adapter
+
+  PATH="$WORK_TMP/fakebin:$PATH" \
+    run --separate-stderr "$SCANNER_EVIDENCE" --story E999-S1 --run-id onmain1 --repo "$solo"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$WORK_TMP/received-files.txt")" = "base.txt" ]
+  [[ "$stderr" == *"all tracked files present at HEAD"* ]]
+}
+
+@test "scanner evidence: a detached checkout at the local main tip does not use main as its base" {
+  local solo="$WORK_TMP/solo"
+  _solo_repo "$solo" main
+  git -C "$solo" checkout -q --detach main
+  _unconfigured
+  _capture_adapter
+
+  PATH="$WORK_TMP/fakebin:$PATH" \
+    run --separate-stderr "$SCANNER_EVIDENCE" --story E999-S1 --run-id detached1 --repo "$solo"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$WORK_TMP/received-files.txt")" = "base.txt" ]
+  [[ "$stderr" == *"all tracked files present at HEAD"* ]]
+}
+
+@test "scanner evidence: a configured branch that is checked out stays incomplete" {
+  local solo="$WORK_TMP/solo"
+  _solo_repo "$solo" main
+
+  PATH="$WORK_TMP/fakebin:$PATH" \
+    run --separate-stderr "$SCANNER_EVIDENCE" --story E999-S1 --run-id cfgself1 --repo "$solo"
+  [ "$status" -eq 2 ]
+  jq -e '.complete == false' "$output"
+  [[ "$stderr" != *"all tracked files present at HEAD"* ]]
+}
+
+@test "scanner evidence: a configured branch that is missing stays incomplete without a remote" {
+  local solo="$WORK_TMP/solo"
+  _solo_repo "$solo" main
+  _story_commit "$solo"
   cat > "$CONFIG_DIR/project-config.yaml" <<'YAML'
 project_name: test
+ci_cd:
+  promotion_chain:
+    - id: release
+      branch: release-line
 YAML
 
   PATH="$WORK_TMP/fakebin:$PATH" \
-    run "$SCANNER_EVIDENCE" --story E999-S1 --run-id nobase1 --repo "$solo_repo"
-
-  # Without any resolvable integration branch, the script exits 2 (incomplete).
+    run --separate-stderr "$SCANNER_EVIDENCE" --story E999-S1 --run-id cfgmissing1 --repo "$solo"
   [ "$status" -eq 2 ]
+  jq -e '.complete == false' "$output"
+  [[ "$stderr" != *"all tracked files present at HEAD"* ]]
+}
+
+@test "scanner evidence: a configured branch that is missing stays incomplete with a remote" {
+  # The configured branch is authoritative: no switch to another branch.
+  git -C "$REPO_DIR" push -q origin HEAD:staging 2>/dev/null
+  cat > "$CONFIG_DIR/project-config.yaml" <<'YAML'
+project_name: test
+ci_cd:
+  promotion_chain:
+    - id: release
+      branch: release-line
+YAML
+
+  PATH="$WORK_TMP/fakebin:$PATH" \
+    run --separate-stderr "$SCANNER_EVIDENCE" --story E999-S1 --run-id cfgmissing2 --repo "$REPO_DIR"
+  [ "$status" -eq 2 ]
+}
+
+@test "scanner evidence: a repo with a remote but no resolvable base exits 2" {
+  local solo="$WORK_TMP/solo"
+  _solo_repo "$solo" unusual-name
+  git init --bare -q "$WORK_TMP/empty-remote.git"
+  git -C "$solo" remote add origin "$WORK_TMP/empty-remote.git"
+  _unconfigured
+
+  PATH="$WORK_TMP/fakebin:$PATH" \
+    run --separate-stderr "$SCANNER_EVIDENCE" --story E999-S1 --run-id nobase2 --repo "$solo"
+  [ "$status" -eq 2 ]
+  [[ "$stderr" == *"cannot resolve diff base"* ]]
+}
+
+@test "scanner evidence: a failed remote read stops the run instead of widening the scope" {
+  local solo="$WORK_TMP/solo"
+  _solo_repo "$solo" unusual-name
+  _unconfigured
+  _capture_adapter
+  _failing_remote_git
+
+  PATH="$WORK_TMP/failgit:$WORK_TMP/fakebin:$PATH" \
+    run --separate-stderr "$SCANNER_EVIDENCE" --story E999-S1 --run-id remotefail1 --repo "$solo"
+  [ "$status" -eq 2 ]
+  jq -e '.complete == false' "$output"
+  [[ "$stderr" == *"cannot read the repository remotes"* ]]
+  [[ "$stderr" != *"all tracked files present at HEAD"* ]]
+  [ ! -f "$WORK_TMP/received-files.txt" ]
 }
 
 # --- Register write failure marks run incomplete ---
@@ -576,6 +762,7 @@ SH
   cp "$PLUGIN_DIR/scripts/review-common/security/scanner-evidence.sh" "$sec_dir/"
   cp "$PLUGIN_DIR/scripts/review-common/security/scanner-findings-register.sh" "$sec_dir/"
   cp "$PLUGIN_DIR/scripts/tool-availability-probe.sh" "$tree/"
+  mkdir -p "$tree/lib" && cp "$PLUGIN_DIR/scripts/lib/diff-base.sh" "$tree/lib/"
   chmod +x "$sec_dir/scanner-evidence.sh" "$sec_dir/scanner-findings-register.sh" "$tree/tool-availability-probe.sh"
   # Stub resolve-story-file.sh so story lookup works.
   printf '#!/usr/bin/env bash\necho "%s/story.md"\n' "$STORY_DIR" > "$tree/resolve-story-file.sh"
