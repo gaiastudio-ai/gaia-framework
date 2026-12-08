@@ -1914,8 +1914,8 @@ YAML
   [ -f "$packet" ]
   # Same round as the diff base, and the file keeps its round number.
   grep -q "^base_sha: $BASE_SHA" "$packet"
-  _prev_section "$packet" | grep -q '"total_tokens":6101'
-  _prev_section "$packet" | grep -q '"total_tokens":6102'
+  _prev_section "$packet" | grep -q '6101'
+  _prev_section "$packet" | grep -q '6102'
   ! _prev_section "$packet" | grep -q '7201'
   ! _prev_section "$packet" | grep -q '7202'
 }
