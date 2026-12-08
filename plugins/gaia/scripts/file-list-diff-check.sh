@@ -53,11 +53,15 @@ Usage:
 
 Options:
   --story-file <path>  Path to story markdown (must contain File List section) (required)
-  --base <branch>      Branch to diff against (default: main). It is tried
-                       first, then main and master, each on origin and then
-                       locally; a branch whose commit is HEAD is skipped. With
-                       no remote and none of them, all tracked files present
-                       at HEAD are compared.
+  --base <branch>      Branch to diff against (default: main). A plain branch
+                       name is tried first, then main and master, each on
+                       origin and then locally; a branch whose commit is HEAD
+                       is skipped. With no remote and none of them, all
+                       tracked files present at HEAD are compared.
+                       origin/<branch>, refs/remotes/origin/<branch> and
+                       refs/heads/<branch> are used exactly: if that ref is
+                       missing the check is skipped. Tags and commits are
+                       not supported as a base.
   --repo <dir>         Repository root (default: current directory)
   --help               Show this help and exit 0
 EOF
@@ -148,13 +152,24 @@ if ! git rev-parse --git-dir >/dev/null 2>&1; then
   exit 0
 fi
 
-# Resolve the base (lib/diff-base.sh): --base first, then main and master,
-# each on origin and then locally. HEAD is never its own base. With no remote
-# and no base branch, the empty tree is used and the comparison covers all
-# tracked files present at HEAD (announced).
+# Resolve the base (lib/diff-base.sh). A qualified --base (origin/<branch>,
+# refs/remotes/origin/<branch>, refs/heads/<branch>) is used exactly, or the
+# check is skipped; a tag or a commit is unsupported. A plain branch name is
+# tried first, then main and master, each on origin and then locally. HEAD is
+# never its own base. With no remote and no base branch, the empty tree is
+# used and the comparison covers all tracked files present at HEAD
+# (announced).
 BASE_REF=""
-_resolve_rc=0
-_resolved="$(diff_base_resolve . "" "${BASE:-main}" main master)" || _resolve_rc=$?
+_resolved=""
+_resolve_rc=1
+if [ -n "$BASE" ]; then
+  _resolve_rc=0
+  _resolved="$(diff_base_explicit . "$BASE")" || _resolve_rc=$?
+fi
+if [ "$_resolve_rc" -eq 1 ]; then
+  _resolve_rc=0
+  _resolved="$(diff_base_resolve . "" "${BASE:-main}" main master)" || _resolve_rc=$?
+fi
 case "$_resolve_rc" in
   0)
     BASE_REF="$(printf '%s\n' "$_resolved" | cut -f1)"

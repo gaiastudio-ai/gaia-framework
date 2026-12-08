@@ -79,3 +79,57 @@ diff_base_resolve() {
   printf '%s\tempty-tree\n' "$oid"
   return 0
 }
+
+#   diff_base_explicit <repo> <base>
+#
+#   Resolves a base the caller was given explicitly. Output and exit codes
+#   match diff_base_resolve, plus:
+#     1  <base> is a plain branch name: use diff_base_resolve with it as the
+#        first candidate (nothing is printed)
+#
+#   Supported qualified forms are looked up in their own namespace only:
+#     origin/<branch>, refs/remotes/origin/<branch>  -> refs/remotes/origin/<branch>
+#     refs/heads/<branch>                            -> refs/heads/<branch>
+#   A qualified ref that does not exist, any other refs/ form, and a plain
+#   name that is not a branch on origin or locally but names a tag or a
+#   commit give "no usable base" (exit 2) with a diagnostic. Another branch
+#   is never substituted for a base that was named exactly.
+diff_base_explicit() {
+  local repo="$1" base="$2" head oid ref
+  head="$(git -C "$repo" rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null)" || {
+    printf 'cannot read HEAD\n'
+    return 3
+  }
+  case "$base" in
+    origin/?*)               ref="refs/remotes/$base" ;;
+    refs/remotes/origin/?*)  ref="$base" ;;
+    refs/heads/?*)           ref="$base" ;;
+    refs/*)
+      printf "unsupported base '%s': give a branch, origin/<branch> or refs/heads/<branch>\n" "$base"
+      return 2
+      ;;
+    *)
+      if git -C "$repo" rev-parse --verify --quiet "refs/remotes/origin/$base^{commit}" >/dev/null 2>&1 \
+         || git -C "$repo" rev-parse --verify --quiet "refs/heads/$base^{commit}" >/dev/null 2>&1 \
+         || ! git -C "$repo" rev-parse --verify --quiet "$base^{commit}" >/dev/null 2>&1; then
+        return 1
+      fi
+      printf "unsupported base '%s': it is a tag or a commit, not a branch\n" "$base"
+      return 2
+      ;;
+  esac
+  oid="$(git -C "$repo" rev-parse --verify --quiet "$ref^{commit}" 2>/dev/null)" || {
+    printf 'base ref not found: %s\n' "$ref"
+    return 2
+  }
+  case "$ref" in
+    refs/heads/*)
+      if [ "$oid" = "$head" ]; then
+        printf 'base is the checked-out commit: %s is HEAD\n' "$ref"
+        return 2
+      fi
+      ;;
+  esac
+  printf '%s\tref %s\n' "$oid" "$ref"
+  return 0
+}

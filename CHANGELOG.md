@@ -21,7 +21,11 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
   commit, the run stays incomplete.
 - The File List divergence check uses the same lookup. A branch whose
   commit is HEAD (checked out, or a detached checkout at its tip) is never
-  used as its own base, so committed files are no longer hidden.
+  used as its own base, so committed files are no longer hidden. A base
+  given as origin/<branch>, refs/remotes/origin/<branch> or
+  refs/heads/<branch> is used exactly; if that ref is missing, or the base
+  is a tag or a commit, the check is skipped with a message instead of
+  using another branch.
 - Only in a repository with no remote and no usable integration branch do
   both checks compare all tracked files present at HEAD, and they say so on
   stderr. A failed read of the repository's remotes stops the check instead
