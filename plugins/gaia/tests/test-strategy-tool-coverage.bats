@@ -485,7 +485,8 @@ YAML
   local f
   f="$(_strategy '| sast | semgrep | pre-merge gate |
 | sast | sonarqube | scheduled on deployment |
-| secrets | gitleaks | local hook |')"
+| secrets | gitleaks | local hook |
+Not covered: dast (no deployed environment yet).')"
   _finalize "$f"
   [ "$status" -eq 0 ]
   [[ "$stderr" == *"[PASS] SV-08"* ]]

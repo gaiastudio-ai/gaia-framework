@@ -69,10 +69,11 @@ rows="$(jq -r --argjson placements "$placements" '
   def bad($m): error($m);
   def placement($where; $default):
     if has("placement") and .placement != null then
-      if (.placement | type) != "string" then bad("\($where).placement is not a name")
-      elif ($placements | index(.placement)) == null
-      then bad("\($where).placement \(.placement | tojson) is not one of \($placements | join(", "))")
-      else .placement end
+      .placement as $p
+      | if ($p | type) != "string" then bad("\($where).placement is not a name")
+        elif ($placements | index($p)) == null
+        then bad("\($where).placement \($p | tojson) is not one of \($placements | join(", "))")
+        else $p end
     else $default end;
   (if . == null then {} elif type == "object" then . else bad("the config is not a mapping") end)
   | (if has("tools") and .tools != null then .tools else {} end)
