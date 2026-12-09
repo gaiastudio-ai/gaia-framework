@@ -373,7 +373,7 @@ Returns the per-story `…/epic-{slug}/{story_key}-{slug}/reviews/test-review-{s
 
 **Re-run handling.** Parent **overwrites** the existing review file on re-run (latest verdict wins). No append, no version-suffix. The `review-gate.sh` row update is the source of truth for verdict history if needed.
 
-**Gate row update.** Parent invokes the individual gate update with the story worktree's HEAD SHA, the absolute report path, and execution-evidence (required for this test-execution gate). When `--worktree <path>` was passed by the orchestrator, `STORY_WORKTREE_PATH` is set to that value. When running standalone (no `--worktree`), resolve the worktree deterministically: (1) the dev-story checkpoint `worktree_path` for this story key, (2) the single `git worktree list --porcelain` entry whose branch is `refs/heads/feat/{story_key}-…`, (3) refuse with a clear message. If `STORY_WORKTREE_PATH` is unset, empty, or does not resolve to a valid commit after resolution, the gate write MUST fail explicitly — never fall back silently to the current working directory or `PROJECT_PATH`.
+**Gate row update.** Parent invokes the individual gate update with the story worktree's HEAD SHA, the absolute report path, and execution-evidence (required for a PASSED verdict on this test-execution gate; a FAILED verdict from a pass that executed no tests is recorded with the report alone). When `--worktree <path>` was passed by the orchestrator, `STORY_WORKTREE_PATH` is set to that value. When running standalone (no `--worktree`), resolve the worktree deterministically: (1) the dev-story checkpoint `worktree_path` for this story key, (2) the single `git worktree list --porcelain` entry whose branch is `refs/heads/feat/{story_key}-…`, (3) refuse with a clear message. If `STORY_WORKTREE_PATH` is unset, empty, or does not resolve to a valid commit after resolution, the gate write MUST fail explicitly — never fall back silently to the current working directory or `PROJECT_PATH`.
 
 ```bash
 _wt_arg="{worktree}"   # value of --worktree from this skill's arguments; empty when not given
@@ -412,9 +412,20 @@ PROJECT_ROOT="$PROJECT_ROOT" "${CLAUDE_PLUGIN_ROOT}/scripts/resolve-story-file.s
 _sha="$(git -C "${STORY_WORKTREE_PATH:?STORY_WORKTREE_PATH must be set to the story worktree}" rev-parse --verify HEAD^{commit})" \
   && [ "${#_sha}" -eq 40 ] \
   || { echo "cannot resolve the story worktree HEAD from STORY_WORKTREE_PATH — refusing to record the gate" >&2; exit 1; }
+_verdict="{PASSED|FAILED}"
+# Pass execution evidence whenever this pass produced it; review-gate.sh refuses a path
+# that is not on disk and checks a PASSED verdict's evidence content. Only a FAILED
+# verdict from a pass that executed no tests may leave it out.
+_ev_args=()
+if [ -n "${EXECUTION_EVIDENCE_PATH:-}" ]; then
+  _ev_args=(--execution-evidence "$EXECUTION_EVIDENCE_PATH")
+elif [ "$_verdict" != "FAILED" ]; then
+  echo "a $_verdict Test Review verdict needs execution evidence — set EXECUTION_EVIDENCE_PATH" >&2
+  exit 1
+fi
 PROJECT_ROOT="$PROJECT_ROOT" ${CLAUDE_PLUGIN_ROOT}/scripts/review-gate.sh update --story "{story_key}" --gate "Test Review" \
-  --verdict "{PASSED|FAILED}" --sha "$_sha" --repo "$STORY_WORKTREE_PATH" --report "$REPORT_PATH" \
-  --execution-evidence "$EXECUTION_EVIDENCE_PATH"
+  --verdict "$_verdict" --sha "$_sha" --repo "$STORY_WORKTREE_PATH" --report "$REPORT_PATH" \
+  ${_ev_args[@]+"${_ev_args[@]}"}
 ```
 
 Mapping per Phase 5 table. Confirm exit code 0.

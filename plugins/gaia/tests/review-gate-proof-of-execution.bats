@@ -160,6 +160,76 @@ teardown() { common_teardown; }
   [[ "$output" == *"does not exist on disk"* ]]
 }
 
+# ---------- A FAILED verdict on a review-only test gate needs a report only ----------
+# Test Automation and Test Review can run as review-only passes that execute
+# no tests. A FAILED verdict from such a pass must still be recordable with its
+# report alone; PASSED keeps every execution-evidence requirement.
+
+_poe_row() { # _poe_row <gate> -> the Status cell of that gate's row
+  awk -F'|' -v g="$1" '{ n=$2; gsub(/^ +| +$/, "", n); if (n == g) { s=$3; gsub(/^ +| +$/, "", s); print s } }' "$STORY_FILE"
+}
+
+@test "POE: Test Automation gate records FAILED with --report only" {
+  REPORT="$TST/${STORY_KEY}-test-automation.md"
+  echo "report" > "$REPORT"
+  run bash "$SCRIPT" update --story "$STORY_KEY" --gate "Test Automation" \
+    --verdict FAILED --report "$REPORT" --sha none
+  [ "$status" -eq 0 ]
+  [ "$(_poe_row "Test Automation")" = "FAILED" ]
+}
+
+@test "POE: Test Review gate records FAILED with --report only" {
+  REPORT="$TST/${STORY_KEY}-test-review.md"
+  echo "report" > "$REPORT"
+  run bash "$SCRIPT" update --story "$STORY_KEY" --gate "Test Review" \
+    --verdict FAILED --report "$REPORT" --sha none
+  [ "$status" -eq 0 ]
+  [ "$(_poe_row "Test Review")" = "FAILED" ]
+}
+
+@test "POE: review-only FAILED still refuses a missing report or a report that is not on disk" {
+  run bash "$SCRIPT" update --story "$STORY_KEY" --gate "Test Automation" --verdict FAILED --sha none
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"requires --report"* ]]
+  run bash "$SCRIPT" update --story "$STORY_KEY" --gate "Test Review" \
+    --verdict FAILED --report "$TST/absent-report.md" --sha none
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"does not exist on disk"* ]]
+  [ "$(_poe_row "Test Automation")" = "UNVERIFIED" ]
+  [ "$(_poe_row "Test Review")" = "UNVERIFIED" ]
+}
+
+@test "POE: review-only FAILED still refuses --execution-evidence that is not on disk" {
+  REPORT="$TST/${STORY_KEY}-test-review.md"
+  echo "report" > "$REPORT"
+  run bash "$SCRIPT" update --story "$STORY_KEY" --gate "Test Review" \
+    --verdict FAILED --report "$REPORT" --execution-evidence "$TST/absent.json" --sha none
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"does not exist on disk"* ]]
+  [ "$(_poe_row "Test Review")" = "UNVERIFIED" ]
+}
+
+@test "POE: PASSED on Test Automation and Test Review still needs execution evidence" {
+  for g in "Test Automation" "Test Review"; do
+    REPORT="$TST/${STORY_KEY}-r.md"
+    echo "report" > "$REPORT"
+    run bash "$SCRIPT" update --story "$STORY_KEY" --gate "$g" --verdict PASSED --report "$REPORT" --sha none
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"--execution-evidence"* ]]
+    [ "$(_poe_row "$g")" = "UNVERIFIED" ]
+  done
+}
+
+@test "POE: QA Tests gate still refuses FAILED without --execution-evidence" {
+  REPORT="$TST/${STORY_KEY}-qa-tests.md"
+  echo "report" > "$REPORT"
+  run bash "$SCRIPT" update --story "$STORY_KEY" --gate "QA Tests" \
+    --verdict FAILED --report "$REPORT" --sha none
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"--execution-evidence"* ]]
+  [ "$(_poe_row "QA Tests")" = "UNVERIFIED" ]
+}
+
 # ---------- review-summary-gen.sh proof-of-execution surfacing ----------
 
 # Helper: seed the gate to PASSED across all 6 rows WITHOUT writing the report

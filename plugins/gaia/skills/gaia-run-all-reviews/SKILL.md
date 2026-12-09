@@ -253,7 +253,7 @@ PROJECT_ROOT="$PROJECT_ROOT" bash ${CLAUDE_PLUGIN_ROOT}/scripts/review-gate.sh u
 
 The `--sha` is obtained from the story worktree resolved during the round-start sequence. Set `STORY_WORKTREE_PATH` to the resolved code tree path before computing `_sha`. The same path is passed to each dispatched reviewer via `--worktree {code_tree}` in the skill args string. If `STORY_WORKTREE_PATH` is unset, empty, or does not resolve to a valid commit, the gate write MUST fail explicitly — never fall back silently to the current working directory or `PROJECT_PATH`.
 
-For test-execution gates (`QA Tests`, `Test Automation`, `Test Review`), `--execution-evidence` is REQUIRED in addition to `--report` — the gate will refuse the verdict otherwise. The dispatched skill is responsible for producing both files; the orchestrator only asserts their existence.
+For test-execution gates (`QA Tests`, `Test Automation`, `Test Review`), `--execution-evidence` is REQUIRED in addition to `--report` — the gate will refuse the verdict otherwise. One exception: a FAILED verdict on `Test Automation` or `Test Review` from a review-only pass that executed no tests is recorded with `--report` alone. A PASSED verdict always needs the execution evidence, and `QA Tests` always needs it. The dispatched skill is responsible for producing both files (only the report for that report-only FAILED case); the orchestrator only asserts their existence.
 
 Skill-dispatch contract:
 
