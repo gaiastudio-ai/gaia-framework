@@ -9,6 +9,20 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
 
 ## [Unreleased]
 
+### Stack test command defaults for user projects
+
+#### Fixed
+- The CI stack test runner's bash default no longer points at the
+  framework's own test path. It runs `bats -r tests` (or `bats -r test`)
+  from the project root, and stops with a clear message naming the stack
+  when neither directory exists. The test command's exit status is passed
+  through unchanged.
+- Kotlin (`./gradlew test`, or `gradle test` without a wrapper), Swift
+  (`swift test`), React Native (`npm test`), Rust (`cargo test`) and .NET
+  (`dotnet test`) stacks now have defaults. Embedded stacks and other
+  languages without a default get a message asking for `test_cmd` on the
+  stack.
+
 ### Scanner evidence and File List divergence check without a remote
 
 #### Fixed
