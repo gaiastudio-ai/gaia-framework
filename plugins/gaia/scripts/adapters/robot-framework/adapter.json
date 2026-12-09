@@ -1,0 +1,12 @@
+{
+  "name": "robot-framework",
+  "provider": "robot",
+  "category": "e2e-runner",
+  "version-range": ">=6.0.0",
+  "runtime-profile": "subprocess",
+  "default-timeout-seconds": 900,
+  "file-extensions": [],
+  "scope": "project",
+  "plugin": "robotframework",
+  "description": "Robot Framework acceptance and keyword-driven test runner — runs the listed .robot suites, else the suites named in the argument file, else tests/acceptance/ or tests/robot/, with `robot --outputdir`; reads output.xml and reports each failed test as a finding."
+}

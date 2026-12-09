@@ -366,6 +366,7 @@ core	review-parity/gaia-test-perf/action-skill-contract.bats
 core	review-round-abandon.bats
 core	review-rubric-rebind.bats
 core	review-semaphore.bats
+core	robot-framework-adapter.bats
 core	round-lifecycle-integration.bats
 core	round-lifecycle.bats
 core	round-wiring.bats
@@ -426,6 +427,7 @@ core	test-hygiene-guard.bats
 core	test-manual-evidence.bats
 core	test-manual-surface-docs.bats
 core	test-plan-schema-detection.bats
+core	test-strategy-tool-coverage.bats
 core	transition-story-status-legacy-flat-mirror.bats
 core	transition-story-status-lifecycle-emit.bats
 core	transition-story-status-untriaged-findings.bats
