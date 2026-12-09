@@ -456,3 +456,37 @@ JQ
   [ "$status" -eq 0 ]
   grep -Eq '^\| sast \| semgrep \| semgrep \| ci-pre-merge \|' <<<"$output"
 }
+
+@test "explicit valid gate and scheduled placements are accepted" {
+  cat > "$PROJ/.gaia/config/project-config.yaml" <<'YAML'
+project_name: placements
+tools:
+  sast:
+    provider: semgrep
+    placement: ci-pre-merge
+    scheduled:
+      - provider: sonarqube
+        placement: deployment
+  secrets:
+    provider: gitleaks
+    placement: local
+YAML
+  run --separate-stderr "$PLUGIN_ROOT/skills/gaia-test-strategy/scripts/configured-tools.sh" \
+    --project-root "$PROJ"
+  [ "$status" -eq 0 ]
+  grep -q $'^sast\tsemgrep\tci-pre-merge\tgate$' <<<"$output"
+  grep -q $'^sast\tsonarqube\tdeployment\tscheduled$' <<<"$output"
+  grep -q $'^secrets\tgitleaks\tlocal\tgate$' <<<"$output"
+  run --separate-stderr "$INVENTORY" --project-root "$PROJ"
+  [ "$status" -eq 0 ]
+  grep -Eq '^\| sast \| semgrep \| [^|]+ \| ci-pre-merge \|$' <<<"$output"
+  grep -Eq '^\| sast \| sonarqube \(scheduled\) \| [^|]+ \| deployment \|$' <<<"$output"
+  grep -Eq '^\| secrets \| gitleaks \| [^|]+ \| local \|$' <<<"$output"
+  local f
+  f="$(_strategy '| sast | semgrep | pre-merge gate |
+| sast | sonarqube | scheduled on deployment |
+| secrets | gitleaks | local hook |')"
+  _finalize "$f"
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"[PASS] SV-08"* ]]
+}
