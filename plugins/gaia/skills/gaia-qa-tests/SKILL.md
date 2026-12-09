@@ -206,10 +206,13 @@ ${CLAUDE_PLUGIN_ROOT}/scripts/review-common/qa-test-runner.sh \
   --story-key {story_key} \
   --workdir .gaia/state/review/qa-tests/{story_key} \
   --config .gaia/config/project-config.yaml \
-  --story-file {story_file_path}
+  --story-file {story_file_path} \
+  --require-story-scope
 ```
 
 The runner emits `.gaia/state/review/qa-tests/{story_key}/execution-evidence.json` validating against `plugins/gaia/schemas/execution-evidence.schema.json`. The QA report states which unavailability reason applied.
+
+`--require-story-scope` keeps the review bounded to the story: the runner reads the story's File List (a `## File List` or `### File List` section, sub-headings included), runs only the tests it discovers for those files, and never falls back to the full suite. When the story's tests cannot be determined (unreadable story, missing or empty File List, no discovered tests), when the Test Execution Bridge is enabled, when no local tier is configured, when no local tier uses a runner that can be narrowed, or when a required local tier (tiers are required unless they set `required: false`) declares no command or uses a different test runner, the runner exits 3 without running anything and writes a skipped evidence document stating the reason. Treat exit 3 as "no execution evidence": record the reason as a blocked finding, and do not run the full suite instead. An optional tier with no command or a different test runner is recorded as skipped, not run in full. Discovered test file names are passed to the test runner as literal arguments.
 
 ### Phase 3A.2 — Mutation-score check
 
