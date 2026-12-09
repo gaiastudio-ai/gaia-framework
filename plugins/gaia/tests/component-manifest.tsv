@@ -662,6 +662,7 @@ scripts-core	run-tests.bats
 scripts-core	run-with-retry.bats
 scripts-core	sarif-multitool-merge.bats
 scripts-core	scanner-pins.bats
+scripts-core	scripts/review-common/qa/qa-test-runner-story-scope.bats
 scripts-core	selective-test-driver.bats
 scripts-core	setup-root-resolution.bats
 scripts-core	sgr-velocity-003-floor-scaling.bats
