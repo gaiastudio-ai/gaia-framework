@@ -32,9 +32,9 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
   the Test Execution Bridge is enabled, or when no active tier can be
   narrowed, nothing runs, a skipped evidence document records the reason,
   and the runner exits 3. The same refusal applies when no tier is active
-  in the local context and when a required tier uses a different test
-  runner; an optional tier that uses a different runner is recorded as
-  skipped. The QA review's local-tier run now passes this flag.
+  in the local context and when a required tier (the default) declares no
+  command or uses a different test runner; an optional tier in either state
+  is recorded as skipped. The QA review's local-tier run now passes this flag.
 
 ### Stale-lock reaper safety hardening
 

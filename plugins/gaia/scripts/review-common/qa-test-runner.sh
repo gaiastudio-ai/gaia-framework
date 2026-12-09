@@ -75,10 +75,10 @@ Optional:
                       empty File List, no discovered tests), when the Test
                       Execution Bridge is enabled, when no tier is active in
                       this context, when no active tier can be narrowed, or
-                      when a required tier runs a different test runner,
-                      nothing is executed and the runner exits 3. An optional
-                      tier that runs a different test runner is recorded as
-                      skipped rather than run in full. Requires --story-file
+                      when a required tier (the default) declares no command
+                      or runs a different test runner, nothing is executed
+                      and the runner exits 3. An optional tier in either
+                      state is recorded as skipped rather than run in full. Requires --story-file
                       and the local context.
   --code-tree <path>  Working directory for tier commands (the story worktree).
                       When absent, tier commands run in the caller's cwd.
@@ -972,18 +972,24 @@ EOF
 fi
 
 # Under required scope, check every active tier before anything runs. A
-# required tier that cannot be narrowed refuses the whole run: skipping it
-# would let the verdict pass without the suite the project requires. An
-# optional tier that cannot be narrowed is skipped, with the reason recorded,
-# in the loop below. At least one tier must be narrowable.
+# required tier (the default unless the tier sets `required: false`) that
+# declares no command, or whose runner cannot be narrowed, refuses the whole
+# run: skipping it would let the verdict pass without the suite the project
+# requires. An optional tier in either state is skipped, with the reason
+# recorded, in the loop below. At least one tier must be narrowable.
 if [ "$REQUIRE_SCOPE" = "true" ]; then
   _narrowable=0
   for _t in "${ACTIVE_TIERS[@]}"; do
+    _r="$(yaml_get_tier_field "$_t" required || true)"
     _c="$(yaml_get_tier_field "$_t" command || true)"
-    [ -n "$_c" ] || continue
+    if [ -z "$_c" ]; then
+      [ "$_r" = "false" ] \
+        || refuse_unscoped "required tier $_t declares no command"
+      continue
+    fi
     if _runs_same_runner "$_c"; then
       _narrowable=$((_narrowable + 1))
-    elif [ "$(yaml_get_tier_field "$_t" required || true)" != "false" ]; then
+    elif [ "$_r" != "false" ]; then
       refuse_unscoped "required tier $_t runs a test runner that cannot be narrowed to the story's tests"
     fi
   done
