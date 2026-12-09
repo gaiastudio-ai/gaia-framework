@@ -448,6 +448,102 @@ EOF
   [ "$status" -ne 0 ]
 }
 
+@test "required scope: a tier with no command, required by default, refuses before anything runs" {
+  printf '{"tier":"tier_1","skipped":false,"suites":[{"name":"tier_1","exit_code":0}]}\n' \
+    > "$WORKDIR/execution-evidence.json"
+  make_unit alpha
+  write_story "$TEST_TMP/story.md" '### File List
+
+- `src/alpha.sh`'
+  cat > "$TEST_TMP/project-config.yaml" <<EOF
+project_root: ${TEST_TMP}
+project_path: ${TEST_TMP}
+test_execution:
+  tier_1:
+    placement: local
+    command: "touch ${FULL_MARKER} && bats ${TEST_TMP}/all-tests/"
+    timeout_seconds: 30
+  tier_2:
+    placement: local
+    timeout_seconds: 30
+EOF
+  run_runner --story-file "$TEST_TMP/story.md" --require-story-scope
+  [ "$status" -eq 3 ]
+  [ ! -e "$FULL_MARKER" ]
+  [[ "$stderr" == *"tier_2"* ]]
+  [[ "$stderr" == *"no command"* ]]
+  jq -e '.skipped == true and (.suites | length == 0)' "$WORKDIR/execution-evidence.json" >/dev/null
+  run_gate_passed "$WORKDIR/execution-evidence.json"
+  [ "$status" -ne 0 ]
+}
+
+@test "required scope: an explicitly required tier with an empty command refuses before anything runs" {
+  printf '{"tier":"tier_1","skipped":false,"suites":[{"name":"tier_1","exit_code":0}]}\n' \
+    > "$WORKDIR/execution-evidence.json"
+  make_unit alpha
+  write_story "$TEST_TMP/story.md" '### File List
+
+- `src/alpha.sh`'
+  cat > "$TEST_TMP/project-config.yaml" <<EOF
+project_root: ${TEST_TMP}
+project_path: ${TEST_TMP}
+test_execution:
+  tier_1:
+    placement: local
+    command: "touch ${FULL_MARKER} && bats ${TEST_TMP}/all-tests/"
+    timeout_seconds: 30
+  tier_2:
+    placement: local
+    command: "touch ${OTHER_MARKER} && pytest -q"
+    timeout_seconds: 30
+    required: false
+  tier_3:
+    placement: local
+    command: ""
+    timeout_seconds: 30
+    required: true
+EOF
+  run_runner --story-file "$TEST_TMP/story.md" --require-story-scope
+  [ "$status" -eq 3 ]
+  [ ! -e "$FULL_MARKER" ]
+  [ ! -e "$OTHER_MARKER" ]
+  [[ "$stderr" == *"tier_3"* ]]
+  [[ "$stderr" == *"no command"* ]]
+  jq -e '.skipped == true and (.suites | length == 0)' "$WORKDIR/execution-evidence.json" >/dev/null
+  run_gate_passed "$WORKDIR/execution-evidence.json"
+  [ "$status" -ne 0 ]
+}
+
+@test "required scope: an optional tier with no command is skipped with its reason recorded" {
+  make_unit alpha
+  write_story "$TEST_TMP/story.md" '### File List
+
+- `src/alpha.sh`'
+  cat > "$TEST_TMP/project-config.yaml" <<EOF
+project_root: ${TEST_TMP}
+project_path: ${TEST_TMP}
+test_execution:
+  tier_1:
+    placement: local
+    command: "touch ${FULL_MARKER} && bats ${TEST_TMP}/all-tests/"
+    timeout_seconds: 30
+  tier_2:
+    placement: local
+    command: ""
+    timeout_seconds: 30
+    required: false
+EOF
+  run_runner --story-file "$TEST_TMP/story.md" --require-story-scope
+  [ "$status" -eq 0 ]
+  [ ! -e "$FULL_MARKER" ]
+  [ "$(recorded_command)" = "bats $TEST_TMP/tests/alpha.bats" ]
+  jq -e '.suites[0].required == true and .suites[0].exit_code == 0' "$WORKDIR/execution-evidence.json" >/dev/null
+  jq -e '.suites[1].required == false and .suites[1].skip_reason == "no command declared"' \
+    "$WORKDIR/execution-evidence.json" >/dev/null
+  run_gate_passed "$WORKDIR/execution-evidence.json"
+  [ "$status" -eq 0 ]
+}
+
 @test "required scope: test file names are passed literally, never as shell syntax" {
   local tree="$TEST_TMP/code tree"
   mkdir -p "$tree/src" "$tree/tests" "$tree/all-tests"
