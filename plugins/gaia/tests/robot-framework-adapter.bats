@@ -46,6 +46,7 @@ if [ -s "$WORK/output-fixture.xml" ] && [ -n "\$outdir" ]; then
   cp "$WORK/output-fixture.xml" "\$outdir/output.xml"
 fi
 if [ -n "\${FAKE_ROBOT_SLEEP:-}" ]; then sleep "\$FAKE_ROBOT_SLEEP"; fi
+if [ -n "\${FAKE_ROBOT_SIGNAL:-}" ]; then kill -"\$FAKE_ROBOT_SIGNAL" \$\$; fi
 exit $rc
 EOF
   chmod +x "$FAKEBIN/robot"
@@ -332,6 +333,26 @@ _run_adapter() {
   [ "$status" -eq 1 ]
   [[ "$stderr" == *"cannot enforce the timeout"* ]]
   [ ! -f "$ARGS_LOG" ]
+}
+
+@test "a Robot run killed by a signal after writing passing results is an error (perl fallback)" {
+  command -v perl >/dev/null 2>&1 || skip "perl not installed"
+  _fake_robot "$(_xml_tests PASS)" 0
+  # No timeout, gtimeout or setsid: the shared helper uses its perl fallback.
+  local bin="$WORK/perlbin"
+  mkdir -p "$bin"
+  local t
+  for t in bash env jq python3 perl cat cp mktemp rm grep sed awk tr basename dirname head date kill; do
+    if command -v "$t" >/dev/null 2>&1 && [ -x "$(command -v "$t")" ]; then
+      ln -sf "$(command -v "$t")" "$bin/$t"
+    fi
+  done
+  ln -s "$FAKEBIN/robot" "$bin/robot"
+  run --separate-stderr env PATH="$bin" FAKE_ROBOT_SIGNAL=TERM \
+    "$ADAPTER/run.sh" --input "$WORK/files.txt"
+  [ "$status" -eq 1 ]
+  echo "$output" | jq -e '.status == "errored"' >/dev/null
+  grep -qx -- '--outputdir' "$ARGS_LOG"
 }
 
 @test "container and network runtime profiles are rejected" {

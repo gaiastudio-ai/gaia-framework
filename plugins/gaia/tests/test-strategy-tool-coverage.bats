@@ -114,10 +114,10 @@ _finalize() {
   _config_with_tools
   run --separate-stderr "$INVENTORY" --project-root "$PROJ"
   [ "$status" -eq 0 ]
-  echo "$output" | grep -Eq '^\| sast \| semgrep \| semgrep \|'
-  echo "$output" | grep -Eq '^\| secrets \| gitleaks \| gitleaks \|'
+  grep -Eq '^\| sast \| semgrep \| semgrep \|' <<<"$output"
+  grep -Eq '^\| secrets \| gitleaks \| gitleaks \|' <<<"$output"
   # The reserved aggregation key is settings, not a tool category.
-  ! echo "$output" | grep -q '^| aggregation |'
+  ! grep -q '^| aggregation |' <<<"$output"
 }
 
 @test "tool inventory flags a configured provider that has no adapter" {
@@ -125,30 +125,30 @@ _finalize() {
   printf '  dast:\n    provider: in-house-zap\n' >> "$PROJ/.gaia/config/project-config.yaml"
   run --separate-stderr "$INVENTORY" --project-root "$PROJ"
   [ "$status" -eq 0 ]
-  echo "$output" | grep -Eq '^\| dast \| in-house-zap \| no adapter \|'
+  grep -Eq '^\| dast \| in-house-zap \| no adapter \|' <<<"$output"
 }
 
 @test "tool inventory lists every shipped adapter category, including e2e runners" {
   _config_without_tools
   run --separate-stderr "$INVENTORY" --project-root "$PROJ"
   [ "$status" -eq 0 ]
-  echo "$output" | grep -q 'No tools are configured'
+  grep -q 'No tools are configured' <<<"$output"
   local cat
   for cat in sast secret-scan dep-audit dast e2e-runner perf-tool a11y-scanner linter; do
-    echo "$output" | grep -Eq "^\| ${cat} \|" || { echo "missing category $cat"; return 1; }
+    grep -Eq "^\| ${cat} \|" <<<"$output" || { echo "missing category $cat"; return 1; }
   done
-  echo "$output" | grep -q 'playwright-e2e'
-  echo "$output" | grep -q 'osv-scanner'
+  grep -q 'playwright-e2e' <<<"$output"
+  grep -q 'osv-scanner' <<<"$output"
 }
 
 @test "tool inventory lists the mutation adapters and other shipped test tools" {
   _config_without_tools
   run --separate-stderr "$INVENTORY" --project-root "$PROJ"
   [ "$status" -eq 0 ]
-  echo "$output" | grep -Eq '^\| mutation \| .*mutation-bash.*mutation-go'
-  echo "$output" | grep -Eq '^\| other \| .*dead-code.*grype'
+  grep -Eq '^\| mutation \| .*mutation-bash.*mutation-go' <<<"$output"
+  grep -Eq '^\| other \| .*dead-code.*grype' <<<"$output"
   # Release publishing is not part of a test strategy.
-  ! echo "$output" | grep -q 'publish-npm'
+  ! grep -q 'publish-npm' <<<"$output"
 }
 
 @test "tool inventory includes the project's own adapters" {
@@ -156,7 +156,7 @@ _finalize() {
   _make_custom_adapter house-runner house e2e-runner
   run --separate-stderr "$INVENTORY" --project-root "$PROJ"
   [ "$status" -eq 0 ]
-  echo "$output" | grep -q 'house-runner (project)'
+  grep -q 'house-runner (project)' <<<"$output"
 }
 
 # ── finalize.sh tool coverage checks ──────────────────────────────────
@@ -292,7 +292,7 @@ _builtin_copy() {
   run --separate-stderr env CUSTOM_ADAPTERS_DIR="$PROJ/.gaia/custom/adapters" \
     "$LIST_ADAPTERS"
   [ "$status" -eq 0 ]
-  echo "$output" | grep -E '^  semgrep ' | grep -vq 'shadowed'
+  grep -E '^  semgrep ' <<<"$output" | grep -vq 'shadowed'
 }
 
 @test "tool inventory fails when the adapter registry is invalid" {
@@ -320,7 +320,7 @@ project_name: quoted
 YAML
   run --separate-stderr "$INVENTORY" --project-root "$PROJ"
   [ "$status" -eq 0 ]
-  echo "$output" | grep -Eq '^\| secrets \| gitleaks \| gitleaks \|'
+  grep -Eq '^\| secrets \| gitleaks \| gitleaks \|' <<<"$output"
   local f
   f="$(_strategy_semgrep_only)"
   _finalize "$f"
@@ -379,4 +379,80 @@ YAML
     TEST_STRATEGY_ARTIFACT="$f" bash "$FINALIZE"
   [ "$status" -eq 1 ]
   [[ "$stderr" == *"[FAIL] SV-08"*"gitleaks"* ]]
+}
+
+@test "list-adapters --json fails on an adapter directory it cannot read" {
+  [ "$(id -u)" -ne 0 ] || skip "root can read any directory"
+  _make_custom_adapter house-runner house e2e-runner
+  mkdir -p "$PROJ/.gaia/custom/adapters/locked"
+  printf '{}' > "$PROJ/.gaia/custom/adapters/locked/adapter.json"
+  chmod 000 "$PROJ/.gaia/custom/adapters/locked"
+  run --separate-stderr env CUSTOM_ADAPTERS_DIR="$PROJ/.gaia/custom/adapters" \
+    "$LIST_ADAPTERS" --json
+  chmod 755 "$PROJ/.gaia/custom/adapters/locked"
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"locked"* ]]
+}
+
+@test "list-adapters --json fails on adapter values that break the schema" {
+  local bad
+  for bad in '."default-timeout-seconds" = -5' '."default-timeout-seconds" = "30"' \
+             '."version-range" = 5' '.description = ""' '."file-extensions" = [1]' \
+             '.scope = "galaxy"' '."runtime-profile" = "cloud"'; do
+    rm -rf "$PROJ/.gaia/custom/adapters"
+    _make_custom_adapter odd-tool odd sast
+    jq "$bad" "$PROJ/.gaia/custom/adapters/odd-tool/adapter.json" > "$BATS_TEST_TMPDIR/a.json"
+    mv "$BATS_TEST_TMPDIR/a.json" "$PROJ/.gaia/custom/adapters/odd-tool/adapter.json"
+    run --separate-stderr env CUSTOM_ADAPTERS_DIR="$PROJ/.gaia/custom/adapters" \
+      "$LIST_ADAPTERS" --json
+    [ "$status" -eq 1 ] || { echo "accepted: $bad"; return 1; }
+    [[ "$stderr" == *"odd-tool"* ]] || { echo "no adapter name for: $bad"; return 1; }
+  done
+}
+
+@test "list-adapters --json fails when reading an adapter field fails" {
+  local real_jq fake="$BATS_TEST_TMPDIR/fakejq"
+  real_jq="$(command -v jq)"
+  mkdir -p "$fake"
+  cat > "$fake/jq" <<JQ
+#!/usr/bin/env bash
+# Fail only the per-field read of "provider"; pass everything else through.
+for a in "\$@"; do
+  if [ "\$a" = "provider" ]; then exit 3; fi
+done
+exec "$real_jq" "\$@"
+JQ
+  chmod +x "$fake/jq"
+  run --separate-stderr env PATH="$fake:$PATH" "$LIST_ADAPTERS" --json
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"cannot read provider"* ]]
+}
+
+@test "tools values of the wrong type are errors, not an empty tool list" {
+  local body f
+  f="$(_strategy NONE)"
+  for body in 'tools: false' 'tools: "semgrep"' \
+              $'tools:\n  sast:\n    provider: semgrep\n    scheduled: false' \
+              $'tools:\n  sast:\n    provider: semgrep\n    placement: 5' \
+              $'tools:\n  sast:\n    provider: semgrep\n    placement: sometime' \
+              $'tools:\n  sast:\n    provider: semgrep\n    scheduled:\n      - provider: sonarqube\n        placement: false'; do
+    printf 'project_name: wrong-type\n%s\n' "$body" > "$PROJ/.gaia/config/project-config.yaml"
+    run --separate-stderr "$INVENTORY" --project-root "$PROJ"
+    [ "$status" -eq 1 ] || { echo "inventory accepted: $body"; return 1; }
+    _finalize "$f"
+    [ "$status" -eq 1 ] || { echo "finalize accepted: $body"; return 1; }
+    [[ "$stderr" == *"[FAIL] SV-08"* ]] || { echo "no SV-08 failure for: $body"; return 1; }
+  done
+}
+
+@test "null tools and null scheduled values take the defaults" {
+  printf 'project_name: nulls\ntools: null\n' > "$PROJ/.gaia/config/project-config.yaml"
+  run --separate-stderr "$INVENTORY" --project-root "$PROJ"
+  [ "$status" -eq 0 ]
+  grep -q 'No tools are configured' <<<"$output"
+  printf 'project_name: nulls\ntools:\n  sast:\n    provider: semgrep\n    scheduled: null\n' \
+    > "$PROJ/.gaia/config/project-config.yaml"
+  run --separate-stderr "$INVENTORY" --project-root "$PROJ"
+  [ "$status" -eq 0 ]
+  grep -Eq '^\| sast \| semgrep \| semgrep \| ci-pre-merge \|' <<<"$output"
 }

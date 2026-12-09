@@ -83,3 +83,38 @@ EOF
   # At minimum, setsid + timeout combo gives process-group kill via timeout's --kill-after option.
   grep -q "kill-after\|setpgid\|kill.*-\$" "$HELPER"
 }
+
+# ── Perl fallback (no timeout or gtimeout on PATH) ─────────────────────
+
+_perl_only_path() {
+  local bin="$TMPDIR_TEST/perl-only-bin"
+  mkdir -p "$bin"
+  local t
+  for t in bash perl sleep kill; do
+    if command -v "$t" >/dev/null 2>&1 && [ -x "$(command -v "$t")" ]; then
+      ln -sf "$(command -v "$t")" "$bin/$t"
+    fi
+  done
+  printf '%s' "$bin"
+}
+
+@test "perl fallback reports a child killed by a signal as a failure, not success" {
+  command -v perl >/dev/null 2>&1 || skip "perl not installed"
+  local bin; bin="$(_perl_only_path)"
+  run env PATH="$bin" bash -c '. "$1"; exec_with_timeout 10 bash -c "kill -TERM \$\$"' _ "$HELPER"
+  [ "$status" -eq 143 ]
+}
+
+@test "perl fallback propagates an ordinary exit code" {
+  command -v perl >/dev/null 2>&1 || skip "perl not installed"
+  local bin; bin="$(_perl_only_path)"
+  run env PATH="$bin" bash -c '. "$1"; exec_with_timeout 10 bash -c "exit 7"' _ "$HELPER"
+  [ "$status" -eq 7 ]
+}
+
+@test "perl fallback stops a command that exceeds the timeout" {
+  command -v perl >/dev/null 2>&1 || skip "perl not installed"
+  local bin; bin="$(_perl_only_path)"
+  run env PATH="$bin" bash -c '. "$1"; exec_with_timeout 1 sleep 30' _ "$HELPER"
+  [ "$status" -eq 137 ]
+}
