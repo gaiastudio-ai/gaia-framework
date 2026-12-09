@@ -103,41 +103,70 @@ _metadata_error() {
     return
   fi
   [ "$STRICT" -eq 1 ] || return 0
+  # Checks every property adapter.schema.json defines: type, enum, minLength,
+  # minimum and array item type.
   jq -r --slurpfile s "$SCHEMA_FILE" '
+    def jtype: if type == "number" and (. == floor) then "integer" else type end;
+    def typeok($want): (jtype) as $t | $t == $want or ($want == "number" and $t == "integer");
     . as $a | $s[0] as $sc
     | ([$sc.required[] as $k | select(($a | has($k)) | not) | "missing " + $k]
-       + (if ($a.provider | type) != "string" or $a.provider == "" then ["provider is not a name"] else [] end)
-       + (if ($sc.properties.category.enum | index($a.category)) == null
-          then ["unknown category " + ($a.category | tostring)] else [] end)
-       + (if ($sc.properties["runtime-profile"].enum | index($a["runtime-profile"])) == null
-          then ["unknown runtime-profile"] else [] end)
-       + (if ($a["file-extensions"] | type) != "array" then ["file-extensions is not a list"] else [] end))
+       + [ $sc.properties | to_entries[] | .key as $k | .value as $p
+           | select($a | has($k)) | $a[$k] as $v
+           | if ($p.type != null) and ($v | typeok($p.type) | not)
+               then "\($k) is not a \($p.type)"
+             elif ($p.enum != null) and (($p.enum | index($v)) == null)
+               then "\($k) has unknown value \($v | tojson)"
+             elif ($p.minLength != null) and (($v | length) < $p.minLength)
+               then "\($k) is empty"
+             elif ($p.minimum != null) and ($v < $p.minimum)
+               then "\($k) is below \($p.minimum)"
+             elif ($p.items.type != null) and ([$v[] | select(typeok($p.items.type) | not)] | length > 0)
+               then "\($k) has an entry that is not a \($p.items.type)"
+             else empty end ])
     | join(", ")' "$d/adapter.json" 2>/dev/null || printf 'adapter.json could not be checked'
 }
 
-# Discover adapter directories under <root>. An adapter is any direct child
-# directory whose name does not begin with '_' (the meta-directories
-# `_schema/` and helpers like `_contract-helper.bash` are skipped).
+# _discover_adapters <root> — set DISCOVERED to the adapter names under
+# <root>. An adapter is a direct child directory whose name does not begin
+# with '_' and that holds an adapter.json (other directories, such as
+# mutation or publishing tools, are deliberately not registry adapters).
+# Runs in the current shell so a strict-mode error stops the script; in
+# strict mode a child directory that cannot be read or searched, or an
+# adapter.json that is not a readable file, is an error.
+DISCOVERED=()
 _discover_adapters() {
-  local root="$1"
+  local root="$1" d base
+  DISCOVERED=()
   [ -d "$root" ] || return 0
-  local d
   for d in "$root"/*; do
+    [ -e "$d" ] || continue
     [ -d "$d" ] || continue
-    local base; base="$(basename "$d")"
+    base="$(basename "$d")"
     case "$base" in
       _*) continue ;;
     esac
+    if [ "$STRICT" -eq 1 ]; then
+      { [ -r "$d" ] && [ -x "$d" ]; } || die "adapter directory cannot be read: $d"
+      if [ -e "$d/adapter.json" ]; then
+        { [ -f "$d/adapter.json" ] && [ -r "$d/adapter.json" ]; } \
+          || die "adapter.json cannot be read: $d/adapter.json"
+      fi
+    fi
     [ -f "$d/adapter.json" ] || continue
-    printf '%s\n' "$base"
+    DISCOVERED+=("$base")
   done
 }
 
 # _read_field <adapter-dir> <field> — extract a top-level field from
-# adapter.json. Empty string when missing or malformed.
+# adapter.json. Empty string when the field is absent. A read failure is an
+# error in strict mode and an empty string otherwise.
 _read_field() {
-  local d="$1" f="$2"
-  jq -r --arg f "$f" '.[$f] // ""' "$d/adapter.json" 2>/dev/null || printf ''
+  local d="$1" f="$2" v
+  if v="$(jq -r --arg f "$f" '.[$f] // ""' "$d/adapter.json" 2>/dev/null)"; then
+    printf '%s' "$v"
+  elif [ "$STRICT" -eq 1 ]; then
+    return 1
+  fi
 }
 
 _probe_availability() {
@@ -180,15 +209,10 @@ declare -a CUSTOM_NAMES=()
 # Only custom adapters with valid metadata shadow a shipped adapter.
 declare -a VALID_CUSTOM_NAMES=()
 
-while IFS= read -r name; do
-  [ -n "$name" ] || continue
-  BUILTIN_NAMES+=("$name")
-done < <(_discover_adapters "$BUILTIN_ROOT")
-
-while IFS= read -r name; do
-  [ -n "$name" ] || continue
-  CUSTOM_NAMES+=("$name")
-done < <(_discover_adapters "$CUSTOM_ROOT")
+_discover_adapters "$BUILTIN_ROOT"
+BUILTIN_NAMES=("${DISCOVERED[@]:-}")
+_discover_adapters "$CUSTOM_ROOT"
+CUSTOM_NAMES=("${DISCOVERED[@]:-}")
 
 _is_in() {
   local needle="$1"; shift
@@ -208,10 +232,10 @@ for name in "${CUSTOM_NAMES[@]:-}"; do
     continue
   fi
   VALID_CUSTOM_NAMES+=("$name")
-  cat="$(_read_field "$d" category)"
-  ver="$(_read_field "$d" version-range)"
-  prov="$(_read_field "$d" provider)"
-  rp="$(_read_field "$d" runtime-profile)"
+  cat="$(_read_field "$d" category)" || die "cannot read category of $name"
+  ver="$(_read_field "$d" version-range)" || die "cannot read version-range of $name"
+  prov="$(_read_field "$d" provider)" || die "cannot read provider of $name"
+  rp="$(_read_field "$d" runtime-profile)" || die "cannot read runtime-profile of $name"
   avail="$(_probe_availability "$d")"
   ROWS+=("${cat:-uncategorized}	$name	$ver	$prov	$rp	$avail	[custom]")
 done
@@ -226,10 +250,10 @@ for name in "${BUILTIN_NAMES[@]:-}"; do
     warn "skipping malformed adapter.json under built-in: $name"
     continue
   fi
-  cat="$(_read_field "$d" category)"
-  ver="$(_read_field "$d" version-range)"
-  prov="$(_read_field "$d" provider)"
-  rp="$(_read_field "$d" runtime-profile)"
+  cat="$(_read_field "$d" category)" || die "cannot read category of $name"
+  ver="$(_read_field "$d" version-range)" || die "cannot read version-range of $name"
+  prov="$(_read_field "$d" provider)" || die "cannot read provider of $name"
+  rp="$(_read_field "$d" runtime-profile)" || die "cannot read runtime-profile of $name"
   avail="$(_probe_availability "$d")"
   badge=""
   if _is_in "$name" "${VALID_CUSTOM_NAMES[@]:-}"; then

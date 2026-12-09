@@ -16,7 +16,9 @@
 # The config is parsed as YAML (quoted keys are fine). A config that cannot
 # be read or parsed, a `tools:` value that is not a mapping, a category that
 # is not a mapping with a non-empty provider name, or a malformed scheduled
-# entry is an error: exit 1 with the reason on stderr. The reserved
+# entry, or a placement that is not one of the schema's placement values, is
+# an error: exit 1 with the reason on stderr. Only an absent or null value
+# takes a default (no tools, no scheduled entries, the default placement). The reserved
 # `aggregation` key holds settings, not a tool category, and is skipped.
 #
 # Exit codes: 0 — read (possibly no tools); 1 — error.
@@ -54,10 +56,26 @@ command -v jq >/dev/null 2>&1 || die "jq is required to read $CONFIG"
 doc="$(yq -o=json '.' "$CONFIG" 2>/dev/null)" || die "cannot parse $CONFIG as YAML"
 [ -n "$doc" ] || doc="null"
 
-rows="$(jq -r '
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+CONFIG_SCHEMA="$SCRIPT_DIR/../../../schemas/project-config.schema.json"
+placements="$(jq -c '.definitions.testPlacement.enum' "$CONFIG_SCHEMA" 2>/dev/null)" \
+  || die "cannot read the placement values from $CONFIG_SCHEMA"
+[ -n "$placements" ] && [ "$placements" != "null" ] \
+  || die "no placement values in $CONFIG_SCHEMA"
+
+# Only an absent or null value takes a default; false, strings, numbers and
+# other wrong types are errors.
+rows="$(jq -r --argjson placements "$placements" '
   def bad($m): error($m);
+  def placement($where; $default):
+    if has("placement") and .placement != null then
+      if (.placement | type) != "string" then bad("\($where).placement is not a name")
+      elif ($placements | index(.placement)) == null
+      then bad("\($where).placement \(.placement | tojson) is not one of \($placements | join(", "))")
+      else .placement end
+    else $default end;
   (if . == null then {} elif type == "object" then . else bad("the config is not a mapping") end)
-  | (.tools // {})
+  | (if has("tools") and .tools != null then .tools else {} end)
   | if type != "object" then bad("tools: is not a mapping") else . end
   | to_entries[]
   | select(.key != "aggregation")
@@ -67,11 +85,13 @@ rows="$(jq -r '
     elif ((.provider | type) != "string") or (.provider == "")
     then bad("tools.\($cat).provider is missing or not a name")
     else . end
-  | ([$cat, .provider, (.placement // "ci-pre-merge"), "gate"]),
-    ((.scheduled // []) | if type != "array" then bad("tools.\($cat).scheduled is not a list") else .[] end
+  | ([$cat, .provider, placement("tools.\($cat)"; "ci-pre-merge"), "gate"]),
+    ((if has("scheduled") and .scheduled != null then .scheduled else [] end)
+      | if type != "array" then bad("tools.\($cat).scheduled is not a list") else .[] end
       | if type == "string" and . != "" then [$cat, ., "ci-post-merge", "scheduled"]
         elif type == "object" and (.provider | type) == "string" and .provider != ""
-        then [$cat, .provider, (.placement // "ci-post-merge"), "scheduled"]
+        then [$cat, .provider, placement("tools.\($cat).scheduled entry"; "ci-post-merge"),
+              "scheduled"]
         else bad("tools.\($cat).scheduled has an entry without a provider name") end)
   | @tsv
 ' <<<"$doc" 2>&1)" || die "invalid tools: in $CONFIG: ${rows#jq: error (at <stdin>:*): }"
