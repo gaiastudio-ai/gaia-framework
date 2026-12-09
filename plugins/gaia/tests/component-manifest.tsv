@@ -363,6 +363,7 @@ core	review-parity/gaia-review-security/evidence-judgment-parity.bats
 core	review-parity/gaia-test-automate/action-skill-contract.bats
 core	review-parity/gaia-test-e2e/action-skill-contract.bats
 core	review-parity/gaia-test-perf/action-skill-contract.bats
+core	review-round-abandon.bats
 core	review-rubric-rebind.bats
 core	review-semaphore.bats
 core	round-lifecycle-integration.bats
@@ -818,6 +819,7 @@ scripts-sprint	resolve-story-file-coverage-stub.bats
 scripts-sprint	resolve-story-file.bats
 scripts-sprint	sprint-close-env-isolation-guard.bats
 scripts-sprint	sprint-close-sentinel-unconditional.bats
+scripts-sprint	sprint-plan-doc-and-gates.bats
 scripts-sprint	sprint-progress-audit.bats
 scripts-sprint	sprint-state-advance.bats
 scripts-sprint	sprint-state-detect-auto-close.bats

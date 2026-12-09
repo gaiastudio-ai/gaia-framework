@@ -816,6 +816,7 @@
 5	quality-gates.bats	6
 5	resolve-publish-adapter.bats	1
 5	review-gate-proof-of-execution.bats	8
+5	review-round-abandon.bats	6
 5	review-rubric-rebind.bats	3
 5	review-runner.bats	2
 5	review-summary-gen-canonical-relpaths.bats	1
@@ -856,3 +857,4 @@
 5	worktree-chain-scripts.bats	62
 5	yolo-mode-sentinel.bats	1
 1	dev-story-review-before-merge.bats
+1	sprint-plan-doc-and-gates.bats	16

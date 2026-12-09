@@ -4083,14 +4083,16 @@ cmd_init() {
           printf 'sprint_id: "%s"\n' "$sprint_id"
           printf 'generated_by: sprint-state.sh %s\n' "$init_verb"
           printf 'generated_at: "%s"\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          printf 'plan_status: stub\n'
           [ -n "$start_date" ]      && printf 'start_date: "%s"\n' "$start_date"
           [ -n "$end_date" ]        && printf 'end_date: "%s"\n' "$end_date"
           printf -- '---\n\n'
           printf '# Sprint plan: %s\n\n' "$sprint_id"
-          printf 'This stub was emitted by `sprint-state.sh %s`.\n\n' "$init_verb"
-          printf '## Goals\n\n_(populated by /gaia-sprint-plan Step 4)_\n\n'
-          printf '## Selected stories\n\n_(populated by /gaia-sprint-plan Step 5)_\n\n'
-          printf '## Notes\n\n_(populated by /gaia-sprint-plan Step 6)_\n'
+          printf 'This stub was emitted by `sprint-state.sh %s`. It is NOT the sprint plan\n' "$init_verb"
+          printf 'yet: `/gaia-sprint-plan` replaces it in the same run.\n\n'
+          printf '## Goals\n\n_(not written yet)_\n\n'
+          printf '## Selected stories\n\n_(not written yet)_\n\n'
+          printf '## Notes\n\n_(not written yet)_\n'
         } > "$_plan_file" 2>/dev/null || true
       fi
       return 0
@@ -4152,10 +4154,11 @@ cmd_init() {
   # Emit a sprint-plan/{id}-plan.md stub so the documented sprint-plan layout
   # is non-empty even when the operator drove sprint commit via direct
   # `sprint-state.sh init`/`inject` rather than the /gaia-sprint-plan SKILL
-  # Step 7 LLM-write path. The stub carries the canonical frontmatter + a
-  # planning-intent body the LLM authoring path can overwrite with the richer
-  # narrative on the next /gaia-sprint-plan invocation. Idempotent: skip when
-  # the file already exists (preserves any LLM-enrichment work done already).
+  # Step 7 LLM-write path. The stub carries the canonical frontmatter, a
+  # `plan_status: stub` marker and a placeholder body; /gaia-sprint-plan
+  # replaces it in the same run, and its plan-doc-check.sh refuses a plan that
+  # still carries the marker. Idempotent: skip when the file already exists
+  # (preserves a plan that was already written).
   _plan_dir="${IMPLEMENTATION_ARTIFACTS:-${PROJECT_ROOT:+${PROJECT_ROOT%/}/}.gaia/artifacts/implementation-artifacts}/sprint-plan"
   _plan_file="${_plan_dir}/${sprint_id}-plan.md"
   if [ ! -e "$_plan_file" ]; then
@@ -4166,18 +4169,19 @@ cmd_init() {
       printf 'sprint_id: "%s"\n' "$sprint_id"
       printf 'generated_by: sprint-state.sh %s\n' "$init_verb"
       printf 'generated_at: "%s"\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      printf 'plan_status: stub\n'
       [ -n "$start_date" ]      && printf 'start_date: "%s"\n' "$start_date"
       [ -n "$end_date" ]        && printf 'end_date: "%s"\n' "$end_date"
       printf -- '---\n\n'
       printf '# Sprint plan: %s\n\n' "$sprint_id"
       printf 'This stub was emitted by `sprint-state.sh %s` so the sprint-plan/\n' "$init_verb"
-      printf 'directory has a non-empty entry per the canonical layout. The\n'
-      printf '`/gaia-sprint-plan` SKILL.md Step 7 LLM-write path enriches this\n'
-      printf 'file with the goals, selected stories, dependency notes, and\n'
-      printf 'capacity calculation on the next invocation.\n\n'
-      printf '## Goals\n\n_(populated by /gaia-sprint-plan Step 4)_\n\n'
-      printf '## Selected stories\n\n_(populated by /gaia-sprint-plan Step 5)_\n\n'
-      printf '## Notes\n\n_(populated by /gaia-sprint-plan Step 6)_\n'
+      printf 'directory has an entry per the canonical layout. It is NOT the sprint\n'
+      printf 'plan yet: `/gaia-sprint-plan` replaces it, in the same run, with the\n'
+      printf 'goals, selected stories, dependency notes and capacity check, and\n'
+      printf 'removes the `plan_status: stub` marker.\n\n'
+      printf '## Goals\n\n_(not written yet)_\n\n'
+      printf '## Selected stories\n\n_(not written yet)_\n\n'
+      printf '## Notes\n\n_(not written yet)_\n'
     } > "$_plan_file" 2>/dev/null || true
     printf '%s: emitted sprint-plan stub at %s\n' "$init_verb" "$_plan_file" >&2
   fi

@@ -438,6 +438,9 @@ Flags:
                      Proof-of-execution: path to execution-evidence.json.
                      Required (in addition to --report) for test-execution
                      gates: "QA Tests", "Test Automation", "Test Review".
+                     A FAILED verdict on "Test Automation" or "Test Review"
+                     needs only --report (a review-only pass runs no
+                     tests); PASSED always needs it.
   --report-missing-reason <reason>
                      Explicit escape hatch when no report exists (e.g. FAILED
                      verdict with no salvageable report). Suppresses the
@@ -1516,9 +1519,19 @@ main() {
               die "proof-of-execution: $verdict verdict for gate '$gate_name' requires --report <path> or --report-missing-reason <reason>"
             fi
             # Test-execution gates additionally require execution evidence.
+            # Exception: Test Automation and Test Review can run as
+            # review-only passes that execute nothing, so a FAILED verdict
+            # from them is recorded with its report alone. PASSED always
+            # needs evidence, and QA Tests always runs the suites.
             case "$gate_name" in
               "QA Tests"|"Test Automation"|"Test Review")
-                if [ -z "$execution_evidence" ] && [ -z "$report_missing_reason" ]; then
+                local _ev_required=1
+                if [ "$verdict" = "FAILED" ] && [ -n "$report_path" ]; then
+                  case "$gate_name" in
+                    "Test Automation"|"Test Review") _ev_required=0 ;;
+                  esac
+                fi
+                if [ "$_ev_required" -eq 1 ] && [ -z "$execution_evidence" ] && [ -z "$report_missing_reason" ]; then
                   die "proof-of-execution: gate '$gate_name' is a test-execution gate; $verdict verdict requires --execution-evidence <path> (or --report-missing-reason <reason>)"
                 fi
                 if [ -n "$execution_evidence" ] && [ ! -f "$execution_evidence" ]; then

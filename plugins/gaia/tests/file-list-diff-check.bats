@@ -254,3 +254,197 @@ EOF
   [[ "$output" == *"divergence"* ]]
   [[ "$output" == *"b.ts"* ]]
 }
+
+# --- Diff base without a remote ---
+
+# _solo_repo_on <branch>: no remote; a.ts and b.ts committed on <branch>.
+_solo_repo_on() {
+  cd "$TEST_TMP"
+  git init -q -b "$1" .
+  git config user.email test@example.com
+  git config user.name test
+  mkdir -p gaia-public/plugins/gaia/scripts
+  echo one > gaia-public/plugins/gaia/scripts/a.ts
+  echo two > gaia-public/plugins/gaia/scripts/b.ts
+  git add -A && git commit -q -m init
+}
+
+# _failing_remote_git: a git wrapper whose `git remote` read fails.
+_failing_remote_git() {
+  local real
+  real="$(command -v git)"
+  mkdir -p "$BATS_TEST_TMPDIR/failgit"
+  cat > "$BATS_TEST_TMPDIR/failgit/git" <<SH
+#!/usr/bin/env bash
+for a in "\$@"; do
+  if [ "\$a" = remote ]; then echo "fatal: injected remote read failure" >&2; exit 128; fi
+done
+exec "$real" "\$@"
+SH
+  chmod +x "$BATS_TEST_TMPDIR/failgit/git"
+}
+
+@test "no remote, local main: divergence is computed against the local branch" {
+  _solo_repo_on main
+  git checkout -q -b feat/story
+  echo changed > gaia-public/plugins/gaia/scripts/a.ts
+  echo new > gaia-public/plugins/gaia/scripts/c.ts
+  git add -A && git commit -q -m change
+  write_story_with_filelist
+  run --separate-stderr "$SCRIPT" --story-file "$STORY" --repo "$TEST_TMP"
+  [ "$status" -eq 0 ]
+  [[ "$stderr" != *"base ref not found"* ]]
+  # a.ts and c.ts are listed and changed against main; b.ts is unchanged.
+  [[ "$output" == *'"extra_in_file_list":[]'* ]]
+  [[ "$output" != *"b.ts"* ]]
+}
+
+@test "a tag with the base branch's name does not hide changed files" {
+  _solo_repo_on main
+  git checkout -q -b feat/story
+  echo changed > gaia-public/plugins/gaia/scripts/a.ts
+  echo changed > gaia-public/plugins/gaia/scripts/b.ts
+  git add -A && git commit -q -m change
+  git tag main
+  write_story_with_filelist
+  run --separate-stderr "$SCRIPT" --story-file "$STORY" --repo "$TEST_TMP"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"file-list-divergence"* ]]
+  [[ "$output" == *"b.ts"* ]]
+}
+
+@test "no remote and no integration branch: all tracked files at HEAD are compared" {
+  _solo_repo_on unusual-name
+  write_story_with_filelist
+  run --separate-stderr "$SCRIPT" --story-file "$STORY" --repo "$TEST_TMP"
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"all tracked files present at HEAD"* ]]
+  [[ "$output" == *"file-list-divergence"* ]]
+  [[ "$output" == *"b.ts"* ]]
+}
+
+@test "committed files on a checked-out main are not hidden by main being its own base" {
+  _solo_repo_on main
+  write_story_with_filelist
+  run --separate-stderr "$SCRIPT" --story-file "$STORY" --repo "$TEST_TMP"
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"all tracked files present at HEAD"* ]]
+  [[ "$output" == *"b.ts"* ]]
+}
+
+@test "a detached checkout at the main tip does not use main as its base" {
+  _solo_repo_on main
+  git checkout -q --detach main
+  write_story_with_filelist
+  run --separate-stderr "$SCRIPT" --story-file "$STORY" --repo "$TEST_TMP"
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"all tracked files present at HEAD"* ]]
+  [[ "$output" == *"b.ts"* ]]
+}
+
+@test "an explicit base that is checked out is not compared with itself" {
+  _solo_repo_on main
+  write_story_with_filelist
+  run --separate-stderr "$SCRIPT" --story-file "$STORY" --base main --repo "$TEST_TMP"
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"all tracked files present at HEAD"* ]]
+  [[ "$output" == *"b.ts"* ]]
+}
+
+@test "remote present but no base ref: the check is still skipped with a warning" {
+  _solo_repo_on unusual-name
+  git init --bare -q "$BATS_TEST_TMPDIR/empty-remote.git"
+  git remote add origin "$BATS_TEST_TMPDIR/empty-remote.git"
+  write_story_with_filelist
+  run --separate-stderr "$SCRIPT" --story-file "$STORY" --repo "$TEST_TMP"
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"base ref not found"* ]]
+}
+
+@test "a failed remote read skips the check instead of widening the scope" {
+  _solo_repo_on unusual-name
+  write_story_with_filelist
+  _failing_remote_git
+  PATH="$BATS_TEST_TMPDIR/failgit:$PATH" \
+    run --separate-stderr "$SCRIPT" --story-file "$STORY" --repo "$TEST_TMP"
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"cannot read the repository remotes"* ]]
+  [[ "$stderr" != *"all tracked files present at HEAD"* ]]
+  [[ "$output" != *"file-list-divergence"* ]]
+}
+
+# --- Explicit base given as a qualified reference ---
+
+# _staging_behind_main: origin has staging and main; main has one more commit
+# that changes b.ts. The story branch starts from main and changes a.ts. The
+# repository sits in its own directory so the story file stays untracked
+# outside it.
+_staging_behind_main() {
+  git init -q --bare "$BATS_TEST_TMPDIR/origin.git"
+  git init -q -b main "$TEST_TMP/repo"
+  cd "$TEST_TMP/repo"
+  git config user.email test@example.com
+  git config user.name test
+  mkdir -p gaia-public/plugins/gaia/scripts
+  echo one > gaia-public/plugins/gaia/scripts/a.ts
+  echo two > gaia-public/plugins/gaia/scripts/b.ts
+  git add -A && git commit -q -m init
+  git branch staging
+  echo main-only > gaia-public/plugins/gaia/scripts/b.ts
+  git commit -qam main-only
+  git remote add origin "$BATS_TEST_TMPDIR/origin.git"
+  git push -q origin main staging
+  git fetch -q origin
+  git checkout -q -b feat/story
+  echo changed > gaia-public/plugins/gaia/scripts/a.ts
+  git commit -qam story
+}
+
+_STAGING_DIVERGENCE='{"warning":"file-list-divergence","reason":"divergence","missing_from_file_list":["gaia-public/plugins/gaia/scripts/b.ts"],"extra_in_file_list":["gaia-public/plugins/gaia/scripts/c.ts"]}'
+
+@test "--base origin/staging compares against staging, not a different main" {
+  _staging_behind_main
+  write_story_with_filelist
+  run --separate-stderr "$SCRIPT" --story-file "$STORY" --base origin/staging --repo "$TEST_TMP/repo"
+  [ "$status" -eq 0 ]
+  [ "$output" = "$_STAGING_DIVERGENCE" ]
+}
+
+@test "--base refs/remotes/origin/staging compares against that exact ref" {
+  _staging_behind_main
+  write_story_with_filelist
+  run --separate-stderr "$SCRIPT" --story-file "$STORY" \
+    --base refs/remotes/origin/staging --repo "$TEST_TMP/repo"
+  [ "$status" -eq 0 ]
+  [ "$output" = "$_STAGING_DIVERGENCE" ]
+}
+
+@test "--base refs/heads/staging compares against the local branch" {
+  _staging_behind_main
+  write_story_with_filelist
+  run --separate-stderr "$SCRIPT" --story-file "$STORY" \
+    --base refs/heads/staging --repo "$TEST_TMP/repo"
+  [ "$status" -eq 0 ]
+  [ "$output" = "$_STAGING_DIVERGENCE" ]
+}
+
+@test "a qualified base that does not exist skips the check instead of using another branch" {
+  _staging_behind_main
+  write_story_with_filelist
+  run --separate-stderr "$SCRIPT" --story-file "$STORY" --base origin/release --repo "$TEST_TMP/repo"
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"base ref not found: refs/remotes/origin/release"* ]]
+  [ -z "$output" ]
+}
+
+@test "a tag or commit given as the base is reported as unsupported, not replaced" {
+  _staging_behind_main
+  git tag v1 staging
+  write_story_with_filelist
+  for base in v1 refs/tags/v1 "$(git rev-parse staging)"; do
+    run --separate-stderr "$SCRIPT" --story-file "$STORY" --base "$base" --repo "$TEST_TMP/repo"
+    [ "$status" -eq 0 ]
+    [[ "$stderr" == *"unsupported base"* ]]
+    [ -z "$output" ]
+  done
+}

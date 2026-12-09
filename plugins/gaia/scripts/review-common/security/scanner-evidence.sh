@@ -29,6 +29,8 @@ SCRIPT_NAME="scanner-evidence.sh"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # Navigate to the plugin scripts root: review-common/security -> scripts
 PLUGIN_SCRIPTS="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# shellcheck source=SCRIPTDIR/../../lib/diff-base.sh
+. "$PLUGIN_SCRIPTS/lib/diff-base.sh" || { printf 'scanner-evidence.sh: cannot load lib/diff-base.sh\n' >&2; exit 1; }
 PROBE="$PLUGIN_SCRIPTS/tool-availability-probe.sh"
 BUILTIN_ADAPTERS="${BUILTIN_ADAPTERS_DIR:-$PLUGIN_SCRIPTS/adapters}"
 
@@ -249,39 +251,47 @@ elif [ -d "$REPO_PATH" ]; then
   # this story changed, not the whole repository.
   _story_file="$story_dir/story.md"
   if command -v git >/dev/null 2>&1 && git -C "$REPO_PATH" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    # Resolve the diff base branch from the framework's promotion chain
-    # first, then fall back to the remote default, then common names.
+    # Resolve the diff base (lib/diff-base.sh). A configured promotion-chain
+    # branch is authoritative; otherwise the remote default branch, then
+    # common names, each tried on origin and then locally. Only a repository
+    # with no remote and no integration branch diffs from the empty tree
+    # (all tracked files present at HEAD), and that wider scope is announced.
     _integration_branch=""
     if [ -f "$_config_file" ] && command -v yq >/dev/null 2>&1; then
       _integration_branch="$(yq -r '.ci_cd.promotion_chain[0].branch // ""' "$_config_file" 2>/dev/null)" || _integration_branch=""
     fi
+    _remote_default=""
     if [ -z "$_integration_branch" ]; then
-      # Detect the default branch from the remote.
-      _integration_branch="$(git -C "$REPO_PATH" symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's|^refs/remotes/origin/||')" || _integration_branch=""
+      _remote_default="$(git -C "$REPO_PATH" symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's|^refs/remotes/origin/||')" || _remote_default=""
     fi
-    if [ -z "$_integration_branch" ]; then
-      # Last resort: check common branch names.
-      for _try_branch in main master staging; do
-        if git -C "$REPO_PATH" rev-parse --verify "origin/$_try_branch" >/dev/null 2>&1; then
-          _integration_branch="$_try_branch"
-          break
-        fi
-      done
-    fi
-    # Diff from merge base to HEAD — the story's changed files.
+    _resolve_rc=0
+    _resolved="$(diff_base_resolve "$REPO_PATH" "$_integration_branch" "$_remote_default" main master staging)" || _resolve_rc=$?
     _base=""
-    if [ -n "$_integration_branch" ]; then
-      _base="$(git -C "$REPO_PATH" merge-base HEAD "origin/$_integration_branch" 2>/dev/null)" || _base=""
+    if [ "$_resolve_rc" -eq 0 ]; then
+      _base_id="$(printf '%s\n' "$_resolved" | cut -f1)"
+      case "$(printf '%s\n' "$_resolved" | cut -f2)" in
+        empty-tree)
+          _base="$_base_id"
+          printf '%s: no integration branch and no remote; scanning all tracked files present at HEAD.\n' "$SCRIPT_NAME" >&2
+          ;;
+        *)
+          # Diff from the merge base to HEAD: the story's changed files.
+          _base="$(git -C "$REPO_PATH" merge-base HEAD "$_base_id" 2>/dev/null)" || _base=""
+          ;;
+      esac
     fi
     if [ -n "$_base" ]; then
       # Only include files that exist (--diff-filter=d excludes deletions).
       git -C "$REPO_PATH" diff --diff-filter=d --name-only "$_base"..HEAD 2>/dev/null > "$_file_list_tmp"
     fi
-    # If no base could be resolved, the run is incomplete — do not fall back
-    # to the whole repo, which would be a performance and correctness issue.
-    if [ -z "$_base" ] && [ ! -s "$_file_list_tmp" ]; then
-      printf '%s: cannot resolve diff base (no integration branch found). Run is incomplete.\n' "$SCRIPT_NAME" >&2
-      printf '%s: set ci_cd.promotion_chain[0].branch in project config or ensure origin has a default branch.\n' "$SCRIPT_NAME" >&2
+    # If no base could be resolved, the run is incomplete — never fall back
+    # to another branch or to the whole repository.
+    if [ -z "$_base" ]; then
+      if [ "$_resolve_rc" -eq 0 ]; then
+        _resolved="no merge base with the integration branch"
+      fi
+      printf '%s: cannot resolve diff base (%s). Run is incomplete.\n' "$SCRIPT_NAME" "$_resolved" >&2
+      printf '%s: set ci_cd.promotion_chain[0].branch in project config, or create that branch on origin or locally.\n' "$SCRIPT_NAME" >&2
       # Write an incomplete manifest and exit 2.
       mkdir -p "$EVIDENCE_DIR"
       manifest="$(jq -nc \
