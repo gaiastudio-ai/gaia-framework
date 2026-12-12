@@ -91,6 +91,7 @@ roster_keys="$(read_stories_or_items "$SPRINT_YAML" | cut -f1)"
 unmaterialized=""
 not_ready=""
 missing_atdd=""
+atdd_in_flight_reports=""
 
 while IFS= read -r key; do
   [ -n "$key" ] || continue
@@ -103,11 +104,14 @@ while IFS= read -r key; do
     continue   # can't check status/atdd without a file
   fi
 
-  # (1) ready-for-dev? status from the story FILE (source of truth)
+  # (1) status check: ready-for-dev and in-flight (in-progress, review, done)
+  # are acceptable for activation. Backlog, empty/unknown, and other states
+  # are still refused.
   st="$(awk '/^status:[[:space:]]*/{sub(/^status:[[:space:]]*/,""); gsub(/["\x27]/,""); sub(/[[:space:]]+$/,""); print; exit}' "$sf" 2>/dev/null)"
-  if [ "$st" != "ready-for-dev" ]; then
-    not_ready="${not_ready}${not_ready:+ }${key}(${st:-unknown})"
-  fi
+  case "${st:-}" in
+    ready-for-dev|in-progress|review|done) ;;  # acceptable
+    *) not_ready="${not_ready}${not_ready:+ }${key}(${st:-unknown})" ;;
+  esac
 
   # (2) ATDD-required (high-risk)? Use the shared resolver for the primary
   # check (nested canonical, legacy stories/, flat per-story), then fall back
@@ -135,7 +139,15 @@ while IFS= read -r key; do
     if [ "$atdd_found" -eq 0 ] && [ -f "$TEST_ARTIFACTS/atdd-${epic_key}.md" ]; then
       atdd_found=1
     fi
-    [ "$atdd_found" -eq 0 ] && missing_atdd="${missing_atdd}${missing_atdd:+ }${key}"
+    if [ "$atdd_found" -eq 0 ]; then
+      # In-flight stories (already started) are reported but do not refuse.
+      case "${st:-}" in
+        in-progress|review|done)
+          atdd_in_flight_reports="${atdd_in_flight_reports}${atdd_in_flight_reports:+ }${key}" ;;
+        *)
+          missing_atdd="${missing_atdd}${missing_atdd:+ }${key}" ;;
+      esac
+    fi
   fi
 done <<EOF
 $roster_keys
@@ -163,6 +175,10 @@ EOF
     capacity_detail="$(printf '%s' "$cap_json" | jq -rc '{depth:.critical_path_depth, coherence:.coherence_count, wall_clock:.wall_clock_minutes}' 2>/dev/null || echo flagged)"
   fi
 fi
+
+# ---------- Advisory: in-flight high-risk stories missing ATDD ----------
+[ -n "$atdd_in_flight_reports" ] && \
+  printf '  advisory: in-flight high-risk stories without ATDD: %s\n' "$atdd_in_flight_reports"
 
 # ---------- Verdict ----------
 refused=0

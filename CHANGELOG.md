@@ -9,6 +9,16 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
 
 ## [Unreleased]
 
+### Changed
+- dev-story Step 2a now resolves the story's own sprint file in concurrent
+  mode and auto-activates it, instead of reading the compatibility proxy.
+- The planned-to-active readiness gate accepts sprints with stories already
+  in progress, review, or done (in-flight), while still refusing backlog or
+  unmaterialized stories.
+- The sprint-level planned-to-active transition is now serialised under the
+  lifecycle lock, preventing a race when two dev-story runs activate the
+  same planned sprint concurrently.
+
 ### QA review: bounded story-scoped test runs
 
 #### Fixed
