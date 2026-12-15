@@ -15,6 +15,7 @@ setup_file() {
 }
 
 setup() {
+  unset PROJECT_ROOT CLAUDE_PROJECT_ROOT GAIA_PROJECT_ROOT PROJECT_PATH
   REPO_ROOT="$(cd "$BATS_TEST_DIRNAME/../../.." && pwd)"
   SCRIPT="$REPO_ROOT/plugins/gaia/skills/gaia-dev-story/scripts/activate-story-sprint.sh"
   SPRINT_STATE="$REPO_ROOT/plugins/gaia/scripts/sprint-state.sh"
@@ -447,7 +448,7 @@ YAML
   [ -n "$step2a_block" ] \
     || { echo "Step 2a block not found in SKILL.md" >&2; false; }
 
-  echo "$step2a_block" | grep -q 'activate-story-sprint\.sh' \
+  grep -q 'activate-story-sprint\.sh' <<< "$step2a_block" \
     || { echo "Step 2a should name activate-story-sprint.sh, got:" >&2; echo "$step2a_block" >&2; false; }
 }
 
@@ -463,7 +464,7 @@ YAML
 
   # The old instruction "read .gaia/state/sprint-status.yaml" should be absent
   # from Step 2a (the activation script resolves internally via resolve-file).
-  if echo "$step2a_block" | grep -q 'read.*\.gaia/state/sprint-status\.yaml'; then
+  if grep -q 'read.*\.gaia/state/sprint-status\.yaml' <<< "$step2a_block"; then
     echo "Step 2a should NOT instruct reading sprint-status.yaml, but it does:" >&2
     echo "$step2a_block" >&2
     false
