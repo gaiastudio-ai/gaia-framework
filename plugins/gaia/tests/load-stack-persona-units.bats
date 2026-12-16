@@ -158,3 +158,91 @@ _load_helpers() {
   run detect_stack_from_files "$root"
   [ "$status" -ne 0 ]
 }
+
+# ---------------------------------------------------------------------------
+# Declared-stack helpers
+# ---------------------------------------------------------------------------
+
+_load_declared_helpers() {
+  local tmp
+  tmp="$(mktemp -t persona-helpers.XXXXXX)"
+  awk '
+    /^detect_stack_from_files\(\) \{/,/^\}/ { print; next }
+    /^language_to_canonical\(\) \{/,/^\}/ { print; next }
+    /^find_project_config\(\) \{/,/^\}/ { print; next }
+    /^declared_stack_languages\(\) \{/,/^\}/ { print; next }
+    /^resolve_declared_stack\(\) \{/,/^\}/ { print; next }
+  ' "$SCRIPT" > "$tmp"
+  # shellcheck disable=SC1090
+  source "$tmp"
+  rm -f "$tmp"
+}
+
+_cfg_with_languages() {
+  local root="$1"; shift
+  mkdir -p "$root/.gaia/config"
+  {
+    printf 'stacks:\n'
+    local l; for l in "$@"; do
+      printf '  - name: s-%s\n    language: %s\n    paths: ["src/**"]\n' "$l" "$l"
+    done
+    printf 'platforms: []\n'
+  } > "$root/.gaia/config/project-config.yaml"
+}
+
+@test "language_to_canonical: typescript -> ts-dev, bash -> bash-dev, canonical passthrough" {
+  _load_declared_helpers
+  [ "$(language_to_canonical typescript)" = "ts-dev" ]
+  [ "$(language_to_canonical TypeScript)" = "ts-dev" ]
+  [ "$(language_to_canonical bash)" = "bash-dev" ]
+  [ "$(language_to_canonical golang)" = "go-dev" ]
+  [ "$(language_to_canonical java-dev)" = "java-dev" ]
+}
+
+@test "language_to_canonical: unknown language returns non-zero" {
+  _load_declared_helpers
+  run language_to_canonical cobol
+  [ "$status" -ne 0 ]
+  [ -z "$output" ]
+}
+
+@test "find_project_config: finds .gaia/config/project-config.yaml, fails when absent" {
+  _load_declared_helpers
+  local root="$TEST_TMP/proj-cfg"
+  _cfg_with_languages "$root" python
+  unset GAIA_SHARED_CONFIG
+  [ "$(find_project_config "$root")" = "$root/.gaia/config/project-config.yaml" ]
+  run find_project_config "$TEST_TMP/nowhere"
+  [ "$status" -ne 0 ]
+}
+
+@test "declared_stack_languages: lists languages in declaration order" {
+  _load_declared_helpers
+  local root="$TEST_TMP/proj-langs"
+  _cfg_with_languages "$root" typescript python
+  got="$(declared_stack_languages "$root/.gaia/config/project-config.yaml" | tr '\n' ' ')"
+  [ "$got" = "typescript python " ]
+}
+
+@test "resolve_declared_stack: several declared stacks prefer the marker match" {
+  _load_declared_helpers
+  local root="$TEST_TMP/proj-multi"
+  _cfg_with_languages "$root" typescript python
+  : > "$root/requirements.txt"
+  [ "$(resolve_declared_stack "$root")" = "python-dev" ]
+}
+
+@test "resolve_declared_stack: marker outside the declared set yields the first declared" {
+  _load_declared_helpers
+  local root="$TEST_TMP/proj-first"
+  _cfg_with_languages "$root" typescript python
+  : > "$root/go.mod"
+  [ "$(resolve_declared_stack "$root")" = "ts-dev" ]
+}
+
+@test "resolve_declared_stack: no config returns non-zero" {
+  _load_declared_helpers
+  local root="$TEST_TMP/proj-nocfg"; mkdir -p "$root"
+  run resolve_declared_stack "$root"
+  [ "$status" -ne 0 ]
+}

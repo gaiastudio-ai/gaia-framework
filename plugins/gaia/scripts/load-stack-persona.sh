@@ -7,9 +7,13 @@
 # stays `[Read, Grep, Glob, Bash]`.
 #
 # Stack resolution order:
-#   1. Explicit --stack <name> flag
+#   1. Explicit --stack <name> flag, then the story's `stack:` frontmatter
+#      (language names such as `typescript` or `bash` are accepted)
 #   2. resolve-config.sh project.stack field (when available)
-#   3. File-glob heuristics in --project-root:
+#   3. The stack declared in project-config.yaml (`stacks[].language`,
+#      e.g. typescript -> ts-dev). With several declared stacks the
+#      file-marker result wins when it is one of them, else the first.
+#   4. File-glob heuristics in --project-root:
 #        angular.json                 -> angular-dev
 #        tsconfig.json or package.json -> ts-dev
 #        pom.xml or build.gradle      -> java-dev
@@ -225,6 +229,100 @@ if [ -z "$STACK" ]; then
       STACK="$resolved"
     fi
   fi
+fi
+
+# Map a declared language (or stack token) to a canonical stack. Canonical
+# tokens pass through unchanged; unknown values print nothing and return 1.
+language_to_canonical() {
+  local v
+  v="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  case "$v" in
+    ts-dev|java-dev|python-dev|go-dev|flutter-dev|mobile-dev|angular-dev|bash-dev|embedded-dev)
+      echo "$v" ;;
+    typescript|ts|javascript|js|node|nodejs|react|nextjs|next.js|express) echo "ts-dev" ;;
+    angular)                         echo "angular-dev" ;;
+    java|kotlin|spring|spring-boot)  echo "java-dev" ;;
+    python|py|django|fastapi)        echo "python-dev" ;;
+    go|golang)                       echo "go-dev" ;;
+    dart|flutter)                    echo "flutter-dev" ;;
+    swift|objective-c|objc|react-native|mobile) echo "mobile-dev" ;;
+    bash|shell|sh|zsh)               echo "bash-dev" ;;
+    embedded|esp-idf|freertos|firmware) echo "embedded-dev" ;;
+    *) return 1 ;;
+  esac
+}
+
+# Locate the team-shared project config for PROJECT_ROOT.
+find_project_config() {
+  local root="$1"
+  if [ -n "${GAIA_SHARED_CONFIG:-}" ] && [ -f "$GAIA_SHARED_CONFIG" ]; then
+    printf '%s\n' "$GAIA_SHARED_CONFIG"; return 0
+  fi
+  if [ -f "$root/.gaia/config/project-config.yaml" ]; then
+    printf '%s\n' "$root/.gaia/config/project-config.yaml"; return 0
+  fi
+  return 1
+}
+
+# Print every declared stacks[].language value from a project config, one per
+# line, in declaration order. Uses yq when present, otherwise a small awk
+# reader for the block-style `stacks:` list that project setup writes.
+declared_stack_languages() {
+  local cfg="$1"
+  if command -v yq >/dev/null 2>&1; then
+    yq eval '.stacks[]?.language // ""' "$cfg" 2>/dev/null | awk 'NF' && return 0
+  fi
+  awk '
+    /^stacks:[[:space:]]*(#.*)?$/ { in_s = 1; next }
+    in_s && /^[^[:space:]#]/ { in_s = 0 }
+    in_s && /^[[:space:]]*(-[[:space:]]+)?language:[[:space:]]*/ {
+      val = $0
+      sub(/^[[:space:]]*(-[[:space:]]+)?language:[[:space:]]*/, "", val)
+      sub(/[[:space:]]+#.*$/, "", val)
+      gsub(/^["\047]|["\047]$/, "", val)
+      sub(/[[:space:]]+$/, "", val)
+      if (length(val) > 0) print val
+    }
+  ' "$cfg" 2>/dev/null
+}
+
+# Resolve the stack declared in project-config.yaml (stacks[].language).
+# One declared persona -> that persona. Several -> the file-marker result
+# when it is one of them (angular-dev counts as a TypeScript match),
+# otherwise the first declared. Prints nothing when nothing usable is declared.
+resolve_declared_stack() {
+  local root="$1" cfg lang canon declared="" first="" detected
+  cfg="$(find_project_config "$root")" || return 1
+  while IFS= read -r lang; do
+    [ -n "$lang" ] || continue
+    canon="$(language_to_canonical "$lang")" || continue
+    [ -n "$first" ] || first="$canon"
+    case " $declared " in *" $canon "*) ;; *) declared="$declared $canon" ;; esac
+  done <<< "$(declared_stack_languages "$cfg")"
+  [ -n "$first" ] || return 1
+  detected="$(detect_stack_from_files "$root" 2>/dev/null || true)"
+  if [ -n "$detected" ]; then
+    case " $declared " in
+      *" $detected "*) echo "$detected"; return 0 ;;
+    esac
+    if [ "$detected" = "angular-dev" ]; then
+      case " $declared " in *" ts-dev "*) echo "angular-dev"; return 0 ;; esac
+    fi
+  fi
+  echo "$first"
+}
+
+# Normalise a story-frontmatter value such as `typescript` or `bash` to its
+# canonical token; unknown values are left as-is so they fail loudly below.
+if [ -n "$STACK" ]; then
+  if _canon="$(language_to_canonical "$STACK")"; then
+    STACK="$_canon"
+  fi
+fi
+
+if [ -z "$STACK" ]; then
+  # The stack declared in project-config.yaml wins over file markers.
+  STACK="$(resolve_declared_stack "$PROJECT_ROOT" || true)"
 fi
 
 if [ -z "$STACK" ]; then

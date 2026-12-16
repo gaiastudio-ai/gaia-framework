@@ -159,7 +159,7 @@ N/A — no manual verification required for this story.
 - [ ] Code compiles / builds without errors
 - [ ] Code follows project conventions
 - [ ] No hardcoded secrets or credentials
-- [ ] PR merged to staging with all CI checks passing
+- [ ] PR merged to the promotion target branch with all CI checks passing (N/A when no promotion chain or git remote is configured)
 
 ### Documentation
 

@@ -114,7 +114,7 @@ This loads `.gaia/artifacts/implementation-artifacts/.../<story-key>-*.md`, reso
 - Do NOT write implementation code during the Red phase.
 - Do NOT skip the Refactor phase even if Green code looks acceptable.
 - All tests MUST pass before marking complete.
-- Definition of Done checklist MUST be verified -- every item checked before moving to review.
+- Definition of Done checklist MUST be verified -- every item checked (or marked not applicable, as Step 9 directs) before moving to review.
 - When reading or running application source code, use the project path as the base directory.
 - All mechanical operations (git, checkpoint, sprint-state, sha256, PR, CI, merge) are handled by scripts -- do NOT inline shell commands in the conversation.
 - The PostToolUse hook fires `checkpoint.sh` automatically after every Edit/Write -- you do not need to manually checkpoint file mutations.
@@ -730,7 +730,7 @@ else:
 
 **Timing.** Run `${CLAUDE_PLUGIN_ROOT}/skills/gaia-dev-story/scripts/emit-step-boundary.sh 9 definition-of-done {story_key}` to record the step-boundary event.
 
-- Run `${CLAUDE_PLUGIN_ROOT}/skills/gaia-dev-story/scripts/dod-check.sh` (export `STORY_FILE` to the absolute story path so the subtask check fires). The script runs build / tests / lint / secrets / subtask checks and emits one YAML row per check: `- { item: <name>, status: PASSED|FAILED, output: <captured output> }`. Exit 0 = all PASSED; non-zero = at least one FAILED.
+- Run `${CLAUDE_PLUGIN_ROOT}/skills/gaia-dev-story/scripts/dod-check.sh` (export `STORY_FILE` to the absolute story path so the subtask check fires). The script runs build / tests / lint / secrets / subtask checks plus an informational PR-merge applicability row, and emits one YAML row per check: `- { item: <name>, status: PASSED|FAILED, output: <captured output> }`. Exit 0 = all PASSED; non-zero = at least one FAILED.
 - **Tool-presence guards.** Any optional tool invoked from
   `dod-check.sh` (coverage, mypy, ruff, black, eslint, etc.) MUST be wrapped
   with a presence guard before invocation. Pattern:
@@ -749,6 +749,7 @@ else:
 - Parse the YAML output and render a human-readable summary; the helper script holds the deterministic mechanics — DO NOT re-implement build/test/lint/secrets/subtask checks inline in this skill.
 - On any FAILED row: auto-fix the underlying issue (test failure, lint warning, staged secret, unchecked subtask) and re-run `dod-check.sh`. Cap at 3 auto-fix iterations; on cap exhaustion, HALT with the failing rows and direct the user to intervene.
 - ACs met / docs updated remain LLM-evaluated since they are intent-level checks, not script-checkable.
+- **PR-merge DoD item adapts to the promotion chain.** The `pr_merge` row is always SKIPPED and never blocks. When its output starts with `not applicable:` (no promotion chain configured, no git remote, or no git work tree), there is no PR to merge: mark the story's PR-merge Definition of Done item as `- [x] ... — N/A (<reason from the row>)` so the checklist can be completed. When it starts with `pending:`, leave the item unchecked here and tick it only after the merge is verified (Step 14).
 <!-- step 9 dod-check wire end -->
 
 <!-- step 9a pre-push review begin -->

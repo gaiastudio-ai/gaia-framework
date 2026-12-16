@@ -334,7 +334,8 @@ This warning is shown once per session.
             <span class="step-title">Definition of Done</span>
             Runs the DoD checklist: build passes, tests pass, no lint
             warnings, no staged secrets, all subtasks checked, acceptance
-            criteria met. If any check fails, GAIA attempts to fix it
+            criteria met. The "PR merged" item is marked not applicable when
+            the project has no promotion chain or no git remote. If any check fails, GAIA attempts to fix it
             automatically (up to 3 attempts).
           </li>
           <li>

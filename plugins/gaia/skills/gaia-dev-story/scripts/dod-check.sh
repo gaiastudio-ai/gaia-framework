@@ -40,6 +40,10 @@
 #   5. subtasks — counts unchecked subtask boxes in the story file (when
 #                 STORY_FILE is provided via env). Always PASSED if STORY_FILE
 #                 is unset (no story-file context available).
+#   6. pr_merge — always SKIPPED (informational). Output starts with
+#                 "not applicable:" when there is no promotion chain, no git
+#                 remote, or no git work tree; otherwise "pending:" (the PR is
+#                 merged by the later push / PR / CI / merge steps).
 #
 # Usage:
 #   dod-check.sh [--help]
@@ -542,6 +546,38 @@ _check_subtasks() {
   return 0
 }
 
+# _check_pr_merge — say whether the "PR merged" Definition of Done item can
+# apply to this project. It needs both a configured promotion chain and a git
+# remote to push to; without either there is no PR to merge, so the item is
+# not applicable and the story's DoD marks it N/A instead of leaving an item
+# that can never be met. When it does apply, the merge happens after this
+# check (push / PR / CI / merge steps), so the row is pending, never FAILED.
+# Always SKIPPED: this row informs, it never blocks.
+_check_pr_merge() {
+  local code_dir="${PROJECT_PATH:-$PWD}" guard_out="" branch remotes
+  if ! git -C "$code_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    _emit_row "pr_merge" "SKIPPED" "not applicable: not a git work tree"
+    return 0
+  fi
+  if [ -x "$SCRIPT_DIR/promotion-chain-guard.sh" ]; then
+    guard_out="$("$SCRIPT_DIR/promotion-chain-guard.sh" 2>/dev/null || true)"
+  fi
+  case "$guard_out" in
+    PRESENT:*) branch="${guard_out#PRESENT:}" ;;
+    *)
+      _emit_row "pr_merge" "SKIPPED" "not applicable: no promotion chain configured"
+      return 0
+      ;;
+  esac
+  remotes="$(git -C "$code_dir" remote 2>/dev/null || true)"
+  if [ -z "$remotes" ]; then
+    _emit_row "pr_merge" "SKIPPED" "not applicable: no git remote"
+    return 0
+  fi
+  _emit_row "pr_merge" "SKIPPED" "pending: PR to $branch is merged after the push, PR and CI steps"
+  return 0
+}
+
 # ---------- Main ----------
 overall=0
 # build + lint use _check_script (same config → package.json scripts → PATH
@@ -553,5 +589,6 @@ _check_tests                  || overall=1
 _check_script "lint"  "lint"  || overall=1
 _check_secrets                 || overall=1
 _check_subtasks                || overall=1
+_check_pr_merge
 
 exit "$overall"

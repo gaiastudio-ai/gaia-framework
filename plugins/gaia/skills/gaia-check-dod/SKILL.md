@@ -42,6 +42,7 @@ This skill is the native Claude Code conversion of the legacy check-dod workflow
 - Parse each checkbox line within the section (and any subsections like `### Acceptance`, `### Testing`, `### Code Quality & CI`, `### Documentation`):
   - `- [x]` items are **checked** (done)
   - `- [ ]` items are **unchecked** (not done)
+  - A checked item annotated `— N/A (<reason>)` is **not applicable** (for example the PR-merge item on a project with no promotion chain or no git remote). It counts as satisfied; report it under its own `### Not Applicable` heading with the reason.
 - Build a structured report with each item's label and checked/unchecked state.
 
 ### Step 3 -- Generate Verdict
@@ -72,6 +73,9 @@ When `ci-junit-evidence.json` is absent, skip this step silently.
 
   ### Unchecked
   - [ ] item description ...
+
+  ### Not Applicable
+  - [x] item description — N/A (reason)
   ```
 - When CI evidence was found in Step 3b, append a `### CI Evidence` section showing each run link and the pinned SHA.
 - Exit with code 0 for COMPLETE, non-zero for INCOMPLETE.
