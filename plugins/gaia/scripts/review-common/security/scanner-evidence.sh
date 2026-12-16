@@ -12,7 +12,11 @@
 #     Fields: version, story, run_id, head_sha, enabled, complete,
 #             adapters[{name, category, state, failure_kind, skip_reason,
 #                       fragment, sha256}]
-#   Fragments:  {adapter}.json (analysis-results shape)
+#   Fragments:  {adapter}.json (analysis-results shape). When the diff base
+#               is known, every finding that carries a path and line gets
+#               in_diff: true/false — whether it touches a line the story
+#               added or changed. Findings with in_diff: false are kept in
+#               the fragment but are not written to the findings register.
 #   Exit codes: 0 = complete or turned off
 #               1 = caller/config error
 #               2 = incomplete (missing/errored scanners)
@@ -243,6 +247,10 @@ _cleanup() {
 }
 trap _cleanup EXIT
 
+# Diff base for the story; stays empty when the file list is supplied or the
+# repository is not a git work tree (no line filtering then).
+_base=""
+
 if [ -n "$FILE_LIST_OVERRIDE" ] && [ -r "$FILE_LIST_OVERRIDE" ]; then
   cp "$FILE_LIST_OVERRIDE" "$_file_list_tmp"
 elif [ -d "$REPO_PATH" ]; then
@@ -311,6 +319,64 @@ elif [ -d "$REPO_PATH" ]; then
     find "$REPO_PATH" -type f 2>/dev/null | sed "s|^${REPO_PATH}/||" > "$_file_list_tmp"
   fi
 fi
+
+# ---------------------------------------------------------------------------
+# Changed line ranges of the story diff (path<TAB>first<TAB>last), used to
+# tell findings on the story's own lines from findings on older lines of the
+# same files. Only added or changed lines count; pure deletions add none.
+# Every file in the diff also gets an empty marker range (first > last), so a
+# finding is only called out-of-diff when its file is known to be in the diff.
+# ---------------------------------------------------------------------------
+_changed_ranges_json=""
+if [ -n "$_base" ]; then
+  _ranges_rc=0
+  _ranges_tsv="$(git -C "$REPO_PATH" -c core.quotePath=false diff -U0 --no-color --no-ext-diff \
+      --src-prefix=a/ --dst-prefix=b/ --diff-filter=d "$_base"..HEAD 2>/dev/null | awk '
+    /^\+\+\+ / {
+      p = substr($0, 5)
+      if (p == "/dev/null") { p = "" } else { sub(/^b\//, "", p); printf "%s\t1\t0\n", p }
+      next
+    }
+    /^@@ / && p != "" {
+      h = $3; sub(/^\+/, "", h)
+      n = split(h, a, ",")
+      first = a[1] + 0
+      count = (n > 1) ? a[2] + 0 : 1
+      if (count > 0) printf "%s\t%d\t%d\n", p, first, first + count - 1
+    }')" || _ranges_rc=$?
+  if [ "$_ranges_rc" -eq 0 ]; then
+    _changed_ranges_json="$(printf '%s\n' "$_ranges_tsv" | jq -Rsc '
+      [split("\n")[] | select(length > 0) | split("\t")
+       | {path: .[0], first: (.[1] | tonumber), last: (.[2] | tonumber)}]')" || _changed_ranges_json=""
+  fi
+  if [ -z "$_changed_ranges_json" ]; then
+    printf '%s: WARN: cannot read the story diff hunks; findings are not filtered by changed lines\n' "$SCRIPT_NAME" >&2
+  fi
+fi
+
+# _mark_in_diff <fragment>: add in_diff to each finding that has a path and a
+# line. A finding is in the diff when its line span overlaps a changed range
+# of the same file. Findings without a location, or in a file the diff does
+# not name (for example a path written differently), are left as they are and
+# stay registered.
+_mark_in_diff() {
+  local frag="$1" out
+  [ -n "$_changed_ranges_json" ] || return 0
+  jq -e '(.findings // []) | any(.path? != null and .path != "" and .line? != null)' "$frag" >/dev/null 2>&1 || return 0
+  out="$(jq -c --argjson ranges "$_changed_ranges_json" '
+    .findings |= map(
+      if (.path? // "") != "" and .line? != null then
+        ((.path | sub("^\\./"; ""))) as $p
+        | (.line | tonumber) as $s
+        | ((.end_line // .line) | tonumber) as $e
+        | if ([$ranges[] | select(.path == $p)] | length) == 0 then .
+          else .in_diff = ([$ranges[] | select(.path == $p and .first <= $e and .last >= $s)] | length > 0)
+          end
+      else . end)' "$frag" 2>/dev/null)" || return 0
+  local tmp; tmp="$(mktemp "$frag.XXXXXX")"
+  printf '%s\n' "$out" > "$tmp"
+  mv "$tmp" "$frag"
+}
 
 # ---------------------------------------------------------------------------
 # Build SEMGREP_EXTRA_RULE_CONFIGS from the shipped and project rule libraries.
@@ -412,6 +478,11 @@ for _adapter_name in "${_scanner_set[@]}"; do
         _skip_reason="$_frag_reason"
       fi
     fi
+  fi
+
+  # Mark findings outside the story's changed lines (before hashing).
+  if [ -f "$_frag_file" ] && [ "$_state" = "available" ]; then
+    _mark_in_diff "$_frag_file"
   fi
 
   # Compute fragment hash — only if fragment exists and is valid JSON.

@@ -92,7 +92,10 @@ scripts/review-common/security/scanner-evidence.sh \
 - **Exit 0 (complete or turned off):** read the `evidence-manifest.json` and
   each fragment before proceeding. Scanner findings are automatically added
   to the findings register (keyed by run id, fragment hash, and finding id
-  for idempotent re-runs). The scanner evidence is mandatory input for the
+  for idempotent re-runs). Only hits on lines the story added or changed
+  (against the merge base) are registered; hits on older lines of the same
+  files stay in the fragment with `in_diff: false` and do not block the
+  story. The scanner evidence is mandatory input for the
   review: cite scanner findings in the report, and never contradict a
   scanner finding without stating why.
 - **Exit 2 (incomplete):** HALT — do not proceed with LLM judgment. Print
