@@ -42,7 +42,8 @@
 #                 is unset (no story-file context available).
 #
 # Usage:
-#   dod-check.sh
+#   dod-check.sh [--help]
+#   Any other argument is a usage error (exit 2) and no check runs.
 #
 # Environment:
 #   STORY_FILE  — optional. Absolute path to the story file for subtask check.
@@ -62,6 +63,44 @@ PROJECT_ROOT="${PROJECT_ROOT:-${CLAUDE_PROJECT_ROOT:-${PROJECT_PATH:-}}}"
 SCRIPT_NAME="gaia-dev-story/dod-check.sh"
 
 log()  { printf '%s: %s\n' "$SCRIPT_NAME" "$*" >&2; }
+
+usage() {
+  cat <<'USAGE'
+Usage: dod-check.sh [--help]
+
+Run the Definition of Done checks (build, tests, lint, secrets, subtasks)
+for the project in the current directory and emit one YAML row per check.
+
+Options:
+  -h, --help   Print this help and exit without running any check.
+
+Environment:
+  STORY_FILE    Optional. Absolute path to the story file for the subtask check.
+  PROJECT_PATH  Optional. Project root. Defaults to the current directory.
+
+Exit codes:
+  0  all rows PASSED or SKIPPED
+  1  at least one row FAILED
+  2  usage error (unknown option or unexpected argument)
+USAGE
+}
+
+# Parse arguments before any check runs. The script takes no positional
+# arguments, so anything other than --help is a usage error and must stop
+# here instead of falling through to a full Definition of Done run.
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      log "unknown argument: $1"
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
 
 # Project-root variables that must NOT reach a spawned build / test / lint
 # command. This script needs the resolved root for its own config and

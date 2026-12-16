@@ -628,3 +628,48 @@ YAML
   grep -qF 'item: tests, status: PASSED' <<<"$output"
   grep -qE 'fallback-test-runner|fallback-test-runner executed' <<<"$output"
 }
+
+# ---------------------------------------------------------------------------
+# Argument handling: --help and unknown flags must stop before any check runs.
+# A `build` stub that leaves a marker file proves no check was started.
+# ---------------------------------------------------------------------------
+_stub_build_marker() {
+  cat > "$STUB_BIN/build" <<STUB
+#!/usr/bin/env bash
+: > "$TEST_TMP/build-ran"
+STUB
+  chmod +x "$STUB_BIN/build"
+}
+
+@test "dod-check: --help prints usage, exits 0, and runs no check" {
+  _stub_build_marker
+  run "$DOD_CHECK" --help
+  [ "$status" -eq 0 ]
+  grep -qF 'Usage: dod-check.sh' <<<"$output"
+  [[ "$output" != *'item:'* ]]
+  [ ! -e "$TEST_TMP/build-ran" ]
+}
+
+@test "dod-check: -h is an alias for --help" {
+  _stub_build_marker
+  run "$DOD_CHECK" -h
+  [ "$status" -eq 0 ]
+  grep -qF 'Usage: dod-check.sh' <<<"$output"
+  [ ! -e "$TEST_TMP/build-ran" ]
+}
+
+@test "dod-check: unknown flag exits 2 before any check runs" {
+  _stub_build_marker
+  run "$DOD_CHECK" --bogus-flag
+  [ "$status" -eq 2 ]
+  grep -qF 'unknown argument: --bogus-flag' <<<"$output"
+  [[ "$output" != *'item:'* ]]
+  [ ! -e "$TEST_TMP/build-ran" ]
+}
+
+@test "dod-check: unexpected positional argument exits 2 before any check runs" {
+  _stub_build_marker
+  run "$DOD_CHECK" extra
+  [ "$status" -eq 2 ]
+  [ ! -e "$TEST_TMP/build-ran" ]
+}
