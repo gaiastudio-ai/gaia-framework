@@ -528,10 +528,10 @@ The Approval Gate runs in the **parent (main) context** — NOT in the fork. The
   ```
 - In **YOLO mode**: auto-approve path:
   1. Load tier-directory allowlist by invoking `test-env-allowlist.sh --test-env .gaia/artifacts/test-artifacts/test-environment.yaml`.
-  2. If `test-environment.yaml` is missing: pause for explicit user approval. Log: "allowlist source absent — cannot auto-approve."
+  2. If `test-environment.yaml` is missing: pause for explicit user approval. Log: "allowlist source absent — cannot auto-approve." If the run ends without an answer, emit the Pending-approval summary below.
   3. For each `proposed_tests[].test_file` path in the plan, check whether it falls within any allowlisted tier directory (prefix match after path normalization).
   4. If ALL proposed test paths are within the allowlist: auto-approve. Set verdict = PASSED.
-  5. If ANY proposed test path is outside the allowlist: pause for explicit user approval even in YOLO. Log which path(s) are outside scope.
+  5. If ANY proposed test path is outside the allowlist: pause for explicit user approval even in YOLO. Log which path(s) are outside scope. If the run ends without an answer, emit the Pending-approval summary below.
 
 ### Step 4 — Plan-tamper detection
 
@@ -548,7 +548,7 @@ The Approval Gate runs in the **parent (main) context** — NOT in the fork. The
      - Set `approval.verdict_plan_id` to `{plan_id}`
   3. Use atomic write (per-PID temp file + `mv` rename) for the plan file patch (concurrency safety).
   4. Post-write verification: re-read the plan file and confirm `approval.verdict` = PASSED and `approval.verdict_plan_id` = `{plan_id}`. If divergence, HALT with message pointing at the tamper-detection contract.
-  5. Report: "Plan approved. Verdict PASSED recorded for plan_id={plan_id}. Ready for execution-phase execution."
+  5. Report: "Plan approved. Verdict PASSED recorded for plan_id={plan_id}. Ready for execution-phase execution. The Review Gate Test Automation row stays UNVERIFIED until the approved plan is executed."
   6. Invoke the composite review-gate-check informationally:
      ```bash
      ${CLAUDE_PLUGIN_ROOT}/scripts/review-gate.sh review-gate-check --story "{story_key}"
@@ -563,6 +563,21 @@ The Approval Gate runs in the **parent (main) context** — NOT in the fork. The
 
 - On **Abort**:
   1. Exit cleanly without recording any verdict. Do NOT invoke the execution phase.
+  2. Emit the Pending-approval summary below as the last lines of the run.
+
+### Pending-approval summary
+
+A run that ends with the plan written but no verdict recorded leaves the review gate untouched. This happens on Abort, when the prompt gets no answer (for example a non-interactive or orchestrated run outside YOLO mode), and when YOLO mode pauses for explicit approval (allowlist source absent, or a proposed test path outside the allowlist). In every one of these cases the final summary MUST end with this block, with `{story_key}`, `{plan_path}` and `{plan_id}` filled in:
+
+```
+Test Automation plan awaiting approval — nothing was recorded.
+  Plan: {plan_path} (plan_id={plan_id})
+  Review Gate: the Test Automation row stays UNVERIFIED until the plan is approved and executed.
+  To approve: run /gaia-test-automate {story_key} in an interactive session and answer
+  [a] Approve at the Approval Gate prompt.
+```
+
+Do not end the run with only the plan path: without this block the user cannot tell that the gate is still open or how to close it.
 
 ### Step 6 — Concurrency safety
 
