@@ -109,11 +109,58 @@ SHIM
 
 # AC2 + AC3 wiring — finalize halts BEFORE checkpoint when verify fails,
 # and emits the verify-pass log line when verify succeeds.
+# Configure a promotion chain and an origin remote so finalize runs the push
+# verification (the ls-remote call itself is answered by the git shim).
+_configure_push_target() {
+  mkdir -p .gaia/config
+  cat > .gaia/config/project-config.yaml <<'YAML'
+ci_cd:
+  promotion_chain:
+    - id: staging
+      branch: staging
+YAML
+  "$REAL_GIT" remote add origin "$TEST_TMP/no-such-remote.git"
+}
+
 @test "finalize.sh: halts on verify failure AND proceeds past verify on success" {
+  _configure_push_target
   GAIA_LSREMOTE_EMPTY=1 run "$FINALIZE"
   [ "$status" -ne 0 ]
   echo "$output" | grep -Ei "verify-push|push verification" >/dev/null
 
   run "$FINALIZE"
   echo "$output" | grep -F "push verification passed" >/dev/null
+}
+
+# Regression: a project with no remote (and so no push step) must finalize.
+# The real ls-remote is used here — no shim answers for a missing origin.
+@test "finalize.sh: skips push verification when no promotion chain is configured" {
+  rm -f "$STUB_BIN/git"
+  export CHECKPOINT_PATH="$TEST_TMP/mem/checkpoints" MEMORY_PATH="$TEST_TMP/mem"
+  mkdir -p "$CHECKPOINT_PATH"
+  run "$FINALIZE"
+  [ "$status" -eq 0 ]
+  grep -F "push verification skipped" <<<"$output" >/dev/null
+  grep -F "no promotion chain configured" <<<"$output" >/dev/null
+  grep -F "finalize complete" <<<"$output" >/dev/null
+  ! grep -F "push verification failed" <<<"$output" >/dev/null
+  ! grep -F "ls-remote" <<<"$output" >/dev/null
+}
+
+@test "finalize.sh: skips push verification when the repository has no origin remote" {
+  mkdir -p .gaia/config
+  cat > .gaia/config/project-config.yaml <<'YAML'
+ci_cd:
+  promotion_chain:
+    - id: staging
+      branch: staging
+YAML
+  rm -f "$STUB_BIN/git"
+  export CHECKPOINT_PATH="$TEST_TMP/mem/checkpoints" MEMORY_PATH="$TEST_TMP/mem"
+  mkdir -p "$CHECKPOINT_PATH"
+  run "$FINALIZE"
+  [ "$status" -eq 0 ]
+  grep -F "has no 'origin' remote" <<<"$output" >/dev/null
+  grep -F "finalize complete" <<<"$output" >/dev/null
+  ! grep -F "ls-remote" <<<"$output" >/dev/null
 }
