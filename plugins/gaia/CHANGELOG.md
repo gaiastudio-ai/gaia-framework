@@ -3,6 +3,17 @@
 All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https:/keepachangelog.com/en/1.1.0).
 
+## [1.229.0] — 2026-12-16
+
+### Fixed
+
+- (dev-story) Activating the story sprint in concurrent mode now works, and finalize no longer fails when there is no remote; commit titles are cut on a word, not mid-word (#2652, #2657).
+- (dev-story) dod-check.sh --help and unknown flags stop before any check runs; the PR-merge Definition of Done item is not applicable when there is no remote or promotion chain; the declared stack in project-config.yaml is honoured (#2655, #2657).
+- (code-review) The File List check ignores status annotations after file names (#2654).
+- (review) Scanner results are registered only for the lines a story changed; review verdicts are scoped per gate with the resolver authoritative (#2651, #2658).
+- (review-test) The test review is invoked from the main turn only, with one reviewer (#2653).
+- (test-automate) A pending test plan now says how to approve it, and stays UNVERIFIED until then (#2658).
+
 ## [1.228.0] — 2026-11-18
 
 ### Added
