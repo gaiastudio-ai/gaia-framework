@@ -4,7 +4,9 @@
 # Reads a completed scanner evidence manifest and, for each adapter fragment
 # with findings, adds a register entry via register-write.sh. Idempotent:
 # the dedup key is run_id + fragment_sha256 + finding_id, so a re-run with
-# the same evidence writes nothing new.
+# the same evidence writes nothing new. A finding marked in_diff: false lies
+# on a line the story did not add or change; it stays in the fragment as
+# evidence but is not registered against the story.
 #
 # Usage:
 #   scanner-findings-register.sh --story <key> --manifest <path>
@@ -66,6 +68,7 @@ _map_severity() {
 }
 
 added=0
+pre_existing=0
 
 # Build the osv-scanner (package, advisory) pair set for cross-adapter dedup.
 # When both osv-scanner and the dep-audit sub-routine report the same
@@ -117,6 +120,14 @@ while [ "$i" -lt "$adapter_count" ]; do
     f_sev="$(jq -r --argjson idx "$j" '.findings[$idx].severity // "medium"' "$frag_path")"
     f_msg="$(jq -r --argjson idx "$j" '.findings[$idx].message // "scanner finding"' "$frag_path")"
     f_source="$(jq -r --argjson idx "$j" '.findings[$idx].source // ""' "$frag_path")"
+    f_in_diff="$(jq -r --argjson idx "$j" '.findings[$idx].in_diff | if . == false then "false" else "true" end' "$frag_path")"
+
+    # Pre-existing code: the finding is outside the story's changed lines.
+    if [ "$f_in_diff" = "false" ]; then
+      pre_existing=$((pre_existing + 1))
+      j=$((j + 1))
+      continue
+    fi
 
     mapped_sev="$(_map_severity "$f_sev")"
 
@@ -154,6 +165,10 @@ while [ "$i" -lt "$adapter_count" ]; do
 
   i=$((i + 1))
 done
+
+if [ "$pre_existing" -gt 0 ]; then
+  printf 'scanner-findings-register: skipped %d pre-existing finding(s) outside the story diff for %s (kept in the evidence fragment)\n' "$pre_existing" "$STORY_KEY" >&2
+fi
 
 if [ "$added" -gt 0 ]; then
   printf 'scanner-findings-register: added %d finding(s) to register for %s\n' "$added" "$STORY_KEY" >&2

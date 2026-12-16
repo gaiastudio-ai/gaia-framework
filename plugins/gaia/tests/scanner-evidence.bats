@@ -444,6 +444,72 @@ SH
   fi
 }
 
+# --- Findings on lines the story did not change ---
+
+# _fake_semgrep_results <json>: a fake semgrep binary that prints the given
+# semgrep --json results, so the real semgrep adapter maps them.
+_fake_semgrep_results() {
+  cp "$PLUGIN_DIR/scripts/adapters/semgrep/run.sh" "$STUB_ADAPTERS/semgrep/run.sh"
+  chmod +x "$STUB_ADAPTERS/semgrep/run.sh"
+  printf '%s' "$1" > "$WORK_TMP/semgrep-results.json"
+  cat > "$WORK_TMP/fakebin/semgrep" <<SH
+#!/usr/bin/env bash
+for a in "\$@"; do [ "\$a" = --validate ] && exit 0; done
+cat "$WORK_TMP/semgrep-results.json"
+SH
+  chmod +x "$WORK_TMP/fakebin/semgrep"
+}
+
+@test "scanner evidence: a semgrep hit on a pre-existing line is not registered against the story" {
+  # src/app.py line 1 comes from the base branch; line 2 is the story change.
+  _fake_semgrep_results '{"results":[
+    {"check_id":"old-line-rule","path":"src/app.py","start":{"line":1},"end":{"line":1},"extra":{"severity":"ERROR","message":"old sql"}},
+    {"check_id":"new-line-rule","path":"src/app.py","start":{"line":2},"end":{"line":2},"extra":{"severity":"ERROR","message":"new sql"}}
+  ],"errors":[]}'
+
+  PATH="$WORK_TMP/fakebin:$PATH" \
+    run --separate-stderr "$SCANNER_EVIDENCE" --story E999-S1 --run-id prex1 --repo "$REPO_DIR"
+  [ "$status" -eq 0 ]
+
+  local reg_path="$STORY_DIR/reviews/findings-register-E999-S1.yaml"
+  [ "$(yq '.entries | length' "$reg_path")" -eq 1 ]
+  yq -e '.entries[0].defect | test("new-line-rule")' "$reg_path"
+  yq -e '.entries[0].blocking == true' "$reg_path"
+  [ "$(yq '[.entries[] | select(.defect | test("old-line-rule"))] | length' "$reg_path")" -eq 0 ]
+
+  # Both hits stay in the evidence fragment, marked in or out of the diff.
+  local frag="$STORY_DIR/scanner-evidence/prex1/semgrep.json"
+  jq -e '.findings[] | select(.id == "old-line-rule") | .in_diff == false and .path == "src/app.py" and .line == 1' "$frag"
+  jq -e '.findings[] | select(.id == "new-line-rule") | .in_diff == true' "$frag"
+  [[ "$stderr" == *"skipped 1 pre-existing finding"* ]]
+}
+
+@test "scanner evidence: a semgrep hit spanning into the story change is registered" {
+  _fake_semgrep_results '{"results":[
+    {"check_id":"span-rule","path":"src/app.py","start":{"line":1},"end":{"line":2},"extra":{"severity":"WARNING","message":"spans"}}
+  ],"errors":[]}'
+
+  PATH="$WORK_TMP/fakebin:$PATH" \
+    run "$SCANNER_EVIDENCE" --story E999-S1 --run-id prex2 --repo "$REPO_DIR"
+  [ "$status" -eq 0 ]
+  local reg_path="$STORY_DIR/reviews/findings-register-E999-S1.yaml"
+  yq -e '[.entries[] | select(.defect | test("span-rule"))] | length == 1' "$reg_path"
+}
+
+@test "scanner evidence: a hit in a file the diff does not name stays registered" {
+  # A path the diff does not know is never dropped: no silent loss.
+  _fake_semgrep_results '{"results":[
+    {"check_id":"unknown-path-rule","path":"other/thing.py","start":{"line":7},"extra":{"severity":"ERROR","message":"x"}}
+  ],"errors":[]}'
+
+  PATH="$WORK_TMP/fakebin:$PATH" \
+    run "$SCANNER_EVIDENCE" --story E999-S1 --run-id prex3 --repo "$REPO_DIR"
+  [ "$status" -eq 0 ]
+  local reg_path="$STORY_DIR/reviews/findings-register-E999-S1.yaml"
+  yq -e '[.entries[] | select(.defect | test("unknown-path-rule"))] | length == 1' "$reg_path"
+  jq -e '.findings[0] | has("in_diff") | not' "$STORY_DIR/scanner-evidence/prex3/semgrep.json"
+}
+
 # --- not_applicable handling ---
 
 @test "scanner evidence: osv-scanner not_applicable is recorded with skip reason" {
