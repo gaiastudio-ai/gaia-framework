@@ -476,6 +476,7 @@ core	vcp-ci-01-03-ci-setup-retry-loop.bats
 core	vcp-mem-04-scope-boundary.bats
 core	vcp-rc-02-06-readiness-conflicts.bats
 core	verdict-resolver-parameterized.bats
+core	verdict-resolver-per-gate.bats
 core	verdict-resolver-required-false-malformed-json.bats
 core	verdict-resolver.bats
 core	worktree-chain-scripts.bats

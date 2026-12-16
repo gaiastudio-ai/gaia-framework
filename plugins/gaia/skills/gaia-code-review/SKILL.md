@@ -305,9 +305,13 @@ ${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh record-run \
 
 # Resolve against the register:
 ${CLAUDE_PLUGIN_ROOT}/scripts/verdict-resolver.sh \
-  --register {register_path} \
+  --register {register_path} --gate code-review \
   --analysis-results .gaia/state/review/code-review/{story_key}/analysis-results.json
 ```
+
+`--gate code-review` scopes the register rule to the findings this gate raised or rated; another gate's open blocker does not fail this gate.
+
+**Resolver authority (register path).** The Review Gate verdict is the resolver's stdout, mapped mechanically: APPROVE → PASSED; REQUEST_CHANGES → FAILED; BLOCKED → FAILED. Never replace it with a verdict from your own reading of the findings, even when you believe the resolver is wrong. Report the disagreement in the review report and write the mapped verdict unchanged.
 
 **Legacy path.** Without a story key (and therefore no register), write the LLM findings to disk first, then invoke the resolver:
 

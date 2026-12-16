@@ -270,9 +270,13 @@ ${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh record-run \
   --story {story_key} --run-id {run_id} --gate performance-review --outcome completed
 
 ${CLAUDE_PLUGIN_ROOT}/scripts/review-common/verdict-resolver.sh \
-  --register {register_path} \
+  --register {register_path} --gate performance-review \
   --analysis-results .gaia/state/review/performance-review/{story_key}/analysis-results.json
 ```
+
+  `--gate performance-review` scopes the register rule to the findings this gate raised or rated; another gate's open blocker does not fail this gate.
+
+  **Resolver authority (register path).** The Review Gate verdict is the resolver's stdout, mapped mechanically: APPROVE → PASSED; REQUEST_CHANGES → FAILED; BLOCKED → FAILED. Never replace it with a verdict from your own reading of the findings, even when you believe the resolver is wrong. Report the disagreement in the review report and write the mapped verdict unchanged.
 
   The parent context performs the `register-write.sh add` calls (fork isolation preserved).
 

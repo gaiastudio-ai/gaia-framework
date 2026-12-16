@@ -117,7 +117,7 @@ Invoke the Juno performance subagent to perform deep performance analysis on all
 
 ### Step 5 -- Verdict
 
-- The verdict is **PASSED** when no unresolved blocker exists, **FAILED** otherwise (per the shared findings rubric).
+- The verdict is **PASSED** when no unresolved blocker exists, **FAILED** otherwise (per the shared findings rubric). On the register path this decision is the resolver's, not yours: see the resolver authority rule below.
 - The verdict MUST appear as a machine-readable keyword in the report output.
 - **Register path (primary).** Whenever a story key is available, record each finding through the shared register writer, record a run, and resolve via the register. If the skill's arguments contain `--run-id <id>`, use that value as `{run_id}` for `record-run`; otherwise mint a standalone run ID (`standalone-<timestamp>-<pid>`). The resolver runs `--register` without `--analysis-results` (this gate saves no analysis document):
   ```bash
@@ -126,8 +126,10 @@ Invoke the Juno performance subagent to perform deep performance analysis on all
     --severity {severity} --gate performance-review ...
   ${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh record-run \
     --story {story_key} --run-id {run_id} --gate performance-review --outcome completed
-  ${CLAUDE_PLUGIN_ROOT}/scripts/verdict-resolver.sh --register {register_path}
+  ${CLAUDE_PLUGIN_ROOT}/scripts/verdict-resolver.sh --register {register_path} --gate performance-review
   ```
+  `--gate performance-review` scopes the register rule to the findings this gate raised or rated; another gate's open blocker does not fail this gate.
+- **Resolver authority (register path).** The Review Gate verdict is the resolver's stdout, mapped mechanically: APPROVE → PASSED; REQUEST_CHANGES → FAILED; BLOCKED → FAILED. Never replace it with a verdict from your own reading of the findings, even when you believe the resolver is wrong. Report the disagreement in the review report and write the mapped verdict unchanged.
 - **Legacy path.** Without a story key (and therefore no register) the reviewer maps findings to PASSED/FAILED per the shared blocker definition.
 
 ### Step 6 -- Write Performance Review Report

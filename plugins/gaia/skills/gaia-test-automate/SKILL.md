@@ -406,9 +406,13 @@ ${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh add \
 ${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh record-run \
   --story {story_key} --run-id {run_id} --gate test-automate --outcome completed
 ${CLAUDE_PLUGIN_ROOT}/scripts/verdict-resolver.sh \
-  --register {register_path} \
+  --register {register_path} --gate test-automate \
   --analysis-results .gaia/state/review/test-automate/{story_key}/analysis-results.json
 ```
+
+`--gate test-automate` scopes the register rule to the findings this gate raised or rated; another gate's open blocker does not fail this gate.
+
+**Resolver authority (register path).** The verdict is the resolver's stdout, applied through the three-way mapping below. Never replace it with a verdict from your own reading of the findings, even when you believe the resolver is wrong. Report the disagreement in the review report and apply the mapped verdict unchanged.
 
 **Legacy path.** Without a story key (and therefore no register), write the LLM findings to disk first, then invoke the resolver:
 
