@@ -496,6 +496,7 @@
 3	tdd-reviewer-agent-contract.bats	1
 3	template-overrides.bats	2
 3	test-automate-adr-051-preservation.bats	1
+3	test-automate-approval-pending-hint.bats	1
 3	test-manual-surface-dormancy.bats	1
 3	test-policy-schema.bats	4
 3	test-val-integration.bats	1
