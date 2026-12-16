@@ -126,3 +126,73 @@ teardown() { common_teardown; }
   [[ "$output" == *"stack='embedded-dev'"* ]] || [[ "$output" == *"stack=embedded-dev"* ]]
   [[ "$output" == *"embedded-dev.md"* ]]
 }
+
+# ---------------------------------------------------------------------------
+# The stack declared in project-config.yaml wins over file markers.
+# ---------------------------------------------------------------------------
+
+_declared_project() {
+  local lang="$1"
+  mkdir -p "$TEST_TMP/proj/.gaia/config" "$TEST_TMP/proj/.gaia/artifacts"
+  cat > "$TEST_TMP/proj/.gaia/config/project-config.yaml" <<YAML
+project_name: demo
+stacks:
+  - name: api
+    language: $lang
+    paths:
+      - "src/**"
+YAML
+  printf -- '---\nkey: demo-story\n---\n# story\n' > "$TEST_TMP/proj/.gaia/artifacts/story.md"
+}
+
+@test "declared stack typescript resolves ts-dev when no marker file exists" {
+  _declared_project typescript
+  run env -u PROJECT_ROOT -u CLAUDE_PROJECT_ROOT "$SCRIPT" --story-file "$TEST_TMP/proj/.gaia/artifacts/story.md" --agents-dir "$AGENTS_DIR"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"stack='ts-dev'"* ]]
+  [[ "$output" == *"typescript-dev.md"* ]]
+}
+
+@test "declared stack typescript beats a pyproject.toml marker" {
+  _declared_project typescript
+  : > "$TEST_TMP/proj/pyproject.toml"
+  run env -u PROJECT_ROOT -u CLAUDE_PROJECT_ROOT "$SCRIPT" --story-file "$TEST_TMP/proj/.gaia/artifacts/story.md" --agents-dir "$AGENTS_DIR"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"stack='ts-dev'"* ]]
+}
+
+@test "declared stack is read without yq (awk fallback)" {
+  _declared_project TypeScript
+  : > "$TEST_TMP/proj/go.mod"
+  local nobin="$TEST_TMP/no-yq-bin"; mkdir -p "$nobin"
+  local t; for t in bash awk tr sed dirname pwd cat grep find env; do
+    ln -s "$(command -v "$t")" "$nobin/$t"
+  done
+  run env -u PROJECT_ROOT -u CLAUDE_PROJECT_ROOT PATH="$nobin" bash "$SCRIPT" --project-root "$TEST_TMP/proj" --agents-dir "$AGENTS_DIR"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"stack='ts-dev'"* ]]
+}
+
+@test "declared typescript with angular.json keeps the angular-dev refinement" {
+  _declared_project typescript
+  : > "$TEST_TMP/proj/angular.json"
+  run env -u PROJECT_ROOT -u CLAUDE_PROJECT_ROOT "$SCRIPT" --project-root "$TEST_TMP/proj" --agents-dir "$AGENTS_DIR"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"stack='angular-dev'"* ]]
+}
+
+@test "story stack frontmatter still wins over the declared stack" {
+  _declared_project typescript
+  printf -- '---\nkey: demo-story\nstack: python-dev\n---\n' > "$TEST_TMP/proj/.gaia/artifacts/story.md"
+  run env -u PROJECT_ROOT -u CLAUDE_PROJECT_ROOT "$SCRIPT" --story-file "$TEST_TMP/proj/.gaia/artifacts/story.md" --agents-dir "$AGENTS_DIR"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"stack='python-dev'"* ]]
+}
+
+@test "unknown declared language falls back to file markers" {
+  _declared_project cobol
+  : > "$TEST_TMP/proj/go.mod"
+  run env -u PROJECT_ROOT -u CLAUDE_PROJECT_ROOT "$SCRIPT" --project-root "$TEST_TMP/proj" --agents-dir "$AGENTS_DIR"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"stack='go-dev'"* ]]
+}
