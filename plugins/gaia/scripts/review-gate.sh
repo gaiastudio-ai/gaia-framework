@@ -10,7 +10,7 @@
 # Invocation contract (stable for bats-core authors):
 #
 #   review-gate.sh check             --story <key>
-#   review-gate.sh update            --story <key> --gate <name> --verdict <PASSED|FAILED|UNVERIFIED> [--sha <sha>] [--plan-id <id>]
+#   review-gate.sh update            --story <key> --gate <name> --verdict <PASSED|FAILED|UNVERIFIED> [--sha <sha>] [--repo <path>] [--plan-id <id>]
 #   review-gate.sh status            --story <key> [--gate <name> --plan-id <id>]
 #   review-gate.sh review-gate-check --story <key>
 #   review-gate.sh --help
@@ -78,6 +78,10 @@
 set -euo pipefail
 LC_ALL=C
 export LC_ALL
+
+# Capture the caller's PROJECT_ROOT / CLAUDE_PROJECT_ROOT BEFORE the
+# fall-back rewrite below. Used for report-path relativization (update).
+_CALLER_ROOT="${PROJECT_ROOT:-${CLAUDE_PROJECT_ROOT:-}}"
 
 # Canonical state-tree root. Code-tree paths use PROJECT_PATH.
 PROJECT_ROOT="${PROJECT_ROOT:-${CLAUDE_PROJECT_ROOT:-${PROJECT_PATH:-}}}"
@@ -344,7 +348,7 @@ usage() {
   cat <<'USAGE'
 Usage:
   review-gate.sh check             --story <key>
-  review-gate.sh update            --story <key> --gate <name> --verdict <PASSED|FAILED|UNVERIFIED> [--sha <sha>] [--plan-id <id>]
+  review-gate.sh update            --story <key> --gate <name> --verdict <PASSED|FAILED|UNVERIFIED> [--sha <sha>] [--repo <path>] [--plan-id <id>]
   review-gate.sh status            --story <key> [--gate <name> --plan-id <id>]
   review-gate.sh review-gate-check --story <key>
   review-gate.sh carry-forward     --story <key> --row <gate> --from <sha> --to <sha>
@@ -392,10 +396,28 @@ Subcommands:
                     before rebinding the row. Requires scope_globs to be
                     configured for the row in project-config.yaml.
 
+                    Scope glob validation: each pattern is checked before
+                    it reaches git. Brace expansion ({a,b}) is refused
+                    because git pathspecs do not expand braces — the
+                    pattern would silently match nothing, letting an
+                    in-scope change through. POSIX bracket expressions
+                    ([:class:], [=equiv=], [.collating.]) inside a
+                    character class are refused because git's wildmatch
+                    handles only the 12 standard POSIX class names; a
+                    misspelled name silently matches nothing. Unclosed
+                    bracket classes, reversed ranges and trailing
+                    backslashes are likewise refused.
+
 Flags:
   --story <key>      Story key (required for all subcommands).
   --gate <name>      Gate name (required for update; optional for status).
   --verdict <V>      Verdict value (required for update).
+  --repo <path>      Story repository (the story worktree) used to validate
+                     --sha, to bind HEAD when --sha is omitted, and to check
+                     whether the SHA descends from the one previously
+                     recorded for the gate (update only). Must be a git work
+                     tree; anything else is refused. Defaults to
+                     $PROJECT_PATH, then ".".
   --sha <sha>        Commit SHA to bind the verdict to (update only).
                      Defaults to the worktree HEAD; 'none' outside a git
                      work tree.
@@ -416,6 +438,9 @@ Flags:
                      Proof-of-execution: path to execution-evidence.json.
                      Required (in addition to --report) for test-execution
                      gates: "QA Tests", "Test Automation", "Test Review".
+                     A FAILED verdict on "Test Automation" or "Test Review"
+                     needs only --report (a review-only pass runs no
+                     tests); PASSED always needs it.
   --report-missing-reason <reason>
                      Explicit escape hatch when no report exists (e.g. FAILED
                      verdict with no salvageable report). Suppresses the
@@ -1264,7 +1289,7 @@ main() {
   esac
 
   local story_key="" gate_name="" verdict="" plan_id="" sprint_id=""
-  local sha_arg="" carry_from="" carry_to="" carry_row="" carry_evidence=""
+  local repo_arg="" sha_arg="" sha_given=0 carry_from="" carry_to="" carry_row="" carry_evidence=""
   # Proof-of-execution flags:
   # --report <path> — path to the per-review report file written by the dispatched skill.
   # --execution-evidence <path> — path to execution-evidence.json (required for test-execution gates).
@@ -1323,9 +1348,14 @@ main() {
         [ $# -ge 2 ] || die "--report-missing-reason requires a value"
         report_missing_reason="$2"; shift 2
         ;;
+      --repo)
+        [ $# -ge 2 ] || die "--repo requires a value"
+        [ -n "$2" ] || die "--repo was given with an empty value"
+        repo_arg="$2"; shift 2
+        ;;
       --sha)
         [ $# -ge 2 ] || die "--sha requires a value"
-        sha_arg="$2"; shift 2
+        sha_arg="$2"; sha_given=1; shift 2
         ;;
       --row)
         [ $# -ge 2 ] || die "--row requires a value"
@@ -1341,6 +1371,7 @@ main() {
         ;;
       --evidence)
         [ $# -ge 2 ] || die "--evidence requires a value"
+        [ -n "$2" ] || die "--evidence value must not be empty"
         carry_evidence="$2"; shift 2
         ;;
       --started-at)
@@ -1488,9 +1519,19 @@ main() {
               die "proof-of-execution: $verdict verdict for gate '$gate_name' requires --report <path> or --report-missing-reason <reason>"
             fi
             # Test-execution gates additionally require execution evidence.
+            # Exception: Test Automation and Test Review can run as
+            # review-only passes that execute nothing, so a FAILED verdict
+            # from them is recorded with its report alone. PASSED always
+            # needs evidence, and QA Tests always runs the suites.
             case "$gate_name" in
               "QA Tests"|"Test Automation"|"Test Review")
-                if [ -z "$execution_evidence" ] && [ -z "$report_missing_reason" ]; then
+                local _ev_required=1
+                if [ "$verdict" = "FAILED" ] && [ -n "$report_path" ]; then
+                  case "$gate_name" in
+                    "Test Automation"|"Test Review") _ev_required=0 ;;
+                  esac
+                fi
+                if [ "$_ev_required" -eq 1 ] && [ -z "$execution_evidence" ] && [ -z "$report_missing_reason" ]; then
                   die "proof-of-execution: gate '$gate_name' is a test-execution gate; $verdict verdict requires --execution-evidence <path> (or --report-missing-reason <reason>)"
                 fi
                 if [ -n "$execution_evidence" ] && [ ! -f "$execution_evidence" ]; then
@@ -1603,22 +1644,112 @@ main() {
       # Resolve the SHA for the Reviewed SHA column. Default to the
       # worktree HEAD when not explicitly provided; "none" outside a git
       # work tree. This preserves backward compatibility — existing callers
-      # that omit --sha get automatic HEAD binding.
+      # that omit --sha get automatic HEAD binding. An explicitly empty
+      # --sha (flag given with blank value) is refused — callers must
+      # either pass a real SHA or omit the flag entirely.
+      if [ "$sha_given" -eq 1 ] && [ -z "$sha_arg" ]; then
+        die "--sha was given with an empty value; pass a commit SHA or omit --sha to auto-bind HEAD"
+      fi
+      # An explicit --repo names the story repository; it must be a git
+      # work tree. An invalid --repo is refused before anything is written.
+      if [ -n "$repo_arg" ]; then
+        case "$repo_arg" in
+          -*) die "--repo starts with '-' — refusing" ;;
+        esac
+        # rev-parse exits 0 and prints "false" inside a .git directory or a
+        # bare repository, so the printed value is what decides.
+        [ "$(git -C "$repo_arg" rev-parse --is-inside-work-tree 2>/dev/null)" = "true" ] \
+          || die "--repo '$repo_arg' is not a git work tree — refusing to record the gate"
+      fi
       local resolved_sha="$sha_arg"
       if [ -z "$resolved_sha" ]; then
-        local pp="${PROJECT_PATH:-.}"
+        local pp="${repo_arg:-${PROJECT_PATH:-.}}"
         if git -C "$pp" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
           resolved_sha="$(git -C "$pp" rev-parse HEAD 2>/dev/null)" || resolved_sha="none"
         else
           resolved_sha="none"
         fi
+        # Advisory warning when auto-binding yields 'none' — the caller is
+        # working outside any git work tree (supported first-class workspace).
+        # An explicit --sha none suppresses this (sha_given == 1 above).
+        if [ "$resolved_sha" = "none" ]; then
+          printf '%s: auto-bound SHA is '\''none'\'' (PROJECT_PATH is not inside a git work tree); pass --sha <commit> to bind explicitly\n' \
+            "$SCRIPT_NAME" >&2
+        fi
       else
         # Explicit --sha: validate table-safety and hex format.
         _validate_table_value "--sha" "$resolved_sha"
         if [ "$resolved_sha" != "none" ]; then
-          local pp="${PROJECT_PATH:-.}"
+          local pp="${repo_arg:-${PROJECT_PATH:-.}}"
           resolved_sha="$(_validate_sha_arg "--sha" "$resolved_sha" "$pp")"
         fi
+      fi
+
+      # Non-descendant SHA advisory warning. Never changes the exit code
+      # or blocks the write — purely informational stderr output. The
+      # ancestry check runs in the story repository: --repo when given,
+      # else $PROJECT_PATH, else ".". When ancestry cannot be evaluated
+      # (not a git work tree, a SHA missing from the repo, or a git error)
+      # a distinct NOTICE is printed instead — never a silent skip.
+      if [ "$resolved_sha" != "none" ] && [ -n "$resolved_sha" ]; then
+        local _prior_sha=""
+        _prior_sha="$(parse_review_gate_table "$STORY_FILE" 2>/dev/null \
+          | awk -F'\t' -v g="$gate_name" '$1 == g { print $4 }')" || _prior_sha=""
+        if [ -n "$_prior_sha" ] && [ "$_prior_sha" != "absent" ] && [ "$_prior_sha" != "none" ]; then
+          local _anc_repo="${repo_arg:-${PROJECT_PATH:-.}}" _anc_why="" _anc_rc=0
+          if ! git -C "$_anc_repo" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+            _anc_why="$_anc_repo is not a git work tree"
+          elif ! git -C "$_anc_repo" cat-file -e "${_prior_sha}^{commit}" 2>/dev/null; then
+            _anc_why="prior SHA $_prior_sha is not present in $_anc_repo"
+          elif ! git -C "$_anc_repo" cat-file -e "${resolved_sha}^{commit}" 2>/dev/null; then
+            _anc_why="new SHA $resolved_sha is not present in $_anc_repo"
+          else
+            git -C "$_anc_repo" merge-base --is-ancestor "$_prior_sha" "$resolved_sha" 2>/dev/null || _anc_rc=$?
+            case "$_anc_rc" in
+              0) ;;
+              1)
+                printf '%s: WARNING — new SHA %s is not a descendant of prior SHA %s for gate "%s" (possible rebase/force-push); row still written\n' \
+                  "$SCRIPT_NAME" "$resolved_sha" "$_prior_sha" "$gate_name" >&2
+                ;;
+              *) _anc_why="git merge-base failed (exit $_anc_rc) in $_anc_repo" ;;
+            esac
+          fi
+          if [ -n "$_anc_why" ]; then
+            printf '%s: NOTICE — cannot check whether new SHA %s descends from prior SHA %s for gate "%s": %s; row still written\n' \
+              "$SCRIPT_NAME" "$resolved_sha" "$_prior_sha" "$gate_name" "$_anc_why" >&2
+          fi
+        fi
+      fi
+
+      # Relativize --report path for the value stored in the table. The
+      # original report_path is kept absolute for proof-of-execution checks
+      # and the test-artifacts mirror. Only the value written to the table
+      # (report_value) is relativized. Relative --report inputs are stored
+      # unchanged with no notice. Applies only to --report, not to
+      # --report-missing-reason text.
+      local report_value="${report_path:-}"
+      if [ -n "$report_value" ]; then
+        case "$report_value" in
+          /*)
+            # Absolute path — attempt relativization.
+            if [ -n "$_CALLER_ROOT" ]; then
+              # Strip trailing slash from root for clean prefix matching.
+              local _cr="${_CALLER_ROOT%/}"
+              case "$report_value" in
+                "${_cr}"/*)
+                  report_value="${report_value#"${_cr}"/}"
+                  ;;
+                *)
+                  printf '%s: storing absolute report path as-is — outside known root (%s)\n' \
+                    "$SCRIPT_NAME" "$_CALLER_ROOT" >&2
+                  ;;
+              esac
+            else
+              printf '%s: storing absolute report path (set PROJECT_ROOT to enable relativization)\n' \
+                "$SCRIPT_NAME" >&2
+            fi
+            ;;
+        esac
       fi
 
       # If --plan-id is present, write to the ledger (NOT the Review Gate table).
@@ -1626,7 +1757,7 @@ main() {
         ledger_write "$story_key" "$gate_name" "$plan_id" "$verdict"
       else
         # Update the story file's Review Gate table (byte-identical).
-        cmd_update "$STORY_FILE" "$gate_name" "$verdict" "${report_path:-}" "$resolved_sha"
+        cmd_update "$STORY_FILE" "$gate_name" "$verdict" "${report_value:-}" "$resolved_sha"
       fi
 
       # Test-artifacts mirror hook.
@@ -1835,11 +1966,20 @@ main() {
       if [ -z "$config_file" ] || [ ! -f "$config_file" ]; then
         die "carry-forward: cannot locate project-config.yaml — refusing (fail closed)"
       fi
+      # Capture stdout (scope globs) and stderr (diagnostics) separately.
+      # The resolver writes valid data to stdout and errors to stderr, so
+      # a tempfile is needed to hold stderr while stdout goes to config_scope.
+      local _resolver_errfile _resolver_stderr=""
+      _resolver_errfile="$(mktemp)"
       config_scope="$(bash "$resolver" --shared "$config_file" \
-        --field "review_gate.scope_globs.${gate_slug}" 2>/dev/null)" \
+        --field "review_gate.scope_globs.${gate_slug}" 2>"$_resolver_errfile")" \
         || config_scope=""
+      _resolver_stderr="$(cat "$_resolver_errfile")" || true
+      rm -f "$_resolver_errfile"
       if [ -z "$config_scope" ]; then
-        die "carry-forward: no scope globs configured for row '$carry_row' (gate slug: $gate_slug) — cannot determine file overlap; refusing (fail closed)"
+        local _diag=""
+        [ -n "$_resolver_stderr" ] && _diag=" (resolver: ${_resolver_stderr})"
+        die "carry-forward: no scope globs configured for row '$carry_row' (gate slug: $gate_slug)${_diag} — cannot determine file overlap; refusing (fail closed)"
       fi
 
       # Pre-condition 4: compute the diff and check for scope overlap.
@@ -1858,6 +1998,14 @@ main() {
       local scope_line
       while IFS= read -r scope_line; do
         [ -z "$scope_line" ] && continue
+        # Brace expansion ({a,b}) is not supported by git pathspecs — the
+        # pattern would silently match nothing and let an in-scope change
+        # through. Detect and refuse before the validator or git sees it.
+        case "$scope_line" in
+          *'{'*)
+            die "carry-forward: scope glob pattern '$scope_line' uses brace expansion, which is not supported by git pathspecs — refusing (fail closed)"
+            ;;
+        esac
         if ! _validate_glob_pattern "$scope_line"; then
           die "carry-forward: invalid scope glob pattern '$scope_line' — refusing (fail closed)"
         fi

@@ -148,6 +148,50 @@ if [ "$check_status" = "passed" ]; then
   fi
 fi
 
+# 3b. Read the adapter's result fragment. A zero exit is not a result: the
+# fragment must be a JSON object with status "passed" or "failed" and a
+# findings array whose entries carry the canonical finding fields. Per the
+# adapter run contract, blocking findings mean "failed" (REQUEST_CHANGES),
+# and "failed" needs at least one blocking finding. A missing, empty,
+# malformed or status-less fragment, or status "errored", is an errored
+# check (BLOCKED). Findings on a passing fragment are kept.
+fragment_findings="[]"
+if [ "$check_status" = "passed" ]; then
+  fragment_file="$OUTPUT_DIR/evidence/${ADAPTER_NAME}-fragment.json"
+  if [ ! -s "$fragment_file" ]; then
+    check_status="errored"
+    error_reason="adapter exited 0 but wrote no result fragment"
+  elif frag_eval="$(jq -c '
+      def finding_ok:
+        type == "object"
+        and (.severity | type) == "string" and (.rule | type) == "string"
+        and (.message | type) == "string" and (.blocking | type) == "boolean"
+        and ((has("file") | not) or .file == null or (.file | type) == "string")
+        and ((has("line") | not) or .line == null
+             or ((.line | type) == "number" and .line >= 0 and .line == (.line | floor)));
+      if type != "object" then error("the fragment is not a JSON object")
+      elif (.status | type) != "string" then error("the fragment has no status")
+      elif (.findings | type) != "array" then error("the fragment has no findings array")
+      elif ([.findings[] | select(finding_ok | not)] | length) > 0
+        then error("the fragment has a finding without the canonical fields")
+      else . end
+      | ([.findings[] | select(.blocking)] | length) as $blocking
+      | if .status == "passed" then
+          {status: (if $blocking > 0 then "failed" else "passed" end), findings: .findings}
+        elif .status == "failed" then
+          if $blocking > 0 then {status: "failed", findings: .findings}
+          else error("the fragment reports failed with no blocking finding") end
+        elif .status == "errored" then error("the adapter reports status errored")
+        else error("the fragment reports unknown status \(.status | tojson)") end
+    ' "$fragment_file" 2>&1)"; then
+    check_status="$(jq -r '.status' <<<"$frag_eval")"
+    fragment_findings="$(jq -c '.findings' <<<"$frag_eval")"
+  else
+    check_status="errored"
+    error_reason="adapter result fragment rejected: ${frag_eval#jq: error (at *): }"
+  fi
+fi
+
 # 4. Compose top-level analysis-results.json.
 SCHEMA_VERSION="1.0"
 SKILL_NAME="gaia-test-e2e"
@@ -164,7 +208,13 @@ if [ "$check_status" = "passed" ]; then
   check_obj="$(jq -nc \
     --arg name "$ADAPTER_NAME" \
     --arg status "$check_status" \
-    '{name: $name, scope: "project", status: $status, findings: []}')"
+    --argjson findings "$fragment_findings" \
+    '{name: $name, scope: "project", status: $status, findings: $findings}')"
+elif [ "$check_status" = "failed" ]; then
+  check_obj="$(jq -nc \
+    --arg name "$ADAPTER_NAME" \
+    --argjson findings "$fragment_findings" \
+    '{name: $name, scope: "project", status: "failed", findings: $findings}')"
 elif [ "$check_status" = "skipped" ]; then
   check_obj="$(jq -nc \
     --arg name "$ADAPTER_NAME" \

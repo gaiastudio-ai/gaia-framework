@@ -94,7 +94,48 @@ if [ "$has_section" -eq 0 ]; then
   exit 0
 fi
 
-# Section exists — parse existing rows to find which are present.
+# Section exists — check if there is an actual pipe table under it.
+# When the heading is present but no table rows follow (heading-only), insert
+# a complete table (header + separator + 6 canonical data rows) rather than
+# appending bare data rows.
+has_table_rows=0
+if awk '
+  /^## Review Gate[[:space:]]*$/ { in_s = 1; next }
+  in_s && /^## / { exit 1 }
+  in_s && /^[[:space:]]*\|/ { found = 1; exit 0 }
+  END { exit (found ? 0 : 1) }
+' "$STORY_FILE" 2>/dev/null; then
+  has_table_rows=1
+fi
+
+if [ "$has_table_rows" -eq 0 ]; then
+  # Heading with no table: insert a complete 4-column table block.
+  GAIA_DASH="—" awk '
+    BEGIN { d = ENVIRON["GAIA_DASH"] }
+    /^## Review Gate[[:space:]]*$/ {
+      print
+      print ""
+      print "| Review | Status | Report | Reviewed SHA |"
+      print "|--------|--------|--------|--------------|"
+      printf "| Code Review | UNVERIFIED | %s | absent |\n", d
+      printf "| QA Tests | UNVERIFIED | %s | absent |\n", d
+      printf "| Security Review | UNVERIFIED | %s | absent |\n", d
+      printf "| Test Automation | UNVERIFIED | %s | absent |\n", d
+      printf "| Test Review | UNVERIFIED | %s | absent |\n", d
+      printf "| Performance Review | UNVERIFIED | %s | absent |\n", d
+      need_blank = 1
+      next
+    }
+    need_blank && /^## / { print ""; need_blank = 0 }
+    /^[[:space:]]*$/ { need_blank = 0 }
+    { print }
+  ' "$STORY_FILE" > "${TMP}.new"
+  mv "${TMP}.new" "$STORY_FILE"
+  log "Review Gate in $STORY_FILE: seeded 6 missing rows"
+  exit 0
+fi
+
+# Section exists AND has a table — parse existing rows to find which are present.
 existing_gates=""
 while IFS=$'\t' read -r gate _status _report _rest; do
   [ -z "$gate" ] && continue

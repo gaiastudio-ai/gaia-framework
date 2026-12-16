@@ -4,8 +4,12 @@
 # Reads a stack name from the CLI, resolves the appropriate test command
 # using the project config, and exec's into it. Resolution order:
 #   1. Per-stack test_cmd field in project-config.yaml (if present)
-#   2. Language-based default (bash→bats, typescript→npm test,
-#      python→pytest, java→mvn test, go→go test ./...)
+#   2. Language-based default, run from the current directory:
+#      bash -> bats -r tests (or test), typescript/javascript/react-native ->
+#      npm test, python -> pytest, java -> mvn test, kotlin -> ./gradlew test
+#      (gradle test without a wrapper), swift -> swift test, go -> go test
+#      ./..., rust -> cargo test, csharp/dotnet -> dotnet test. Embedded and
+#      other languages have no default: set test_cmd for the stack.
 #
 # Usage:
 #   run-stack-tests.sh [--config <project-config.yaml>] <stack-name>
@@ -43,11 +47,24 @@ Arguments:
 
 Resolution order:
   1. Per-stack test_cmd field (if present in config)
-  2. Language-based default
+  2. Language-based default, run from the current directory:
+       bash                             bats -r tests (or test)
+       typescript, javascript,
+       react-native                     npm test
+       python                           pytest
+       java                             mvn test
+       kotlin                           ./gradlew test (gradle test
+                                        without a wrapper)
+       swift                            swift test
+       go                               go test ./...
+       rust                             cargo test
+       csharp, dotnet                   dotnet test
+     Embedded and other languages have no default: set test_cmd.
 
 Exit codes:
   0  Test command succeeded.
-  1  Resolution error (unknown stack, unsupported language).
+  1  Resolution error (unknown stack, no default for the language, or
+     no tests/ or test/ directory for the bash default).
   N  Test command exit code.
 USAGE
 }
@@ -169,15 +186,22 @@ _resolve_test_cmd_from_config() {
 # ---------------------------------------------------------------------------
 # _default_test_command_for_language LANGUAGE
 #   Emit the default test command for a known language. Exit 1 if unknown.
+#   Defaults run from the current directory (the project root in CI). The
+#   bash default runs the project's own tests/ directory, or test/ when only
+#   that one exists; main checks that the directory is there.
 # ---------------------------------------------------------------------------
 _default_test_command_for_language() {
   local language="$1"
 
   case "$language" in
     bash|shell)
-      printf 'bats plugins/gaia/tests/'
+      if [[ ! -d tests && -d test ]]; then
+        printf 'bats -r test'
+      else
+        printf 'bats -r tests'
+      fi
       ;;
-    typescript|javascript)
+    typescript|javascript|react-native)
       printf 'npm test'
       ;;
     python)
@@ -186,8 +210,24 @@ _default_test_command_for_language() {
     java|kotlin-jvm)
       printf 'mvn test'
       ;;
+    kotlin)
+      if [[ -x ./gradlew ]]; then
+        printf './gradlew test'
+      else
+        printf 'gradle test'
+      fi
+      ;;
+    swift)
+      printf 'swift test'
+      ;;
     go|golang)
       printf 'go test ./...'
+      ;;
+    rust)
+      printf 'cargo test'
+      ;;
+    csharp|dotnet)
+      printf 'dotnet test'
       ;;
     *)
       return 1
@@ -219,7 +259,7 @@ resolve_test_command() {
   fi
 
   if ! cmd="$(_default_test_command_for_language "$language")"; then
-    printf 'run-stack-tests.sh: no default test command for language: %s (stack: %s)\n' "$language" "$stack_name" >&2
+    printf 'run-stack-tests.sh: no default test command for language: %s (stack: %s); set test_cmd for this stack in the project config\n' "$language" "$stack_name" >&2
     return 1
   fi
 
@@ -244,10 +284,21 @@ main() {
     exit 1
   fi
 
+  # The bash default names a directory; say so plainly when it is missing
+  # instead of letting bats fail on a path that does not exist.
+  case "$test_cmd" in
+    'bats -r tests'|'bats -r test')
+      if [[ ! -d "${test_cmd#bats -r }" ]]; then
+        printf 'run-stack-tests.sh: no test directory found for stack %s: expected tests/ or test/ in %s; add one or set test_cmd for this stack in the project config\n' "$_STACK_NAME" "$PWD" >&2
+        exit 1
+      fi
+      ;;
+  esac
+
   _log_info "executing: $test_cmd"
 
   # Execute the resolved command via eval to support multi-word commands
-  # like "npm test" or "bats plugins/gaia/tests/".
+  # like "npm test" or "bats -r tests". Its exit status is the script's.
   eval "$test_cmd"
 }
 

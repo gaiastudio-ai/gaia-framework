@@ -1321,12 +1321,12 @@ check_review_gate_all_passed() {
 
 # Emit one state_transition lifecycle event. Shells out to lifecycle-event.sh
 # as a separate process per Technical Notes. If the script is missing or
-# exits non-zero, we surface the failure (AC-EC4).
+# exits non-zero, we surface the failure.
 emit_lifecycle_event() {
   local story_key="$1" from="$2" to="$3"
   local lifecycle_sh="${SPRINT_STATE_SCRIPT_DIR}/lifecycle-event.sh"
   if [ ! -x "$lifecycle_sh" ]; then
-    die "lifecycle-event.sh not found or not executable at $lifecycle_sh (required by AC3)"
+    die "lifecycle-event.sh not found or not executable at $lifecycle_sh"
   fi
   local data
   data=$(printf '{"from":"%s","to":"%s"}' "$from" "$to")
@@ -2085,7 +2085,7 @@ do_inject_locked() {
   locate_story_file "$story_key"
 
   # Validate four required frontmatter fields. Collect every missing field
-  # for a single error message (AC4).
+  # for a single error message.
   local missing=""
   local fm_sprint_id fm_status fm_points fm_risk fm_title
   fm_sprint_id=$(read_story_frontmatter_field "$STORY_FILE" sprint_id 2>/dev/null || true)
@@ -2218,7 +2218,7 @@ reconcile_locate_story_file() {
       printf '%s' "$m"
       return 0
     fi
-    # Per-candidate structured warning naming the skipped file (Val WARNING #1).
+    # Per-candidate structured warning naming the skipped file.
     printf "RECONCILE: %s candidate %s skipped — no \`template: 'story'\` frontmatter\n" \
       "$key" "$m" >&2
   done
@@ -2344,7 +2344,7 @@ do_reconcile_locked() {
     return
   }
 
-  # No stories → fast path (AC-EC1).
+  # No stories → fast path.
   if [ -z "$pairs" ]; then
     return
   fi
@@ -2411,35 +2411,43 @@ cmd_reconcile() {
 
   mkdir -p "$(dirname "$SPRINT_STATUS_LOCK")" 2>/dev/null || true
 
-  # Counters persisted across the subshell via a side-channel file.
-  # The subshell writes counters on successful run; the outer shell reads
-  # them back tolerantly (a missing or partial file yields zero counters
-  # rather than a `set -e` abort). The `|| true` on `read` is load-bearing:
-  # printf without a trailing newline makes `read` return non-zero at EOF,
-  # which under `set -e` would kill the whole reconcile on Linux/bash 5.
+  # Counters returned from the subshell via a stdout sentinel line.
+  # The subshell emits '_RECON_COUNTERS_ <checked> <divergences> <errors>'
+  # on successful run; the outer shell extracts it via sed and replays
+  # the remaining output (per-story RECONCILE lines) verbatim.
+  local _recon_output
   set +e
-  (
-    if ! acquire_lock "$SPRINT_STATUS_LOCK" 5 9; then
-      exit 1
+  _recon_output=$(
+    _acq_rc=0
+    acquire_lock "$SPRINT_STATUS_LOCK" 5 9 || _acq_rc=$?
+    if [ "$_acq_rc" -ne 0 ]; then
+      printf '%s: error: lock acquisition failed: %s (rc=%s)\n' "$SCRIPT_NAME" "$SPRINT_STATUS_LOCK" "$_acq_rc" >&2
+      exit "$_acq_rc"
     fi
     trap 'release_lock 9 2>/dev/null || true; _cleanup_tmps' EXIT
     trap 'release_lock 9 2>/dev/null || true; _cleanup_tmps; exit 130' INT
     trap 'release_lock 9 2>/dev/null || true; _cleanup_tmps; exit 143' TERM
     do_reconcile_locked "$dry_run"
-    printf '%s %s %s\n' "$RECONCILE_CHECKED" "$RECONCILE_DIVERGENCES" "$RECONCILE_ERRORS" \
-      > "${SPRINT_STATUS_LOCK}.result"
+    printf '_RECON_COUNTERS_ %s %s %s\n' "$RECONCILE_CHECKED" "$RECONCILE_DIVERGENCES" "$RECONCILE_ERRORS"
   )
   local sub_rc=$?
   set -e
-  if [ "$sub_rc" -ne 0 ] && [ ! -f "${SPRINT_STATUS_LOCK}.result" ]; then
-    die "reconcile failed inside the locked critical section (rc=$sub_rc)"
+  if [ "$sub_rc" -ne 0 ]; then
+    # Replay any per-story RECONCILE lines already emitted before the failure
+    # so the caller can see which stories were processed before the interruption.
+    if [ -n "$_recon_output" ]; then
+      printf '%s\n' "$_recon_output" | sed '/^_RECON_COUNTERS_ /d'
+    fi
+    die "reconcile failed (rc=$sub_rc)"
   fi
-  if [ -f "${SPRINT_STATUS_LOCK}.result" ]; then
-    # shellcheck disable=SC2034
-    read -r RECONCILE_CHECKED RECONCILE_DIVERGENCES RECONCILE_ERRORS \
-      < "${SPRINT_STATUS_LOCK}.result" || true
-    rm -f "${SPRINT_STATUS_LOCK}.result"
+  local _counters
+  _counters=$(printf '%s\n' "$_recon_output" | sed -n 's/^_RECON_COUNTERS_ //p')
+  if [ -z "$_counters" ]; then
+    die "reconcile: internal error — counter sentinel missing from subshell output"
   fi
+  # shellcheck disable=SC2034
+  read -r RECONCILE_CHECKED RECONCILE_DIVERGENCES RECONCILE_ERRORS <<< "$_counters"
+  printf '%s\n' "$_recon_output" | sed '/^_RECON_COUNTERS_ /d'
 
   # Summary line.
   local verb="CORRECTED"
@@ -2601,7 +2609,7 @@ _lint_emit_if_inversion() {
 
   dep_idx="$(lint_lookup_order "$order_map" "$dep_key")"
   if [ -z "$dep_idx" ]; then
-    # External dependency — not in sprint (AC-EC3)
+    # External dependency — not in sprint
     confidence="heuristic"
     printf '%s|%s|%s|%s|%s|External dependency — %s not in current sprint\n' \
       "$story_key" "$dep_key" "$source" "$confidence" "$match_text" "$dep_key"
@@ -2774,7 +2782,7 @@ cmd_lint_dependencies() {
   fi
 
   # Validate basic yaml structure: must contain sprint_id or stories section.
-  # A file with neither is treated as malformed (AC-EC8).
+  # A file with neither is treated as malformed.
   if ! grep -qE '^(sprint_id:|stories:|items:)' "$SPRINT_STATUS_YAML" 2>/dev/null; then
     die "malformed sprint-status.yaml: no sprint_id or stories section found in $SPRINT_STATUS_YAML"
   fi
@@ -2866,7 +2874,7 @@ cmd_lint_dependencies() {
 #
 # Usage:
 #   sprint-state.sh record-escalation-override \
-#     --item-ids "AI-42,AI-77" --user alice --reason "Acknowledged by lead"
+#     --item-ids "item-42,item-77" --user alice --reason "Acknowledged by lead"
 
 # Sort and deduplicate a comma-or-space-separated id list. Echoes a single
 # comma-joined sorted-unique line.
@@ -4075,14 +4083,16 @@ cmd_init() {
           printf 'sprint_id: "%s"\n' "$sprint_id"
           printf 'generated_by: sprint-state.sh %s\n' "$init_verb"
           printf 'generated_at: "%s"\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          printf 'plan_status: stub\n'
           [ -n "$start_date" ]      && printf 'start_date: "%s"\n' "$start_date"
           [ -n "$end_date" ]        && printf 'end_date: "%s"\n' "$end_date"
           printf -- '---\n\n'
           printf '# Sprint plan: %s\n\n' "$sprint_id"
-          printf 'This stub was emitted by `sprint-state.sh %s`.\n\n' "$init_verb"
-          printf '## Goals\n\n_(populated by /gaia-sprint-plan Step 4)_\n\n'
-          printf '## Selected stories\n\n_(populated by /gaia-sprint-plan Step 5)_\n\n'
-          printf '## Notes\n\n_(populated by /gaia-sprint-plan Step 6)_\n'
+          printf 'This stub was emitted by `sprint-state.sh %s`. It is NOT the sprint plan\n' "$init_verb"
+          printf 'yet: `/gaia-sprint-plan` replaces it in the same run.\n\n'
+          printf '## Goals\n\n_(not written yet)_\n\n'
+          printf '## Selected stories\n\n_(not written yet)_\n\n'
+          printf '## Notes\n\n_(not written yet)_\n'
         } > "$_plan_file" 2>/dev/null || true
       fi
       return 0
@@ -4144,10 +4154,11 @@ cmd_init() {
   # Emit a sprint-plan/{id}-plan.md stub so the documented sprint-plan layout
   # is non-empty even when the operator drove sprint commit via direct
   # `sprint-state.sh init`/`inject` rather than the /gaia-sprint-plan SKILL
-  # Step 7 LLM-write path. The stub carries the canonical frontmatter + a
-  # planning-intent body the LLM authoring path can overwrite with the richer
-  # narrative on the next /gaia-sprint-plan invocation. Idempotent: skip when
-  # the file already exists (preserves any LLM-enrichment work done already).
+  # Step 7 LLM-write path. The stub carries the canonical frontmatter, a
+  # `plan_status: stub` marker and a placeholder body; /gaia-sprint-plan
+  # replaces it in the same run, and its plan-doc-check.sh refuses a plan that
+  # still carries the marker. Idempotent: skip when the file already exists
+  # (preserves a plan that was already written).
   _plan_dir="${IMPLEMENTATION_ARTIFACTS:-${PROJECT_ROOT:+${PROJECT_ROOT%/}/}.gaia/artifacts/implementation-artifacts}/sprint-plan"
   _plan_file="${_plan_dir}/${sprint_id}-plan.md"
   if [ ! -e "$_plan_file" ]; then
@@ -4158,18 +4169,19 @@ cmd_init() {
       printf 'sprint_id: "%s"\n' "$sprint_id"
       printf 'generated_by: sprint-state.sh %s\n' "$init_verb"
       printf 'generated_at: "%s"\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      printf 'plan_status: stub\n'
       [ -n "$start_date" ]      && printf 'start_date: "%s"\n' "$start_date"
       [ -n "$end_date" ]        && printf 'end_date: "%s"\n' "$end_date"
       printf -- '---\n\n'
       printf '# Sprint plan: %s\n\n' "$sprint_id"
       printf 'This stub was emitted by `sprint-state.sh %s` so the sprint-plan/\n' "$init_verb"
-      printf 'directory has a non-empty entry per the canonical layout. The\n'
-      printf '`/gaia-sprint-plan` SKILL.md Step 7 LLM-write path enriches this\n'
-      printf 'file with the goals, selected stories, dependency notes, and\n'
-      printf 'capacity calculation on the next invocation.\n\n'
-      printf '## Goals\n\n_(populated by /gaia-sprint-plan Step 4)_\n\n'
-      printf '## Selected stories\n\n_(populated by /gaia-sprint-plan Step 5)_\n\n'
-      printf '## Notes\n\n_(populated by /gaia-sprint-plan Step 6)_\n'
+      printf 'directory has an entry per the canonical layout. It is NOT the sprint\n'
+      printf 'plan yet: `/gaia-sprint-plan` replaces it, in the same run, with the\n'
+      printf 'goals, selected stories, dependency notes and capacity check, and\n'
+      printf 'removes the `plan_status: stub` marker.\n\n'
+      printf '## Goals\n\n_(not written yet)_\n\n'
+      printf '## Selected stories\n\n_(not written yet)_\n\n'
+      printf '## Notes\n\n_(not written yet)_\n'
     } > "$_plan_file" 2>/dev/null || true
     printf '%s: emitted sprint-plan stub at %s\n' "$init_verb" "$_plan_file" >&2
   fi
@@ -4367,6 +4379,79 @@ _yaml_all_stories_done() {
   ' "$yaml"
 }
 
+# ---------- Sprint transition helpers ----------
+
+# Check whether a planned→active activation would exceed the concurrent sprint
+# cap. Returns 0 (proceed) or 1 (blocked; message already on stderr).
+# No-op in single-sprint mode.
+_activation_cap_guard() {
+  local state_dir="$1"
+  _is_concurrent_mode || return 0
+  local max_conc
+  max_conc="$(_read_max_concurrent_active)"
+  local _guard_ids=""
+  local _gf
+  for _gf in "${state_dir}"/sprint-status-*.yaml; do
+    [ -f "$_gf" ] || continue
+    case "$_gf" in *.lock|*.result) continue ;; esac
+    local _gst=""
+    _gst="$(_yaml_sprint_status "$_gf" 2>/dev/null || true)"
+    if [ "$_gst" = "active" ]; then
+      local _gsid=""
+      _gsid="$(read_yaml_sprint_id "$_gf" 2>/dev/null || true)"
+      _guard_ids="${_guard_ids}${_guard_ids:+$'\n'}${_gsid}"
+    fi
+  done
+  printf '%s\n' "$_guard_ids" | concurrent_sprint_guard "$max_conc" 2>&1 || return 1
+  return 0
+}
+
+# Atomic sprint status rewrite via mktemp, awk, mv. Registers the temp file
+# in _GAIA_TMP_PATHS for the global EXIT cleanup and sets a RETURN trap that
+# removes the temp on abnormal exit from this function.
+_rewrite_sprint_status() {
+  local yaml="$1" new_status="$2"
+  local tmp
+  tmp=$(mktemp "${yaml}.tmp.XXXXXX" 2>/dev/null || mktemp -t sprint-state-yaml.XXXXXX)
+  _GAIA_TMP_PATHS+=("$tmp")
+  local _tmp_idx
+  _tmp_idx=$((${#_GAIA_TMP_PATHS[@]} - 1))
+  # shellcheck disable=SC2064
+  trap "rm -f '$tmp'" RETURN
+  awk -v new="$new_status" '
+    !done_replace && /^status:[[:space:]]*/ {
+      print "status: " new
+      done_replace=1
+      next
+    }
+    { print }
+  ' "$yaml" > "$tmp"
+  mv "$tmp" "$yaml"
+  _GAIA_TMP_PATHS[$_tmp_idx]=""
+}
+
+# Post-write hooks for a planned-to-active transition in concurrent mode:
+# update the last-activated marker and rewrite the compatibility proxy.
+_planned_to_active_post_hooks() {
+  local state_dir="$1" sprint_id="$2" yaml="$3"
+  _write_last_activated "$state_dir" "$sprint_id"
+  _update_compatibility_proxy "$state_dir" "$sprint_id" "$yaml"
+}
+
+# Emit a sprint_transitioned lifecycle event.
+_emit_sprint_transitioned() {
+  local sprint_id="$1" from_status="$2" to_status="$3"
+  local lifecycle_sh="${SPRINT_STATE_SCRIPT_DIR}/lifecycle-event.sh"
+  [ -x "$lifecycle_sh" ] || return 0
+  local data
+  data=$(printf '{"sprint_id":"%s","from":"%s","to":"%s"}' "$sprint_id" "$from_status" "$to_status")
+  "$lifecycle_sh" \
+    --type sprint_transitioned \
+    --workflow sprint-state \
+    --story "$sprint_id" \
+    --data "$data" >/dev/null 2>&1 || true
+}
+
 # cmd_transition_sprint — sprint-level state-machine transitions. Edges:
 #   active → review        (gated on all-stories-done)
 #   review → closed
@@ -4379,6 +4464,80 @@ cmd_transition_sprint() {
   yaml="$(_resolve_active_yaml)"
   [ -r "$yaml" ] || die "transition --sprint: yaml not readable: $yaml"
   _assert_sprint_id_matches "transition" "--sprint" "$sprint_id" "$yaml" 2
+
+  # --- Locked planned→active branch ---
+  # When target is "active", acquire L4 (sprint lifecycle lock) in a subshell
+  # and re-read the status under the lock. If the sprint is "planned", the
+  # entire planned→active transition (edge validation, cap guard, status write,
+  # last-activated, proxy, lifecycle event) runs inside the lock. If the status
+  # under the lock is NOT "planned" (e.g. correction→active, or the concurrent
+  # loser sees "active"), the subshell exits with sentinel 99 and the parent
+  # falls through to the existing unlocked code path below.
+  if [ "$target" = "active" ]; then
+    local _t_state_dir _t_l4_path _t_locked_rc
+    _t_state_dir="$(dirname "$yaml")"
+    _t_l4_path="${_t_state_dir}/${GAIA_LOCK_L4_PATH}"
+    set +e
+    (
+      set -e
+      if ! acquire_lock "$_t_l4_path" "$GAIA_LOCK_L4_TIMEOUT" 8 --strict; then
+        printf '%s: error: sprint lifecycle lock timeout\n' "$SCRIPT_NAME" >&2
+        exit "$ACQUIRE_LOCK_EXIT_TIMEOUT"
+      fi
+      trap 'release_lock 8 2>/dev/null || true' EXIT
+      trap 'release_lock 8 2>/dev/null || true; exit 130' INT
+      trap 'release_lock 8 2>/dev/null || true; exit 143' TERM
+
+      # Re-read status under lock.
+      current="$(_yaml_sprint_status "$yaml")"
+      [ -n "$current" ] || { printf '%s: transition --sprint: cannot read status from %s\n' "$SCRIPT_NAME" "$yaml" >&2; exit 1; }
+
+      if [ "$current" != "planned" ]; then
+        # Not planned under lock — release (EXIT trap) and signal fall-through.
+        exit 99
+      fi
+
+      # planned→active under lock: edge is always legal per the case table.
+
+      # Activation guard (concurrent mode only).
+      _activation_cap_guard "$_t_state_dir" || exit 1
+
+      # Write new status.
+      _rewrite_sprint_status "$yaml" "active"
+
+      # Concurrent-mode post-write hooks (planned→active only).
+      if _is_concurrent_mode; then
+        _planned_to_active_post_hooks "$_t_state_dir" "$sprint_id" "$yaml"
+      fi
+
+      # Lifecycle event inside the lock.
+      _emit_sprint_transitioned "$sprint_id" "planned" "active"
+
+      exit 0
+    )
+    _t_locked_rc=$?
+    set -e
+
+    if [ "$_t_locked_rc" -eq 99 ]; then
+      # Status was not "planned" under lock — fall through to existing
+      # unlocked path below, which handles correction→active, or rejects
+      # active→active, etc.
+      :
+    elif [ "$_t_locked_rc" -ne 0 ]; then
+      # Lock timeout, cap refusal, write error — propagate failure.
+      return "$_t_locked_rc"
+    else
+      # Planned→active succeeded under lock. Run _maybe_reverse_migration
+      # OUTSIDE the lock — L4 is released, so the inner L4 in
+      # _maybe_reverse_migration succeeds without deadlock.
+      if _is_concurrent_mode; then
+        _maybe_reverse_migration "$_t_state_dir" || true
+      fi
+      return 0
+    fi
+  fi
+
+  # --- Existing unlocked path (all non-active targets and fall-through) ---
   local current
   current="$(_yaml_sprint_status "$yaml")"
   [ -n "$current" ] || die "transition --sprint: cannot read current status from $yaml"
@@ -4397,30 +4556,8 @@ cmd_transition_sprint() {
 
   # Activation guard: planned → active (a new activation).
   # correction → active is NOT a new activation — skip guard and last-activated.
-  if [ "$current" = "planned" ] && [ "$target" = "active" ] && _is_concurrent_mode; then
-    local state_dir
-    state_dir="$(dirname "$yaml")"
-    local max_conc
-    max_conc="$(_read_max_concurrent_active)"
-
-    # Count active sprints from per-sprint files.
-    local _guard_ids=""
-    local _gf
-    for _gf in "${state_dir}"/sprint-status-*.yaml; do
-      [ -f "$_gf" ] || continue
-      case "$_gf" in *.lock|*.result) continue ;; esac
-      local _gst=""
-      _gst="$(_yaml_sprint_status "$_gf" 2>/dev/null || true)"
-      if [ "$_gst" = "active" ]; then
-        local _gsid=""
-        _gsid="$(read_yaml_sprint_id "$_gf" 2>/dev/null || true)"
-        _guard_ids="${_guard_ids}${_guard_ids:+$'\n'}${_gsid}"
-      fi
-    done
-
-    if ! printf '%s\n' "$_guard_ids" | concurrent_sprint_guard "$max_conc" 2>&1; then
-      return 1
-    fi
+  if [ "$current" = "planned" ] && [ "$target" = "active" ]; then
+    _activation_cap_guard "$(dirname "$yaml")" || return 1
   fi
 
   # Gate: review → closed requires a Val sentinel proving /gaia-sprint-review ran.
@@ -4440,7 +4577,7 @@ cmd_transition_sprint() {
     if [ -f "$_dispatch_sentinel" ]; then
       _found=1
     else
-      # E87 envelope sentinel: any val-envelope-<hash>.json whose
+      # Envelope sentinel: any val-envelope-<hash>.json whose
       # artifact_path matches the sprint id satisfies the gate.
       for _env in $_envelope_glob; do
         [ -f "$_env" ] || continue
@@ -4492,27 +4629,8 @@ cmd_transition_sprint() {
     fi
   fi
 
-  # Write new status — atomic rewrite via mktemp → awk → mv. Register in
-  # _GAIA_TMP_PATHS for trap-based cleanup; fallback to mktemp -t when the
-  # sibling template is rejected on stricter GNU mktemp implementations.
-  local tmp
-  tmp=$(mktemp "${yaml}.tmp.XXXXXX" 2>/dev/null || mktemp -t sprint-state-yaml.XXXXXX)
-  _GAIA_TMP_PATHS+=("$tmp")
-  local _tmp_idx
-  _tmp_idx=$((${#_GAIA_TMP_PATHS[@]} - 1))
-  # shellcheck disable=SC2064
-  trap "rm -f '$tmp'" RETURN
-
-  awk -v new="$target" '
-    !done_replace && /^status:[[:space:]]*/ {
-      print "status: " new
-      done_replace=1
-      next
-    }
-    { print }
-  ' "$yaml" > "$tmp"
-  mv "$tmp" "$yaml"
-  _GAIA_TMP_PATHS[$_tmp_idx]=""
+  # Write new status.
+  _rewrite_sprint_status "$yaml" "$target"
 
   # Concurrent-mode hooks after a successful write.
   if _is_concurrent_mode; then
@@ -4522,27 +4640,15 @@ cmd_transition_sprint() {
     # planned → active: update last-activated and rewrite proxy.
     # correction → active: NOT a new activation — skip both.
     if [ "$current" = "planned" ] && [ "$target" = "active" ]; then
-      _write_last_activated "$_t_state_dir" "$sprint_id"
-      _update_compatibility_proxy "$_t_state_dir" "$sprint_id" "$yaml"
+      _planned_to_active_post_hooks "$_t_state_dir" "$sprint_id" "$yaml"
     fi
 
     # Check for reverse migration on any mutating call.
     _maybe_reverse_migration "$_t_state_dir" || true
   fi
 
-  # Emit a sprint-level lifecycle event directly via lifecycle-event.sh.
-  # The emit_lifecycle_event() helper is story-scoped — sprint-level
-  # transitions need a different payload shape so we call the helper directly.
-  local lifecycle_sh="${SPRINT_STATE_SCRIPT_DIR}/lifecycle-event.sh"
-  if [ -x "$lifecycle_sh" ]; then
-    local data
-    data=$(printf '{"sprint_id":"%s","from":"%s","to":"%s"}' "$sprint_id" "$current" "$target")
-    "$lifecycle_sh" \
-      --type sprint_transitioned \
-      --workflow sprint-state \
-      --story "$sprint_id" \
-      --data "$data" >/dev/null 2>&1 || true
-  fi
+  # Emit sprint-level lifecycle event.
+  _emit_sprint_transitioned "$sprint_id" "$current" "$target"
 }
 
 # ---------- Close writer ----------

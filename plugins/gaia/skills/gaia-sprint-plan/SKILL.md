@@ -40,11 +40,51 @@ The `priority_flag` field is set only by humans (via frontmatter edit in triage,
 - NEVER write to `sprint-status.yaml` directly. All writes MUST go through `sprint-state.sh`. This is the sanctioned-writer contract.
 - **Backlog selection from epics-and-stories.md.** Stories are selectable directly from the BACKLOG — the epics-and-stories.md roster columns — WITHOUT requiring a pre-materialized `ready-for-dev` story file. This inverts the prior "ready-for-dev + existing file" precondition that forced a planner to run `/gaia-create-story` 40 times before sprint-plan would touch the stories. The dependency lint and capacity assessment read from the roster columns (`Depends on` / `Blocks` / `Size` / `Points` / `Risk`), not story files. JIT materialization of the selected stories happens after planning (`/gaia-create-story --for-sprint`). When a project DOES have materialized `ready-for-dev` files, they remain selectable too (backward-compat): `resolve-story-file.sh` resolution is still reachable for the files-present path.
 - **Column-sourced dependency lint.** Run `${CLAUDE_PLUGIN_ROOT}/scripts/backlog-select-lint.sh --epics <epics-and-stories.md> --candidates "<co-selected keys>" --done "<done keys>"` to validate the candidate set's dependencies from the roster `Depends on` column. A candidate HARD-BLOCKS when a hard-dep target is neither `done` nor co-selected in this sprint (cross-sprint dependency hard-block); soft-deps (`; soft on …`) and parenthetical annotations never block. The caller derives `--done` from closed-sprint history (sprint-archive yamls / epic-block status) and `--candidates` from the selection set — the lint is pure and reads only the columns. Capacity uses the agent-native check (`sm-capacity-check.sh`: depth + coherence + telemetry-gated wall-clock), NOT the points-vs-velocity heuristic.
-- **Commit as `planned`.** A finalized selection is committed as a `status: planned` sprint via `sprint-state.sh` (init seeds `planned`; a later layer adds the planned→active readiness gate) — NOT `active`. The legacy `total_points <= velocity` gate is no longer the capacity criterion.
+- **Commit as `planned`.** A finalized selection is committed as a `status: planned` sprint via `sprint-state.sh` (init seeds `planned`) — NOT `active`. Before activating the sprint, run `${CLAUDE_PLUGIN_ROOT}/scripts/planned-active-gate.sh --sprint-yaml <sprint-status.yaml> --impl-root <impl-root> --test-artifacts <test-artifacts>`. Check its exit status: exit 0 means the gate passed and the sprint may be activated; exit 2 means the gate refused (one or more prerequisites unmet — the message names which stories). Do not parse the gate's stdout for the decision; use `$?` only. On exit 0, proceed to `sprint-state.sh transition --sprint <id> --to active`. On exit 2, halt and direct the user to fix the named prerequisites before re-running. The legacy `total_points <= velocity` gate is no longer the capacity criterion.
 - Sprint commitments respect the velocity estimate from the `sizing_map` config key, resolved via `!scripts/resolve-config.sh sizing_map`.
 - Use the sm subagent (Nate) persona for planning reasoning -- do not re-implement planning logic inline.
 - NEVER auto-set `priority_flag: "next-sprint"` on any story. Only humans set this flag. The skill reads and clears it only.
 - Story status MUST only be changed via `transition-story-status.sh`. Direct edits to `status:` fields in story frontmatter, sprint-status.yaml, epics-and-stories.md, story-index.yaml, or per-epic shards under `.gaia/artifacts/planning-artifacts/epics/` are FORBIDDEN.
+
+## Lifecycle gates and `--bypass`
+
+The Setup script checks two upstream lifecycle verdicts before any step runs: a
+traceability matrix from `/gaia-trace`, and a `PASS` or `CONDITIONAL` report from
+`/gaia-readiness-check`. In strict mode (the default) a missing traceability matrix,
+or a readiness report that is missing or `FAIL`, HALTs planning with a message that
+names the bypass. Exceptions in the existing Setup behavior:
+
+- Without strict mode the same conditions only warn.
+- When there is no traceability matrix, no readiness report and no overrides ledger
+  (a freshly initialised project), both gates are skipped with a log line.
+- A readiness report with no status: field is treated as a placeholder: Setup
+  warns instead of halting.
+
+The operator may bypass one of these gates explicitly:
+
+```
+/gaia-sprint-plan --bypass gaia-readiness-check --reason "<why planning goes ahead anyway>"
+/gaia-sprint-plan --bypass gaia-trace --reason "<why planning goes ahead anyway>"
+```
+
+- Record a bypass ONLY when the operator passed `--bypass` with a `--reason`.
+  Never record one on your own initiative to get past a HALT.
+- Record it with the sanctioned writer, then re-run Setup with the same sprint id
+  exported so the gate reads the record:
+
+  `{bypassed_skill}` is exactly the skill the operator named after `--bypass`
+  (`gaia-readiness-check` or `gaia-trace`); record one entry per bypassed gate.
+
+  ```bash
+  bash ${CLAUDE_PLUGIN_ROOT}/scripts/lib/lifecycle-overrides.sh append \
+    --skill "{bypassed_skill}" --reason "<text>" --sprint-id "{sprint_id}"
+  SPRINT_ID="{sprint_id}" bash ${CLAUDE_PLUGIN_ROOT}/skills/gaia-sprint-plan/scripts/setup.sh
+  ```
+
+- The record goes to `.gaia/state/lifecycle-overrides.yaml` (skill, reason, time,
+  user, sprint). The reason must be 10 to 500 characters and the sprint id must look
+  like `sprint-<N>`. `/gaia-sprint-close` and `/gaia-retro` read the same file, so
+  the bypass stays visible after the sprint.
 
 ## Steps
 
@@ -230,6 +270,16 @@ is actually startable. Activation is **single-path** — sprint-plan owns
 `ready-for-dev → in-progress` (the `backlog → in-progress` edge is reserved for
 pure backlog devs with `sprint_id: null`).
 
+**Run this step in the main turn.** `/gaia-create-story` and
+`/gaia-validate-story` are main-turn skills: they dispatch Val with the Agent
+tool, and after Val returns, the main turn itself runs `write-val-envelope.sh`
+and `assert-agent-envelope.sh` to record the verdict. Invoke them from this
+skill's main turn, one story at a time, never inside a dispatched subagent
+(for example an SM subagent asked to "create and validate the stories"). A
+subagent that tries to write or assert the envelope is refused by the
+permission layer, so the verdict is never recorded and the sprint cannot start.
+Subagents only return their envelope; the main turn writes it.
+
 For each selected story whose materialized status is `backlog` (skip stories
 already `ready-for-dev` — they are activation-complete):
 
@@ -263,11 +313,22 @@ manually** (`/gaia-fix-story {key}` then re-run planning). Do NOT auto-drop or
 auto-defer. The passing subset has already been transitioned; only the
 unresolved stories block the sprint start.
 
+**Write the plan document before this HALT.** The sprint-plan stub that
+`sprint-state.sh init` may have seeded must not be what the user finds. Before
+you HALT, write `.gaia/artifacts/implementation-artifacts/sprint-plan/{sprint_id}-plan.md`
+with the Step 5 content known so far: the goals, every selected story with why it
+was selected, which stories reached `ready-for-dev`, and which are still `backlog`
+with their outstanding Val findings. Then run
+`${CLAUDE_PLUGIN_ROOT}/skills/gaia-sprint-plan/scripts/plan-doc-check.sh --sprint-id {sprint_id}`
+and fix the document until it exits 0.
+
 ### Step 5 -- Sprint Plan Generation
 
 - Create the sprint plan with story assignments and execution order. Group the selected stories by the execution phase derived in Step 3, render the phases in ascending order under an explicit `Phase {n}` heading, and preserve the Step 3 selection order (priority ordering) within each phase. Every phase present in the derivation gets a heading, including the case where every story is phase 1 — a single `Phase 1` group is still rendered as a group, never flattened away. Stories inside one phase carry no ordering constraint between them: that is exactly what the grouping communicates.
 - Generate a Sprint Burndown Estimate table: `Day | Points Remaining | Stories Completing`.
 - Include: sprint goals, selected stories (ordered), velocity target, risk assessment, and a Testing Readiness section listing ONLY high-risk stories with their ATDD file status.
+- For each selected story, state in one line why it was selected (for example: `priority_flag: next-sprint`, hotfix, carry-over, a dependency of another selected story, or the sprint goal it advances). For a backlog project with many stories, also say briefly why the rest were left out (capacity, unmet dependency, goal fit).
+- Use the headings `## Goals` and `## Selected stories` for those two sections: `plan-doc-check.sh` (Step 7) reads them.
 
 ### Step 6 -- Commit Sprint via sprint-state.sh
 
@@ -419,6 +480,14 @@ When the rollover reports failures:
 - Run `mkdir -p .gaia/artifacts/implementation-artifacts/sprint-plan/` so the nested directory exists on first run.
 - Write the sprint plan document to `.gaia/artifacts/implementation-artifacts/sprint-plan/{sprint_id}-plan.md`.
 - The document includes all sections from Step 5.
+- When the file is the stub that `sprint-state.sh init` seeded (frontmatter `plan_status: stub`), replace the whole file in this run. Do not keep the `plan_status: stub` line or any `_(not written yet)_` placeholder.
+- Then run the check and HALT on a non-zero exit until the document is fixed:
+
+  ```bash
+  ${CLAUDE_PLUGIN_ROOT}/skills/gaia-sprint-plan/scripts/plan-doc-check.sh --sprint-id "{sprint_id}"
+  ```
+
+  It fails when the document is missing, still carries the stub marker or a placeholder, or has an empty `## Goals` or `## Selected stories` section.
 
 ### Step 8 -- Sprint-plan consistency check
 
@@ -436,6 +505,7 @@ individual stories:
   wall-clock) did not flag the batch — the legacy `total <= velocity` points-gate
   is NOT the capacity criterion.
 - No duplicate story keys.
+- `plan-doc-check.sh --sprint-id {sprint_id}` exits 0 (the plan document is written, not the stub).
 
 If the consistency check surfaces a committed story that is NOT `ready-for-dev`,
 that is a Step 4a contract violation — HALT and re-run Step 4a; do not log-and-

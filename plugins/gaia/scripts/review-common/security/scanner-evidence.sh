@@ -12,7 +12,11 @@
 #     Fields: version, story, run_id, head_sha, enabled, complete,
 #             adapters[{name, category, state, failure_kind, skip_reason,
 #                       fragment, sha256}]
-#   Fragments:  {adapter}.json (analysis-results shape)
+#   Fragments:  {adapter}.json (analysis-results shape). When the diff base
+#               is known, every finding that carries a path and line gets
+#               in_diff: true/false — whether it touches a line the story
+#               added or changed. Findings with in_diff: false are kept in
+#               the fragment but are not written to the findings register.
 #   Exit codes: 0 = complete or turned off
 #               1 = caller/config error
 #               2 = incomplete (missing/errored scanners)
@@ -29,6 +33,8 @@ SCRIPT_NAME="scanner-evidence.sh"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # Navigate to the plugin scripts root: review-common/security -> scripts
 PLUGIN_SCRIPTS="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# shellcheck source=SCRIPTDIR/../../lib/diff-base.sh
+. "$PLUGIN_SCRIPTS/lib/diff-base.sh" || { printf 'scanner-evidence.sh: cannot load lib/diff-base.sh\n' >&2; exit 1; }
 PROBE="$PLUGIN_SCRIPTS/tool-availability-probe.sh"
 BUILTIN_ADAPTERS="${BUILTIN_ADAPTERS_DIR:-$PLUGIN_SCRIPTS/adapters}"
 
@@ -241,6 +247,10 @@ _cleanup() {
 }
 trap _cleanup EXIT
 
+# Diff base for the story; stays empty when the file list is supplied or the
+# repository is not a git work tree (no line filtering then).
+_base=""
+
 if [ -n "$FILE_LIST_OVERRIDE" ] && [ -r "$FILE_LIST_OVERRIDE" ]; then
   cp "$FILE_LIST_OVERRIDE" "$_file_list_tmp"
 elif [ -d "$REPO_PATH" ]; then
@@ -249,39 +259,47 @@ elif [ -d "$REPO_PATH" ]; then
   # this story changed, not the whole repository.
   _story_file="$story_dir/story.md"
   if command -v git >/dev/null 2>&1 && git -C "$REPO_PATH" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    # Resolve the diff base branch from the framework's promotion chain
-    # first, then fall back to the remote default, then common names.
+    # Resolve the diff base (lib/diff-base.sh). A configured promotion-chain
+    # branch is authoritative; otherwise the remote default branch, then
+    # common names, each tried on origin and then locally. Only a repository
+    # with no remote and no integration branch diffs from the empty tree
+    # (all tracked files present at HEAD), and that wider scope is announced.
     _integration_branch=""
     if [ -f "$_config_file" ] && command -v yq >/dev/null 2>&1; then
       _integration_branch="$(yq -r '.ci_cd.promotion_chain[0].branch // ""' "$_config_file" 2>/dev/null)" || _integration_branch=""
     fi
+    _remote_default=""
     if [ -z "$_integration_branch" ]; then
-      # Detect the default branch from the remote.
-      _integration_branch="$(git -C "$REPO_PATH" symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's|^refs/remotes/origin/||')" || _integration_branch=""
+      _remote_default="$(git -C "$REPO_PATH" symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's|^refs/remotes/origin/||')" || _remote_default=""
     fi
-    if [ -z "$_integration_branch" ]; then
-      # Last resort: check common branch names.
-      for _try_branch in main master staging; do
-        if git -C "$REPO_PATH" rev-parse --verify "origin/$_try_branch" >/dev/null 2>&1; then
-          _integration_branch="$_try_branch"
-          break
-        fi
-      done
-    fi
-    # Diff from merge base to HEAD — the story's changed files.
+    _resolve_rc=0
+    _resolved="$(diff_base_resolve "$REPO_PATH" "$_integration_branch" "$_remote_default" main master staging)" || _resolve_rc=$?
     _base=""
-    if [ -n "$_integration_branch" ]; then
-      _base="$(git -C "$REPO_PATH" merge-base HEAD "origin/$_integration_branch" 2>/dev/null)" || _base=""
+    if [ "$_resolve_rc" -eq 0 ]; then
+      _base_id="$(printf '%s\n' "$_resolved" | cut -f1)"
+      case "$(printf '%s\n' "$_resolved" | cut -f2)" in
+        empty-tree)
+          _base="$_base_id"
+          printf '%s: no integration branch and no remote; scanning all tracked files present at HEAD.\n' "$SCRIPT_NAME" >&2
+          ;;
+        *)
+          # Diff from the merge base to HEAD: the story's changed files.
+          _base="$(git -C "$REPO_PATH" merge-base HEAD "$_base_id" 2>/dev/null)" || _base=""
+          ;;
+      esac
     fi
     if [ -n "$_base" ]; then
       # Only include files that exist (--diff-filter=d excludes deletions).
       git -C "$REPO_PATH" diff --diff-filter=d --name-only "$_base"..HEAD 2>/dev/null > "$_file_list_tmp"
     fi
-    # If no base could be resolved, the run is incomplete — do not fall back
-    # to the whole repo, which would be a performance and correctness issue.
-    if [ -z "$_base" ] && [ ! -s "$_file_list_tmp" ]; then
-      printf '%s: cannot resolve diff base (no integration branch found). Run is incomplete.\n' "$SCRIPT_NAME" >&2
-      printf '%s: set ci_cd.promotion_chain[0].branch in project config or ensure origin has a default branch.\n' "$SCRIPT_NAME" >&2
+    # If no base could be resolved, the run is incomplete — never fall back
+    # to another branch or to the whole repository.
+    if [ -z "$_base" ]; then
+      if [ "$_resolve_rc" -eq 0 ]; then
+        _resolved="no merge base with the integration branch"
+      fi
+      printf '%s: cannot resolve diff base (%s). Run is incomplete.\n' "$SCRIPT_NAME" "$_resolved" >&2
+      printf '%s: set ci_cd.promotion_chain[0].branch in project config, or create that branch on origin or locally.\n' "$SCRIPT_NAME" >&2
       # Write an incomplete manifest and exit 2.
       mkdir -p "$EVIDENCE_DIR"
       manifest="$(jq -nc \
@@ -301,6 +319,64 @@ elif [ -d "$REPO_PATH" ]; then
     find "$REPO_PATH" -type f 2>/dev/null | sed "s|^${REPO_PATH}/||" > "$_file_list_tmp"
   fi
 fi
+
+# ---------------------------------------------------------------------------
+# Changed line ranges of the story diff (path<TAB>first<TAB>last), used to
+# tell findings on the story's own lines from findings on older lines of the
+# same files. Only added or changed lines count; pure deletions add none.
+# Every file in the diff also gets an empty marker range (first > last), so a
+# finding is only called out-of-diff when its file is known to be in the diff.
+# ---------------------------------------------------------------------------
+_changed_ranges_json=""
+if [ -n "$_base" ]; then
+  _ranges_rc=0
+  _ranges_tsv="$(git -C "$REPO_PATH" -c core.quotePath=false diff -U0 --no-color --no-ext-diff \
+      --src-prefix=a/ --dst-prefix=b/ --diff-filter=d "$_base"..HEAD 2>/dev/null | awk '
+    /^\+\+\+ / {
+      p = substr($0, 5)
+      if (p == "/dev/null") { p = "" } else { sub(/^b\//, "", p); printf "%s\t1\t0\n", p }
+      next
+    }
+    /^@@ / && p != "" {
+      h = $3; sub(/^\+/, "", h)
+      n = split(h, a, ",")
+      first = a[1] + 0
+      count = (n > 1) ? a[2] + 0 : 1
+      if (count > 0) printf "%s\t%d\t%d\n", p, first, first + count - 1
+    }')" || _ranges_rc=$?
+  if [ "$_ranges_rc" -eq 0 ]; then
+    _changed_ranges_json="$(printf '%s\n' "$_ranges_tsv" | jq -Rsc '
+      [split("\n")[] | select(length > 0) | split("\t")
+       | {path: .[0], first: (.[1] | tonumber), last: (.[2] | tonumber)}]')" || _changed_ranges_json=""
+  fi
+  if [ -z "$_changed_ranges_json" ]; then
+    printf '%s: WARN: cannot read the story diff hunks; findings are not filtered by changed lines\n' "$SCRIPT_NAME" >&2
+  fi
+fi
+
+# _mark_in_diff <fragment>: add in_diff to each finding that has a path and a
+# line. A finding is in the diff when its line span overlaps a changed range
+# of the same file. Findings without a location, or in a file the diff does
+# not name (for example a path written differently), are left as they are and
+# stay registered.
+_mark_in_diff() {
+  local frag="$1" out
+  [ -n "$_changed_ranges_json" ] || return 0
+  jq -e '(.findings // []) | any(.path? != null and .path != "" and .line? != null)' "$frag" >/dev/null 2>&1 || return 0
+  out="$(jq -c --argjson ranges "$_changed_ranges_json" '
+    .findings |= map(
+      if (.path? // "") != "" and .line? != null then
+        ((.path | sub("^\\./"; ""))) as $p
+        | (.line | tonumber) as $s
+        | ((.end_line // .line) | tonumber) as $e
+        | if ([$ranges[] | select(.path == $p)] | length) == 0 then .
+          else .in_diff = ([$ranges[] | select(.path == $p and .first <= $e and .last >= $s)] | length > 0)
+          end
+      else . end)' "$frag" 2>/dev/null)" || return 0
+  local tmp; tmp="$(mktemp "$frag.XXXXXX")"
+  printf '%s\n' "$out" > "$tmp"
+  mv "$tmp" "$frag"
+}
 
 # ---------------------------------------------------------------------------
 # Build SEMGREP_EXTRA_RULE_CONFIGS from the shipped and project rule libraries.
@@ -402,6 +478,11 @@ for _adapter_name in "${_scanner_set[@]}"; do
         _skip_reason="$_frag_reason"
       fi
     fi
+  fi
+
+  # Mark findings outside the story's changed lines (before hashing).
+  if [ -f "$_frag_file" ] && [ "$_state" = "available" ]; then
+    _mark_in_diff "$_frag_file"
   fi
 
   # Compute fragment hash — only if fragment exists and is valid JSON.

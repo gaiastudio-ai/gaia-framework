@@ -221,6 +221,55 @@ EOF
   [ "$story_line" = "Story: K3-S7" ]
 }
 
+@test "commit-msg: over-long subject is cut at a word boundary, never mid-word" {
+  local long_title="Set up the backend service skeleton as a modular monolith structure"
+  path="$(_write_story "K3-S7" "feature" "$long_title")"
+  run "$COMMIT_MSG" "$path"
+  [ "$status" -eq 0 ]
+  local subject
+  subject="$(head -1 <<<"$output")"
+  [ "${#subject}" -le 72 ]
+  # The cut must land on a whole word of the title.
+  [ "$subject" = "feat: wire Set up the backend service skeleton as a modular monolith" ]
+  [[ "$subject" != *" str" ]]
+}
+
+@test "commit-msg: word-boundary cut keeps the scope and drops trailing separators" {
+  local long_title="Rework the configuration loader, the resolver and the cache layer, end to end"
+  path="$(_write_story "K3-S7" "feature" "$long_title")"
+  run "$COMMIT_MSG" "$path" --scope config-loader
+  [ "$status" -eq 0 ]
+  local subject
+  subject="$(head -1 <<<"$output")"
+  [ "${#subject}" -le 72 ]
+  [[ "$subject" == "feat(config-loader): wire Rework "* ]]
+  # Every word in the subject is a whole word from the title.
+  local word
+  for word in ${subject#feat(config-loader): wire }; do
+    [[ " ${long_title//,/} " == *" ${word%,} "* ]]
+  done
+  [[ "$subject" != *"," ]]
+  [[ "$subject" != *" " ]]
+}
+
+@test "commit-msg: a single word longer than the limit falls back to a hard cut" {
+  local long_title
+  long_title="$(printf 'a%.0s' $(seq 1 100))"
+  path="$(_write_story "K3-S7" "feature" "$long_title")"
+  run "$COMMIT_MSG" "$path"
+  [ "$status" -eq 0 ]
+  local subject
+  subject="$(head -1 <<<"$output")"
+  [ "${#subject}" -eq 72 ]
+}
+
+@test "commit-msg: subject within the limit is kept whole" {
+  path="$(_write_story "K3-S7" "feature" "Add login flow")"
+  run "$COMMIT_MSG" "$path"
+  [ "$status" -eq 0 ]
+  [ "$(head -1 <<<"$output")" = "feat: wire Add login flow" ]
+}
+
 # ---------------------------------------------------------------------------
 # story_key alias tolerance
 # ---------------------------------------------------------------------------

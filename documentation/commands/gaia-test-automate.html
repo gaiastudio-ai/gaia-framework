@@ -50,6 +50,7 @@
         <ol class="step-list">
           <li><span class="step-title">Analyze coverage</span> Maps each acceptance criterion to existing test files and identifies gaps.</li>
           <li><span class="step-title">Plan tests</span> Proposes which tests to write for uncovered ACs, including test type (unit, integration, e2e).</li>
+          <li><span class="step-title">Approve the plan</span> Shows the plan and asks <code>[a] Approve (PASSED) | [r] Reject (FAILED) | [x] Abort</code>. Nothing is recorded until you answer. If the run ends without an approval (you abort, nobody answers, or YOLO mode pauses), the summary says so: the Review Gate Test Automation row stays UNVERIFIED, and you approve by running <code>/gaia-test-automate {story_key}</code> in an interactive session and answering <code>[a]</code>.</li>
           <li><span class="step-title">Implement tests</span> Delegates test writing to the appropriate stack developer agent.</li>
           <li><span class="step-title">Verify</span> Runs the new tests to confirm they pass. Updates the Review Gate Test Automation row.</li>
         </ol>
@@ -123,6 +124,7 @@ Review Gate updated: Test Automation -> PASSED</code></pre>
 
       <section id="troubleshooting"><h2>Troubleshooting</h2>
         <h3>"Story must be in review status"</h3><p>Default mode requires the story to be implemented first. Use <code>--scaffold</code> to generate skeletons before implementation.</p>
+        <h3>Test Automation row stays UNVERIFIED after a run</h3><p>The plan was written but not approved, so nothing was recorded. Run <code>/gaia-test-automate {story_key}</code> in an interactive session and answer <code>[a] Approve (PASSED)</code> at the Approval Gate prompt. The row changes once the approved plan has been executed.</p>
         <h3>Tests fail after generation</h3><p>The generated tests may need manual adjustment. Fix the assertions and re-run.</p>
       </section>
 

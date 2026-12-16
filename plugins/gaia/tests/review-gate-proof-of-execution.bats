@@ -23,6 +23,11 @@
 
 load 'test_helper.bash'
 
+setup_file() {
+  _litter_snapshot_before
+  printf '%s\n' "$BASH_VERSION" >&3
+}
+
 setup() {
   common_setup
   SCRIPT="$SCRIPTS_DIR/review-gate.sh"
@@ -153,6 +158,76 @@ teardown() { common_teardown; }
     --execution-evidence "$TST/missing-evidence.json"
   [ "$status" -ne 0 ]
   [[ "$output" == *"does not exist on disk"* ]]
+}
+
+# ---------- A FAILED verdict on a review-only test gate needs a report only ----------
+# Test Automation and Test Review can run as review-only passes that execute
+# no tests. A FAILED verdict from such a pass must still be recordable with its
+# report alone; PASSED keeps every execution-evidence requirement.
+
+_poe_row() { # _poe_row <gate> -> the Status cell of that gate's row
+  awk -F'|' -v g="$1" '{ n=$2; gsub(/^ +| +$/, "", n); if (n == g) { s=$3; gsub(/^ +| +$/, "", s); print s } }' "$STORY_FILE"
+}
+
+@test "POE: Test Automation gate records FAILED with --report only" {
+  REPORT="$TST/${STORY_KEY}-test-automation.md"
+  echo "report" > "$REPORT"
+  run bash "$SCRIPT" update --story "$STORY_KEY" --gate "Test Automation" \
+    --verdict FAILED --report "$REPORT" --sha none
+  [ "$status" -eq 0 ]
+  [ "$(_poe_row "Test Automation")" = "FAILED" ]
+}
+
+@test "POE: Test Review gate records FAILED with --report only" {
+  REPORT="$TST/${STORY_KEY}-test-review.md"
+  echo "report" > "$REPORT"
+  run bash "$SCRIPT" update --story "$STORY_KEY" --gate "Test Review" \
+    --verdict FAILED --report "$REPORT" --sha none
+  [ "$status" -eq 0 ]
+  [ "$(_poe_row "Test Review")" = "FAILED" ]
+}
+
+@test "POE: review-only FAILED still refuses a missing report or a report that is not on disk" {
+  run bash "$SCRIPT" update --story "$STORY_KEY" --gate "Test Automation" --verdict FAILED --sha none
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"requires --report"* ]]
+  run bash "$SCRIPT" update --story "$STORY_KEY" --gate "Test Review" \
+    --verdict FAILED --report "$TST/absent-report.md" --sha none
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"does not exist on disk"* ]]
+  [ "$(_poe_row "Test Automation")" = "UNVERIFIED" ]
+  [ "$(_poe_row "Test Review")" = "UNVERIFIED" ]
+}
+
+@test "POE: review-only FAILED still refuses --execution-evidence that is not on disk" {
+  REPORT="$TST/${STORY_KEY}-test-review.md"
+  echo "report" > "$REPORT"
+  run bash "$SCRIPT" update --story "$STORY_KEY" --gate "Test Review" \
+    --verdict FAILED --report "$REPORT" --execution-evidence "$TST/absent.json" --sha none
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"does not exist on disk"* ]]
+  [ "$(_poe_row "Test Review")" = "UNVERIFIED" ]
+}
+
+@test "POE: PASSED on Test Automation and Test Review still needs execution evidence" {
+  for g in "Test Automation" "Test Review"; do
+    REPORT="$TST/${STORY_KEY}-r.md"
+    echo "report" > "$REPORT"
+    run bash "$SCRIPT" update --story "$STORY_KEY" --gate "$g" --verdict PASSED --report "$REPORT" --sha none
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"--execution-evidence"* ]]
+    [ "$(_poe_row "$g")" = "UNVERIFIED" ]
+  done
+}
+
+@test "POE: QA Tests gate still refuses FAILED without --execution-evidence" {
+  REPORT="$TST/${STORY_KEY}-qa-tests.md"
+  echo "report" > "$REPORT"
+  run bash "$SCRIPT" update --story "$STORY_KEY" --gate "QA Tests" \
+    --verdict FAILED --report "$REPORT" --sha none
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"--execution-evidence"* ]]
+  [ "$(_poe_row "QA Tests")" = "UNVERIFIED" ]
 }
 
 # ---------- review-summary-gen.sh proof-of-execution surfacing ----------
@@ -399,4 +474,31 @@ _seed_all_passed_no_reports() {
     --report-missing-reason "$reason"
   [ "$status" -ne 0 ]
   [[ "$output" == *"newline"* ]] || [[ "$output" == *"carriage-return"* ]]
+}
+
+# ---------------------------------------------------------------------------
+# AC6: gate-update code blocks pass --report and --execution-evidence
+# ---------------------------------------------------------------------------
+
+# AC6a: qa-tests gate-update code block passes --report and --execution-evidence
+@test "POE: qa-tests gate-update code block passes --report and --execution-evidence" {
+  local skill_md
+  skill_md="$(cd "${BATS_TEST_DIRNAME}/.." && pwd)/skills/gaia-qa-tests/SKILL.md"
+  [ -f "$skill_md" ]
+  # Extract the gate-update code block section
+  local section
+  section="$(sed -n '/[Gg]ate row update/,/review-gate-check\|^### \|^## /p' "$skill_md")"
+  grep -q '\-\-report' <<< "$section"
+  grep -q '\-\-execution-evidence' <<< "$section"
+}
+
+# AC6b: test-review gate-update code block passes --report and --execution-evidence
+@test "POE: test-review gate-update code block passes --report and --execution-evidence" {
+  local skill_md
+  skill_md="$(cd "${BATS_TEST_DIRNAME}/.." && pwd)/skills/gaia-test-review/SKILL.md"
+  [ -f "$skill_md" ]
+  local section
+  section="$(sed -n '/[Gg]ate row update/,/review-gate-check\|^### \|^## /p' "$skill_md")"
+  grep -q '\-\-report' <<< "$section"
+  grep -q '\-\-execution-evidence' <<< "$section"
 }

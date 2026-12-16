@@ -100,6 +100,7 @@ core	changelog-retirement.bats
 core	check-status-discipline.bats
 core	checkpoint.bats
 core	ci-fast-feedback-cap.bats
+core	ci-junit-ingestion.bats
 core	ci-regen-helpers-coverage.bats
 core	ci-skip-shim-parity.bats
 core	class-b-mixed-state-triage.bats
@@ -152,6 +153,7 @@ core	design-registration-completeness.bats
 core	design-review.bats
 core	detect-signals-proposal.bats
 core	detect-ux-scope.bats
+core	dev-story-activate-story-sprint.bats
 core	dev-story-promotion-chain-detect.bats
 core	dev-story-review-before-merge.bats
 core	dev-story-script-wiring.bats
@@ -229,7 +231,6 @@ core	e45-s3-wire-in-coverage.bats
 core	e45-s6-bats-budget-watch.bats
 core	e45-s8-adr-finalize-checklist.bats
 core	e46-s10-product-brief-discover-inputs.bats
-core	e65-s4-qa-tests-migration.bats
 core	e65-s6-test-review-migration.bats
 core	e65-s7-performance-review-migration.bats
 core	e67-s7-test-execution-schema-cross-ref.bats
@@ -363,8 +364,10 @@ core	review-parity/gaia-review-security/evidence-judgment-parity.bats
 core	review-parity/gaia-test-automate/action-skill-contract.bats
 core	review-parity/gaia-test-e2e/action-skill-contract.bats
 core	review-parity/gaia-test-perf/action-skill-contract.bats
+core	review-round-abandon.bats
 core	review-rubric-rebind.bats
 core	review-semaphore.bats
+core	robot-framework-adapter.bats
 core	round-lifecycle-integration.bats
 core	round-lifecycle.bats
 core	round-wiring.bats
@@ -420,11 +423,14 @@ core	step-token-capture-wiring.bats
 core	taxonomy-ssot-audit.bats
 core	tdd-reviewer-agent-contract.bats
 core	test-automate-adr-051-preservation.bats
+core	test-automate-approval-pending-hint.bats
 core	test-automate-phase2.bats
 core	test-hygiene-guard.bats
 core	test-manual-evidence.bats
 core	test-manual-surface-docs.bats
 core	test-plan-schema-detection.bats
+core	test-review-main-turn-only.bats
+core	test-strategy-tool-coverage.bats
 core	transition-story-status-legacy-flat-mirror.bats
 core	transition-story-status-lifecycle-emit.bats
 core	transition-story-status-untriaged-findings.bats
@@ -472,7 +478,9 @@ core	vcp-ci-01-03-ci-setup-retry-loop.bats
 core	vcp-mem-04-scope-boundary.bats
 core	vcp-rc-02-06-readiness-conflicts.bats
 core	verdict-resolver-parameterized.bats
+core	verdict-resolver-per-gate.bats
 core	verdict-resolver-required-false-malformed-json.bats
+core	verdict-resolver.bats
 core	worktree-chain-scripts.bats
 core	worktree-generator-parity.bats
 core	worktree-walk-up-isolation.bats
@@ -520,7 +528,6 @@ scripts-core	check-monolith-shard-sync.bats
 scripts-core	check-orchestration-class.bats
 scripts-core	check-story-layout-sync.bats
 scripts-core	ci-config-slice.bats
-scripts-core	ci-junit-ingestion.bats
 scripts-core	cluster-1/platforms-device-targets.bats
 scripts-core	cluster-1/project-kind.bats
 scripts-core	cluster-1/resolve-config-artifact-paths.bats
@@ -659,6 +666,7 @@ scripts-core	run-tests.bats
 scripts-core	run-with-retry.bats
 scripts-core	sarif-multitool-merge.bats
 scripts-core	scanner-pins.bats
+scripts-core	scripts/review-common/qa/qa-test-runner-story-scope.bats
 scripts-core	selective-test-driver.bats
 scripts-core	setup-root-resolution.bats
 scripts-core	sgr-velocity-003-floor-scaling.bats
@@ -703,7 +711,6 @@ scripts-core	vcp-cpt-09-phase3-solutioning.bats
 scripts-core	vcp-cpt-09-phase3-testing.bats
 scripts-core	vcp-cpt-09.bats
 scripts-core	verdict-resolver-coverage-delta.bats
-scripts-core	verdict-resolver.bats
 scripts-core	version-bump.bats
 scripts-core	worktree-git-push.bats
 scripts-core	write-checkpoint.bats
@@ -818,6 +825,7 @@ scripts-sprint	resolve-story-file-coverage-stub.bats
 scripts-sprint	resolve-story-file.bats
 scripts-sprint	sprint-close-env-isolation-guard.bats
 scripts-sprint	sprint-close-sentinel-unconditional.bats
+scripts-sprint	sprint-plan-doc-and-gates.bats
 scripts-sprint	sprint-progress-audit.bats
 scripts-sprint	sprint-state-advance.bats
 scripts-sprint	sprint-state-detect-auto-close.bats
@@ -891,6 +899,7 @@ skills	e39-s4-sprint-scope.bats
 skills	e39-s5-triaged-marker.bats
 skills	e39-s7-triage-gate.bats
 skills	e45-s3-finalize-integration.bats
+skills	e65-s4-qa-tests-migration.bats
 skills	e74-s11-init-mobile-questions.bats
 skills	e76-s24-meeting-notes-subdir.bats
 skills	frontmatter-lib.bats

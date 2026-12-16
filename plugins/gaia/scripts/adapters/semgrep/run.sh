@@ -107,6 +107,9 @@ findings="$(printf '%s' "$raw" | jq -c '
                else "low" end),
     message: ((.check_id // "finding") + ": " + (.extra.message // "issue detected") +
               " at " + (.path // "unknown") + ":" + ((.start.line // 0) | tostring)),
+    path: ((.path // "") | sub("^/workspace/"; "")),
+    line: (.start.line // null),
+    end_line: (.end.line // .start.line // null),
     source: "semgrep"
   }]
 ' 2>/dev/null)" || findings="[]"

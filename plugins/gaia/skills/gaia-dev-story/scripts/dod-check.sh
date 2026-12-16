@@ -14,13 +14,24 @@
 #   1. build    — runs `build` if available; PASSED if exit 0, otherwise FAILED.
 #   2. tests    — resolves a project-level test command and runs it. The
 #                 deterministic precedence is:
-#                   (a) project-config.yaml `test_cmd:` (explicit user choice)
-#                   (b) package.json `scripts.test` (via `npm test` if present)
-#                   (c) bats discovery — `bats tests/*.bats` if `bats` and
+#                   (a) bridge tier-1 runner — when the Test Execution Bridge
+#                       is enabled in project-config.yaml and a
+#                       test-environment manifest carries a tier-1 runner.
+#                       The manifest is resolved canonical-first:
+#                       .gaia/config/test-environment.yaml, then the legacy
+#                       .gaia/artifacts/test-artifacts/test-environment.yaml,
+#                       then bare test-environment.yaml in the current
+#                       directory (kept for old fixture layouts).
+#                   (b) project-config.yaml `test_cmd:` (explicit user choice)
+#                   (c) package.json `scripts.test` (via `npm test` if present)
+#                   (d) bats discovery — `bats tests/*.bats` if `bats` and
 #                       any `tests/*.bats` exist
-#                 If none resolve, the row is SKIPPED with reason
-#                 "no test runner detected" — never FAILED. The system POSIX
-#                 `/bin/test` binary is explicitly never used.
+#                 If none resolve, the row is SKIPPED — never FAILED. When the
+#                 bridge is enabled but no manifest was found and no lower tier
+#                 resolved either, the SKIPPED reason is "bridge enabled but
+#                 no test-environment manifest found"; otherwise it is "no
+#                 test runner detected". The system POSIX `/bin/test` binary
+#                 is explicitly never used.
 #   3. lint     — runs `lint`  if available; PASSED if exit 0, otherwise FAILED.
 #   4. secrets  — scans the staged diff and staged file basenames for env-like
 #                 files / credentials / canonical secret patterns. Delegates
@@ -29,9 +40,14 @@
 #   5. subtasks — counts unchecked subtask boxes in the story file (when
 #                 STORY_FILE is provided via env). Always PASSED if STORY_FILE
 #                 is unset (no story-file context available).
+#   6. pr_merge — always SKIPPED (informational). Output starts with
+#                 "not applicable:" when there is no promotion chain, no git
+#                 remote, or no git work tree; otherwise "pending:" (the PR is
+#                 merged by the later push / PR / CI / merge steps).
 #
 # Usage:
-#   dod-check.sh
+#   dod-check.sh [--help]
+#   Any other argument is a usage error (exit 2) and no check runs.
 #
 # Environment:
 #   STORY_FILE  — optional. Absolute path to the story file for subtask check.
@@ -51,6 +67,44 @@ PROJECT_ROOT="${PROJECT_ROOT:-${CLAUDE_PROJECT_ROOT:-${PROJECT_PATH:-}}}"
 SCRIPT_NAME="gaia-dev-story/dod-check.sh"
 
 log()  { printf '%s: %s\n' "$SCRIPT_NAME" "$*" >&2; }
+
+usage() {
+  cat <<'USAGE'
+Usage: dod-check.sh [--help]
+
+Run the Definition of Done checks (build, tests, lint, secrets, subtasks)
+for the project in the current directory and emit one YAML row per check.
+
+Options:
+  -h, --help   Print this help and exit without running any check.
+
+Environment:
+  STORY_FILE    Optional. Absolute path to the story file for the subtask check.
+  PROJECT_PATH  Optional. Project root. Defaults to the current directory.
+
+Exit codes:
+  0  all rows PASSED or SKIPPED
+  1  at least one row FAILED
+  2  usage error (unknown option or unexpected argument)
+USAGE
+}
+
+# Parse arguments before any check runs. The script takes no positional
+# arguments, so anything other than --help is a usage error and must stop
+# here instead of falling through to a full Definition of Done run.
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      log "unknown argument: $1"
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
 
 # Project-root variables that must NOT reach a spawned build / test / lint
 # command. This script needs the resolved root for its own config and
@@ -151,13 +205,13 @@ _check_command() {
 # Determine the project test command using a deterministic precedence:
 #   0. Test Execution Bridge tier-1 runner — when
 #      test_execution_bridge.bridge_enabled: true is set in project-config.yaml
-#      AND .gaia/artifacts/test-artifacts/test-environment.yaml has a tier-1
-#      runner. Previously skipped this tier entirely; even with the bridge
-#      enabled the dev-story DoD gate reported "tests: SKIPPED — no test runner
-#      detected" and let stories transition to review with zero test execution.
-#      The bridge tier is now rung 0 (canonical: when the operator declared the
-#      bridge, that IS the project's test runner). Falls through to the legacy
-#      tiers when the bridge isn't enabled or has no tier-1 runner.
+#      AND a test-environment manifest has a tier-1 runner. The manifest is
+#      resolved canonical-first: .gaia/config/test-environment.yaml, then
+#      the legacy .gaia/artifacts/test-artifacts/test-environment.yaml, then
+#      bare test-environment.yaml (kept for old fixture layouts).
+#      The bridge tier is rung 0 (when the operator declared the bridge, that
+#      IS the project's test runner). Falls through to the lower tiers when the
+#      bridge isn't enabled or has no tier-1 runner.
 #   1. .gaia/config/project-config.yaml `test_cmd:`   (explicit user choice;
 #      legacy config/project-config.yaml is also accepted as fallback)
 #   2. package.json `scripts.test`                    (resolved via `npm test`)
@@ -171,6 +225,10 @@ _resolve_test_cmd() {
   # The bridge is rung 0 — when the operator enabled it, the declared runner
   # IS the project's test command. Skip silently when bridge_enabled is false,
   # the manifest is absent, or the manifest carries no tier-1 runner.
+  # When the bridge is enabled but no manifest is found, the lower tiers
+  # still run; the bridge-specific SKIPPED message appears only when nothing
+  # at all resolves.
+  local _bridge_no_manifest=0
   local _cfg_bridge=""
   if [ -f "${PROJECT_ROOT:+${PROJECT_ROOT%/}/}.gaia/config/project-config.yaml" ]; then
     _cfg_bridge="${PROJECT_ROOT:+${PROJECT_ROOT%/}/}.gaia/config/project-config.yaml"
@@ -181,10 +239,14 @@ _resolve_test_cmd() {
     local bridge_enabled
     bridge_enabled="$(yq eval '.test_execution_bridge.bridge_enabled // false' "$_cfg_bridge" 2>/dev/null || echo false)"
     if [ "$bridge_enabled" = "true" ]; then
-      # Find the manifest. Canonical: .gaia/artifacts/test-artifacts/test-environment.yaml.
-      # Honors a project-root copy too (some legacy fixtures put it there).
+      # Find the manifest. Canonical-first: .gaia/config/, then
+      # the legacy .gaia/artifacts/test-artifacts/, then bare
+      # test-environment.yaml in the current directory (kept to tolerate
+      # old fixture layouts).
       local _manifest=""
-      if [ -f "${PROJECT_ROOT:+${PROJECT_ROOT%/}/}.gaia/artifacts/test-artifacts/test-environment.yaml" ]; then
+      if [ -f "${PROJECT_ROOT:+${PROJECT_ROOT%/}/}.gaia/config/test-environment.yaml" ]; then
+        _manifest="${PROJECT_ROOT:+${PROJECT_ROOT%/}/}.gaia/config/test-environment.yaml"
+      elif [ -f "${PROJECT_ROOT:+${PROJECT_ROOT%/}/}.gaia/artifacts/test-artifacts/test-environment.yaml" ]; then
         _manifest="${PROJECT_ROOT:+${PROJECT_ROOT%/}/}.gaia/artifacts/test-artifacts/test-environment.yaml"
       elif [ -f "test-environment.yaml" ]; then
         _manifest="test-environment.yaml"
@@ -196,6 +258,10 @@ _resolve_test_cmd() {
           printf '%s\n' "$bridge_cmd"
           return 0
         fi
+      else
+        # Bridge is enabled but no manifest at any path. Remember this and
+        # fall through to the lower tiers; exit 2 only if nothing resolves.
+        _bridge_no_manifest=1
       fi
     fi
   fi
@@ -270,13 +336,26 @@ _resolve_test_cmd() {
       return 0
     fi
   fi
+  # Nothing resolved. Exit 2 when the bridge was enabled but its manifest was
+  # missing, so _check_tests can emit a bridge-specific SKIPPED reason;
+  # exit 1 otherwise (generic "no test runner detected").
+  if [ "$_bridge_no_manifest" -eq 1 ]; then
+    return 2
+  fi
   return 1
 }
 
 # Run the resolved test command. Emits PASSED / FAILED / SKIPPED YAML row.
 _check_tests() {
-  local cmd out rc
-  if ! cmd="$(_resolve_test_cmd)"; then
+  local cmd out rc _resolve_rc
+  set +e
+  cmd="$(_resolve_test_cmd)"
+  _resolve_rc=$?
+  set -e
+  if [ "$_resolve_rc" -eq 2 ]; then
+    _emit_row "tests" "SKIPPED" "bridge enabled but no test-environment manifest found"
+    return 0
+  elif [ "$_resolve_rc" -ne 0 ]; then
     _emit_row "tests" "SKIPPED" "no test runner detected"
     return 0
   fi
@@ -467,6 +546,38 @@ _check_subtasks() {
   return 0
 }
 
+# _check_pr_merge — say whether the "PR merged" Definition of Done item can
+# apply to this project. It needs both a configured promotion chain and a git
+# remote to push to; without either there is no PR to merge, so the item is
+# not applicable and the story's DoD marks it N/A instead of leaving an item
+# that can never be met. When it does apply, the merge happens after this
+# check (push / PR / CI / merge steps), so the row is pending, never FAILED.
+# Always SKIPPED: this row informs, it never blocks.
+_check_pr_merge() {
+  local code_dir="${PROJECT_PATH:-$PWD}" guard_out="" branch remotes
+  if ! git -C "$code_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    _emit_row "pr_merge" "SKIPPED" "not applicable: not a git work tree"
+    return 0
+  fi
+  if [ -x "$SCRIPT_DIR/promotion-chain-guard.sh" ]; then
+    guard_out="$("$SCRIPT_DIR/promotion-chain-guard.sh" 2>/dev/null || true)"
+  fi
+  case "$guard_out" in
+    PRESENT:*) branch="${guard_out#PRESENT:}" ;;
+    *)
+      _emit_row "pr_merge" "SKIPPED" "not applicable: no promotion chain configured"
+      return 0
+      ;;
+  esac
+  remotes="$(git -C "$code_dir" remote 2>/dev/null || true)"
+  if [ -z "$remotes" ]; then
+    _emit_row "pr_merge" "SKIPPED" "not applicable: no git remote"
+    return 0
+  fi
+  _emit_row "pr_merge" "SKIPPED" "pending: PR to $branch is merged after the push, PR and CI steps"
+  return 0
+}
+
 # ---------- Main ----------
 overall=0
 # build + lint use _check_script (same config → package.json scripts → PATH
@@ -478,5 +589,6 @@ _check_tests                  || overall=1
 _check_script "lint"  "lint"  || overall=1
 _check_secrets                 || overall=1
 _check_subtasks                || overall=1
+_check_pr_merge
 
 exit "$overall"

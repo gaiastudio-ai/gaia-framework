@@ -110,6 +110,21 @@ EOF
   [[ "$output" != *"comment"* ]]
 }
 
+@test "parse_file_entries: strips a trailing parenthesised annotation" {
+  _load_helpers
+  cat > "$STORY" <<'EOF'
+## File List
+
+- `path/a.ts` (modified)
+- `path/b.ts` (new)
+- path/c.ts (deleted)
+- `path/d (1).ts`
+EOF
+  run parse_file_entries
+  [ "$status" -eq 0 ]
+  [ "$output" = "$(printf 'path/a.ts\npath/b.ts\npath/c.ts\npath/d (1).ts')" ]
+}
+
 @test "parse_file_entries: skips non-bullet lines inside section" {
   _load_helpers
   cat > "$STORY" <<'EOF'

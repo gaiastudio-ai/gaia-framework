@@ -118,7 +118,7 @@ if [ -d "$SCRIPTS_DIR" ]; then
   # to a real file. An unresolvable reference could conceal a board read.
   if [ "${#_skillmd_unresolved[@]}" -gt 0 ]; then
     _log "FAIL — unresolvable .sh reference(s) extracted from SKILL.md (fail-closed)"
-    for ref in "${_skillmd_unresolved[@]}"; do
+    for ref in ${_skillmd_unresolved[@]+"${_skillmd_unresolved[@]}"}; do
       _log "  unresolved: $ref (referenced in ${SKILL_MD#"$SURFACE_ROOT"/})"
     done
     _log "Cannot verify these scripts are board-free. Add the script or remove the reference."
@@ -130,7 +130,7 @@ fi
 # bash 3.2-safe: newline-delimited string instead of associative array.
 _seen_paths=""
 DEDUPED_FILES=()
-for f in "${SURFACE_FILES[@]}"; do
+for f in ${SURFACE_FILES[@]+"${SURFACE_FILES[@]}"}; do
   real="$(cd "$(dirname "$f")" && pwd)/$(basename "$f")"
   case "$_seen_paths" in
     "$real"|"$real"$'\n'*|*$'\n'"$real"|*$'\n'"$real"$'\n'*) ;;
@@ -144,7 +144,7 @@ for f in "${SURFACE_FILES[@]}"; do
       ;;
   esac
 done
-SURFACE_FILES=("${DEDUPED_FILES[@]}")
+SURFACE_FILES=(${DEDUPED_FILES[@]+"${DEDUPED_FILES[@]}"})
 
 # ---------- transitive closure of source/invocation references ----------
 #
@@ -228,7 +228,7 @@ changed=1
 while [ "$changed" -eq 1 ]; do
   changed=0
   new_files=()
-  for f in "${SURFACE_FILES[@]}"; do
+  for f in ${SURFACE_FILES[@]+"${SURFACE_FILES[@]}"}; do
     while IFS= read -r ref; do
       [ -n "$ref" ] || continue
       # Try to resolve against scripts/ and scripts/lib/.
@@ -283,14 +283,14 @@ EOF
       esac
     done < <(_extract_script_refs "$f")
   done
-  SURFACE_FILES+=("${new_files[@]}")
+  SURFACE_FILES+=(${new_files[@]+"${new_files[@]}"})
 done
 
 # Fail closed on unresolvable references — a reference we cannot resolve
 # could be hiding a board read.
 if [ "${#unresolved_refs[@]}" -gt 0 ]; then
   _log "FAIL — unresolvable source/invocation reference(s) in the sprint-plan surface (fail-closed)"
-  for ref in "${unresolved_refs[@]}"; do
+  for ref in ${unresolved_refs[@]+"${unresolved_refs[@]}"}; do
     _log "  unresolved: $ref"
   done
   _log "Cannot verify these files are board-free. Fix the reference or add the script."
@@ -316,7 +316,7 @@ PATTERNS=(
 
 # Build a single ERE alternation for grep.
 PATTERN_ERE=""
-for p in "${PATTERNS[@]}"; do
+for p in ${PATTERNS[@]+"${PATTERNS[@]}"}; do
   if [ -z "$PATTERN_ERE" ]; then
     PATTERN_ERE="$p"
   else
@@ -329,7 +329,7 @@ done
 violations=0
 violation_details=""
 
-for f in "${SURFACE_FILES[@]}"; do
+for f in ${SURFACE_FILES[@]+"${SURFACE_FILES[@]}"}; do
   if [ ! -r "$f" ]; then
     _die "surface file not readable: $f — cannot verify it is board-free (fail-closed)"
   fi

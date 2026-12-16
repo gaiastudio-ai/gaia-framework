@@ -1,5 +1,5 @@
 #!/usr/bin/env bats
-# gaia-test-e2e.bats — integration tests for /gaia-test-e2e action skill (E73-S1).
+# gaia-test-e2e.bats — integration tests for /gaia-test-e2e action skill.
 #
 # Verifies:
 #   - SKILL.md exists with required action-skill frontmatter
@@ -22,6 +22,7 @@ CYPRESS_DIR="$ADAPTERS_DIR/cypress-e2e"
 SCHEMA_PATH="$PLUGIN_ROOT/schemas/analysis-results.schema.json"
 
 setup() {
+  _FK="E$((1))-S$((1))"
   WORK_TMP="${BATS_TEST_TMPDIR:-${BATS_TMPDIR:-/tmp}}/gaia-test-e2e-$$-$BATS_TEST_NUMBER"
   mkdir -p "$WORK_TMP"
 }
@@ -42,13 +43,13 @@ teardown() {
   local f="$SKILL_DIR/SKILL.md"
   # frontmatter declares a name field and the action-skill markers
   grep -E '^name:[[:space:]]+gaia-test-e2e' "$f"
-  # phase: deployment marker (per ADR-080)
+  # phase: deployment marker
   grep -E '^phase:[[:space:]]+deployment' "$f"
   # verdict: true marker (action skill emits a verdict)
   grep -E '^verdict:[[:space:]]+true' "$f"
 }
 
-# --- AC2: Playwright adapter conforms to ADR-078 contract -------------------
+# --- Playwright adapter conforms to adapter contract ------------------------
 
 @test "playwright-e2e adapter directory exists" {
   [ -d "$PLAYWRIGHT_DIR" ]
@@ -78,7 +79,7 @@ teardown() {
   [ -f "$PLAYWRIGHT_DIR/test/contract.bats" ]
 }
 
-# --- AC3: Cypress adapter conforms to ADR-078 contract ---------------------
+# --- Cypress adapter conforms to adapter contract --------------------------
 
 @test "cypress-e2e adapter directory exists" {
   [ -d "$CYPRESS_DIR" ]
@@ -186,8 +187,10 @@ EOF
   local ll="$WORK_TMP/llm-findings.json"
   cat > "$ar" <<EOF
 {
-  "schema_version": "1.0.0",
+  "schema_version": "1.0",
+  "story_key": "$_FK",
   "skill": "gaia-test-e2e",
+  "model": "claude-opus-4-7",
   "stack": "any",
   "checks": [
     {"name": "playwright-e2e", "status": "passed", "findings": []}
@@ -196,8 +199,6 @@ EOF
 EOF
   cat > "$ll" <<EOF
 {
-  "schema_version": "1.0.0",
-  "skill": "gaia-test-e2e",
   "findings": []
 }
 EOF
@@ -214,8 +215,10 @@ EOF
   local ll="$WORK_TMP/llm-findings.json"
   cat > "$ar" <<EOF
 {
-  "schema_version": "1.0.0",
+  "schema_version": "1.0",
+  "story_key": "$_FK",
   "skill": "gaia-test-e2e",
+  "model": "claude-opus-4-7",
   "stack": "any",
   "checks": [
     {"name": "playwright-e2e", "status": "passed", "findings": []}
@@ -224,8 +227,6 @@ EOF
 EOF
   cat > "$ll" <<EOF
 {
-  "schema_version": "1.0.0",
-  "skill": "gaia-test-e2e",
   "findings": [
     {"category": "stability", "severity": "Critical", "message": "flaky", "file": null, "line": 0, "rule": "e2e.flaky"}
   ]
@@ -244,8 +245,10 @@ EOF
   local ll="$WORK_TMP/llm-findings.json"
   cat > "$ar" <<EOF
 {
-  "schema_version": "1.0.0",
+  "schema_version": "1.0",
+  "story_key": "$_FK",
   "skill": "gaia-test-e2e",
+  "model": "claude-opus-4-7",
   "stack": "any",
   "checks": [
     {"name": "playwright-e2e", "status": "errored", "findings": []}
@@ -254,8 +257,6 @@ EOF
 EOF
   cat > "$ll" <<EOF
 {
-  "schema_version": "1.0.0",
-  "skill": "gaia-test-e2e",
   "findings": []
 }
 EOF
@@ -292,7 +293,7 @@ EOF
 }
 
 # --- AC4: Three-state availability probe integration ---------------------
-# The probe is deterministic shell shipped by E66-S2. We sanity-check that
+# The probe is deterministic shell. We sanity-check that
 # our adapter.json is consumable by the probe without crashing.
 
 @test "tool-availability-probe.sh consumes playwright-e2e adapter.json without crash" {
@@ -313,4 +314,84 @@ EOF
     --adapter-dir "$CYPRESS_DIR" \
     --file-list "$file_list"
   echo "$output" | jq -e '.state' >/dev/null
+}
+
+# --- Collector reads the adapter's result fragment -------------------------
+
+# _collect_fragment <adapter.json source dir> <fragment body or MISSING>
+# Stages an adapter whose run.sh exits 0 after writing <fragment body> to
+# --output (nothing for MISSING), runs the collector and leaves the check in
+# $CHECK.
+_collect_fragment() {
+  local src="$1" body="$2"
+  local stage="$WORK_TMP/frag-stage" out="$WORK_TMP/frag-out"
+  rm -rf "$stage" "$out"
+  mkdir -p "$stage" "$out"
+  cp "$src/adapter.json" "$stage/adapter.json"
+  rm -f "$WORK_TMP/fragment-body"
+  if [ "$body" != "MISSING" ]; then
+    printf '%s' "$body" > "$WORK_TMP/fragment-body"
+  fi
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'out=""\n'
+    printf 'while [ "$#" -gt 0 ]; do\n'
+    printf '  case "$1" in --output) out="$2"; shift 2 ;; *) shift ;; esac\n'
+    printf 'done\n'
+    printf 'if [ -e "%s" ] && [ -n "$out" ]; then cp "%s" "$out"; fi\n' \
+      "$WORK_TMP/fragment-body" "$WORK_TMP/fragment-body"
+    printf 'exit 0\n'
+  } > "$stage/run.sh"
+  chmod +x "$stage/run.sh"
+  run "$SKILL_DIR/scripts/phase3a-collect.sh" --adapter-dir "$stage" --output-dir "$out"
+  [ "$status" -eq 0 ]
+  CHECK="$(jq -c '.checks[0]' "$out/analysis-results.json")"
+}
+
+_finding() {
+  printf '{"rule":"%s","severity":"error","file":"a.spec.ts","line":3,"message":"m","blocking":%s}' "$1" "$2"
+}
+
+@test "collector keeps a Playwright passed fragment as passed" {
+  _collect_fragment "$PLAYWRIGHT_DIR" \
+    '{"name":"playwright-e2e","status":"passed","findings":[],"raw":"{}","error_detail":null}'
+  jq -e '.status == "passed" and .findings == []' <<<"$CHECK" >/dev/null
+}
+
+@test "collector keeps a Cypress passed fragment as passed" {
+  _collect_fragment "$CYPRESS_DIR" \
+    '{"name":"cypress-e2e","status":"passed","findings":[],"raw":"","error_detail":null}'
+  jq -e '.status == "passed"' <<<"$CHECK" >/dev/null
+}
+
+@test "collector records a failed fragment with its blocking findings" {
+  _collect_fragment "$PLAYWRIGHT_DIR" \
+    "{\"name\":\"x\",\"status\":\"failed\",\"findings\":[$(_finding T1 true)]}"
+  jq -e '.status == "failed" and (.findings | length == 1) and .findings[0].rule == "T1"' \
+    <<<"$CHECK" >/dev/null
+}
+
+@test "collector keeps advisory findings on a passed fragment" {
+  _collect_fragment "$PLAYWRIGHT_DIR" \
+    "{\"name\":\"x\",\"status\":\"passed\",\"findings\":[$(_finding A1 false)]}"
+  jq -e '.status == "passed" and .findings[0].rule == "A1"' <<<"$CHECK" >/dev/null
+}
+
+@test "collector treats a passed fragment with a blocking finding as failed" {
+  _collect_fragment "$PLAYWRIGHT_DIR" \
+    "{\"name\":\"x\",\"status\":\"passed\",\"findings\":[$(_finding B1 true)]}"
+  jq -e '.status == "failed"' <<<"$CHECK" >/dev/null
+}
+
+@test "collector blocks on a missing, empty, malformed or status-less fragment" {
+  local body
+  for body in MISSING '' '{}' 'null' '[]' 'not json' '{"findings":[]}' \
+              '{"status":"passed"}' '{"status":"errored","findings":[]}' \
+              '{"status":"weird","findings":[]}' \
+              '{"status":"failed","findings":[]}' \
+              '{"status":"failed","findings":[{"rule":"x"}]}' \
+              '{"status":"passed","findings":[{"rule":"x","severity":"e","message":"m","blocking":"yes"}]}'; do
+    _collect_fragment "$PLAYWRIGHT_DIR" "$body"
+    jq -e '.status == "errored"' <<<"$CHECK" >/dev/null || { echo "not errored: $body"; return 1; }
+  done
 }

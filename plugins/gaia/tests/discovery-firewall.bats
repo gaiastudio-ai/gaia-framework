@@ -9,6 +9,8 @@
 
 load 'test_helper.bash'
 
+bats_require_minimum_version 1.5.0
+
 setup() {
   common_setup
   GUARD="$SCRIPTS_DIR/discovery-firewall-guard.sh"
@@ -64,9 +66,9 @@ plant_board_ref() {
   printf '# reads %s for aging\n' "$ref" >> "$file"
 }
 
-# ---------- TC-DISCFIRE-1: planted board ref trips the guard (AC1) ----------
+# ---------- planted board ref trips the guard ----------
 
-@test "guard fails closed when sprint-plan surface contains discovery-board.yaml ref (AC1)" {
+@test "guard fails closed when sprint-plan surface contains discovery-board.yaml ref" {
   seed_clean_surface
   plant_board_ref "$FIXTURE_DIR/skills/gaia-sprint-plan/SKILL.md" "discovery-board.yaml"
 
@@ -75,7 +77,7 @@ plant_board_ref() {
   [[ "$output" == *"discovery-board"* ]]
 }
 
-@test "guard fails closed when sprint-plan surface contains discovery-board.sh ref (AC1)" {
+@test "guard fails closed when sprint-plan surface contains discovery-board.sh ref" {
   seed_clean_surface
   plant_board_ref "$FIXTURE_DIR/scripts/sprint-state.sh" "discovery-board.sh"
 
@@ -84,7 +86,7 @@ plant_board_ref() {
   [[ "$output" == *"discovery-board"* ]]
 }
 
-@test "guard fails closed when sprint-plan surface contains gaia-discover ref (AC1)" {
+@test "guard fails closed when sprint-plan surface contains gaia-discover ref" {
   seed_clean_surface
   plant_board_ref "$FIXTURE_DIR/skills/gaia-sprint-plan/scripts/setup.sh" "gaia-discover"
 
@@ -93,23 +95,23 @@ plant_board_ref() {
   [[ "$output" == *"gaia-discover"* ]] || [[ "$output" == *"discovery"* ]]
 }
 
-# ---------- TC-DISCFIRE-2: clean surface passes (AC2) ----------
+# ---------- clean surface passes ----------
 
-@test "guard passes on a clean fixture surface with no board references (AC2)" {
+@test "guard passes on a clean fixture surface with no board references" {
   seed_clean_surface
 
   run "$GUARD" --surface-root "$FIXTURE_DIR"
   [ "$status" -eq 0 ]
 }
 
-@test "guard passes on the real sprint-plan surface (AC2)" {
+@test "guard passes on the real sprint-plan surface" {
   run "$GUARD" --surface-root "$SCRIPTS_DIR/.."
   [ "$status" -eq 0 ]
 }
 
-# ---------- TC-DISCFIRE-3: fail-closed on own absence/mis-scope (AC1) ----------
+# ---------- fail-closed on own absence/mis-scope ----------
 
-@test "guard fails closed when SKILL.md is missing from the surface (AC1)" {
+@test "guard fails closed when SKILL.md is missing from the surface" {
   seed_clean_surface
   rm "$FIXTURE_DIR/skills/gaia-sprint-plan/SKILL.md"
 
@@ -118,7 +120,7 @@ plant_board_ref() {
   [[ "$output" == *"SKILL.md"* ]] || [[ "$output" == *"not found"* ]] || [[ "$output" == *"absent"* ]]
 }
 
-@test "guard fails closed when sprint-plan scripts dir is missing (AC1)" {
+@test "guard fails closed when sprint-plan scripts dir is missing" {
   seed_clean_surface
   rm -rf "$FIXTURE_DIR/skills/gaia-sprint-plan/scripts"
 
@@ -126,15 +128,15 @@ plant_board_ref() {
   [ "$status" -ne 0 ]
 }
 
-@test "guard fails closed when --surface-root points to non-existent dir (AC1)" {
+@test "guard fails closed when --surface-root points to non-existent dir" {
   run "$GUARD" --surface-root "$TEST_TMP/nonexistent"
   [ "$status" -ne 0 ]
   [[ "$output" == *"not found"* ]] || [[ "$output" == *"does not exist"* ]]
 }
 
-# ---------- TC-DISCFIRE-5: calendar-only aging — no sprint/velocity fields (AC3) ----------
+# ---------- calendar-only aging — no sprint/velocity fields ----------
 
-@test "discovery-board schema has no sprint id, counter, or velocity field (AC3)" {
+@test "discovery-board schema has no sprint id, counter, or velocity field" {
   # Verify the board writer script has no sprint_id / sprint_counter / velocity
   # field definitions in its schema section (the first 50 lines).
   local board_script="$SCRIPTS_DIR/discovery-board.sh"
@@ -145,9 +147,9 @@ plant_board_ref() {
   [ "$status" -eq 1 ]  # grep exits 1 when count is 0
 }
 
-# ---------- TC-DISCFIRE-6: aging is calendar-only via GAIA_DISCOVERY_NOW (AC3) ----------
+# ---------- aging is calendar-only via GAIA_DISCOVERY_NOW ----------
 
-@test "aging derives from GAIA_DISCOVERY_NOW and last_activity only (AC3)" {
+@test "aging derives from GAIA_DISCOVERY_NOW and last_activity only" {
   local board_script="$SCRIPTS_DIR/discovery-board.sh"
   [ -f "$board_script" ]
   # The aging function uses GAIA_DISCOVERY_NOW (injectable clock).
@@ -156,9 +158,9 @@ plant_board_ref() {
   grep -q 'last_activity' "$board_script"
 }
 
-# ---------- TC-DISCFIRE-7: sole-backlog-edge guard — planted read trips (AC4) ----------
+# ---------- sole-backlog-edge guard — planted read trips ----------
 
-@test "sole-backlog-edge guard fails when sprint-plan surface reads discovery-board (AC4)" {
+@test "sole-backlog-edge guard fails when sprint-plan surface reads discovery-board" {
   seed_clean_surface
   # Plant a board-read that would source backlog stories from the board.
   printf 'BOARD=".gaia/state/discovery-board.yaml"\ncat "$BOARD"\n' \
@@ -169,16 +171,16 @@ plant_board_ref() {
   [[ "$output" == *"discovery-board"* ]]
 }
 
-@test "sole-backlog-edge guard passes when sprint-plan surface has no board reads (AC4)" {
+@test "sole-backlog-edge guard passes when sprint-plan surface has no board reads" {
   seed_clean_surface
 
   run "$GUARD" --surface-root "$FIXTURE_DIR"
   [ "$status" -eq 0 ]
 }
 
-# ---------- TC-DISCFIRE-8: guard matches discovery_board underscore variant (AC1) ----------
+# ---------- guard matches discovery_board underscore variant ----------
 
-@test "guard matches underscore variant discovery_board in surface files (AC1)" {
+@test "guard matches underscore variant discovery_board in surface files" {
   seed_clean_surface
   printf '# import discovery_board\n' >> "$FIXTURE_DIR/skills/gaia-sprint-plan/SKILL.md"
 
@@ -186,9 +188,9 @@ plant_board_ref() {
   [ "$status" -ne 0 ]
 }
 
-# ---------- TC-DISCFIRE-9: idempotent — repeated runs same result (AC3) ----------
+# ---------- idempotent — repeated runs same result ----------
 
-@test "guard is idempotent — repeated clean-surface runs all exit 0 (AC3)" {
+@test "guard is idempotent — repeated clean-surface runs all exit 0" {
   seed_clean_surface
   run "$GUARD" --surface-root "$FIXTURE_DIR"
   [ "$status" -eq 0 ]
@@ -198,9 +200,9 @@ plant_board_ref() {
   [ "$status" -eq 0 ]
 }
 
-# ---------- TC-DISCFIRE-10: transitive-source gap — board ref in sourced script (AC1) ----------
+# ---------- transitive-source gap — board ref in sourced script ----------
 
-@test "guard fails when transitively-sourced script contains board ref (AC1)" {
+@test "guard fails when transitively-sourced script contains board ref" {
   seed_clean_surface
   # Create a fixture checkpoint.sh in scripts/ that setup.sh would source
   # (not named in SKILL.md — the transitive gap the defect exposed).
@@ -217,9 +219,9 @@ plant_board_ref() {
   [[ "$output" == *"checkpoint.sh"* ]]
 }
 
-# ---------- TC-DISCFIRE-11: unresolvable source reference — fail closed (AC1) ----------
+# ---------- unresolvable source reference — fail closed ----------
 
-@test "guard fails closed on unresolvable source reference in surface script (AC1)" {
+@test "guard fails closed on unresolvable source reference in surface script" {
   seed_clean_surface
   # Add a reference to a script that does not exist anywhere in the tree.
   printf 'source "$SCRIPTS_DIR/nonexistent-helper.sh"\n' \
@@ -231,9 +233,9 @@ plant_board_ref() {
   [[ "$output" == *"nonexistent-helper.sh"* ]]
 }
 
-# ---------- TC-DISCFIRE-12: SKILL.md names a .sh that does not exist — fail closed (AC1) ----------
+# ---------- SKILL.md names a .sh that does not exist — fail closed ----------
 
-@test "guard fails closed when SKILL.md references a .sh that does not exist on disk (AC1)" {
+@test "guard fails closed when SKILL.md references a .sh that does not exist on disk" {
   seed_clean_surface
   # Append a script reference line naming a non-existent .sh file.
   printf 'scripts: phantom-helper.sh\n' \
@@ -246,9 +248,9 @@ plant_board_ref() {
   [[ "$output" == *"SKILL.md"* ]]
 }
 
-# ---------- TC-DISCFIRE-13: uppercase board ref trips the guard (AC1) ----------
+# ---------- uppercase board ref trips the guard ----------
 
-@test "guard trips on uppercase board reference in surface file (AC1)" {
+@test "guard trips on uppercase board reference in surface file" {
   seed_clean_surface
   # Plant an UPPERCASE board reference that case-sensitive grep would miss.
   printf '# reads DISCOVERY-BOARD.yaml for aging\n' \
@@ -259,11 +261,11 @@ plant_board_ref() {
   [[ "$output" == *"DISCOVERY-BOARD"* ]] || [[ "$output" == *"discovery-board"* ]]
 }
 
-# ---------- TC-DISCFIRE-14: unreadable surface file — fail closed (AC1) ----------
+# ---------- unreadable surface file — fail closed ----------
 # NOTE: chmod 000 is unreliable when running as root (root can read anything).
 # The test skips explicitly under UID 0 rather than masking with bats skip.
 
-@test "guard fails closed on unreadable surface file (AC1)" {
+@test "guard fails closed on unreadable surface file" {
   # Root can read any file regardless of permissions — skip reliably.
   if [ "$(id -u)" -eq 0 ]; then
     skip "running as root — chmod 000 cannot deny read access"
@@ -274,4 +276,45 @@ plant_board_ref() {
   run "$GUARD" --surface-root "$FIXTURE_DIR"
   [ "$status" -ne 0 ]
   [[ "$output" == *"not readable"* ]] || [[ "$output" == *"fail-closed"* ]]
+}
+
+# ---------- bash 3.2 portability — empty-array expansion under set -u ----------
+
+@test "static: no bare empty-array expansion in discovery-firewall-guard.sh" {
+  # Under bash 3.2 with set -u, "${arr[@]}" on an empty array is an
+  # unbound-variable error. The safe form is ${arr[@]+"${arr[@]}"}.
+  # Grep for the bare pattern and reject it.
+  local bare
+  bare="$(grep -nE '"\$\{[a-zA-Z_][a-zA-Z_0-9]*\[[@*]\]\}"' "$GUARD" \
+    | grep -vE '\[[@*]\]\+' || true)"
+  [ -z "$bare" ] || {
+    printf 'Bare empty-array expansion (breaks bash 3.2 under set -u):\n%s\n' "$bare" >&2
+    return 1
+  }
+}
+
+@test "runtime: guard completes under /bin/bash with no unbound-variable errors" {
+  # On the macOS bash32 CI lane, assert the interpreter really is 3.2.
+  if [ "${GAIA_CI_MACOS_BASH32:-0}" = "1" ]; then
+    /bin/bash -c '[[ "$BASH_VERSION" == 3.2* ]]' || {
+      printf 'macOS bash32 lane: /bin/bash is not 3.2 (%s)\n' \
+        "$(/bin/bash -c 'echo "$BASH_VERSION"')" >&2
+      return 1
+    }
+  fi
+  run --separate-stderr /bin/bash "$GUARD" --surface-root "$SCRIPTS_DIR/.."
+  printf 'BASH_VERSION from /bin/bash: ' >&3
+  /bin/bash -c 'printf "%s\n" "$BASH_VERSION"' >&3 || true
+  [ "$status" -eq 0 ]
+  # _log writes to stderr; PASS line is there, not stdout.
+  [[ "$stderr" == *"PASS"* ]]
+  # stderr must have no "unbound variable" diagnostic
+  [[ "$stderr" != *"unbound variable"* ]]
+}
+
+@test "runtime: guard completes on fixture surface under /bin/bash with no unbound-variable errors" {
+  seed_clean_surface
+  run --separate-stderr /bin/bash "$GUARD" --surface-root "$FIXTURE_DIR"
+  [ "$status" -eq 0 ]
+  [[ "$stderr" != *"unbound variable"* ]]
 }
