@@ -448,3 +448,43 @@ _STAGING_DIVERGENCE='{"warning":"file-list-divergence","reason":"divergence","mi
     [ -z "$output" ]
   done
 }
+
+# ---------- trailing status annotations on File List entries ----------
+
+@test "File List entries annotated (modified)/(new) match the diff paths: no divergence" {
+  init_git_repo
+  cat > "$STORY" <<'EOF2'
+# Title
+
+## File List
+
+- `gaia-public/plugins/gaia/scripts/a.ts` (modified)
+- `gaia-public/plugins/gaia/scripts/b.ts` (new)
+
+## Other
+EOF2
+  run "$SCRIPT" --story-file "$STORY" --base main
+  [ "$status" -eq 0 ]
+  # The story fixture itself is untracked in the test repo, so only the
+  # annotated paths are checked here.
+  [[ "$output" == *'"extra_in_file_list":[]'* ]]
+  [[ "$output" != *"scripts/a.ts"* ]]
+  [[ "$output" != *"scripts/b.ts"* ]]
+}
+
+@test "an annotated entry absent from the diff is reported by its bare path" {
+  init_git_repo
+  cat > "$STORY" <<'EOF2'
+## File List
+
+- `gaia-public/plugins/gaia/scripts/a.ts` (modified)
+- `gaia-public/plugins/gaia/scripts/b.ts` (new)
+- `gaia-public/plugins/gaia/scripts/gone.ts` (deleted)
+EOF2
+  run "$SCRIPT" --story-file "$STORY" --base main
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'"extra_in_file_list":["gaia-public/plugins/gaia/scripts/gone.ts"]'* ]]
+  [[ "$output" != *"scripts/a.ts"* ]]
+  [[ "$output" != *"scripts/b.ts"* ]]
+  [[ "$output" != *"(deleted)"* ]]
+}

@@ -120,6 +120,11 @@ parse_file_entries() {
         sub(/[[:space:]]+(—|--|—).*$/, "", line)
         # Trim leading/trailing whitespace.
         sub(/^[[:space:]]+/, "", line); sub(/[[:space:]]+$/, "", line)
+        # Strip a trailing parenthesised annotation such as " (modified)",
+        # " (new)" or " (deleted)". It must be separated from the path by
+        # whitespace, so a path that itself ends in ")" is kept.
+        sub(/[[:space:]]+\([^()]*\)$/, "", line)
+        sub(/[[:space:]]+$/, "", line)
         if (length(line) > 0) print line
       }'
 }
