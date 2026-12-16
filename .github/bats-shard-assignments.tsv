@@ -854,6 +854,7 @@
 5	vcp-chk-35-36-ci-setup.bats	3
 5	vcp-cpt-09-phase2.bats	2
 5	vcp-cpt-09-phase3-solutioning.bats	6
+5	verdict-resolver-per-gate.bats	2
 5	worktree-chain-scripts.bats	62
 5	yolo-mode-sentinel.bats	1
 1	dev-story-review-before-merge.bats

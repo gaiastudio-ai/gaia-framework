@@ -374,7 +374,7 @@ The consolidation steps are:
 
 1. **Gate status.** For each selected gate, call `register-write.sh gate-status --story {key} --run-id {run_id} --gate {register_gate_name}`. Result `RAN` means the gate completed this round. `UNVERIFIED` means the gate did not record a run (absent or errored). An `UNVERIFIED` gate is NEVER read as "zero blockers".
 2. **Triage non-blocking entries.** Call `register-write.sh triage-nonblocking --story {key} --run-id {run_id}` to deterministically move non-blocking open entries to disposition `triage` with auto-derived owner and priority. Disagreement entries (mixed blocking ratings, no resolution) stay open.
-3. **Re-resolve each gate.** For each selected gate whose `gate-status` returned `RAN`, re-resolve with `verdict-resolver.sh --register {register_path}`, adding `--analysis-results` and `--execution-evidence` when the gate produces those files. A gate whose `gate-status` returned `UNVERIFIED` is NOT re-resolved; its Review Gate row is written as `UNVERIFIED`. Rewrite each gate's row via `review-gate.sh update` with the re-resolved verdict, passing `--sha "$_sha" --repo "$STORY_WORKTREE_PATH"`, `--report` and `--execution-evidence` for the gates that require them (see the reference table above). Every consolidation gate write MUST compute its own `_sha` from `{worktree}` using the same guarded `_wt_arg` / validation / `unset STORY_WORKTREE_PATH` pattern shown in the Substep 2.3 block — never reuse a `_sha` variable from an earlier Bash call — and prefix the `review-gate.sh update` call with `PROJECT_ROOT="$PROJECT_ROOT"` (derived from the canonicalised walk-up).
+3. **Re-resolve each gate.** For each selected gate whose `gate-status` returned `RAN`, re-resolve with `verdict-resolver.sh --register {register_path} --gate {gate}` (the register gate name, so each gate is judged only on the findings it raised or rated), adding `--analysis-results` and `--execution-evidence` when the gate produces those files. A gate whose `gate-status` returned `UNVERIFIED` is NOT re-resolved; its Review Gate row is written as `UNVERIFIED`. Rewrite each gate's row via `review-gate.sh update` with the re-resolved verdict, passing `--sha "$_sha" --repo "$STORY_WORKTREE_PATH"`, `--report` and `--execution-evidence` for the gates that require them (see the reference table above). Every consolidation gate write MUST compute its own `_sha` from `{worktree}` using the same guarded `_wt_arg` / validation / `unset STORY_WORKTREE_PATH` pattern shown in the Substep 2.3 block — never reuse a `_sha` variable from an earlier Bash call — and prefix the `review-gate.sh update` call with `PROJECT_ROOT="$PROJECT_ROOT"` (derived from the canonicalised walk-up).
 
    The per-gate analysis-results and execution-evidence paths live in `.gaia/state/review/<gate>/{story_key}/` (written by each gate's Phase 3A, not alongside the review report):
 
@@ -391,16 +391,16 @@ The consolidation steps are:
 
    ```bash
    # code-review, test-automate, test-review (analysis-results only)
-   verdict-resolver.sh --register {register_path} \
+   verdict-resolver.sh --register {register_path} --gate {gate} \
      --analysis-results .gaia/state/review/{gate}/{story_key}/analysis-results.json
 
    # qa-tests (analysis-results + execution-evidence)
-   verdict-resolver.sh --register {register_path} \
+   verdict-resolver.sh --register {register_path} --gate qa-tests \
      --analysis-results .gaia/state/review/qa-tests/{story_key}/analysis-results.json \
      --execution-evidence .gaia/state/review/qa-tests/{story_key}/execution-evidence.json
 
    # security-review, performance-review (register only, no analysis document)
-   verdict-resolver.sh --register {register_path}
+   verdict-resolver.sh --register {register_path} --gate {gate}
    ```
 4. **Write findings rows.** Call `register-write.sh findings-rows --story {key} --run-id {run_id}` to write triage-disposition entries as pipe-delimited rows in the story's Findings section. Re-running is idempotent — existing rows are not duplicated.
 5. **Composite verdict.** An `UNVERIFIED` gate is passed as `BLOCKED` to `composite-verdict-aggregator.sh`. The composite comes from `review-gate.sh review-gate-check`.

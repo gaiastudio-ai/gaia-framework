@@ -435,7 +435,7 @@ When **no review-status story is identifiable** (no key in arguments, no story-k
 
 #### Step 6c — Map the verdict and write to the Review Gate
 
-Map the findings to the canonical Review Gate vocabulary (case-sensitive: `PASSED` | `FAILED`). Findings are classified per the shared findings rubric (`knowledge/shared-findings-rubric.md`). The verdict is FAILED if and only if an unresolved blocker exists; live-secrets are blocking by construction.
+Map the verdict to the canonical Review Gate vocabulary (case-sensitive: `PASSED` | `FAILED`). Findings are classified per the shared findings rubric (`knowledge/shared-findings-rubric.md`); live-secrets are blocking by construction. On the register path the verdict comes from the resolver, not from your own reading of the findings.
 
 **Register path (primary).** Whenever a story key is available, record each finding through the shared register writer, record a run, and resolve via the register. If the skill's arguments contain `--run-id <id>`, use that value as `{run_id}` for `record-run`; otherwise mint a standalone run ID (`standalone-<timestamp>-<pid>`):
 
@@ -447,10 +447,12 @@ ${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh add \
 ${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh record-run \
   --story {story_key} --run-id {run_id} --gate security-review --outcome completed
 ${CLAUDE_PLUGIN_ROOT}/scripts/verdict-resolver.sh \
-  --register {register_path}
+  --register {register_path} --gate security-review
 ```
 
-The resolver resolves verdict from the register (no `--analysis-results` needed for this gate). The LLM does not compute the verdict.
+The resolver resolves verdict from the register (no `--analysis-results` needed for this gate). `--gate security-review` scopes the register rule to the findings this gate raised or rated; another gate's open blocker does not fail this gate. The LLM does not compute the verdict.
+
+**Resolver authority (register path).** The Review Gate verdict is the resolver's stdout, mapped mechanically: APPROVE → PASSED; REQUEST_CHANGES → FAILED; BLOCKED → FAILED. Never replace it with a verdict from your own reading of the findings, even when you believe the resolver is wrong. Report the disagreement in the review report and write the mapped verdict unchanged.
 
 **Legacy path.** Without a story key (and therefore no register) the reviewer maps findings to PASSED/FAILED per the shared blocker definition.
 
