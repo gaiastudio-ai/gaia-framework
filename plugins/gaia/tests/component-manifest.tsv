@@ -428,6 +428,7 @@ core	test-hygiene-guard.bats
 core	test-manual-evidence.bats
 core	test-manual-surface-docs.bats
 core	test-plan-schema-detection.bats
+core	test-review-main-turn-only.bats
 core	test-strategy-tool-coverage.bats
 core	transition-story-status-legacy-flat-mirror.bats
 core	transition-story-status-lifecycle-emit.bats
