@@ -7,7 +7,7 @@
 #
 #   _statusline_plugin_cache_dir
 #       Print the canonical plugin cache base dir:
-#         $HOME/.claude/plugins/cache/gaiastudio-ai-gaia-framework/gaia
+#         ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/plugins/cache/gaiastudio-ai-gaia-framework/gaia
 #       This is the single source of truth — `statusline-update-check.sh`
 #       hardcodes the same path. If the slug ever changes again (e.g. a
 #       future rename) this is the one helper to edit.
@@ -31,7 +31,7 @@
 # arrays, no `set -u` (callers may not have it on).
 
 _statusline_plugin_cache_dir() {
-  printf '%s\n' "$HOME/.claude/plugins/cache/gaiastudio-ai-gaia-framework/gaia"
+  printf '%s\n' "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/plugins/cache/gaiastudio-ai-gaia-framework/gaia"
 }
 
 _statusline_resolve_cached_version() {
