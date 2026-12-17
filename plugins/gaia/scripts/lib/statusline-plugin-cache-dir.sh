@@ -31,7 +31,7 @@
 # arrays, no `set -u` (callers may not have it on).
 
 _statusline_plugin_cache_dir() {
-  printf '%s\n' "$HOME/.claude/plugins/cache/gaiastudio-ai-gaia-framework/gaia"
+  printf "%s\n" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/plugins/cache/gaiastudio-ai-gaia-framework/gaia"
 }
 
 _statusline_resolve_cached_version() {
