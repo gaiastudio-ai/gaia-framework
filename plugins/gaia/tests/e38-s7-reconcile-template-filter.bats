@@ -1,15 +1,10 @@
 #!/usr/bin/env bats
 # e38-s7-reconcile-template-filter.bats
 #
-# ATDD failing acceptance tests for E38-S7 — Tighten sprint-state.sh reconcile
-# glob to require `template: 'story'` frontmatter.
+# sprint-state.sh reconcile only accepts a file as the story when its
+# frontmatter says `template: 'story'`. Other files that share the story key,
+# such as review reports, are skipped with one warning each on stderr.
 #
-# PHASE: RED — these tests FAIL until reconcile_locate_story_file filters
-# candidates by `template: 'story'` frontmatter and emits a structured
-# per-candidate warning to stderr for each skipped file.
-#
-# Refs: FR-SPQG-4, NFR-SPQG-1, ADR-055
-# Origin: sprint-27 development finding E42-S10 / F1
 # Script (canonical): gaia-public/plugins/gaia/scripts/sprint-state.sh
 # Script (wrapper):   gaia-public/plugins/gaia/skills/gaia-dev-story/scripts/sprint-state.sh
 
@@ -112,8 +107,8 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
-# AC2 / Val WARNING #1: per-candidate structured warning to stderr naming each
-# skipped file. Format: `RECONCILE: {key} candidate {file} skipped — no \`template: 'story'\` frontmatter`
+# Each skipped candidate gets its own warning on stderr that names the file.
+# Format: `RECONCILE: {key} candidate {file} skipped — no \`template: 'story'\` frontmatter`
 # ---------------------------------------------------------------------------
 @test "reconcile emits structured stderr warning for each skipped non-story candidate" {
   local dir
