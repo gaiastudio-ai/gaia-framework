@@ -1058,3 +1058,253 @@ YAML
     | /usr/bin/grep -c '\-\-strict' 2>/dev/null)" || strict_in_proxy=0
   [ "$strict_in_proxy" -eq 0 ]
 }
+
+# ============================================================
+# Waiting for the sprint-status lock under parallel load
+# ============================================================
+
+# Start N injects at once against sprint-900 and wait for all of them.
+# Leaves the exit status and output of inject i in $TEST_DIR/par/{rc,out}.i.
+_run_parallel_injects() {
+  local count="$1" i
+  mkdir -p "$TEST_DIR/par"
+  for i in $(seq "$count"); do
+    create_story_file "E900-S$((100 + i))" "sprint-900"
+  done
+  for i in $(seq "$count"); do
+    (
+      rc=0
+      bash "$SPRINT_STATE" inject --story "E900-S$((100 + i))" --sprint-id sprint-900 \
+        > "$TEST_DIR/par/out.$i" 2>&1 || rc=$?
+      printf '%s\n' "$rc" > "$TEST_DIR/par/rc.$i"
+    ) 3>&- &
+  done
+  wait
+}
+
+# Assert that all N injects succeeded and that no update was lost.
+_assert_parallel_injects_landed() {
+  local count="$1" i hits bad=0
+  local yaml="$STATE_DIR/sprint-status-sprint-900.yaml"
+  for i in $(seq "$count"); do
+    if [ "$(cat "$TEST_DIR/par/rc.$i")" != "0" ]; then
+      bad=$((bad + 1))
+      echo "inject $i failed: $(tail -n 2 "$TEST_DIR/par/out.$i")" >&2
+    fi
+    hits="$(/usr/bin/grep -c "key: \"E900-S$((100 + i))\"" "$yaml")" || hits=0
+    if [ "$hits" != "1" ]; then
+      bad=$((bad + 1))
+      echo "story E900-S$((100 + i)) is in the sprint file $hits times, expected 1" >&2
+    fi
+  done
+  # Every fixture story is worth 3 points.
+  /usr/bin/grep -q "^total_points: $((count * 3))\$" "$yaml" || {
+    bad=$((bad + 1))
+    echo "wrong total: $(/usr/bin/grep '^total_points:' "$yaml"), expected $((count * 3))" >&2
+  }
+  [ "$bad" -eq 0 ]
+}
+
+# Hold a lock from another process for some seconds, then release it.
+# Returns once the lock is really held.
+_hold_lock() {
+  local lock_path="$1" seconds="$2" ready="$1.held" waited=0
+  bash -c '
+    . "$1"
+    acquire_lock "$2" 5 200 || exit 1
+    : > "$3"
+    sleep "$4"
+    release_lock 200
+  ' _ "$SPRINT_STATE_SCRIPT_DIR/lib/acquire-lock.sh" "$lock_path" "$ready" "$seconds" \
+    >/dev/null 2>&1 3>&- &
+  _LOCK_HOLDER=$!
+  while [ ! -f "$ready" ] && [ "$waited" -lt 50 ]; do
+    sleep 0.1; waited=$((waited + 1))
+  done
+  [ -f "$ready" ]
+}
+
+@test "six simultaneous injects all succeed when each holds the lock for over a second" {
+  set_max_concurrent 3
+  seed_per_sprint_file "sprint-900"
+  seed_per_sprint_file "sprint-901"
+  write_migration_marker "sprint-900"
+  write_last_activated "sprint-901"
+
+  # Slow the critical section down, so the last waiter needs well over 5 s on
+  # any host. The real independence gate still runs, under the lock.
+  local slow_dir="$TEST_DIR/slow-scripts" entry
+  mkdir -p "$slow_dir"
+  for entry in "$SPRINT_STATE_SCRIPT_DIR"/*; do
+    ln -s "$entry" "$slow_dir/"
+  done
+  rm -f "$slow_dir/independence-gate.sh"
+  cat > "$slow_dir/independence-gate.sh" <<SH
+#!/usr/bin/env bash
+sleep 1.4
+exec bash "$SPRINT_STATE_SCRIPT_DIR/independence-gate.sh" "\$@"
+SH
+  chmod +x "$slow_dir/independence-gate.sh"
+  export SPRINT_STATE_SCRIPT_DIR="$slow_dir"
+
+  _run_parallel_injects 6
+  _assert_parallel_injects_landed 6
+}
+
+@test "twenty-four simultaneous injects into one sprint all succeed" {
+  set_max_concurrent 3
+  seed_per_sprint_file "sprint-900"
+  seed_per_sprint_file "sprint-901"
+  write_migration_marker "sprint-900"
+  write_last_activated "sprint-901"
+
+  _run_parallel_injects 24
+  _assert_parallel_injects_landed 24
+}
+
+@test "inject gives up at the configured limit, names the lock and changes nothing" {
+  set_max_concurrent 3
+  seed_per_sprint_file "sprint-900"
+  seed_per_sprint_file "sprint-901"
+  write_migration_marker "sprint-900"
+  write_last_activated "sprint-901"
+  create_story_file "E900-S1" "sprint-900"
+
+  local yaml="$STATE_DIR/sprint-status-sprint-900.yaml"
+  local before start elapsed
+  before="$(cksum < "$yaml")"
+  _hold_lock "${yaml}.lock" 30
+  local holder="$_LOCK_HOLDER"
+
+  start="$(date +%s)"
+  GAIA_SPRINT_LOCK_TIMEOUT=2 run bash "$SPRINT_STATE" inject --story E900-S1 --sprint-id sprint-900
+  elapsed=$(( $(date +%s) - start ))
+  kill "$holder" 2>/dev/null || true
+  wait "$holder" 2>/dev/null || true
+
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"${yaml}.lock after 2s"* ]] || { echo "$output" >&2; false; }
+  [ "$(cksum < "$yaml")" = "$before" ]
+  [ "$elapsed" -ge 1 ]
+  [ "$elapsed" -lt 15 ]
+}
+
+@test "an unusable lock wait setting is reported and the default applies" {
+  create_story_file "E900-S2" "sprint-900"
+  local bad
+  for bad in abc 0 08 -3 601 99999; do
+    GAIA_SPRINT_LOCK_TIMEOUT="$bad" run bash "$SPRINT_STATE" get --story E900-S2
+    [ "$status" -eq 0 ] || { echo "'$bad': $output" >&2; false; }
+    [[ "$output" == *"ignoring GAIA_SPRINT_LOCK_TIMEOUT='$bad'"*"using 60"* ]] \
+      || { echo "'$bad' was not reported: $output" >&2; false; }
+  done
+  for bad in 1 60 600; do
+    GAIA_SPRINT_LOCK_TIMEOUT="$bad" run bash "$SPRINT_STATE" get --story E900-S2
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"ignoring"* ]] || { echo "'$bad' was refused: $output" >&2; false; }
+  done
+}
+
+# One contention case: build a private project, hold the named sprint's lock
+# for longer than 5 s, run the command, and record its status and duration.
+# Runs in the background, so every path must come from the private project.
+_contention_case() {
+  local name="$1" held="$2" mode="$3"
+  shift 3
+  local out="$ALL_CASES/$name"
+  TEST_DIR="$ALL_CASES/project-$name"
+  STATE_DIR="$TEST_DIR/.gaia/state"
+  IMPL_DIR="$TEST_DIR/.gaia/artifacts/implementation-artifacts"
+  CONFIG_DIR="$TEST_DIR/.gaia/config"
+  mkdir -p "$STATE_DIR" "$CONFIG_DIR" "$TEST_DIR/.gaia/artifacts/planning-artifacts/epics"
+  printf '# Epics\n\n## E900 — Test Epic\n' \
+    > "$TEST_DIR/.gaia/artifacts/planning-artifacts/epics-and-stories.md"
+  export PROJECT_ROOT="$TEST_DIR" PROJECT_PATH="$TEST_DIR"
+  export IMPLEMENTATION_ARTIFACTS="$IMPL_DIR"
+  export SPRINT_STATUS_YAML="$STATE_DIR/sprint-status.yaml"
+
+  create_story_file "E900-S1" "sprint-900"
+  # A story transition also rewrites the status line in the story body.
+  printf '\n> **Status:** backlog\n' >> "$IMPL_DIR/epic-E900-test/E900-S1-test-story/story.md"
+  local yaml_status=backlog sprint_status=active block=stories
+  case "$name" in
+    reconcile) yaml_status=in-progress ;;
+    close-*)   yaml_status=done; sprint_status=review ;;
+    migration) block=items ;;
+  esac
+  local target="$STATE_DIR/sprint-status.yaml"
+  if [ "$mode" = "concurrent" ]; then
+    set_max_concurrent 3
+    seed_per_sprint_file "sprint-901"
+    cp "$STATE_DIR/sprint-status-sprint-901.yaml" "$STATE_DIR/sprint-status.yaml"
+    write_migration_marker "sprint-900"
+    write_last_activated "sprint-901"
+    target="$STATE_DIR/sprint-status-sprint-900.yaml"
+  else
+    set_max_concurrent 1
+  fi
+  cat > "$target" <<YAML
+sprint_id: "sprint-900"
+status: ${sprint_status}
+total_points: 3
+goals: []
+${block}:
+  - key: "E900-S1"
+    title: 'Test story E900-S1'
+    status: "${yaml_status}"
+    points: 3
+    risk_level: "medium"
+YAML
+
+  local lock="${target}.lock"
+  [ "$held" = "sprint-900" ] || lock="$STATE_DIR/sprint-status-${held}.yaml.lock"
+  _hold_lock "$lock" 7 || { echo "holder failed" > "$out.out"; echo 99 > "$out.rc"; return 0; }
+  local start rc=0
+  start="$(date +%s)"
+  bash "$SPRINT_STATE" "$@" > "$out.out" 2>&1 || rc=$?
+  printf '%s\n' "$(( $(date +%s) - start ))" > "$out.secs"
+  printf '%s\n' "$rc" > "$out.rc"
+  wait "$_LOCK_HOLDER" 2>/dev/null || true
+}
+
+@test "every command that takes the sprint lock waits out a holder of more than 5 s" {
+  ALL_CASES="$TEST_DIR/cases"
+  mkdir -p "$ALL_CASES"
+  local at="2026-01-01T00:00:00Z"
+
+  _contention_case transition sprint-900 concurrent \
+    transition --story E900-S1 --to validating --sprint-id sprint-900 3>&- &
+  _contention_case reconcile sprint-900 concurrent \
+    reconcile --sprint-id sprint-900 3>&- &
+  _contention_case override sprint-900 single \
+    record-escalation-override --item-ids AI-1 --user tester --reason "because" 3>&- &
+  _contention_case set-phase sprint-900 single \
+    set-phase --story E900-S1 --phase 2 3>&- &
+  _contention_case clear sprint-900 concurrent \
+    set-story-sprint --story E900-S1 --clear 3>&- &
+  _contention_case rollover-target sprint-901 concurrent \
+    rollover --from sprint-900 --to sprint-901 --keys E900-S1 3>&- &
+  _contention_case rollover-source sprint-900 concurrent \
+    rollover --from sprint-900 --to sprint-901 --keys E900-S1 3>&- &
+  _contention_case close-single sprint-900 single \
+    close --sprint sprint-900 --closed-at "$at" 3>&- &
+  _contention_case close-concurrent sprint-900 concurrent \
+    close --sprint sprint-900 --closed-at "$at" 3>&- &
+  _contention_case migration sprint-900 single \
+    get --story E900-S1 3>&- &
+  wait
+
+  local name bad=0
+  for name in transition reconcile override set-phase clear rollover-target \
+              rollover-source close-single close-concurrent migration; do
+    if [ "$(cat "$ALL_CASES/$name.rc" 2>/dev/null)" != "0" ]; then
+      bad=$((bad + 1))
+      echo "$name: exit $(cat "$ALL_CASES/$name.rc" 2>/dev/null): $(tail -n 4 "$ALL_CASES/$name.out")" >&2
+    elif [ "$(cat "$ALL_CASES/$name.secs")" -lt 5 ]; then
+      # Too fast: the command never met the held lock, so it proved nothing.
+      bad=$((bad + 1))
+      echo "$name: finished in $(cat "$ALL_CASES/$name.secs")s without waiting for the lock" >&2
+    fi
+  done
+  [ "$bad" -eq 0 ]
+}

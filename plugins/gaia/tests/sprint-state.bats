@@ -674,7 +674,7 @@ _reset_reconcile_fixture() {
     flock -n 9 || true
   fi
 
-  run --separate-stderr "$SCRIPT" reconcile --sprint-id sprint-test
+  GAIA_SPRINT_LOCK_TIMEOUT=3 run --separate-stderr "$SCRIPT" reconcile --sprint-id sprint-test
 
   # Cleanup: kill the holder, release flock fd.
   kill "$holder_pid" 2>/dev/null || true
