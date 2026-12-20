@@ -22,7 +22,7 @@
 #                            and second push attempt on a network retry.
 #                            Default 5. Tests set this to 0 for speed.
 #   GIT_PUSH_MAX_RETRIES — optional. Maximum number of retry attempts for
-#                           transient remote rejections (bare "(failed)").
+#                           transient remote rejections (see 2c below).
 #                           Must be a non-negative integer; invalid values
 #                           cause an immediate exit.  Leading zeros are
 #                           normalised to base 10 (e.g. 08 -> 8).  Default 3.
@@ -43,11 +43,26 @@
 #          a. Auth / permission ("Authentication failed", "Permission denied",
 #             "Permission to <repo> denied") -> exit non-zero immediately.
 #          b. Permanent rejection — any [remote rejected] whose reason text
-#             contains "hook declined" or "protected branch", or a mixed
-#             output with any permanent reason -> exit non-zero immediately.
-#          c. Transient rejection — [remote rejected] ... (failed) with NO
-#             permanent reasons -> retry up to GIT_PUSH_MAX_RETRIES times
-#             with bounded exponential backoff (BASE * 2^(n-1) seconds).
+#             contains "hook declined" or "protected branch", a branch name
+#             that conflicts with an existing one (feat/x/y when feat/x
+#             exists), or a mixed output with any permanent reason -> exit
+#             non-zero immediately.
+#          c. Transient rejection — [remote rejected] with NO permanent
+#             reason, where the remote gave up without a cause or the ref
+#             was locked or changed during the push:
+#               (failed)
+#               (failed to update ref) / (failed to update refs)
+#               (cannot lock ref ...)
+#               (reference already exists), (reference does not exist),
+#               (incorrect old value provided) — newer git, which also
+#               reports a held lock as "reference already exists"
+#             A name conflict prints "(failed to update ref)" too, so the
+#             remote's detail lines decide: every "cannot lock ref" line, and
+#             for "(failed to update ref)" every remote error line, must name
+#             a known temporary cause. An unknown cause is not retried; no
+#             detail line at all is.
+#             -> retry up to GIT_PUSH_MAX_RETRIES times with bounded
+#             exponential backoff (BASE * 2^(n-1) seconds).
 #             Each retry's output is re-classified in the same order
 #             (auth -> permanent -> transient -> catch-all); a permanent
 #             error on any attempt fails immediately.
@@ -142,8 +157,15 @@ BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null)"
 
 # Failure-classification patterns (checked in priority order).
 AUTH_PATTERN='Authentication failed|Permission denied|Permission to .* denied'
-PERM_REJECT_PATTERN='hook declined|protected branch'
-TRANSIENT_REJECT_PATTERN='\[remote rejected\].*\(failed\)'
+PERM_REJECT_PATTERN='hook declined|protected branch|refname conflict|exists; cannot create|blocking reference'
+REF_UPDATE_PATTERN='\[remote rejected\].*\((failed to update refs?|cannot lock ref .*)\)'
+TRANSIENT_REJECT_PATTERN='\[remote rejected\].*\((failed|failed to update refs?|cannot lock ref .*|reference already exists|reference does not exist|incorrect old value provided)\)'
+# Remote lines that carry the cause of a failed ref update, and the causes
+# that clear by themselves: the lock file is held, or the ref moved, appeared
+# or disappeared during the push.
+REF_LOCK_LINE_PATTERN='cannot lock ref'
+REMOTE_ERROR_LINE_PATTERN='^remote: *(error|fatal):'
+TRANSIENT_DETAIL_PATTERN="cannot lock ref '[^']*': (Unable to create '.*[.]lock': File exists|is at [0-9a-f]+ but expected [0-9a-f]+|reference already exists|unable to resolve reference '[^']*'[[:space:])]*$)"
 NET_PATTERN='Could not resolve host|Operation timed out|Connection refused|Network is unreachable|TLS handshake|Couldn'\''t connect|temporarily unavailable'
 
 # Shared temp file for stderr capture across all push attempts.
@@ -168,6 +190,23 @@ _err_matches() {
   grep -Eq "$1" "$ATTEMPT_OUTPUT_FILE"
 }
 
+# Test whether the last push attempt was rejected for a reason that can clear
+# by itself. Call only after the auth and permanent patterns were ruled out.
+_is_transient_reject() {
+  local detail="$REF_LOCK_LINE_PATTERN"
+  _err_matches "$TRANSIENT_REJECT_PATTERN" || return 1
+  if _err_matches "$REF_UPDATE_PATTERN"; then
+    detail="$REF_LOCK_LINE_PATTERN|$REMOTE_ERROR_LINE_PATTERN"
+  fi
+  # Any detail line without a known temporary cause makes it permanent.
+  # (No `grep -q` here: an early exit would break the pipe under pipefail.)
+  if grep -E "$detail" "$ATTEMPT_OUTPUT_FILE" \
+      | grep -Ev "$TRANSIENT_DETAIL_PATTERN" >/dev/null; then
+    return 1
+  fi
+  return 0
+}
+
 # --- First attempt ---
 if _attempt_push; then
   log "pushed $BRANCH -> $REMOTE"
@@ -189,7 +228,7 @@ if _err_matches "$PERM_REJECT_PATTERN"; then
 fi
 
 # 3. Transient remote rejection — retry with bounded exponential backoff.
-if _err_matches "$TRANSIENT_REJECT_PATTERN"; then
+if _is_transient_reject; then
   attempt=0
   while [ "$attempt" -lt "$MAX_RETRIES" ]; do
     attempt=$((attempt + 1))
@@ -211,7 +250,7 @@ if _err_matches "$TRANSIENT_REJECT_PATTERN"; then
       log "push failed (permanent rejection) — no retry"
       exit 1
     fi
-    if ! _err_matches "$TRANSIENT_REJECT_PATTERN"; then
+    if ! _is_transient_reject; then
       log "push failed (unclassified error) — no retry"
       exit 1
     fi

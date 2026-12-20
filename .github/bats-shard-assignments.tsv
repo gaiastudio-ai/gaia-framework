@@ -783,6 +783,7 @@
 5	gaia-sprint-review-mode-a-anti-pattern.bats	1
 5	gaia-tree-segments.bats	1
 5	generate-multi-stack-ci.bats	52
+5	git-push-ref-lock.bats	3
 5	git-workflow-worktree-docs.bats	1
 5	ground-truth-lifecycle-wiring.bats	4
 5	ground-truth-stale-check.bats	2
