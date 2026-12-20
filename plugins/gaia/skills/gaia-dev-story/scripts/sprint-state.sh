@@ -2380,6 +2380,7 @@ do_reconcile_locked() {
   fi
 
   local key yaml_status story_file story_status tag
+  local werr werr_file _werr_idx write_ok
   while IFS=$'\t' read -r key yaml_status; do
     [ -n "$key" ] || continue
     RECONCILE_CHECKED=$((RECONCILE_CHECKED + 1))
@@ -2410,16 +2411,31 @@ do_reconcile_locked() {
       printf 'RECONCILE: %s %s -> %s [%s]\n' "$key" "$yaml_status" "$story_status" "$tag"
     else
       tag="UPDATED"
-      if ! write_sprint_status_yaml "$SPRINT_STATUS_YAML" "$key" "$story_status" 2>/tmp/.reconcile-werr.$$; then
-        local werr=""
-        werr="$(cat /tmp/.reconcile-werr.$$ 2>/dev/null || true)"
-        rm -f /tmp/.reconcile-werr.$$ 2>/dev/null || true
+      # Capture the write error in a private temp file. When TMPDIR is not
+      # usable, fall back to the yaml's own directory, which the rewrite needs
+      # anyway. Registered so the locked shell's traps remove it on interrupt.
+      werr=""
+      write_ok=1
+      if werr_file="$(mktemp "${TMPDIR:-/tmp}/.reconcile-werr.XXXXXX" 2>/dev/null \
+          || mktemp "${SPRINT_STATUS_YAML}.reconcile-werr.XXXXXX" 2>/dev/null)"; then
+        _GAIA_TMP_PATHS+=("$werr_file")
+        _werr_idx=$((${#_GAIA_TMP_PATHS[@]} - 1))
+        write_sprint_status_yaml "$SPRINT_STATUS_YAML" "$key" "$story_status" 2>"$werr_file" || {
+          write_ok=0
+          werr="$(cat "$werr_file" 2>/dev/null || true)"
+        }
+        rm -f "$werr_file" 2>/dev/null || true
+        _GAIA_TMP_PATHS[$_werr_idx]=""
+      else
+        write_ok=0
+        werr="could not create a temporary file"
+      fi
+      if [ "$write_ok" -ne 1 ]; then
         printf 'RECONCILE: %s %s -> %s [WRITE-FAILED]\n' "$key" "$yaml_status" "$story_status"
         printf '%s: error: write failed for %s: %s\n' "$SCRIPT_NAME" "$SPRINT_STATUS_YAML" "$werr" >&2
         RECONCILE_ERRORS=$((RECONCILE_ERRORS + 1))
         continue
       fi
-      rm -f /tmp/.reconcile-werr.$$ 2>/dev/null || true
       printf 'RECONCILE: %s %s -> %s [%s]\n' "$key" "$yaml_status" "$story_status" "$tag"
     fi
   done <<EOF
@@ -2465,8 +2481,9 @@ cmd_reconcile() {
   if [ "$sub_rc" -ne 0 ]; then
     # Replay any per-story RECONCILE lines already emitted before the failure
     # so the caller can see which stories were processed before the interruption.
+    # Best effort: a closed or broken stdout must not hide the message below.
     if [ -n "$_recon_output" ]; then
-      printf '%s\n' "$_recon_output" | sed '/^_RECON_COUNTERS_ /d'
+      printf '%s\n' "$_recon_output" | sed '/^_RECON_COUNTERS_ /d' || true
     fi
     die "reconcile failed (rc=$sub_rc)"
   fi
