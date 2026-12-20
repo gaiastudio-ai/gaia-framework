@@ -23,6 +23,7 @@ setup() {
   mkdir -p "$STUB_BIN"
   export REMOTE_REPO
   unset GIT_PUSH_MAX_RETRIES GIT_PUSH_BACKOFF_BASE ON_SLEEP
+  unset GAIA_GIT_PUSH_MAX_RETRIES GAIA_GIT_PUSH_BACKOFF_BASE
 
   "$REAL_GIT" init -q --bare "$REMOTE_REPO"
   "$REAL_GIT" init -q -b main "$WORK"

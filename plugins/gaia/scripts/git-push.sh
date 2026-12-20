@@ -21,17 +21,20 @@
 #   GAIA_GIT_PUSH_BACKOFF — optional. Seconds to sleep between the first
 #                            and second push attempt on a network retry.
 #                            Default 5. Tests set this to 0 for speed.
-#   GIT_PUSH_MAX_RETRIES — optional. Maximum number of retry attempts for
-#                           transient remote rejections (see 2c below).
-#                           Must be a non-negative integer; invalid values
-#                           cause an immediate exit.  Leading zeros are
-#                           normalised to base 10 (e.g. 08 -> 8).  Default 3.
-#   GIT_PUSH_BACKOFF_BASE — optional. Base seconds for exponential backoff
-#                            on transient remote rejections.  Delay per retry
-#                            is BASE * 2^(attempt-1) (e.g. 2 -> 2/4/8).
-#                            Must be a non-negative integer; invalid values
-#                            cause an immediate exit.  Leading zeros are
-#                            normalised to base 10 (e.g. 08 -> 8).  Default 2.
+#   GAIA_GIT_PUSH_MAX_RETRIES — optional. Maximum number of retry attempts
+#                                after a transient remote rejection (see 2c
+#                                below).  Default 3, maximum 5.
+#   GAIA_GIT_PUSH_BACKOFF_BASE — optional. Base seconds for exponential
+#                                 backoff on those retries.  Delay per retry
+#                                 is BASE * 2^(attempt-1) (e.g. 2 -> 2/4/8).
+#                                 Default 2, maximum 30.
+#     Both must be non-negative integers.  An invalid value, or one above the
+#     maximum, is refused before any push.  Leading zeros are read as base 10
+#     (e.g. 08 -> 8).  At both maximums the delays add up to 930 seconds.
+#     Outside a git work tree the script skips (exit 0) without checking them.
+#   GIT_PUSH_MAX_RETRIES, GIT_PUSH_BACKOFF_BASE — older names of the two
+#     variables above, still accepted with the same limits.  The GAIA_ name
+#     wins when both are set.  An empty value counts as not set.
 #
 # Behavior:
 #   1. Refuse to push if HEAD is on a protected branch (main / staging).
@@ -60,22 +63,27 @@
 #             remote's detail lines decide: every "cannot lock ref" line, and
 #             for "(failed to update ref)" every remote error line, must name
 #             a known temporary cause. An unknown cause is not retried; no
-#             detail line at all is.
-#             -> retry up to GIT_PUSH_MAX_RETRIES times with bounded
+#             detail line at all is. The reason must end the line (trailing
+#             whitespace aside), so a ref name containing "(failed)" does not
+#             count as a reason.
+#             -> retry up to GAIA_GIT_PUSH_MAX_RETRIES times with bounded
 #             exponential backoff (BASE * 2^(n-1) seconds).
 #             Each retry's output is re-classified in the same order
-#             (auth -> permanent -> transient -> catch-all); a permanent
-#             error on any attempt fails immediately.
+#             (auth -> permanent -> transient -> network -> catch-all). A
+#             permanent or unclassified error on any attempt fails
+#             immediately; a network error uses up one of the remaining
+#             retries, like another transient rejection.
 #          d. Network indicators ("Could not resolve host", "Operation timed
 #             out", "Connection refused", "Network is unreachable",
-#             "TLS handshake") -> sleep $GAIA_GIT_PUSH_BACKOFF then retry
-#             ONCE.
+#             "TLS handshake") on the first attempt -> sleep
+#             $GAIA_GIT_PUSH_BACKOFF then retry ONCE.
 #          e. Catch-all — any other error -> exit non-zero immediately.
 #
 # Exit codes:
 #   0 — push succeeded
 #   1 — push failed (auth, perm, permanent rejection, exhausted retries,
-#       two consecutive net errors, or unclassified error)
+#       two consecutive net errors, or unclassified error), or a retry
+#       variable was refused
 
 set -euo pipefail
 LC_ALL=C
@@ -87,23 +95,31 @@ die()  { log "$*"; exit "${2:-1}"; }
 
 REMOTE="${1:-origin}"
 BACKOFF="${GAIA_GIT_PUSH_BACKOFF:-5}"
-MAX_RETRIES="${GIT_PUSH_MAX_RETRIES:-3}"
-BACKOFF_BASE="${GIT_PUSH_BACKOFF_BASE:-2}"
 
-# Validate retry configuration — fail-closed on invalid input.
-_validate_uint() {
-  local name="$1" val="$2"
+# _read_knob <default> <max> <name> <older-name>
+#
+# Sets KNOB_VALUE from the first of the two variables that is non-empty, else
+# the default. Dies, naming the variable that was set, when the value is not a
+# non-negative integer or is above the maximum.
+_read_knob() {
+  local default="$1" max="$2" name="$3" val="${!3:-}"
+  if [ -z "$val" ] && [ -n "${!4:-}" ]; then
+    name="$4"
+    val="${!4}"
+  fi
+  val="${val:-$default}"
   case "$val" in
-    ''|*[!0-9]*) die "$name must be a non-negative integer, got: '$val'" ;;
+    *[!0-9]*) die "$name must be a non-negative integer, got: '$val'" ;;
   esac
+  # Drop leading zeros as text, then compare lengths before numbers: a value
+  # of 2^63 or more would wrap in arithmetic and could pass as a small one.
+  val="${val#"${val%%[!0]*}"}"
+  val="${val:-0}"
+  if [ "${#val}" -gt "${#max}" ] || [ "$val" -gt "$max" ]; then
+    die "$name must be at most $max, got: '$val'"
+  fi
+  KNOB_VALUE="$val"
 }
-_validate_uint "GIT_PUSH_MAX_RETRIES" "$MAX_RETRIES"
-_validate_uint "GIT_PUSH_BACKOFF_BASE" "$BACKOFF_BASE"
-
-# Normalise to base 10 — prevents leading zeros from being interpreted
-# as octal in arithmetic (e.g. 08 -> 8, 010 -> 10 not 8).
-MAX_RETRIES=$((10#$MAX_RETRIES))
-BACKOFF_BASE=$((10#$BACKOFF_BASE))
 
 # Resolve the security-invariants library if present.
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -120,6 +136,14 @@ cd "$WORK_DIR" || die "cannot cd to $WORK_DIR"
 # shellcheck source=lib/non-git-cwd-guard.sh
 . "$SCRIPT_DIR/lib/non-git-cwd-guard.sh"
 non_git_cwd_skip "$SCRIPT_NAME" || exit 0
+
+# Retry configuration. Read after the skip above (nothing is pushed there, so
+# the values cannot matter) and before any push. The limits keep every delay
+# at or below 30 * 2^4 = 480 seconds, far from integer overflow.
+_read_knob 3 5 GAIA_GIT_PUSH_MAX_RETRIES GIT_PUSH_MAX_RETRIES
+MAX_RETRIES="$KNOB_VALUE"
+_read_knob 2 30 GAIA_GIT_PUSH_BACKOFF_BASE GIT_PUSH_BACKOFF_BASE
+BACKOFF_BASE="$KNOB_VALUE"
 
 # ---------- 1. Protected-branch refusal ----------
 _branch_check_inline() {
@@ -158,8 +182,9 @@ BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null)"
 # Failure-classification patterns (checked in priority order).
 AUTH_PATTERN='Authentication failed|Permission denied|Permission to .* denied'
 PERM_REJECT_PATTERN='hook declined|protected branch|refname conflict|exists; cannot create|blocking reference'
-REF_UPDATE_PATTERN='\[remote rejected\].*\((failed to update refs?|cannot lock ref .*)\)'
-TRANSIENT_REJECT_PATTERN='\[remote rejected\].*\((failed|failed to update refs?|cannot lock ref .*|reference already exists|reference does not exist|incorrect old value provided)\)'
+# A rejection reason is the last thing on its line; \r and padding may follow.
+REF_UPDATE_PATTERN='\[remote rejected\].*\((failed to update refs?|cannot lock ref .*)\)[[:space:]]*$'
+TRANSIENT_REJECT_PATTERN='\[remote rejected\].*\((failed|failed to update refs?|cannot lock ref .*|reference already exists|reference does not exist|incorrect old value provided)\)[[:space:]]*$'
 # Remote lines that carry the cause of a failed ref update, and the causes
 # that clear by themselves: the lock file is held, or the ref moved, appeared
 # or disappeared during the push.
@@ -230,10 +255,11 @@ fi
 # 3. Transient remote rejection — retry with bounded exponential backoff.
 if _is_transient_reject; then
   attempt=0
+  cause="transient remote rejection"
   while [ "$attempt" -lt "$MAX_RETRIES" ]; do
     attempt=$((attempt + 1))
     delay=$((BACKOFF_BASE * (1 << (attempt - 1))))
-    log "transient remote rejection — retry $attempt/$MAX_RETRIES after ${delay}s"
+    log "$cause — retry $attempt/$MAX_RETRIES after ${delay}s"
     sleep "$delay"
 
     if _attempt_push; then
@@ -250,13 +276,17 @@ if _is_transient_reject; then
       log "push failed (permanent rejection) — no retry"
       exit 1
     fi
-    if ! _is_transient_reject; then
+    if _is_transient_reject; then
+      cause="transient remote rejection"
+    elif _err_matches "$NET_PATTERN"; then
+      cause="network error"
+    else
       log "push failed (unclassified error) — no retry"
       exit 1
     fi
   done
 
-  log "push failed after $MAX_RETRIES retries — last error: $(cat "$ATTEMPT_OUTPUT_FILE" || true)"
+  log "push failed after $MAX_RETRIES retries ($cause) — last error: $(cat "$ATTEMPT_OUTPUT_FILE" || true)"
   exit 1
 fi
 
