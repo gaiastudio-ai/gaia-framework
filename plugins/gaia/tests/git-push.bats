@@ -4,12 +4,28 @@
 # Originally scaffolded for auto-reviews helper scripts — bats coverage
 #
 # Coverage matrix:
-#   - happy path: push succeeds first try, exit 0
-#   - retry-on-network: first attempt errors with "Could not resolve host",
-#                       second succeeds, exit 0
-#   - fail-on-auth: push errors with "Permission denied (publickey)",
-#                   exit non-zero, NO retry
-#   - protected-branch refusal: current branch == main / staging -> refuse
+#   First attempt
+#   - success: one push, exit 0
+#   - network error: retried once, then success or failure
+#   - fails at once, with the classification logged: authentication,
+#     permission (two wordings), hook declined, protected branch, permanent
+#     and transient rejections mixed, unclassified error
+#   - local branch is main or staging: refused before any push
+#   Transient remote rejection
+#   - retried with exponential backoff, then success
+#   - default retry count and delays; on exhaustion the last line carries the
+#     retry count and the last error
+#   - met on a retry: authentication, hook declined and unclassified errors
+#     stop at once; network errors use up the remaining retries
+#   - the reason must end its line; a ref name is not taken for the reason
+#   Retry variables
+#   - both name sets, precedence, empty values, zero, and the maximums
+#   - non-integer and too large values refused before any push
+#   - leading zeros read as decimal, for the count and for the delays
+#   - not checked outside a git work tree
+#   - documented in the script header and in the reference
+#   Test isolation
+#   - setup clears retry and shim variables inherited from the environment
 #
 # All tests stub `git push` via a fake `git` shim on PATH that records call
 # count and returns a stage-controlled exit code per call.
@@ -35,6 +51,8 @@ setup() {
   export GAIA_GIT_PUSH_BACKOFF=0
   unset GAIA_GIT_PUSH_MAX_RETRIES GAIA_GIT_PUSH_BACKOFF_BASE
   unset GIT_PUSH_MAX_RETRIES GIT_PUSH_BACKOFF_BASE
+  # Every shim variable, including the numbered per-call messages.
+  unset "${!GAIA_PUSH_FAIL_@}"
 }
 
 teardown() { common_teardown; }
@@ -75,6 +93,34 @@ SHIM
   chmod +x "$STUB_BIN/git"
 }
 
+# _assert_last_line <text> — the script's final log line is exactly <text>.
+_assert_last_line() {
+  if [ "${output##*$'\n'}" != "gaia/git-push.sh: $1" ]; then
+    printf 'expected last line: %s\noutput:\n%s\n' "$1" "$output" >&2
+    return 1
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Test isolation
+# ---------------------------------------------------------------------------
+
+@test "git-push: setup clears inherited retry and shim variables" {
+  local name
+  local names="GAIA_GIT_PUSH_MAX_RETRIES GAIA_GIT_PUSH_BACKOFF_BASE
+    GIT_PUSH_MAX_RETRIES GIT_PUSH_BACKOFF_BASE GAIA_PUSH_FAIL_FIRST_N
+    GAIA_PUSH_FAIL_FOREVER GAIA_PUSH_FAIL_MSG GAIA_PUSH_FAIL_MSG_1
+    GAIA_PUSH_FAIL_MSG_12"
+  for name in $names; do export "$name=1"; done
+  setup
+  for name in $names; do
+    if [ -n "${!name+set}" ]; then
+      printf 'still set after setup: %s\n' "$name" >&2
+      return 1
+    fi
+  done
+}
+
 # ---------------------------------------------------------------------------
 # Happy path
 # ---------------------------------------------------------------------------
@@ -93,8 +139,7 @@ SHIM
 
 @test "git-push: retries ONCE on Could not resolve host, then succeeds" {
   "$REAL_GIT" checkout -q -b feat/some-thing
-  GAIA_PUSH_FAIL_FIRST_N=1 GAIA_PUSH_FAIL_MSG="fatal: Could not resolve host: github.com" \
-    _install_git_shim
+  _install_git_shim
   export GAIA_PUSH_FAIL_FIRST_N=1 GAIA_PUSH_FAIL_MSG="fatal: Could not resolve host: github.com"
   run "$GIT_PUSH"
   [ "$status" -eq 0 ]
@@ -114,7 +159,7 @@ SHIM
   [ "$status" -ne 0 ]
   # Single attempt — auth errors must not retry.
   [ "$(cat "$TEST_TMP/push-count")" = "1" ]
-  [[ "$output" == *"Permission denied"* ]] || [[ "$output" == *"auth"* ]]
+  _assert_last_line "push failed (auth / permission) — no retry"
 }
 
 # ---------------------------------------------------------------------------
@@ -189,23 +234,19 @@ STUB
   export GIT_PUSH_BACKOFF_BASE=2
   run "$GIT_PUSH"
   [ "$status" -eq 0 ]
-  [ -f "$TEST_TMP/sleep.log" ]
-  [ "$(sed -n '1p' "$TEST_TMP/sleep.log")" = "2" ]
-  [ "$(sed -n '2p' "$TEST_TMP/sleep.log")" = "4" ]
-  [ "$(sed -n '3p' "$TEST_TMP/sleep.log")" = "8" ]
+  [ "$(_push_count)" = "4" ]
+  [ "$(_sleep_list)" = "2 4 8 " ]
 }
 
-@test "git-push: exhausted retries on transient rejection exits non-zero with count" {
-  "$REAL_GIT" checkout -q -b feat/some-thing
-  _install_git_shim
-  _install_sleep_stub
-  export GAIA_PUSH_FAIL_FOREVER=1
-  export GAIA_PUSH_FAIL_MSG="! [remote rejected] refs/heads/feat/some-thing -> refs/heads/feat/some-thing (failed)"
-  export GIT_PUSH_MAX_RETRIES=3
+@test "git-push: default retries run out, last line has the count and last error" {
+  _setup_rejected_push
+  # The fourth push is the last one by default; give it its own error text.
+  export GAIA_PUSH_FAIL_MSG_4="$REJECTED (failed to update ref)"
   run "$GIT_PUSH"
-  [ "$status" -ne 0 ]
-  [ "$(cat "$TEST_TMP/push-count")" = "4" ]
-  [[ "$output" == *"3 retries"* ]]
+  [ "$status" -eq 1 ]
+  [ "$(_push_count)" = "4" ]
+  [ "$(_sleep_list)" = "2 4 8 " ]
+  _assert_last_line "push failed after 3 retries (transient remote rejection) — last error: $GAIA_PUSH_FAIL_MSG_4"
 }
 
 @test "git-push: invalid GIT_PUSH_MAX_RETRIES dies with validation error" {
@@ -241,6 +282,7 @@ STUB
   run "$GIT_PUSH"
   [ "$status" -ne 0 ]
   [ "$(cat "$TEST_TMP/push-count")" = "1" ]
+  _assert_last_line "push failed (permanent rejection) — no retry"
 }
 
 # ===========================================================================
@@ -258,6 +300,7 @@ STUB
   run "$GIT_PUSH"
   [ "$status" -ne 0 ]
   [ "$(cat "$TEST_TMP/push-count")" = "1" ]
+  _assert_last_line "push failed (auth / permission) — no retry"
 }
 
 @test "git-push: remote Permission to denied exits immediately without retry" {
@@ -268,6 +311,7 @@ STUB
   run "$GIT_PUSH"
   [ "$status" -ne 0 ]
   [ "$(cat "$TEST_TMP/push-count")" = "1" ]
+  _assert_last_line "push failed (auth / permission) — no retry"
 }
 
 @test "git-push: hook declined rejection exits immediately without retry" {
@@ -278,16 +322,31 @@ STUB
   run "$GIT_PUSH"
   [ "$status" -ne 0 ]
   [ "$(cat "$TEST_TMP/push-count")" = "1" ]
+  _assert_last_line "push failed (permanent rejection) — no retry"
 }
 
 @test "git-push: protected branch rejection exits immediately without retry" {
   "$REAL_GIT" checkout -q -b feat/some-thing
   _install_git_shim
   export GAIA_PUSH_FAIL_FOREVER=1
-  export GAIA_PUSH_FAIL_MSG="! [remote rejected] refs/heads/main -> refs/heads/main (protected branch hook declined)"
+  export GAIA_PUSH_FAIL_MSG="! [remote rejected] refs/heads/main -> refs/heads/main (protected branch)"
   run "$GIT_PUSH"
   [ "$status" -ne 0 ]
   [ "$(cat "$TEST_TMP/push-count")" = "1" ]
+  _assert_last_line "push failed (permanent rejection) — no retry"
+}
+
+@test "git-push: unclassified error on the first push is not retried" {
+  "$REAL_GIT" checkout -q -b feat/some-thing
+  _install_git_shim
+  _install_sleep_stub
+  export GAIA_PUSH_FAIL_FOREVER=1
+  export GAIA_PUSH_FAIL_MSG="fatal: something unexpected"
+  run "$GIT_PUSH"
+  [ "$status" -eq 1 ]
+  [ "$(_push_count)" = "1" ]
+  [ "$(_sleep_list)" = "" ]
+  _assert_last_line "push failed (unclassified error) — no retry"
 }
 
 # ===========================================================================
@@ -314,6 +373,7 @@ STUB
   # Only 1 sleep entry — backoff before the retry that returned auth.
   [ -f "$TEST_TMP/sleep.log" ]
   [ "$(wc -l < "$TEST_TMP/sleep.log")" -eq 1 ]
+  _assert_last_line "push failed (auth / permission) — no retry"
 }
 
 @test "git-push: hook declined on transient-rejection retry stops immediately" {
@@ -334,6 +394,7 @@ STUB
   # Only 1 sleep entry.
   [ -f "$TEST_TMP/sleep.log" ]
   [ "$(wc -l < "$TEST_TMP/sleep.log")" -eq 1 ]
+  _assert_last_line "push failed (permanent rejection) — no retry"
 }
 
 # ===========================================================================
@@ -352,10 +413,21 @@ STUB
   export GIT_PUSH_MAX_RETRIES=2
   run "$GIT_PUSH"
   [ "$status" -eq 0 ]
-  [ "$(cat "$TEST_TMP/push-count")" = "3" ]
+  [ "$(_push_count)" = "3" ]
   # Backoff: 8*2^0=8, 8*2^1=16
-  [ "$(sed -n '1p' "$TEST_TMP/sleep.log")" = "8" ]
-  [ "$(sed -n '2p' "$TEST_TMP/sleep.log")" = "16" ]
+  [ "$(_sleep_list)" = "8 16 " ]
+}
+
+@test "git-push: leading-zero retry count 02 is logged and applied as decimal 2" {
+  _setup_rejected_push
+  export GIT_PUSH_MAX_RETRIES=02
+  run "$GIT_PUSH"
+  [ "$status" -eq 1 ]
+  [ "$(_push_count)" = "3" ]
+  [ "$(_sleep_list)" = "2 4 " ]
+  [[ "$output" == *"retry 1/2 after 2s"* ]] || return 1
+  [[ "$output" == *"retry 2/2 after 4s"* ]] || return 1
+  _assert_last_line "push failed after 2 retries (transient remote rejection) — last error: $GAIA_PUSH_FAIL_MSG"
 }
 
 # ===========================================================================
