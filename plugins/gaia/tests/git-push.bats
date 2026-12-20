@@ -33,6 +33,8 @@ setup() {
   export PATH="$STUB_BIN:$PATH"
   # Speed up retries — drop sleep to a no-op in the script under test.
   export GAIA_GIT_PUSH_BACKOFF=0
+  unset GAIA_GIT_PUSH_MAX_RETRIES GAIA_GIT_PUSH_BACKOFF_BASE
+  unset GIT_PUSH_MAX_RETRIES GIT_PUSH_BACKOFF_BASE
 }
 
 teardown() { common_teardown; }
@@ -354,4 +356,227 @@ STUB
   # Backoff: 8*2^0=8, 8*2^1=16
   [ "$(sed -n '1p' "$TEST_TMP/sleep.log")" = "8" ]
   [ "$(sed -n '2p' "$TEST_TMP/sleep.log")" = "16" ]
+}
+
+# ===========================================================================
+# Retry variables — names, limits, and when they are checked
+# ===========================================================================
+
+REJECTED="! [remote rejected] feat/some-thing -> feat/some-thing"
+
+# On a feature branch, with every push rejected as transient unless the test
+# says otherwise.
+_setup_rejected_push() {
+  "$REAL_GIT" checkout -q -b feat/some-thing
+  _install_git_shim
+  _install_sleep_stub
+  export GAIA_PUSH_FAIL_FOREVER=1
+  export GAIA_PUSH_FAIL_MSG="$REJECTED (failed)"
+}
+
+_push_count() { cat "$TEST_TMP/push-count" 2>/dev/null || echo 0; }
+_sleep_list() {
+  [ -f "$TEST_TMP/sleep.log" ] || return 0
+  tr '\n' ' ' < "$TEST_TMP/sleep.log"
+}
+_reset_counts() { rm -f "$TEST_TMP/push-count" "$TEST_TMP/sleep.log"; }
+
+# _assert_refused <name> <value> <text the message must contain>
+_assert_refused() {
+  _reset_counts
+  run env "$1=$2" "$GIT_PUSH"
+  if [ "$status" -ne 1 ] || [ "$(_push_count)" != "0" ] \
+      || [[ "$output" != *"$1 must be $3"* ]]; then
+    printf '%s=%s: status %s, %s pushes, output:\n%s\n' \
+      "$1" "$2" "$status" "$(_push_count)" "$output" >&2
+    return 1
+  fi
+}
+
+@test "git-push: GAIA_ retry variables set the count and the delays" {
+  _setup_rejected_push
+  export GAIA_GIT_PUSH_MAX_RETRIES=2 GAIA_GIT_PUSH_BACKOFF_BASE=7
+  run "$GIT_PUSH"
+  [ "$status" -eq 1 ]
+  [ "$(_push_count)" = "3" ]
+  [ "$(_sleep_list)" = "7 14 " ]
+}
+
+@test "git-push: older retry variable names still set the count and the delays" {
+  _setup_rejected_push
+  export GIT_PUSH_MAX_RETRIES=2 GIT_PUSH_BACKOFF_BASE=7
+  run "$GIT_PUSH"
+  [ "$status" -eq 1 ]
+  [ "$(_push_count)" = "3" ]
+  [ "$(_sleep_list)" = "7 14 " ]
+}
+
+@test "git-push: GAIA_ retry variables win over the older names" {
+  _setup_rejected_push
+  export GAIA_GIT_PUSH_MAX_RETRIES=1 GAIA_GIT_PUSH_BACKOFF_BASE=7
+  export GIT_PUSH_MAX_RETRIES=3 GIT_PUSH_BACKOFF_BASE=1
+  run "$GIT_PUSH"
+  [ "$(_push_count)" = "2" ]
+  [ "$(_sleep_list)" = "7 " ]
+  # An empty value counts as not set.
+  _reset_counts
+  export GAIA_GIT_PUSH_MAX_RETRIES="" GAIA_GIT_PUSH_BACKOFF_BASE=""
+  run "$GIT_PUSH"
+  [ "$(_push_count)" = "4" ]
+  [ "$(_sleep_list)" = "1 2 4 " ]
+}
+
+@test "git-push: retry variables above the maximum are refused before any push" {
+  _setup_rejected_push
+  local prefix value
+  # 2^63, 2^64 and 2^64+2 wrap to a negative number, 0 and 2 in arithmetic.
+  for prefix in GAIA_ ""; do
+    for value in 6 10 64 9223372036854775808 18446744073709551616 18446744073709551618; do
+      _assert_refused "${prefix}GIT_PUSH_MAX_RETRIES" "$value" "at most 5"
+    done
+    for value in 31 100 9223372036854775808 18446744073709551616 18446744073709551618; do
+      _assert_refused "${prefix}GIT_PUSH_BACKOFF_BASE" "$value" "at most 30"
+    done
+  done
+}
+
+@test "git-push: non-integer retry variables are refused before any push" {
+  _setup_rejected_push
+  local name value
+  for name in GAIA_GIT_PUSH_MAX_RETRIES GAIA_GIT_PUSH_BACKOFF_BASE \
+      GIT_PUSH_MAX_RETRIES GIT_PUSH_BACKOFF_BASE; do
+    for value in abc -1 1.5 0x2 " 2"; do
+      _assert_refused "$name" "$value" "a non-negative integer"
+    done
+  done
+}
+
+@test "git-push: retry variables at the maximum give positive, bounded delays" {
+  _setup_rejected_push
+  export GAIA_GIT_PUSH_MAX_RETRIES=0005 GAIA_GIT_PUSH_BACKOFF_BASE=00000000000000000000030
+  run "$GIT_PUSH"
+  [ "$status" -eq 1 ]
+  [ "$(_push_count)" = "6" ]
+  [ "$(_sleep_list)" = "30 60 120 240 480 " ]
+}
+
+@test "git-push: zero retries and zero backoff are accepted" {
+  _setup_rejected_push
+  GAIA_GIT_PUSH_MAX_RETRIES=0 run "$GIT_PUSH"
+  [ "$status" -eq 1 ]
+  [ "$(_push_count)" = "1" ]
+  _reset_counts
+  GAIA_GIT_PUSH_BACKOFF_BASE=00 run "$GIT_PUSH"
+  [ "$(_push_count)" = "4" ]
+  [ "$(_sleep_list)" = "0 0 0 " ]
+}
+
+@test "git-push: outside a git work tree an invalid retry variable still skips" {
+  mkdir -p "$TEST_TMP/no-repo"
+  # Stop the upward search, since TEST_TMP itself is a repository.
+  export GIT_CEILING_DIRECTORIES="$TEST_TMP"
+  cd "$TEST_TMP/no-repo"
+  local name
+  for name in GAIA_GIT_PUSH_MAX_RETRIES GIT_PUSH_MAX_RETRIES \
+      GAIA_GIT_PUSH_BACKOFF_BASE GIT_PUSH_BACKOFF_BASE; do
+    run env "$name=abc" "$GIT_PUSH"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"skipped (non-git CWD)"* ]] || return 1
+  done
+}
+
+@test "git-push: retry variables are documented in the header and the reference" {
+  local reference="$BATS_TEST_DIRNAME/../knowledge/env-var-reference.md"
+  local header name row
+  header="$(sed -n '/^set -euo/q;p' "$GIT_PUSH")"
+  for name in GAIA_GIT_PUSH_MAX_RETRIES:3:5 GAIA_GIT_PUSH_BACKOFF_BASE:2:30 \
+      GIT_PUSH_MAX_RETRIES:3:5 GIT_PUSH_BACKOFF_BASE:2:30; do
+    row="$(grep -F "| \`${name%%:*}\` |" "$reference")"
+    [[ "$row" == *"maximum"*"\`${name##*:}\`"* ]] || return 1
+    name="${name%:*}"
+    [[ "$row" == *"| \`${name#*:}\` |" ]] || return 1
+    [[ "$header" == *" ${name%%:*}"* ]] || return 1
+  done
+  [[ "$header" == *"Default 3, maximum 5."* ]] || return 1
+  [[ "$header" == *"Default 2, maximum 30."* ]] || return 1
+}
+
+# ===========================================================================
+# Retry classification — network and unclassified errors met on a retry
+# ===========================================================================
+
+@test "git-push: network error on a rejection retry is named and retried" {
+  _setup_rejected_push
+  unset GAIA_PUSH_FAIL_FOREVER
+  export GAIA_PUSH_FAIL_FIRST_N=2
+  export GAIA_PUSH_FAIL_MSG_2="fatal: Could not resolve host: example.invalid"
+  run "$GIT_PUSH"
+  [ "$status" -eq 0 ]
+  [ "$(_push_count)" = "3" ]
+  [ "$(_sleep_list)" = "2 4 " ]
+  [[ "$output" == *"network error — retry 2/3 after 4s"* ]] || return 1
+  [[ "$output" != *"unclassified"* ]] || return 1
+}
+
+@test "git-push: network errors on rejection retries stay within the retry limit" {
+  _setup_rejected_push
+  export GAIA_PUSH_FAIL_MSG_1="$REJECTED (failed)"
+  export GAIA_PUSH_FAIL_MSG="fatal: Could not resolve host: example.invalid"
+  run "$GIT_PUSH"
+  [ "$status" -eq 1 ]
+  [ "$(_push_count)" = "4" ]
+  [ "$(_sleep_list)" = "2 4 8 " ]
+  [[ "$output" == *"push failed after 3 retries (network error)"* ]] || return 1
+}
+
+@test "git-push: unclassified error on a rejection retry stops immediately" {
+  _setup_rejected_push
+  export GAIA_PUSH_FAIL_MSG_2="fatal: something unexpected"
+  run "$GIT_PUSH"
+  [ "$status" -eq 1 ]
+  [ "$(_push_count)" = "2" ]
+  [ "$(_sleep_list)" = "2 " ]
+  [[ "$output" == *"push failed (unclassified error) — no retry"* ]] || return 1
+}
+
+# ===========================================================================
+# Rejection reason — must end the line, trailing whitespace aside
+# ===========================================================================
+
+# _assert_pushes <expected attempts> <message>
+_assert_pushes() {
+  _reset_counts
+  GAIA_PUSH_FAIL_MSG="$2" run "$GIT_PUSH"
+  if [ "$status" -ne 1 ] || [ "$(_push_count)" != "$1" ]; then
+    printf 'expected %s attempts, got %s (status %s) for: %q\n' \
+      "$1" "$(_push_count)" "$status" "$2" >&2
+    return 1
+  fi
+}
+
+@test "git-push: transient reason is retried plain, CR-terminated and padded" {
+  _setup_rejected_push
+  local reason
+  for reason in "(failed)" "(failed to update ref)" \
+      "(cannot lock ref 'refs/heads/x': reference already exists)"; do
+    _assert_pushes 4 "$REJECTED $reason"
+    _assert_pushes 4 "$REJECTED $reason"$'\r'
+    _assert_pushes 4 "$REJECTED $reason   "
+  done
+}
+
+@test "git-push: text after the transient reason is not retried" {
+  _setup_rejected_push
+  _assert_pushes 1 "$REJECTED (failed) see the server log"
+  _assert_pushes 1 "$REJECTED (failed to update ref) see the server log"
+}
+
+@test "git-push: a ref name containing (failed) is not taken for the reason" {
+  _setup_rejected_push
+  local ref
+  for ref in "feat/a(failed)b" "feat/a(failed)"; do
+    _assert_pushes 1 "! [remote rejected] $ref -> $ref (shallow update not allowed)"
+    _assert_pushes 1 "! [remote rejected] $ref -> $ref (hook declined)"
+    _assert_pushes 4 "! [remote rejected] $ref -> $ref (failed)"
+  done
 }
