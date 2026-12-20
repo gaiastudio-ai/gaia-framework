@@ -59,12 +59,16 @@
 #   SPRINT_STATE_SCRIPT_DIR     — internal. Directory of this script, used to
 #                                 locate sibling scripts (lifecycle-event.sh,
 #                                 review-gate.sh). Override only in tests.
+#   GAIA_SPRINT_LOCK_TIMEOUT    — seconds a command waits for the sprint-status
+#                                 lock: a whole number from 1 to 600, default 60.
 #
 # Atomicity & concurrency:
-#   All sprint-status.yaml writes are serialized by `flock -x -w 5` on a
-#   sibling `sprint-status.yaml.lock` file. Every write (story file AND
-#   sprint-status.yaml) is tempfile + atomic `mv`. The same critical section
-#   covers:
+#   Story, phase, override and close writes to sprint-status.yaml are
+#   serialized by an exclusive lock on a sibling `sprint-status.yaml.lock`
+#   file. Commands queue for it: each one waits up to GAIA_SPRINT_LOCK_TIMEOUT
+#   seconds and then fails without writing the file. Every write (story file
+#   AND sprint-status.yaml) is tempfile + atomic `mv`. The same critical
+#   section covers:
 #     1. read current status from story file
 #     2. validate adjacency
 #     3. re-read sprint-status.yaml
@@ -146,6 +150,30 @@ if [ -f "${_SSM_DIR}/lib/concurrent-sprint-guard.sh" ]; then
   # shellcheck source=lib/concurrent-sprint-guard.sh
   . "${_SSM_DIR}/lib/concurrent-sprint-guard.sh"
 fi
+# How long a command waits for the sprint-status lock, in seconds.
+#
+# Commands on one sprint run one after the other, and an inject can hold the
+# lock for 1 to 2 seconds because the independence gate must run under it. The
+# last of N parallel injects therefore waits about (N - 1) times that long, so
+# the wait has to cover the queue and not a single holder. The default covers
+# 24 parallel injects at 2 seconds each with room to spare. It stays bounded,
+# so a lock that is never released still ends in an error.
+_SPRINT_LOCK_WAIT=60
+case "${GAIA_SPRINT_LOCK_TIMEOUT:-}" in
+  '') ;;
+  [1-9]|[1-9][0-9]|[1-5][0-9][0-9]|600) _SPRINT_LOCK_WAIT="$GAIA_SPRINT_LOCK_TIMEOUT" ;;
+  *)
+    printf "%s: warning: ignoring GAIA_SPRINT_LOCK_TIMEOUT='%s' (want a whole number from 1 to 600); using %s\n" \
+      "$SCRIPT_NAME" "$GAIA_SPRINT_LOCK_TIMEOUT" "$_SPRINT_LOCK_WAIT" >&2
+    ;;
+esac
+
+# Without flock, the lock helper clears the lock of a dead process once it is
+# older than 3 times the wait, and at least 60 seconds. Pin the 60 seconds, so
+# that a longer wait does not also delay recovery after a crash. A live holder
+# is never cleared, whatever its age.
+: "${GAIA_LOCK_REAP_SECONDS:=60}"
+
 # Persist the script directory for runtime sourcing (resolve-config.sh etc.).
 _SPRINT_STATE_SH_DIR="$_SSM_DIR"
 unset _SSM_DIR
@@ -307,6 +335,8 @@ Config:
   IMPLEMENTATION_ARTIFACTS    defaults to "${PROJECT_ROOT:+${PROJECT_ROOT%/}/}.gaia/artifacts/implementation-artifacts"
                               (falls back to "${PROJECT_ROOT}/docs/implementation-artifacts").
   SPRINT_STATUS_YAML          overrides the default yaml path (tests).
+  GAIA_SPRINT_LOCK_TIMEOUT    seconds a command waits for the sprint-status
+                              lock, 1 to 600 (default 60).
 
 Exit codes:
   0  success
@@ -1613,7 +1643,7 @@ cmd_transition() {
   fi
 
   (
-    if ! acquire_lock "$SPRINT_STATUS_LOCK" 5 9; then
+    if ! acquire_lock "$SPRINT_STATUS_LOCK" "$_SPRINT_LOCK_WAIT" 9; then
       die "lock timeout acquiring $SPRINT_STATUS_LOCK"
     fi
     trap 'release_lock 9 2>/dev/null || true; _cleanup_tmps' EXIT
@@ -2160,7 +2190,7 @@ cmd_inject() {
   fi
 
   (
-    if ! acquire_lock "$SPRINT_STATUS_LOCK" 5 9; then
+    if ! acquire_lock "$SPRINT_STATUS_LOCK" "$_SPRINT_LOCK_WAIT" 9; then
       die "lock timeout acquiring $SPRINT_STATUS_LOCK"
     fi
     trap 'release_lock 9 2>/dev/null || true; _cleanup_tmps' EXIT
@@ -2419,7 +2449,7 @@ cmd_reconcile() {
   set +e
   _recon_output=$(
     _acq_rc=0
-    acquire_lock "$SPRINT_STATUS_LOCK" 5 9 || _acq_rc=$?
+    acquire_lock "$SPRINT_STATUS_LOCK" "$_SPRINT_LOCK_WAIT" 9 || _acq_rc=$?
     if [ "$_acq_rc" -ne 0 ]; then
       printf '%s: error: lock acquisition failed: %s (rc=%s)\n' "$SCRIPT_NAME" "$SPRINT_STATUS_LOCK" "$_acq_rc" >&2
       exit "$_acq_rc"
@@ -3029,7 +3059,7 @@ cmd_record_escalation_override() {
   [ -n "$reason" ]  || die "record-escalation-override requires --reason <text>"
 
   (
-    if ! acquire_lock "$SPRINT_STATUS_LOCK" 5 9; then
+    if ! acquire_lock "$SPRINT_STATUS_LOCK" "$_SPRINT_LOCK_WAIT" 9; then
       die "lock timeout acquiring $SPRINT_STATUS_LOCK"
     fi
     trap 'release_lock 9 2>/dev/null || true; _cleanup_tmps' EXIT
@@ -3348,7 +3378,7 @@ cmd_set_phase() {
   fi
 
   (
-    if ! acquire_lock "$SPRINT_STATUS_LOCK" 5 9; then
+    if ! acquire_lock "$SPRINT_STATUS_LOCK" "$_SPRINT_LOCK_WAIT" 9; then
       die "lock timeout acquiring $SPRINT_STATUS_LOCK"
     fi
     trap 'release_lock 9 2>/dev/null || true; _cleanup_tmps' EXIT
@@ -3662,7 +3692,7 @@ _cmd_rollover_concurrent() {
       # Accepts either source or target as current sprint_id value so a
       # re-run after a crash between phases completes idempotently.
       (
-        if ! acquire_lock "$from_lock" 5 9; then
+        if ! acquire_lock "$from_lock" "$_SPRINT_LOCK_WAIT" 9; then
           die "rollover Phase C: lock timeout acquiring $from_lock"
         fi
         trap 'release_lock 9 2>/dev/null || true' EXIT
@@ -4818,7 +4848,7 @@ _cmd_close_single() {
 
   # Take L1 (per-sprint state lock) and write atomically.
   (
-    if ! acquire_lock "$SPRINT_STATUS_LOCK" "$GAIA_LOCK_L1_TIMEOUT" 9; then
+    if ! acquire_lock "$SPRINT_STATUS_LOCK" "$_SPRINT_LOCK_WAIT" 9; then
       die "close: lock timeout acquiring $SPRINT_STATUS_LOCK"
     fi
     trap 'release_lock 9 2>/dev/null || true' EXIT
@@ -4988,7 +5018,7 @@ _cmd_close_concurrent() {
   # --- Phase B: acquire L1, write status + closed_at ---
   local phase_b_rc=0
   (
-    if ! acquire_lock "$l1_path" "$GAIA_LOCK_L1_TIMEOUT" 9; then
+    if ! acquire_lock "$l1_path" "$_SPRINT_LOCK_WAIT" 9; then
       die "close: lock timeout acquiring per-sprint lock $l1_path"
     fi
     trap 'release_lock 9 2>/dev/null || true' EXIT
@@ -5449,7 +5479,7 @@ _cmd_set_story_sprint_clear() {
     if [ -f "$cur_yaml" ]; then
       local cur_lock="${cur_yaml}.lock"
       (
-        if ! acquire_lock "$cur_lock" 5 9; then
+        if ! acquire_lock "$cur_lock" "$_SPRINT_LOCK_WAIT" 9; then
           die "set-story-sprint --clear: lock timeout acquiring $cur_lock"
         fi
         trap 'release_lock 9 2>/dev/null || true' EXIT
@@ -5718,7 +5748,8 @@ main() {
     init|advance) ;;
     *)
       if [ -f "$SPRINT_STATUS_YAML" ]; then
-        migrate_items_to_stories "$SPRINT_STATUS_YAML" --lock "$SPRINT_STATUS_LOCK"
+        migrate_items_to_stories "$SPRINT_STATUS_YAML" --lock "$SPRINT_STATUS_LOCK" \
+          --timeout "$_SPRINT_LOCK_WAIT"
       fi
       ;;
   esac

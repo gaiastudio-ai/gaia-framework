@@ -169,7 +169,7 @@ SCRIPT
   _HOLDER_PID=""
 }
 
-@test "ac2 — reconcile timeout aligned to 5s" {
+@test "ac2 — reconcile uses the shared sprint lock wait" {
   local sprint_state="${PLUGIN_ROOT}/scripts/sprint-state.sh"
   [ -f "$sprint_state" ] || skip "sprint-state.sh not found"
 
@@ -177,7 +177,7 @@ SCRIPT
   timeout_val=$(sed -n '/cmd_reconcile()/,/^[a-z_]*cmd_/{
     /acquire_lock.*SPRINT_STATUS_LOCK/{ s/.*SPRINT_STATUS_LOCK"[[:space:]]*//; s/[[:space:]].*//; p; q; }
   }' "$sprint_state")
-  [ "$timeout_val" = "5" ]
+  [ "$timeout_val" = '"$_SPRINT_LOCK_WAIT"' ]
 }
 
 # ──────────────────────────────────────────────────────────────

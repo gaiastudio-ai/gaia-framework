@@ -19,6 +19,18 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
   lifecycle lock, preventing a race when two dev-story runs activate the
   same planned sprint concurrently.
 
+### Parallel writes to one sprint
+
+#### Fixed
+- Parallel `sprint-state.sh inject` calls into one sprint no longer fail with
+  a lock timeout: each call waits for its turn for up to 60 seconds, instead
+  of 5. The same wait now applies to every `sprint-state.sh` command that
+  takes the sprint-status lock: transition, reconcile, set-phase, rollover,
+  close, clearing a story's sprint, and recording an escalation override.
+
+#### Added
+- `GAIA_SPRINT_LOCK_TIMEOUT` sets that wait, from 1 to 600 seconds.
+
 ### QA review: bounded story-scoped test runs
 
 #### Fixed

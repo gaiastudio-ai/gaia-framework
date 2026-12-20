@@ -367,6 +367,7 @@ YAMLEOF
     export SPRINT_STATUS_YAML="'"$SPRINT_STATUS_YAML"'"
     export PROJECT_ROOT="'"$PROJ"'" PROJECT_PATH="'"$PROJ"'"
     export GAIA_SKIP_ORPHAN_SWEEP=1
+    export GAIA_SPRINT_LOCK_TIMEOUT=3
     bash "'"$SPRINT_STATE"'" inject --story ETEST-S10
   '
   touch "$holder_done"
@@ -384,8 +385,8 @@ YAMLEOF
   }
 }
 
-@test "reconcile blocks when the sprint-status lock is held, honouring its 5s timeout (AC2)" {
-  # reconcile timeout is now aligned to the per-sprint state lock constant (5s).
+@test "reconcile blocks when the sprint-status lock is held, honouring its configured wait (AC2)" {
+  # reconcile waits for the configured sprint lock wait, like its sibling verbs.
   _create_story "ETEST-S11" "backlog" "\"test-sprint\""
   local holder_done="$TEST_TMP/reconcile-holder-done"
   rm -f "$holder_done"
@@ -400,6 +401,7 @@ YAMLEOF
     export SPRINT_STATUS_YAML="'"$SPRINT_STATUS_YAML"'"
     export PROJECT_ROOT="'"$PROJ"'" PROJECT_PATH="'"$PROJ"'"
     export GAIA_SKIP_ORPHAN_SWEEP=1
+    export GAIA_SPRINT_LOCK_TIMEOUT=5
     bash "'"$SPRINT_STATE"'" reconcile
   '
   local elapsed=$(( $(date +%s) - start_s ))
@@ -411,9 +413,9 @@ YAMLEOF
     echo "$output" >&2
     false
   }
-  # It blocked for the site's own 5s budget (aligned to the per-sprint state constant).
+  # It blocked for the configured 5s, so the setting reached the lock helper.
   [ "$elapsed" -ge 4 ] || {
-    echo "reconcile gave up after ${elapsed}s — its 5s timeout did not reach the helper" >&2
+    echo "reconcile gave up after ${elapsed}s — its configured 5s wait did not reach the helper" >&2
     false
   }
 }
@@ -453,6 +455,7 @@ YAMLEOF
     export SPRINT_STATUS_YAML="'"$SPRINT_STATUS_YAML"'"
     export PROJECT_ROOT="'"$PROJ"'" PROJECT_PATH="'"$PROJ"'"
     export GAIA_SKIP_ORPHAN_SWEEP=1
+    export GAIA_SPRINT_LOCK_TIMEOUT=3
     bash "'"$SPRINT_STATE"'" set-phase --story ETEST-S13 --phase 2
   '
   touch "$holder_done"
