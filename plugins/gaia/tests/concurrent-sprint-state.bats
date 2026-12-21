@@ -1308,3 +1308,228 @@ YAML
   done
   [ "$bad" -eq 0 ]
 }
+
+# ============================================================
+# Goal, shape, justification and sprint-status writes take the lock
+# ============================================================
+
+# Write a review-justification payload that passes the schema check.
+_write_justification() {
+  {
+    printf 'primary_criterion: C1\nqualifying_story_points: 8\n'
+    printf 'total_story_points: 10\nqualifying_ratio: 0.80\nexplanation: |\n'
+    printf '  %s\n' "$(printf 'The finished stories deliver the goal as planned. %.0s' 1 2 3 4 5)"
+  } > "$TEST_DIR/justification.yaml"
+}
+
+# Single-sprint project with an empty sprint-900 in the given status.
+_seed_single_sprint() {
+  set_max_concurrent 1
+  cat > "$STATE_DIR/sprint-status.yaml" <<YAML
+sprint_id: "sprint-900"
+status: $1
+total_points: 0
+goals: []
+stories: []
+YAML
+}
+
+# Map a case name to the command it runs against the given sprint.
+_run_writer() {
+  local name="$1" sprint="$2"
+  case "$name" in
+    set-goals|update-goals)
+      bash "$SPRINT_STATE" "$name" --sprint "$sprint" --goals "Goal from the command" ;;
+    set-shape)
+      bash "$SPRINT_STATE" set-shape --sprint "$sprint" --shape completion-pass ;;
+    set-review-justification)
+      bash "$SPRINT_STATE" set-review-justification --sprint "$sprint" \
+        --file "$TEST_DIR/justification.yaml" ;;
+    activate|reactivate)
+      bash "$SPRINT_STATE" transition --sprint "$sprint" --to active ;;
+    to-review)
+      bash "$SPRINT_STATE" transition --sprint "$sprint" --to review ;;
+  esac
+}
+
+# The sprint status each case starts from.
+_writer_start_status() {
+  case "$1" in
+    activate) echo planned ;;
+    reactivate) echo correction ;;
+    *) echo active ;;
+  esac
+}
+
+# Assert that the command's own update is in the file.
+_assert_writer_landed() {
+  local name="$1" yaml="$2" want
+  case "$name" in
+    set-goals|update-goals) want='^  - "Goal from the command"$' ;;
+    set-shape) want='^sprint_shape: completion-pass$' ;;
+    set-review-justification) want='^  primary_criterion: C1$' ;;
+    activate|reactivate) want='^status: active$' ;;
+    to-review) want='^status: review$' ;;
+  esac
+  /usr/bin/grep -q "$want" "$yaml"
+}
+
+SPRINT_FILE_WRITERS="set-goals update-goals set-shape set-review-justification activate reactivate to-review"
+
+# Another writer: take the lock, read the file, pause, write back what was
+# read plus its own change, release. Returns once the file has been read.
+_slow_locked_writer() {
+  local yaml="$1" seconds="$2" ready="$1.read" waited=0
+  rm -f "$ready"
+  bash -c '
+    . "$1"
+    acquire_lock "$2.lock" 5 200 || exit 1
+    sed "s/^total_points: .*/total_points: 77/" "$2" > "$2.other"
+    : > "$3"
+    sleep "$4"
+    mv "$2.other" "$2"
+    release_lock 200
+  ' _ "$SPRINT_STATE_SCRIPT_DIR/lib/acquire-lock.sh" "$yaml" "$ready" "$seconds" \
+    >/dev/null 2>&1 3>&- &
+  _LOCK_HOLDER=$!
+  while [ ! -f "$ready" ] && [ "$waited" -lt 50 ]; do
+    sleep 0.1; waited=$((waited + 1))
+  done
+  [ -f "$ready" ]
+}
+
+@test "sprint-level writers wait for the lock and keep the other writer's update" {
+  _write_justification
+  local yaml="$STATE_DIR/sprint-status.yaml" name bad=0 rc
+  for name in $SPRINT_FILE_WRITERS; do
+    _seed_single_sprint "$(_writer_start_status "$name")"
+    _slow_locked_writer "$yaml" 2
+    rc=0
+    _run_writer "$name" sprint-900 > "$TEST_DIR/out" 2>&1 || rc=$?
+    wait "$_LOCK_HOLDER" || true
+    if [ "$rc" -ne 0 ]; then
+      bad=$((bad + 1)); echo "$name: exit $rc: $(tail -n 2 "$TEST_DIR/out")" >&2
+    fi
+    _assert_writer_landed "$name" "$yaml" || {
+      bad=$((bad + 1)); echo "$name: its own update was lost (exit $rc)" >&2
+    }
+    /usr/bin/grep -q '^total_points: 77$' "$yaml" || {
+      bad=$((bad + 1)); echo "$name: the other writer's update was lost (exit $rc)" >&2
+    }
+  done
+  [ "$bad" -eq 0 ]
+}
+
+@test "sprint-level writers give up at the limit, name the lock and change nothing" {
+  _write_justification
+  local yaml="$STATE_DIR/sprint-status.yaml" name bad=0 rc before
+  for name in $SPRINT_FILE_WRITERS; do
+    _seed_single_sprint "$(_writer_start_status "$name")"
+    before="$(cksum < "$yaml")"
+    rm -f "${yaml}.lock.held"
+    _hold_lock "${yaml}.lock" 30
+    rc=0
+    GAIA_SPRINT_LOCK_TIMEOUT=1 _run_writer "$name" sprint-900 > "$TEST_DIR/out" 2>&1 || rc=$?
+    # Stop the holder's sleep too: it inherited the lock descriptor.
+    pkill -P "$_LOCK_HOLDER" 2>/dev/null || true
+    kill "$_LOCK_HOLDER" 2>/dev/null || true
+    wait "$_LOCK_HOLDER" 2>/dev/null || true
+    rm -f "${yaml}.lock"
+    if [ "$rc" -eq 0 ]; then
+      bad=$((bad + 1)); echo "$name: exit 0 while the lock was held" >&2
+    fi
+    /usr/bin/grep -qF "${yaml}.lock after 1s" "$TEST_DIR/out" || {
+      bad=$((bad + 1)); echo "$name: lock and limit not named: $(tail -n 2 "$TEST_DIR/out")" >&2
+    }
+    [ "$(cksum < "$yaml")" = "$before" ] || {
+      bad=$((bad + 1)); echo "$name: the sprint file changed" >&2
+    }
+  done
+  [ "$bad" -eq 0 ]
+}
+
+@test "sprint-level writers use the lock of the sprint they write" {
+  _write_justification
+  set_max_concurrent 3
+  seed_per_sprint_file "sprint-900"
+  seed_per_sprint_file "sprint-901"
+  write_migration_marker "sprint-900"
+  write_last_activated "sprint-901"
+  local busy="$STATE_DIR/sprint-status-sprint-900.yaml"
+  local free="$STATE_DIR/sprint-status-sprint-901.yaml"
+  local name bad=0 rc before
+  before="$(cksum < "$busy")"
+  _hold_lock "${busy}.lock" 180
+  local holder="$_LOCK_HOLDER"
+
+  for name in set-goals update-goals set-shape set-review-justification to-review; do
+    rc=0
+    GAIA_SPRINT_LOCK_TIMEOUT=1 _run_writer "$name" sprint-901 > "$TEST_DIR/out" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ] || ! _assert_writer_landed "$name" "$free"; then
+      bad=$((bad + 1)); echo "$name on the free sprint: exit $rc: $(tail -n 2 "$TEST_DIR/out")" >&2
+    fi
+    rc=0
+    GAIA_SPRINT_LOCK_TIMEOUT=1 _run_writer "$name" sprint-900 > "$TEST_DIR/out" 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      bad=$((bad + 1)); echo "$name on the busy sprint did not wait for its lock" >&2
+    fi
+  done
+  pkill -P "$holder" 2>/dev/null || true
+  kill "$holder" 2>/dev/null || true
+  wait "$holder" 2>/dev/null || true
+  [ "$(cksum < "$busy")" = "$before" ] || { bad=$((bad + 1)); echo "the busy sprint changed" >&2; }
+  [ "$bad" -eq 0 ]
+}
+
+@test "injects running alongside every sprint-level writer lose no update" {
+  _write_justification
+  _seed_single_sprint planned
+  local yaml="$STATE_DIR/sprint-status.yaml" i name bad=0
+  mkdir -p "$TEST_DIR/par" "$TEST_DIR/shim"
+  # Widen the gap between reading and replacing the sprint file, so that an
+  # unlocked writer reliably falls into it.
+  cat > "$TEST_DIR/shim/mv" <<SH
+#!/usr/bin/env bash
+case "\${!#}" in */sprint-status.yaml) sleep 0.4 ;; esac
+exec "$(command -v mv)" "\$@"
+SH
+  chmod +x "$TEST_DIR/shim/mv"
+  for i in 1 2 3 4 5 6; do
+    create_story_file "E900-S$((100 + i))" "sprint-900"
+  done
+  for i in 1 2 3 4 5 6; do
+    (
+      rc=0
+      PATH="$TEST_DIR/shim:$PATH" bash "$SPRINT_STATE" inject \
+        --story "E900-S$((100 + i))" --sprint-id sprint-900 > "$TEST_DIR/par/out.$i" 2>&1 || rc=$?
+      echo "$rc" > "$TEST_DIR/par/rc.$i"
+    ) 3>&- &
+  done
+  for name in set-goals set-shape set-review-justification activate; do
+    (
+      rc=0
+      sleep 0.5
+      PATH="$TEST_DIR/shim:$PATH" _run_writer "$name" sprint-900 > "$TEST_DIR/par/out.$name" 2>&1 || rc=$?
+      echo "$rc" > "$TEST_DIR/par/rc.$name"
+    ) 3>&- &
+  done
+  wait
+
+  for i in 1 2 3 4 5 6 set-goals set-shape set-review-justification activate; do
+    [ "$(cat "$TEST_DIR/par/rc.$i")" = "0" ] || {
+      bad=$((bad + 1)); echo "$i: exit $(cat "$TEST_DIR/par/rc.$i"): $(tail -n 2 "$TEST_DIR/par/out.$i")" >&2
+    }
+  done
+  for i in 1 2 3 4 5 6; do
+    /usr/bin/grep -q "key: \"E900-S$((100 + i))\"" "$yaml" || {
+      bad=$((bad + 1)); echo "inject $i was lost" >&2
+    }
+  done
+  for name in set-goals set-shape set-review-justification activate; do
+    _assert_writer_landed "$name" "$yaml" || { bad=$((bad + 1)); echo "$name was lost" >&2; }
+  done
+  /usr/bin/grep -q '^total_points: 18$' "$yaml" || {
+    bad=$((bad + 1)); echo "wrong total: $(/usr/bin/grep '^total_points:' "$yaml"), expected 18" >&2
+  }
+  [ "$bad" -eq 0 ]
+}

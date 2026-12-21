@@ -331,11 +331,11 @@ YAML
 
   local story_file="$FX_IMPL/epic-E999-fixture/E999-S1-slug/story.md"
 
-  # Pre-create the lifecycle lock backing file so it is part of the
-  # baseline snapshot. The lock library leaves this file on disk after
-  # releasing a flock-mode lock; including it in the baseline ensures
+  # Pre-create the lifecycle and sprint lock backing files so they are part
+  # of the baseline snapshot. The lock library leaves these files on disk after
+  # releasing a flock-mode lock; including them in the baseline ensures
   # the before/after comparison stays equal.
-  touch "$FX_STATE/.sprint-lifecycle.lock"
+  touch "$FX_STATE/.sprint-lifecycle.lock" "$FX_STATE/sprint-status-sprint-B.yaml.lock"
 
   local before_snap
   before_snap="$(_fx_state_snapshot)"

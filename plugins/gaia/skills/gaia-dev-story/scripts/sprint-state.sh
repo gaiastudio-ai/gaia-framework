@@ -63,12 +63,13 @@
 #                                 lock: a whole number from 1 to 600, default 60.
 #
 # Atomicity & concurrency:
-#   Story, phase, override and close writes to sprint-status.yaml are
-#   serialized by an exclusive lock on a sibling `sprint-status.yaml.lock`
-#   file. Commands queue for it: each one waits up to GAIA_SPRINT_LOCK_TIMEOUT
-#   seconds and then fails without writing the file. Every write (story file
-#   AND sprint-status.yaml) is tempfile + atomic `mv`. The same critical
-#   section covers:
+#   Story, phase, goal, shape, review-justification, sprint-status, override
+#   and close writes to sprint-status.yaml are serialized by an exclusive lock
+#   on a sibling `sprint-status.yaml.lock` file. Commands queue for it: each
+#   one waits up to GAIA_SPRINT_LOCK_TIMEOUT seconds and then fails without
+#   writing the file. Every write (story file AND sprint-status.yaml) is
+#   tempfile + atomic rename. For a story transition the critical section
+#   covers:
 #     1. read current status from story file
 #     2. validate adjacency
 #     3. re-read sprint-status.yaml
@@ -4171,8 +4172,8 @@ cmd_init() {
   mkdir -p "$(dirname "$yaml")"
   # No flock here: the init path is the FIRST writer (it refuses to overwrite
   # an existing yaml), so there is no concurrent reader/writer to coordinate
-  # with. Subsequent writes route through transition/inject/set-goals which
-  # already acquire the canonical sprint-status.yaml.lock under flock.
+  # with. The commands that change the sprint afterwards take the
+  # sprint-status lock.
   local tmp
   tmp="$(mktemp "${yaml}.XXXXXX")"
   # Derive end_date from start + length when end-date wasn't passed but length was.
@@ -4256,6 +4257,27 @@ cmd_get_goals() {
   ' "$yaml"
 }
 
+# Run a sprint-level write under the lock of the file it writes:
+#   _with_sprint_lock <verb> <sprint_id> <yaml> <id-mismatch rc> <function> [args...]
+# The sprint id is checked again under the lock, because the file can be
+# re-seeded for the next sprint while this command waits. Call it as a plain
+# command: `||` or `if` would switch errexit off inside the locked section.
+_with_sprint_lock() {
+  local verb="$1" sprint_id="$2" yaml="$3" mismatch_rc="$4"
+  shift 4
+  (
+    if ! acquire_lock "${yaml}.lock" "$_SPRINT_LOCK_WAIT" 9; then
+      die "${verb}: lock timeout acquiring ${yaml}.lock"
+    fi
+    trap 'release_lock 9 2>/dev/null || true; _cleanup_tmps' EXIT
+    trap 'release_lock 9 2>/dev/null || true; _cleanup_tmps; exit 130' INT
+    trap 'release_lock 9 2>/dev/null || true; _cleanup_tmps; exit 143' TERM
+    [ -r "$yaml" ] || die "${verb}: yaml not readable: $yaml"
+    _assert_sprint_id_matches "$verb" "--sprint" "$sprint_id" "$yaml" "$mismatch_rc"
+    "$@"
+  )
+}
+
 # cmd_set_goals — REPLACE the goals: list with pipe-delimited goals.
 # Each goal is capped at 280 chars.
 cmd_set_goals() {
@@ -4285,12 +4307,21 @@ cmd_set_goals() {
     new_block+="  - \"${g//\"/\\\"}\""$'\n'
   done
   IFS=$' \t\n'
-  # Replace or insert goals: block. Use python for surgical line-based edit
-  # (preserves comments + non-goals fields byte-for-byte).
-  python3 - "$yaml" "$new_block" <<'PY'
+  _with_sprint_lock "$verb" "$sprint_id" "$yaml" 1 _write_goals_locked "$yaml" "$new_block"
+}
+
+# Replace or insert the goals: block. Runs under the sprint-status lock. Uses
+# python for a surgical line-based edit (preserves comments + non-goals fields
+# byte-for-byte).
+_write_goals_locked() {
+  local yaml="$1" new_block="$2" tmp
+  tmp=$(mktemp "${yaml}.tmp.XXXXXX")
+  _GAIA_TMP_PATHS+=("$tmp")
+  python3 - "$yaml" "$new_block" "$tmp" <<'PY'
 import sys, re
 yaml_path = sys.argv[1]
 new_block = sys.argv[2]
+tmp_path = sys.argv[3]
 text = open(yaml_path).read()
 # Find existing goals: block (lines starting with `goals:` followed by
 # `  - ...` items, until next top-level key)
@@ -4326,10 +4357,9 @@ if not replaced:
     if not inserted:
         new_out.append(new_block)
     out = new_out
-import os, stat, tempfile
+import os, stat
 orig_mode = stat.S_IMODE(os.stat(yaml_path).st_mode)
-fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(yaml_path), suffix='.tmp')
-with os.fdopen(fd, 'w') as f:
+with open(tmp_path, 'w') as f:
     f.write(''.join(out))
 os.chmod(tmp_path, orig_mode)
 os.replace(tmp_path, yaml_path)
@@ -4355,10 +4385,16 @@ cmd_set_shape() {
     thrust|completion-pass) ;;
     *) die "sprint_shape must be one of: thrust, completion-pass — got: $shape" ;;
   esac
+  _with_sprint_lock "set-shape" "$sprint_id" "$yaml" 1 _write_shape_locked "$yaml" "$shape"
+}
+
+# Replace or insert the sprint_shape: line. Runs under the sprint-status lock.
+_write_shape_locked() {
+  local yaml="$1" shape="$2" tmp
   # Boundary-write pattern: write to a sibling tempfile, then mv into place
   # atomically. Closes the crash-safety gap on direct truncate+write.
-  local tmp
   tmp=$(mktemp "${yaml}.tmp.XXXXXX")
+  _GAIA_TMP_PATHS+=("$tmp")
   python3 - "$yaml" "$tmp" "$shape" <<'PY'
 import sys, re
 yaml_path = sys.argv[1]
@@ -4512,6 +4548,24 @@ cmd_transition_sprint() {
   [ -r "$yaml" ] || die "transition --sprint: yaml not readable: $yaml"
   _assert_sprint_id_matches "transition" "--sprint" "$sprint_id" "$yaml" 2
 
+  _with_sprint_lock "transition --sprint" "$sprint_id" "$yaml" 2 \
+    _transition_sprint_locked "$sprint_id" "$target" "$yaml"
+
+  # Reverse migration takes the lifecycle lock and can remove the per-sprint
+  # file, so it runs after both locks are released.
+  if _is_concurrent_mode; then
+    _maybe_reverse_migration "$(dirname "$yaml")" || true
+  fi
+}
+
+# Body of cmd_transition_sprint. Runs under the sprint-status lock, so the
+# checks and the write see the same file. Activation also takes the lifecycle
+# lock (L4), always after the sprint-status lock: a command queued for a busy
+# sprint then never holds up the lifecycle changes of other sprints. No path
+# takes the two in the opposite order.
+_transition_sprint_locked() {
+  local sprint_id="$1" target="$2" yaml="$3"
+
   # --- Locked planned→active branch ---
   # When target is "active", acquire L4 (sprint lifecycle lock) in a subshell
   # and re-read the status under the lock. If the sprint is "planned", the
@@ -4519,7 +4573,7 @@ cmd_transition_sprint() {
   # last-activated, proxy, lifecycle event) runs inside the lock. If the status
   # under the lock is NOT "planned" (e.g. correction→active, or the concurrent
   # loser sees "active"), the subshell exits with sentinel 99 and the parent
-  # falls through to the existing unlocked code path below.
+  # falls through to the general code path below, which needs no lifecycle lock.
   if [ "$target" = "active" ]; then
     local _t_state_dir _t_l4_path _t_locked_rc
     _t_state_dir="$(dirname "$yaml")"
@@ -4566,25 +4620,19 @@ cmd_transition_sprint() {
     set -e
 
     if [ "$_t_locked_rc" -eq 99 ]; then
-      # Status was not "planned" under lock — fall through to existing
-      # unlocked path below, which handles correction→active, or rejects
+      # Status was not "planned" under lock — fall through to the general
+      # path below, which handles correction→active, or rejects
       # active→active, etc.
       :
     elif [ "$_t_locked_rc" -ne 0 ]; then
       # Lock timeout, cap refusal, write error — propagate failure.
       return "$_t_locked_rc"
     else
-      # Planned→active succeeded under lock. Run _maybe_reverse_migration
-      # OUTSIDE the lock — L4 is released, so the inner L4 in
-      # _maybe_reverse_migration succeeds without deadlock.
-      if _is_concurrent_mode; then
-        _maybe_reverse_migration "$_t_state_dir" || true
-      fi
       return 0
     fi
   fi
 
-  # --- Existing unlocked path (all non-active targets and fall-through) ---
+  # --- General path (all non-active targets and fall-through) ---
   local current
   current="$(_yaml_sprint_status "$yaml")"
   [ -n "$current" ] || die "transition --sprint: cannot read current status from $yaml"
@@ -4689,9 +4737,6 @@ cmd_transition_sprint() {
     if [ "$current" = "planned" ] && [ "$target" = "active" ]; then
       _planned_to_active_post_hooks "$_t_state_dir" "$sprint_id" "$yaml"
     fi
-
-    # Check for reverse migration on any mutating call.
-    _maybe_reverse_migration "$_t_state_dir" || true
   fi
 
   # Emit sprint-level lifecycle event.
@@ -5306,10 +5351,19 @@ sys.exit(0)
 PY
   [ $? -eq 0 ] || return 1
 
-  # Append the review_justification block to the yaml (line-based)
-  python3 - "$yaml" "$file" <<'PY'
+  _with_sprint_lock "set-review-justification" "$sprint_id" "$yaml" 1 \
+    _write_review_justification_locked "$yaml" "$file"
+}
+
+# Replace or append the review_justification: block (line-based). Runs under
+# the sprint-status lock.
+_write_review_justification_locked() {
+  local yaml="$1" file="$2" tmp
+  tmp=$(mktemp "${yaml}.tmp.XXXXXX")
+  _GAIA_TMP_PATHS+=("$tmp")
+  python3 - "$yaml" "$file" "$tmp" <<'PY'
 import sys, re
-yaml_path, payload_path = sys.argv[1], sys.argv[2]
+yaml_path, payload_path, tmp_path = sys.argv[1], sys.argv[2], sys.argv[3]
 payload = open(payload_path).read().rstrip() + '\n'
 text = open(yaml_path).read()
 # Strip any existing review_justification: block
@@ -5330,10 +5384,9 @@ if out and not out[-1].endswith('\n'):
 out.append('review_justification:\n')
 for line in payload.splitlines(keepends=True):
     out.append('  ' + line if line.strip() else line)
-import os, stat, tempfile
+import os, stat
 orig_mode = stat.S_IMODE(os.stat(yaml_path).st_mode)
-fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(yaml_path), suffix='.tmp')
-with os.fdopen(fd, 'w') as f:
+with open(tmp_path, 'w') as f:
     f.write(''.join(out))
 os.chmod(tmp_path, orig_mode)
 os.replace(tmp_path, yaml_path)
@@ -6072,7 +6125,8 @@ main() {
   # --- Post-dispatch compatibility proxy hook ---
   # In concurrent mode, update the compatibility proxy after any successful
   # state-file write. The proxy hook runs AFTER the per-sprint lock is released
-  # (the subshell above has exited), so L5 is never held together with L1/L4.
+  # (the subshell above has exited), so this hook never holds L5 together with
+  # L1/L4. Sprint activation does: it updates the proxy under both.
   # Rollover suppression: proxy hooks are suppressed inside _rollover_one;
   # the hook fires once after the rollover subshell exits.
   if _is_concurrent_mode && [ "$_dispatch_rc" -eq 0 ]; then
