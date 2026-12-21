@@ -238,6 +238,8 @@ When the gate fires:
 5. **Transition the sprint** via the explicit edge sequence — `sprint-state.sh transition --sprint <id> --to correction` first, then `--to active` after all approved injections complete. Both transitions route through the boundary writer.
 6. **Mid-sprint `goals[]` updates** (optional within this step): if any finding indicates the sprint goals themselves need adjustment, invoke `sprint-state.sh update-goals --sprint <id> --goals <json>`.
 
+The commands in items 4 to 6 wait their turn when another command is writing the same sprint. If one exits non-zero and reports a lock timeout, nothing was written: run the same command again. For any other non-zero exit, read stderr before deciding what to do.
+
 ### Step 7 --- Suggest Next Actions
 
 Based on the changes applied:

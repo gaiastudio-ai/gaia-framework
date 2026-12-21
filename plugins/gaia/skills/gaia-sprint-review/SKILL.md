@@ -76,7 +76,7 @@ This validates the pre-conditions (all stories done, goals non-empty), transitio
 - A sprint's `goals:` field (in `sprint-status.yaml`) MUST be non-empty before Step 3 dispatches Val.
 - All stories in the sprint MUST be `status: done` before `active → review` transition fires (Step 1 pre-condition gate).
 - Story-level state machine is UNCHANGED — `done` remains terminal. Sprint-level transitions (`active → review → {closed, correction}`, `correction → active`) ride the sprint-level edges.
-- All `sprint-status.yaml` mutations route through `sprint-state.sh` subcommands (`set-goals`, `update-goals`, `set-review-justification`, transition). NO direct `yq -i` against `sprint-status.yaml` per boundary-write discipline.
+- All `sprint-status.yaml` mutations route through `sprint-state.sh` subcommands (`set-goals`, `update-goals`, `set-review-justification`, transition). NO direct `yq -i` against `sprint-status.yaml` per boundary-write discipline. These commands wait their turn when another command is writing the same sprint. If one exits non-zero and reports a lock timeout, nothing was written: run the same command again. For any other non-zero exit, read stderr before deciding what to do.
 - Val is dispatched via the **main-turn Agent tool**. The orchestrator writes the envelope sentinel via `${CLAUDE_PLUGIN_ROOT}/scripts/lib/write-val-envelope.sh` (orchestrator-side writer), then asserts via `${CLAUDE_PLUGIN_ROOT}/scripts/lib/assert-agent-envelope.sh` before consuming the verdict.
 - The dispatch sentinel is written via `${CLAUDE_PLUGIN_ROOT}/skills/gaia-sprint-review/scripts/write-val-sentinel.sh` (mirrors `${CLAUDE_PLUGIN_ROOT}/skills/gaia-add-feature/scripts/write-val-sentinel.sh` shape). `${CLAUDE_PLUGIN_ROOT}/skills/gaia-sprint-review/scripts/finalize.sh` validates the sentinel before allowing the skill to complete.
 - `SPRINT_ID` MUST be exported before invoking `${CLAUDE_PLUGIN_ROOT}/skills/gaia-sprint-review/scripts/finalize.sh` so the sentinel guard can locate the dispatch sentinel.
@@ -115,7 +115,7 @@ Invoke the boundary writer:
 ${CLAUDE_PLUGIN_ROOT}/scripts/sprint-state.sh transition --sprint "$SPRINT_ID" --to review
 ```
 
-On non-zero exit, HALT with the sprint-state.sh stderr passthrough — the transition guard refused the edge. On success, `sprint-status.yaml` records `status: review` atomically (mktemp + mv).
+On non-zero exit, HALT with the sprint-state.sh stderr passthrough — the transition guard refused the edge, or, when stderr says `lock timeout acquiring <path>`, another command kept the sprint busy and the same command can be run again. On success, `sprint-status.yaml` records `status: review` atomically (mktemp + mv).
 
 Export `SPRINT_ID="<sprint_id>"` to the environment so `scripts/finalize.sh` can locate the sentinel later.
 
