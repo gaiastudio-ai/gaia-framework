@@ -171,7 +171,7 @@ consolidation. They override individual artifact bucket paths.
 | `GAIA_DISCOVERY_NOW` | Timestamp override for discovery-board entries. | unset |
 | `GAIA_DSSI_PROTECTED_BRANCHES` | Comma-separated protected branch names for DSSI (secret scanning). | unset |
 | `GAIA_DSSI_SECRET_CONTENT_PATTERNS` | Pipe-separated regex patterns for secret content detection. | *(built-in defaults)* |
-| `GAIA_GIT_PUSH_BACKOFF` | Seconds `git-push.sh` waits before its single retry when the first push attempt meets a network error. | `5` |
+| `GAIA_GIT_PUSH_BACKOFF` | Seconds `git-push.sh` waits before its single retry when the first push attempt meets a network error. Non-negative integer, maximum `30`; any other value is refused before the push. | `5` |
 | `GAIA_GIT_PUSH_MAX_RETRIES` | How many times `git-push.sh` retries after a transient remote rejection. Non-negative integer, maximum `5`; any other value is refused before the push. | `3` |
 | `GAIA_GIT_PUSH_BACKOFF_BASE` | Base seconds for the exponential back-off between those retries (base, then 2x, 4x, and so on). Non-negative integer, maximum `30`; any other value is refused before the push. | `2` |
 | `GIT_PUSH_MAX_RETRIES` | Older name of `GAIA_GIT_PUSH_MAX_RETRIES`, still accepted with the same maximum of `5`. Ignored when the `GAIA_` name is set. | `3` |
