@@ -6,7 +6,10 @@
 # Coverage matrix:
 #   First attempt
 #   - success: one push, exit 0
-#   - network error: retried once, then success or failure
+#   - network error, a connection timeout included: retried once after the
+#     backoff, then success or failure
+#   - rejection with an unknown reason: fails at once, also when the output
+#     contains network-like text
 #   - fails at once, with the classification logged: authentication,
 #     permission (two wordings), hook declined, protected branch, permanent
 #     and transient rejections mixed, unclassified error
@@ -15,12 +18,14 @@
 #   - retried with exponential backoff, then success
 #   - default retry count and delays; on exhaustion the last line carries the
 #     retry count and the last error
-#   - met on a retry: authentication, hook declined and unclassified errors
-#     stop at once; network errors use up the remaining retries
+#   - met on a retry: authentication, hook declined, unknown rejections and
+#     unclassified errors stop at once; network errors use up the remaining
+#     retries
 #   - the reason must end its line; a ref name is not taken for the reason
 #   Retry variables
 #   - both name sets, precedence, empty values, zero, and the maximums
-#   - non-integer and too large values refused before any push
+#   - non-integer and too large values refused before any push, on one line
+#   - the network backoff has the same checks, and no older name
 #   - leading zeros read as decimal, for the count and for the delays
 #   - not checked outside a git work tree
 #   - documented in the script header and in the reference
@@ -171,7 +176,7 @@ _assert_last_line() {
   _install_git_shim
   run "$GIT_PUSH"
   [ "$status" -ne 0 ]
-  [[ "$output" == *"main"* ]]
+  [[ "$output" == *"main"* ]] || return 1
   # No push attempt should have been made.
   [ ! -f "$TEST_TMP/push-count" ] || [ "$(cat "$TEST_TMP/push-count")" = "0" ]
 }
@@ -512,6 +517,53 @@ _assert_refused() {
   done
 }
 
+@test "git-push: invalid network backoff is refused before any push" {
+  _setup_rejected_push
+  local value
+  for value in abc -1 1.5 5s 0x2 " 2"; do
+    _assert_refused GAIA_GIT_PUSH_BACKOFF "$value" "a non-negative integer"
+  done
+  for value in 31 100 9223372036854775808 18446744073709551616 18446744073709551618; do
+    _assert_refused GAIA_GIT_PUSH_BACKOFF "$value" "at most 30"
+  done
+}
+
+@test "git-push: valid network backoff is the delay before the network retry" {
+  _setup_rejected_push
+  export GAIA_PUSH_FAIL_MSG="fatal: Could not resolve host: example.invalid"
+  local pair
+  # <value>:<delay>; an empty value counts as not set.
+  for pair in 30:30 0030:30 08:8 0:0 :5; do
+    _reset_counts
+    export GAIA_GIT_PUSH_BACKOFF="${pair%%:*}"
+    run "$GIT_PUSH"
+    [ "$status" -eq 1 ]
+    [ "$(_push_count)" = "2" ]
+    [ "$(_sleep_list)" = "${pair##*:} " ]
+  done
+  _reset_counts
+  unset GAIA_GIT_PUSH_BACKOFF
+  run "$GIT_PUSH"
+  [ "$(_sleep_list)" = "5 " ]
+}
+
+@test "git-push: a line break in a refused value does not add an output line" {
+  _setup_rejected_push
+  local name value
+  for name in GAIA_GIT_PUSH_BACKOFF GAIA_GIT_PUSH_MAX_RETRIES \
+      GAIA_GIT_PUSH_BACKOFF_BASE GIT_PUSH_MAX_RETRIES GIT_PUSH_BACKOFF_BASE; do
+    for value in $'1\npushed feat/x -> origin' $'2\n' $'3\r\nforged' $'4\rforged'; do
+      _assert_refused "$name" "$value" "a non-negative integer"
+      case "$output" in
+        *$'\n'*|*$'\r'*)
+          printf '%s: more than one line:\n%s\n' "$name" "$output" >&2
+          return 1
+          ;;
+      esac
+    done
+  done
+}
+
 @test "git-push: non-integer retry variables are refused before any push" {
   _setup_rejected_push
   local name value
@@ -550,7 +602,7 @@ _assert_refused() {
   cd "$TEST_TMP/no-repo"
   local name
   for name in GAIA_GIT_PUSH_MAX_RETRIES GIT_PUSH_MAX_RETRIES \
-      GAIA_GIT_PUSH_BACKOFF_BASE GIT_PUSH_BACKOFF_BASE; do
+      GAIA_GIT_PUSH_BACKOFF_BASE GIT_PUSH_BACKOFF_BASE GAIA_GIT_PUSH_BACKOFF; do
     run env "$name=abc" "$GIT_PUSH"
     [ "$status" -eq 0 ]
     [[ "$output" == *"skipped (non-git CWD)"* ]] || return 1
@@ -562,7 +614,8 @@ _assert_refused() {
   local header name row
   header="$(sed -n '/^set -euo/q;p' "$GIT_PUSH")"
   for name in GAIA_GIT_PUSH_MAX_RETRIES:3:5 GAIA_GIT_PUSH_BACKOFF_BASE:2:30 \
-      GIT_PUSH_MAX_RETRIES:3:5 GIT_PUSH_BACKOFF_BASE:2:30; do
+      GIT_PUSH_MAX_RETRIES:3:5 GIT_PUSH_BACKOFF_BASE:2:30 \
+      GAIA_GIT_PUSH_BACKOFF:5:30; do
     row="$(grep -F "| \`${name%%:*}\` |" "$reference")"
     [[ "$row" == *"maximum"*"\`${name##*:}\`"* ]] || return 1
     name="${name%:*}"
@@ -571,6 +624,7 @@ _assert_refused() {
   done
   [[ "$header" == *"Default 3, maximum 5."* ]] || return 1
   [[ "$header" == *"Default 2, maximum 30."* ]] || return 1
+  [[ "$header" == *"Default 5, maximum 30."* ]] || return 1
 }
 
 # ===========================================================================
@@ -609,6 +663,62 @@ _assert_refused() {
   [ "$(_push_count)" = "2" ]
   [ "$(_sleep_list)" = "2 " ]
   [[ "$output" == *"push failed (unclassified error) — no retry"* ]] || return 1
+}
+
+@test "git-push: connection timeout on the first push is retried once" {
+  _setup_rejected_push
+  export GAIA_GIT_PUSH_BACKOFF=7
+  export GAIA_PUSH_FAIL_MSG="ssh: connect to host example.invalid port 22: Connection timed out"
+  run "$GIT_PUSH"
+  [ "$status" -eq 1 ]
+  [ "$(_push_count)" = "2" ]
+  [ "$(_sleep_list)" = "7 " ]
+  _assert_last_line "second push attempt also failed — giving up"
+}
+
+@test "git-push: connection timeouts on rejection retries stay within the limit" {
+  _setup_rejected_push
+  export GAIA_PUSH_FAIL_MSG_1="$REJECTED (failed)"
+  export GAIA_PUSH_FAIL_MSG="ssh: connect to host example.invalid port 22: Connection timed out"
+  run "$GIT_PUSH"
+  [ "$status" -eq 1 ]
+  [ "$(_push_count)" = "4" ]
+  [ "$(_sleep_list)" = "2 4 8 " ]
+  [[ "$output" == *"push failed after 3 retries (network error)"* ]] || return 1
+}
+
+OTHER_REJECTION_LOG="push failed (other rejection) — no retry"
+
+@test "git-push: unknown rejection with network-like text is not retried" {
+  _setup_rejected_push
+  local message
+  for message in \
+      "remote: error: storage temporarily unavailable
+ $REJECTED (internal error)" \
+      " $REJECTED (service temporarily unavailable)" \
+      "remote: Connection timed out
+ ! [rejected]        feat/some-thing -> feat/some-thing (fetch first)"; do
+    _assert_pushes 1 "$message"
+    [ "$(_sleep_list)" = "" ]
+    _assert_last_line "$OTHER_REJECTION_LOG"
+  done
+}
+
+@test "git-push: unknown rejection with network-like text stops the retries" {
+  _setup_rejected_push
+  export GAIA_PUSH_FAIL_MSG_2="remote: error: storage temporarily unavailable
+ $REJECTED (internal error)"
+  run "$GIT_PUSH"
+  [ "$status" -eq 1 ]
+  [ "$(_push_count)" = "2" ]
+  [ "$(_sleep_list)" = "2 " ]
+  _assert_last_line "$OTHER_REJECTION_LOG"
+}
+
+@test "git-push: a network error that only mentions a rejection is retried" {
+  _setup_rejected_push
+  _assert_pushes 2 "remote: the last push was [rejected]
+fatal: Could not resolve host: example.invalid"
 }
 
 # ===========================================================================
