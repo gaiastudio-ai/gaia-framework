@@ -135,6 +135,10 @@ trap 'exit 143' TERM
 repo="$(git rev-parse --path-format=absolute --git-common-dir)" || die "not in a git repository"
 git clone -q --shared --no-checkout "$repo" "$work/repo" || die "cannot clone $repo"
 cd "$work/repo" || die "cannot enter the clone"
+# git ignores --shared when the calling repository is shallow, and then copies
+# only its branches. Get the head commit itself in that case.
+git cat-file -e "$head_sha^{commit}" 2>/dev/null \
+  || git fetch -q --no-tags "$repo" "$head_sha" || die "cannot get $head_sha"
 git -c advice.detachedHead=false checkout -q --detach "$head_sha" || die "cannot check out $head_sha"
 
 scripts="$(printf '%s' "$changed" | grep -E '\.(sh|bash|bats)$' | LC_ALL=C sort -u \
