@@ -88,6 +88,7 @@ Re-export wrapper around `../verdict-resolver.sh` (the canonical script, paramet
 **Entry points:**
 ```
 verdict-resolver.sh [--skill <name>] --analysis-results <path> --llm-findings <path>
+verdict-resolver.sh [--skill <name>] [--gate <gate>] --register <path> [--analysis-results <path>]
 verdict-resolver.sh --help
 ```
 
@@ -96,8 +97,10 @@ verdict-resolver.sh --help
 | Flag | Required | Description |
 |---|---|---|
 | `--skill <name>` | no | Producing skill name. Logged in stderr provenance only — does NOT alter precedence. |
-| `--analysis-results <path>` (alias `--analysis`) | yes | Phase 3A `analysis-results.json` path. |
-| `--llm-findings <path>` | yes | Phase 3B LLM findings JSON path. |
+| `--analysis-results <path>` (alias `--analysis`) | yes, unless `--register` is given | Phase 3A `analysis-results.json` path. |
+| `--llm-findings <path>` | yes, unless `--register` is given | Phase 3B LLM findings JSON path. Cannot be combined with `--register`. |
+| `--register <path>` | no | Shared findings register of the story. Its open blockers replace the LLM-Critical rule below. |
+| `--gate <gate>` | no | Only with `--register`. Counts only the findings this gate raised or rated: `code-review`, `qa-tests`, `security-review`, `test-automate`, `test-review` or `performance-review`. Any other name is a caller error. |
 | `--help` | no | Print usage and exit 0. |
 
 **Output contract (stdout):** exactly one of `APPROVE` | `REQUEST_CHANGES` | `BLOCKED`.
@@ -106,10 +109,20 @@ verdict-resolver.sh --help
 
 1. Any `check.status == "errored"` → `BLOCKED`
 2. Any `check.status == "failed"` with blocking finding → `REQUEST_CHANGES`
-3. Any LLM finding `severity == "Critical"` → `REQUEST_CHANGES`
+3. Any LLM finding `severity == "Critical"` (or, with `--register`, any open blocker) → `REQUEST_CHANGES`
 4. Otherwise → `APPROVE`
 
 First-match-wins. The LLM cannot override a deterministic tool failure — this is the LLM-cannot-override invariant, preserved throughout the review pipeline.
+
+**Per-gate scope (`--gate`).** The register is shared by all six gates. For an entry the gate raised or rated:
+
+- a material rating by this gate always blocks it;
+- otherwise the entry's severity resolution decides, when there is one;
+- otherwise this gate's own ratings decide. A blocking rating counts until the finding is resolved or its severity is resolved, even if the same gate later rates it lower.
+
+Open blockers of other gates are listed on stderr and do not decide the verdict. A rating that names no gate, or an open blocker that belongs to no known gate, gives `BLOCKED`. Without `--gate` the whole register is read.
+
+`review-gate.sh` applies the same per-gate rule when it records a gate: it refuses `PASSED`, on `update` and on `carry-forward`, unless this script approves that gate on the story's register.
 
 **Exit codes:**
 

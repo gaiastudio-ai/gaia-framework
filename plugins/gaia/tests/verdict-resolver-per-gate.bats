@@ -21,8 +21,33 @@ setup() {
   SKILLS="$BATS_TEST_DIRNAME/../skills"
   TEMPLATE="$BATS_TEST_DIRNAME/../knowledge/review-skill-template.md"
   export IMPLEMENTATION_ARTIFACTS="$TEST_TMP"
+  # A missing script must fail every test here, never skip it.
+  local f
+  for f in "$WRITER" "$RESOLVER" "$RC_RESOLVER" "$REPORT_PATH"; do
+    [ -x "$f" ] || { echo "script under test is missing: $f" >&2; return 1; }
+  done
 }
 teardown() { common_teardown; }
+
+GATES="code-review qa-tests security-review test-automate test-review performance-review"
+
+_rate() {
+  # _rate <gate> <severity> [extra register-write.sh add options...]
+  # Every call rates the same finding: the writer merges on the dedup key.
+  local gate="$1" severity="$2"; shift 2
+  run "$WRITER" add --story "$_FK" --defect "shared finding" --type tech-debt \
+    --severity "$severity" --gate "$gate" --dedup-key "src/a.ts:1:shared" "$@"
+  [ "$status" -eq 0 ]
+}
+
+_expect() {
+  # _expect <register> <gate or ""> <verdict>
+  local args=(--register "$1")
+  [ -n "$2" ] && args+=(--gate "$2")
+  run --separate-stderr "$RESOLVER" "${args[@]}"
+  [ "$status" -eq 0 ]
+  [ "$output" = "$3" ] || { echo "gate '$2': got '$output', want '$3': $stderr" >&2; return 1; }
+}
 
 _add_blocker() {
   # _add_blocker <gate> <defect> [dedup-key]
@@ -142,6 +167,211 @@ _register() { "$REPORT_PATH" --key "$_FK" --type findings-register; }
     --llm-findings "$TEST_TMP/l.json" --gate code-review
   [ "$status" -eq 1 ]
   grep -q -- '--gate requires --register' <<<"$stderr"
+}
+
+@test "other gates' open blockers are reported on stderr without deciding" {
+  _add_blocker code-review "npm start runs the wrong entry point"
+  _add_blocker qa-tests "criterion has no test"
+  local reg; reg="$(_register)"
+
+  _expect "$reg" "" REQUEST_CHANGES
+  _expect "$reg" test-review APPROVE
+  grep -q 'gate=test-review' <<<"$stderr"
+  grep -q 'open blockers of other gates .*RF-1, RF-2' <<<"$stderr"
+
+  _expect "$reg" code-review REQUEST_CHANGES
+  grep -q 'open blockers of gate code-review: RF-1$' <<<"$stderr"
+  grep -q 'open blockers of other gates .*: RF-2$' <<<"$stderr"
+}
+
+@test "mixed ratings: each gate is judged by its own rating" {
+  _rate code-review high
+  _rate test-review low
+  local reg; reg="$(_register)"
+  [ "$(yq '.entries | length' "$reg")" -eq 1 ]
+
+  _expect "$reg" code-review REQUEST_CHANGES
+  _expect "$reg" test-review APPROVE
+}
+
+@test "severity resolution decides for the rating gates only" {
+  _rate code-review high
+  _rate test-review low
+  run "$WRITER" resolve-severity --story "$_FK" --id RF-1 --severity high --blocking true \
+    --rationale "confirmed as blocking"
+  [ "$status" -eq 0 ]
+  local reg; reg="$(_register)"
+  [ "$(yq '.entries[0].severity_resolution.resolved_blocking' "$reg")" = "true" ]
+
+  _expect "$reg" code-review REQUEST_CHANGES
+  _expect "$reg" test-review REQUEST_CHANGES
+  _expect "$reg" security-review APPROVE
+}
+
+@test "severity resolution to non-blocking clears both rating gates" {
+  _rate code-review high
+  _rate test-review low
+  run "$WRITER" resolve-severity --story "$_FK" --id RF-1 --severity low --blocking false \
+    --rationale "agreed as minor"
+  [ "$status" -eq 0 ]
+  local reg; reg="$(_register)"
+  [ "$(yq '.entries[0].severity_resolution.resolved_blocking' "$reg")" = "false" ]
+
+  _expect "$reg" code-review APPROVE
+  _expect "$reg" test-review APPROVE
+}
+
+@test "material rating of another gate does not decide this gate" {
+  _rate code-review medium --material --blocking-rationale "material risk"
+  _rate test-review low
+  local reg; reg="$(_register)"
+  [ "$(yq '.entries[0].material' "$reg")" = "true" ]
+
+  _expect "$reg" test-review APPROVE
+  _expect "$reg" code-review REQUEST_CHANGES
+  _expect "$reg" "" REQUEST_CHANGES
+}
+
+@test "own material rating blocks even when the resolution says non-blocking" {
+  _rate code-review medium --material --blocking-rationale "material risk"
+  local reg; reg="$(_register)"
+  yq -i '.entries[0].severity_resolution = {"resolved_severity": "low", "resolved_blocking": false}' "$reg"
+  _expect "$reg" code-review REQUEST_CHANGES
+}
+
+@test "rating without a gate name is BLOCKED with a reason, never dropped" {
+  _add_blocker code-review "a"
+  local reg edit; reg="$(_register)"
+  cp "$reg" "$TEST_TMP/good.yaml"
+  for edit in 'del(.entries[0].gate_ratings[0].gate)' \
+              '.entries[0].gate_ratings[0].gate = ""' \
+              '.entries[0].gate_ratings[0].gate = null' \
+              '.entries[0].gate_ratings[0] = "code-review"'; do
+    cp "$TEST_TMP/good.yaml" "$reg"
+    yq -i "$edit" "$reg"
+    _expect "$reg" test-review BLOCKED
+    grep -q 'names no gate: RF-1' <<<"$stderr"
+  done
+}
+
+@test "open blocker that belongs to no known gate is BLOCKED, never dropped" {
+  _add_blocker code-review "a"
+  local reg; reg="$(_register)"
+  cp "$reg" "$TEST_TMP/good.yaml"
+  yq -i '.entries[0].gate_ratings[0].gate = "test-automation" | .entries[0].originating_gates = ["test-automation"]' "$reg"
+  _expect "$reg" test-automate BLOCKED
+  grep -q 'no known gate: RF-1' <<<"$stderr"
+
+  cp "$TEST_TMP/good.yaml" "$reg"
+  yq -i '.entries[0].gate_ratings = [] | .entries[0].originating_gates = []' "$reg"
+  _expect "$reg" code-review BLOCKED
+
+  # Once resolved, the stray entry no longer matters.
+  yq -i '.entries[0].disposition = "resolved"' "$reg"
+  _expect "$reg" code-review APPROVE
+}
+
+@test "entry raised by a gate that has no rating of its own still blocks it" {
+  _add_blocker code-review "a"
+  local reg; reg="$(_register)"
+  yq -i '.entries[0].gate_ratings = []' "$reg"
+  _expect "$reg" code-review REQUEST_CHANGES
+  _expect "$reg" test-review APPROVE
+}
+
+@test "malformed, unreadable and missing registers are BLOCKED with a gate" {
+  printf 'entries: [unclosed\n' > "$TEST_TMP/bad.yaml"
+  _expect "$TEST_TMP/bad.yaml" test-review BLOCKED
+  printf 'schema_version: 1\n' > "$TEST_TMP/shape.yaml"
+  _expect "$TEST_TMP/shape.yaml" test-review BLOCKED
+  _expect "$TEST_TMP/absent.yaml" test-review BLOCKED
+}
+
+@test "empty register approves every gate" {
+  printf 'schema_version: 1\nstory: x\ngate_runs: []\nentries: []\n' > "$TEST_TMP/empty.yaml"
+  local g
+  for g in $GATES; do _expect "$TEST_TMP/empty.yaml" "$g" APPROVE; done
+}
+
+@test "register of one gate gives the same verdict with and without the gate" {
+  local reg
+  _rate test-review low
+  reg="$(_register)"
+  _expect "$reg" "" APPROVE;          _expect "$reg" test-review APPROVE
+  _rate test-review high
+  _expect "$reg" "" REQUEST_CHANGES;  _expect "$reg" test-review REQUEST_CHANGES
+  # Rating it lower again is not a resolution: the blocker stays open.
+  _rate test-review low
+  _expect "$reg" "" REQUEST_CHANGES;  _expect "$reg" test-review REQUEST_CHANGES
+  run "$WRITER" resolve-severity --story "$_FK" --id RF-1 --severity low --blocking false --rationale "minor"
+  [ "$status" -eq 0 ]
+  _expect "$reg" "" APPROVE;          _expect "$reg" test-review APPROVE
+  _rate test-review medium --material --blocking-rationale "material risk"
+  _expect "$reg" "" REQUEST_CHANGES;  _expect "$reg" test-review REQUEST_CHANGES
+  run "$WRITER" set-disposition --story "$_FK" --id RF-1 --disposition resolved
+  [ "$status" -eq 0 ]
+  _expect "$reg" "" APPROVE;          _expect "$reg" test-review APPROVE
+}
+
+@test "whatever blocks the whole register blocks at least one gate" {
+  # Every combination of entry flags, two ratings and severity resolution.
+  local reg="$TEST_TMP/combo.yaml" top r1 r2 sr n=0 whole hit g
+  for top in "false false" "true false" "true true"; do
+    for r1 in "false false" "true false" "true true"; do
+      for r2 in "false false" "true true"; do
+        for sr in none true false; do
+          {
+            printf 'schema_version: 1\nstory: x\ngate_runs: []\nentries:\n'
+            printf -- '- {id: RF-1, disposition: open, blocking: %s, material: %s' ${top% *} ${top#* }
+            printf ', originating_gates: [code-review, test-review], gate_ratings: ['
+            printf '{gate: code-review, blocking: %s, material: %s}, ' ${r1% *} ${r1#* }
+            printf '{gate: test-review, blocking: %s, material: %s}]' ${r2% *} ${r2#* }
+            [ "$sr" = none ] || printf ', severity_resolution: {resolved_blocking: %s}' "$sr"
+            printf '}\n'
+          } > "$reg"
+          whole="$("$RESOLVER" --register "$reg" 2>/dev/null)"
+          hit=APPROVE
+          for g in code-review test-review; do
+            [ "$("$RESOLVER" --register "$reg" --gate "$g" 2>/dev/null)" = APPROVE ] || hit=REQUEST_CHANGES
+          done
+          if [ "$whole" = REQUEST_CHANGES ] && [ "$hit" = APPROVE ]; then
+            echo "blocker lost by the per-gate view:" >&2; cat "$reg" >&2; return 1
+          fi
+          n=$((n + 1))
+        done
+      done
+    done
+  done
+  [ "$n" -eq 54 ]
+}
+
+@test "perf and dast verdict scripts pass their register gate to the resolver" {
+  local s
+  for s in gaia-test-perf gaia-test-dast; do
+    grep -qF -- '--register "$REGISTER_PATH" --gate "$REGISTER_GATE"' "$SKILLS/$s/scripts/verdict.sh"
+  done
+}
+
+@test "perf verdict is not decided by another gate's blocker" {
+  _add_blocker code-review "npm start runs the wrong entry point"
+  printf '%s\n' "{\"schema_version\":\"1.0\",\"story_key\":\"$_FK\",\"skill\":\"gaia-test-perf\",\"model\":\"m\",\"checks\":[]}" \
+    > "$TEST_TMP/analysis.json"
+  printf '{"findings":[]}\n' > "$TEST_TMP/llm.json"
+  local s
+  for s in gaia-test-perf gaia-test-dast; do
+    run --separate-stderr "$SKILLS/$s/scripts/verdict.sh" --analysis-results "$TEST_TMP/analysis.json" \
+      --llm-findings "$TEST_TMP/llm.json" --story-key "$_FK"
+    [ "$status" -eq 0 ]
+    grep -q 'APPROVE' <<<"$output"
+  done
+}
+
+@test "perf and security review steps state that the resolver decides" {
+  local rule="The LLM MUST NOT compute or override it."
+  grep -qF "$rule" <<<"$(sed -n '/^## Critical Rules/,/^## Steps/p' "$SKILLS/gaia-review-perf/SKILL.md")"
+  grep -qF "$rule" <<<"$(sed -n '/^#### Step 6c/,/^### /p' "$SKILLS/gaia-review-security/SKILL.md")"
+  grep -qF 'APPROVE → PASSED; REQUEST_CHANGES → FAILED; BLOCKED → FAILED' \
+    <<<"$(sed -n '/^### Step 5/,/^### Step 6/p' "$SKILLS/gaia-review-perf/SKILL.md")"
 }
 
 # ---------------------------------------------------------------------------

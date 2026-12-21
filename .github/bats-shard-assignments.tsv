@@ -478,6 +478,7 @@
 3	retirement-fixture-traceability.bats	1
 3	retirement-sweep.bats	2
 3	review-gate-commit-bound.bats	46
+3	review-gate-resolver-authority.bats	9
 3	review-gate-sprint-scope.bats	1
 3	scan-stranded-ready.bats	3
 3	scanner-pins.bats	7
@@ -857,7 +858,7 @@
 5	vcp-chk-35-36-ci-setup.bats	3
 5	vcp-cpt-09-phase2.bats	2
 5	vcp-cpt-09-phase3-solutioning.bats	6
-5	verdict-resolver-per-gate.bats	2
+5	verdict-resolver-per-gate.bats	14
 5	worktree-chain-scripts.bats	62
 5	yolo-mode-sentinel.bats	1
 1	dev-story-review-before-merge.bats
