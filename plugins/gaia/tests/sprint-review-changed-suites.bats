@@ -14,6 +14,10 @@ setup() {
   SRC_ROOT="$(cd "$BATS_TEST_DIRNAME/../../.." && pwd)"
   RUNNER="$SRC_ROOT/.github/scripts/sprint-review-changed-suites.sh"
 
+  # Where the fixture repository keeps its scripts. Kept in a variable because
+  # the names below exist only there, not in this repository.
+  SCRIPTS=plugins/gaia/scripts
+
   REPO="$TEST_TMP/repo"
   STATE="$TEST_TMP/state"
   BATS_LOG="$TEST_TMP/bats.log"
@@ -83,35 +87,35 @@ _run() {
 _has() { grep -qF -- "$1" <<< "$output" || { echo "missing: $1"; echo "$output"; return 1; }; }
 
 @test "runs only the suites of scripts changed by the sprint's stories" {
-  _change plugins/gaia/scripts/alpha.sh $'fix: a\n\nRefs E1-S1'
-  _change plugins/gaia/scripts/beta.sh $'fix: b\n\nStory: E1-S2'
-  _change plugins/gaia/scripts/gamma.sh $'fix: other sprint\n\nRefs E1-S9'
+  _change "$SCRIPTS/alpha.sh" $'fix: a\n\nRefs E1-S1'
+  _change "$SCRIPTS/beta.sh" $'fix: b\n\nStory: E1-S2'
+  _change "$SCRIPTS/gamma.sh" $'fix: other sprint\n\nRefs E1-S9'
   _run
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   [ "$(sort "$BATS_LOG" | tr '\n' ' ')" = "plugins/gaia/tests/alpha.bats plugins/gaia/tests/beta.bats " ] || return 1
 }
 
 @test "prints the pinned commit, the story commits and each script's suites" {
-  _change plugins/gaia/scripts/alpha.sh $'fix: a\n\nRefs E1-S1'
+  _change "$SCRIPTS/alpha.sh" $'fix: a\n\nRefs E1-S1'
   local c; c="$(git -C "$REPO" rev-parse HEAD)"
   _run
   [ "$status" -eq 0 ] || return 1
   _has "sprint-7"
   _has "$c"
-  _has "plugins/gaia/scripts/alpha.sh -> plugins/gaia/tests/alpha.bats"
+  _has "$SCRIPTS/alpha.sh -> plugins/gaia/tests/alpha.bats"
   _has "E1-S2: no commit"
 }
 
 @test "a failing suite makes the command fail" {
   echo "BROKEN" >> "$REPO/plugins/gaia/tests/alpha.bats"
-  _change plugins/gaia/scripts/alpha.sh $'fix: a\n\nRefs E1-S1'
+  _change "$SCRIPTS/alpha.sh" $'fix: a\n\nRefs E1-S1'
   _run
   [ "$status" -ne 0 ] || return 1
   _has "FAILED"
 }
 
 @test "tests tagged hardware-dependent are left out, as in CI" {
-  _change plugins/gaia/scripts/alpha.sh $'fix: a\n\nRefs E1-S1'
+  _change "$SCRIPTS/alpha.sh" $'fix: a\n\nRefs E1-S1'
   _run
   [ "$status" -eq 0 ] || return 1
   grep -qF -- "--filter-tags !hardware-dependent " "$BATS_LOG.args" || { cat "$BATS_LOG.args"; return 1; }
@@ -133,16 +137,16 @@ _has() { grep -qF -- "$1" <<< "$output" || { echo "missing: $1"; echo "$output";
 }
 
 @test "a changed script without a suite is named and does not fail" {
-  _change plugins/gaia/scripts/lonely.sh $'fix: l\n\nRefs E1-S1'
+  _change "$SCRIPTS/lonely.sh" $'fix: l\n\nRefs E1-S1'
   _run
   [ "$status" -eq 0 ] || return 1
-  _has "plugins/gaia/scripts/lonely.sh -> no suite mapped"
+  _has "$SCRIPTS/lonely.sh -> no suite mapped"
   [ ! -e "$BATS_LOG" ] || return 1
 }
 
 @test "a story key does not match a longer key or a mention in the text" {
-  _change plugins/gaia/scripts/alpha.sh $'fix: a\n\nRefs E1-S11'
-  _change plugins/gaia/scripts/beta.sh $'fix: b, a follow-up to E1-S1\n\nRefs E1-S9'
+  _change "$SCRIPTS/alpha.sh" $'fix: a\n\nRefs E1-S11'
+  _change "$SCRIPTS/beta.sh" $'fix: b, a follow-up to E1-S1\n\nRefs E1-S9'
   _run
   [ "$status" -eq 2 ] || { echo "$status $output"; return 1; }
   _has "E1-S1: no commit"
@@ -150,7 +154,7 @@ _has() { grep -qF -- "$1" <<< "$output" || { echo "missing: $1"; echo "$output";
 
 @test "a done story that no commit names is an error, not a pass" {
   echo "BROKEN" >> "$REPO/plugins/gaia/tests/alpha.bats"
-  _change plugins/gaia/scripts/alpha.sh 'fix: a (#12)'
+  _change "$SCRIPTS/alpha.sh" 'fix: a (#12)'
   _run
   [ "$status" -eq 2 ] || { echo "$status $output"; return 1; }
   _has "no commit names these done stories: E1-S1"
@@ -159,7 +163,7 @@ _has() { grep -qF -- "$1" <<< "$output" || { echo "missing: $1"; echo "$output";
 
 @test "a done story without a commit is accepted only when it is named" {
   _sprint sprint-7 review E1-S1 E1-S3 E1-S4
-  _change plugins/gaia/scripts/alpha.sh $'fix: a\n\nRefs E1-S1'
+  _change "$SCRIPTS/alpha.sh" $'fix: a\n\nRefs E1-S1'
   _run --no-commit E1-S3
   [ "$status" -eq 2 ] || { echo "$status $output"; return 1; }
   _has "no commit names these done stories: E1-S4"
@@ -170,7 +174,7 @@ _has() { grep -qF -- "$1" <<< "$output" || { echo "missing: $1"; echo "$output";
 }
 
 @test "the suites come from the pinned commit, not from the checkout" {
-  _change plugins/gaia/scripts/alpha.sh $'fix: a\n\nRefs E1-S1'
+  _change "$SCRIPTS/alpha.sh" $'fix: a\n\nRefs E1-S1'
   local c; c="$(git -C "$REPO" rev-parse HEAD)"
   git -C "$REPO" checkout -q --detach HEAD~1
   echo "BROKEN" >> "$REPO/plugins/gaia/tests/alpha.bats"
@@ -195,7 +199,7 @@ _has() { grep -qF -- "$1" <<< "$output" || { echo "missing: $1"; echo "$output";
 
 @test "two sprints in review are an error unless one is named" {
   _sprint sprint-8 review E1-S3
-  _change plugins/gaia/scripts/alpha.sh $'fix: a\n\nRefs E1-S1'
+  _change "$SCRIPTS/alpha.sh" $'fix: a\n\nRefs E1-S1'
   _run
   [ "$status" -eq 2 ] || { echo "$status $output"; return 1; }
   _run --sprint sprint-7
@@ -212,13 +216,13 @@ _has() { grep -qF -- "$1" <<< "$output" || { echo "missing: $1"; echo "$output";
 
 @test "a mapper failure is an error, not an empty selection" {
   printf '#!/usr/bin/env bash\nexit 3\n' > "$REPO/.github/scripts/diff-select-tests.sh"
-  _change plugins/gaia/scripts/alpha.sh $'fix: a\n\nRefs E1-S1'
+  _change "$SCRIPTS/alpha.sh" $'fix: a\n\nRefs E1-S1'
   _run
   [ "$status" -eq 2 ] || { echo "$status $output"; return 1; }
 }
 
 @test "leaves the repository and the temp folder as they were" {
-  _change plugins/gaia/scripts/alpha.sh $'fix: a\n\nRefs E1-S1'
+  _change "$SCRIPTS/alpha.sh" $'fix: a\n\nRefs E1-S1'
   local before; before="$(git -C "$REPO" rev-parse HEAD; git -C "$REPO" for-each-ref; git -C "$REPO" worktree list)"
   _run
   [ "$status" -eq 0 ] || return 1
