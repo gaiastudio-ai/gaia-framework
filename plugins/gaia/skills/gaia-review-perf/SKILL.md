@@ -32,6 +32,7 @@ This skill is the native Claude Code conversion of the legacy `_gaia/lifecycle/w
 - The story MUST be in `review` status. If not, fail with "story must be in review status before performance review".
 - This skill is READ-ONLY. Do NOT attempt to call Write or Edit tools -- the fork context allowlist enforces this.
 - Performance analysis MUST be dispatched to the Juno performance subagent -- do NOT perform inline analysis in the fork context.
+- The verdict is `verdict-resolver.sh`'s output (APPROVE | REQUEST_CHANGES | BLOCKED). The LLM MUST NOT compute or override it. The one exception is a run without a story key, which has no register (see the legacy path in Step 5).
 - The verdict uses PASSED or FAILED (canonical Review Gate vocabulary, per CLAUDE.md).
 - Findings are classified per the shared findings rubric (`knowledge/shared-findings-rubric.md`). The verdict is FAILED if and only if an unresolved blocker exists.
 - Auto-pass: if zero performance-relevant files are changed (only markdown, config, test files, static assets, CSS-only, copy/translations, lock files), verdict is PASSED with note "No performance-relevant code changes -- auto-passed".

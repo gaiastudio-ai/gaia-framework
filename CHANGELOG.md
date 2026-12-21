@@ -19,6 +19,28 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
   lifecycle lock, preventing a race when two dev-story runs activate the
   same planned sprint concurrently.
 
+### Review verdicts: each gate judged on its own findings
+
+#### Fixed
+- When several review gates rate the same finding, each gate is now judged on
+  its own rating. Before, a finding one gate rated as blocking also failed
+  every other gate that had rated it as minor. A recorded severity resolution
+  still decides for all gates that rated the finding.
+- `/gaia-test-perf` and `/gaia-test-dast` no longer fail their gate because
+  of another gate's open findings.
+- `verdict-resolver.sh --gate` returns BLOCKED, with the reason, for a
+  register rating that names no gate and for an open blocker that belongs to
+  no known gate. Before, such a finding could be skipped silently.
+
+#### Changed
+- `review-gate.sh update` refuses a PASSED verdict while the story's findings
+  register holds an open blocker for that gate, or when the register cannot
+  be read. The message names the gate and the findings. `carry-forward`
+  applies the same check. FAILED and UNVERIFIED are always accepted, and
+  stories without a findings register are not affected.
+- `verdict-resolver.sh --gate` lists the open blockers of the gate, and those
+  of other gates, on stderr.
+
 ### Parallel writes to one sprint
 
 #### Fixed

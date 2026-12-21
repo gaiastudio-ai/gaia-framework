@@ -450,7 +450,7 @@ ${CLAUDE_PLUGIN_ROOT}/scripts/verdict-resolver.sh \
   --register {register_path} --gate security-review
 ```
 
-The resolver resolves verdict from the register (no `--analysis-results` needed for this gate). `--gate security-review` scopes the register rule to the findings this gate raised or rated; another gate's open blocker does not fail this gate. The LLM does not compute the verdict.
+The resolver resolves verdict from the register (no `--analysis-results` needed for this gate). `--gate security-review` scopes the register rule to the findings this gate raised or rated; another gate's open blocker does not fail this gate. The verdict is `verdict-resolver.sh`'s output (APPROVE | REQUEST_CHANGES | BLOCKED). The LLM MUST NOT compute or override it.
 
 **Resolver authority (register path).** The Review Gate verdict is the resolver's stdout, mapped mechanically: APPROVE → PASSED; REQUEST_CHANGES → FAILED; BLOCKED → FAILED. Never replace it with a verdict from your own reading of the findings, even when you believe the resolver is wrong. Report the disagreement in the review report and write the mapped verdict unchanged.
 
