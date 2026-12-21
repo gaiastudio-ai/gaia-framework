@@ -427,6 +427,7 @@ core	taxonomy-ssot-audit.bats
 core	tdd-reviewer-agent-contract.bats
 core	test-automate-adr-051-preservation.bats
 core	test-automate-approval-pending-hint.bats
+core	test-automate-check-merged.bats
 core	test-automate-phase2.bats
 core	test-hygiene-guard.bats
 core	test-manual-evidence.bats

@@ -5038,7 +5038,7 @@ _gate_invocations() {
 # repository. A writer outside the inventory fails the test, so a new
 # gate-writing skill cannot silently skip --repo.
 @test "inventory: every canonical gate-row write in any SKILL.md passes --sha and --repo" {
-  local in_scope=" gaia-code-review gaia-performance-review gaia-qa-tests gaia-review-security gaia-security-review gaia-test-review gaia-review-perf gaia-run-all-reviews "
+  local in_scope=" gaia-code-review gaia-performance-review gaia-qa-tests gaia-review-security gaia-security-review gaia-test-review gaia-review-perf gaia-run-all-reviews gaia-test-automate "
   # Known writers outside the review-skill gate contract, exempted by their
   # exact call only: story validation writes a row with no SHA, and the
   # trace skill documents its wire-verification helper's FAILED write.
@@ -5271,6 +5271,7 @@ YAML
     "gaia-test-review"
     "gaia-review-perf"
     "gaia-run-all-reviews"
+    "gaia-test-automate"
   )
   for skill in "${gate_skills[@]}"; do
     local skill_md="${PLUGIN_ROOT}/skills/${skill}/SKILL.md"

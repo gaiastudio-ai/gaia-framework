@@ -28,7 +28,7 @@ setup() {
   STORY="$IMPLEMENTATION_ARTIFACTS/epic-x/${_FK}-demo/story.md"
   _seed_story UNVERIFIED absent
   printf 'report\n' > "$TEST_TMP/report.md"
-  printf '{"suites":[{"name":"unit","exit_code":0,"fail_count":0}],"skipped":false}\n' > "$TEST_TMP/evidence.json"
+  printf '{"suites":[{"name":"unit","exit_code":0,"pass_count":1,"fail_count":0}],"skipped":false}\n' > "$TEST_TMP/evidence.json"
   cd "$TEST_TMP"
 }
 teardown() { cd /; common_teardown; }

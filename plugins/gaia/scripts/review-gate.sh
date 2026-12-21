@@ -447,7 +447,11 @@ Flags:
                      gates: "QA Tests", "Test Automation", "Test Review".
                      A FAILED verdict on "Test Automation" or "Test Review"
                      needs only --report (a review-only pass runs no
-                     tests); PASSED always needs it.
+                     tests); PASSED always needs it. PASSED on "Test
+                     Automation" is also refused unless the evidence names,
+                     in "head_sha", the full commit the row is bound to and
+                     reports at least one executed test in a required suite;
+                     it needs jq, and is refused when jq is not available.
   --report-missing-reason <reason>
                      Explicit escape hatch when no report exists (e.g. FAILED
                      verdict with no salvageable report). Suppresses the
@@ -456,7 +460,8 @@ Flags:
 
   Proof-of-execution can be disabled via REVIEW_GATE_PROOF_OF_EXECUTION=off
   for bats fixtures that exercise verdict mechanics without dispatching real
-  review skills.
+  review skills. This also turns off the Test Automation commit check; nothing
+  else does.
 
 Canonical gate names (case-sensitive):
   "Code Review" | "QA Tests" | "Security Review"
@@ -1304,6 +1309,41 @@ _assert_register_allows_pass() {
   die "resolver authority: refusing PASSED verdict for gate '$row' — the verdict resolver does not approve it on $register. Resolve the findings in the register, or record verdict=FAILED. Resolver output:${nl}${out}"
 }
 
+# Refuse a PASSED whose required suites executed no test. Suites that are
+# optional or carry a skip_reason do not count, and neither does a count that is
+# not a positive number.
+# Usage: _assert_evidence_ran_tests <gate row name> <evidence file>
+_assert_evidence_ran_tests() {
+  local gate="$1" evidence="$2" ran
+  ran="$(jq -r '
+    [.suites[]
+      | select(.required != false)
+      | select(has("skip_reason") | not)
+      | (.pass_count, .fail_count)
+      | numbers | select(. > 0)] | add // 0 | . > 0
+  ' "$evidence" 2>/dev/null)" || ran=""
+  [ "$ran" = "true" ] \
+    || die "proof-of-execution: refusing PASSED verdict for '$gate' — the execution evidence reports no executed test in a required suite. Run the tests and re-capture evidence, or record verdict=UNVERIFIED."
+}
+
+# Refuse a PASSED unless the evidence names exactly the commit the row is about
+# to be bound to. Both sides must be full 40-hex commits.
+# Usage: _assert_evidence_names_commit <gate row name> <evidence file> <row commit>
+_assert_evidence_names_commit() {
+  local gate="$1" evidence="$2" row_sha="$3" ev_sha
+  local full='^[0-9a-fA-F]{40}$'
+  [[ "$row_sha" =~ $full ]] \
+    || die "proof-of-execution: refusing PASSED verdict for '$gate' — there is no full commit to bind it to (got '$row_sha'). Pass --sha <commit> with --repo <story repository>."
+  # @json keeps line breaks and non-string values from passing as a commit.
+  ev_sha="$(jq -r '.head_sha | if type == "string" then @json else "" end' "$evidence" 2>/dev/null)" || ev_sha=""
+  ev_sha="${ev_sha#\"}"
+  ev_sha="${ev_sha%\"}"
+  [[ "$ev_sha" =~ $full ]] \
+    || die "proof-of-execution: refusing PASSED verdict for '$gate' at commit $row_sha — the commit in the execution evidence (head_sha) is missing or malformed. Re-capture the evidence from a checkout of that commit."
+  [ "$(printf '%s' "$ev_sha" | tr 'A-F' 'a-f')" = "$(printf '%s' "$row_sha" | tr 'A-F' 'a-f')" ] \
+    || die "proof-of-execution: refusing PASSED verdict for '$gate' — the execution evidence is for commit $ev_sha, but the row would be bound to commit $row_sha. Re-capture the evidence at $row_sha."
+}
+
 # ---------- Argument parsing ----------
 
 main() {
@@ -1577,6 +1617,12 @@ main() {
                 if [ -n "$execution_evidence" ] && [ ! -f "$execution_evidence" ]; then
                   die "proof-of-execution: --execution-evidence '$execution_evidence' does not exist on disk — refusing $verdict verdict for gate '$gate_name'"
                 fi
+                # A Test Automation PASSED rests on what the evidence says, so
+                # it fails closed when the evidence cannot be read.
+                if [ "$verdict" = "PASSED" ] && [ "$gate_name" = "Test Automation" ] \
+                   && ! command -v jq >/dev/null 2>&1; then
+                  die "proof-of-execution: refusing PASSED verdict for '$gate_name' — jq is not on PATH, so the execution evidence cannot be checked. Install jq and retry."
+                fi
                 # Content check on the execution-evidence JSON. The prior
                 # implementation verified the file EXISTED but never inspected
                 # its contents, so a PASSED verdict against evidence with
@@ -1674,6 +1720,9 @@ main() {
                   if [ "$_ev_skipped" = "true" ]; then
                     die "proof-of-execution: refusing PASSED verdict for '$gate_name' — execution-evidence reports skipped:true (suite did not run). Either run the suite and re-capture evidence, or record verdict=UNVERIFIED."
                   fi
+                  if [ "$gate_name" = "Test Automation" ]; then
+                    _assert_evidence_ran_tests "$gate_name" "$execution_evidence"
+                  fi
                 fi
                 ;;
             esac
@@ -1729,6 +1778,14 @@ main() {
           local pp="${repo_arg:-${PROJECT_PATH:-.}}"
           resolved_sha="$(_validate_sha_arg "--sha" "$resolved_sha" "$pp")"
         fi
+      fi
+
+      # A Test Automation PASSED must be backed by evidence from the commit
+      # the row is about to carry. Runs on the resolved commit, before any
+      # write, and follows the proof-of-execution off-switch.
+      if [ "$verdict" = "PASSED" ] && [ "$gate_name" = "Test Automation" ] && [ -z "$plan_id" ] \
+         && [ "${REVIEW_GATE_PROOF_OF_EXECUTION:-on}" != "off" ]; then
+        _assert_evidence_names_commit "$gate_name" "$execution_evidence" "$resolved_sha"
       fi
 
       # Non-descendant SHA advisory warning. Never changes the exit code
