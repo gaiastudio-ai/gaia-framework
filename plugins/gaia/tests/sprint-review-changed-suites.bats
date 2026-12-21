@@ -184,6 +184,24 @@ _has() { grep -qF -- "$1" <<< "$output" || { echo "missing: $1"; echo "$output";
   [ "$(cat "$BATS_LOG")" = "plugins/gaia/tests/alpha.bats" ] || return 1
 }
 
+@test "a shallow repository can test a fetched head that is on no branch" {
+  # Two commits, so that a clone of depth 1 really is shallow.
+  _change README.md 'docs: r'
+  local shallow="$TEST_TMP/shallow" c before
+  git clone -q --depth 1 "file://$REPO" "$shallow"
+  [ "$(git -C "$shallow" rev-parse --is-shallow-repository)" = "true" ] || return 1
+  _change "$SCRIPTS/alpha.sh" $'fix: a\n\nRefs E1-S1'
+  c="$(git -C "$REPO" rev-parse HEAD)"
+  git -C "$shallow" fetch -q --refmap= --no-write-fetch-head origin HEAD
+  [ -z "$(git -C "$shallow" for-each-ref --contains "$c")" ] || return 1
+  before="$(git -C "$shallow" for-each-ref; cat "$shallow/.git/shallow")"
+  cd "$shallow" || return 1
+  run bash "$RUNNER" --head "$c" --state-dir "$STATE"
+  [ "$status" -eq 0 ] || { echo "$status $output"; return 1; }
+  [ "$(cat "$BATS_LOG")" = "plugins/gaia/tests/alpha.bats" ] || return 1
+  [ "$before" = "$(git -C "$shallow" for-each-ref; cat "$shallow/.git/shallow")" ] || return 1
+}
+
 @test "an unknown head commit is an error" {
   cd "$REPO" || return 1
   run bash "$RUNNER" --head 1111111111111111111111111111111111111111 --state-dir "$STATE"
