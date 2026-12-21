@@ -322,6 +322,10 @@ ls -1 ~/.claude/plugins/cache/gaiastudio-ai-gaia-framework/gaia/ | sort -V | tai
         once the sprint is less busy. For larger parallel batches, set
         <code>GAIA_SPRINT_LOCK_TIMEOUT</code> to a longer wait, from 1 to
         600&nbsp;seconds.</p>
+        <p>Story status changes and sprint assignments queue in the same way
+        for the project-wide story lock, with the same limit and setting.
+        They exit with code&nbsp;6 and
+        <code>lock contention on '&lt;path&gt;'</code>.</p>
 
         <h3>Flock acquirer waiting for a stale fallback record</h3>
         <p>On hosts where both flock-mode and fallback-mode processes share

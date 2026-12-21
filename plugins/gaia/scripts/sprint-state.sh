@@ -60,6 +60,7 @@
 #                                 locate sibling scripts (lifecycle-event.sh,
 #                                 review-gate.sh). Override only in tests.
 #   GAIA_SPRINT_LOCK_TIMEOUT    — seconds a command waits for the sprint-status
+#                                 lock, and a rollover for the story's rollover
 #                                 lock: a whole number from 1 to 600, default 60.
 #
 # Atomicity & concurrency:
@@ -3902,7 +3903,9 @@ _rollover_one() {
 
   local rc=0
   (
-    if ! acquire_lock "$lock_file" 5 9; then
+    # The holder keeps this lock while its inject and set-phase steps queue for
+    # the sprint-status lock, so wait as long as they may.
+    if ! acquire_lock "$lock_file" "$_SPRINT_LOCK_WAIT" 9; then
       die "lock timeout acquiring $lock_file"
     fi
     trap 'release_lock 9 2>/dev/null || true; _cleanup_tmps' EXIT
