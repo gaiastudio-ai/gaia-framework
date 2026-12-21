@@ -32,9 +32,14 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
   sprint-status lock too. Before, one of them running next to an inject could
   silently undo the other's change, with both reporting success. They wait
   like the other commands and, at the limit, fail without writing.
+- `transition-story-status.sh` and `set-story-sprint.sh` now wait up to
+  60 seconds for the story-status lock instead of 5, and a second rollover of
+  the same story waits as long for the first. Before, they could give up while
+  the holder was itself still queuing for the sprint. At the limit, the two
+  story scripts exit 6 and name the lock and the limit.
 
 #### Added
-- `GAIA_SPRINT_LOCK_TIMEOUT` sets that wait, from 1 to 600 seconds.
+- `GAIA_SPRINT_LOCK_TIMEOUT` sets these waits, from 1 to 600 seconds.
 
 ### QA review: bounded story-scoped test runs
 

@@ -33,6 +33,8 @@ setup() {
   # by the parallel gate inside acquire_lock. Tests that assert the gate
   # itself re-export the flag explicitly.
   unset GAIA_PARALLEL_EXECUTION
+  # The caller's lock settings must not reach the script under test.
+  unset GAIA_SPRINT_LOCK_TIMEOUT GAIA_LOCK_REAP_SECONDS
   PROJ="$TEST_TMP/project"
   STATE="$PROJ/.gaia/state"
   IMPL="$PROJ/.gaia/artifacts/implementation-artifacts"
@@ -228,21 +230,82 @@ YAMLEOF
   # Background: hold the rollover lock file while the real rollover runs.
   local lock_file="$IMPL/epic-test/stories/ETEST-S1-test-story.md.rollover.lock"
   printf '%s %s\n' "$$" "$(date +%s)" > "$lock_file"
-  # The contender should time out because we hold the lock.
+  # The contender should time out because we hold the lock. Its wait is set
+  # above the former fixed 5 s, to show that the setting reaches this lock.
+  local start_s elapsed
+  start_s=$(date +%s)
   run bash -c '
     export PATH="'"$SAFE_PATH"'"
     export GAIA_LOCK_FORCE_FALLBACK=1
     export SPRINT_STATUS_YAML="'"$SPRINT_STATUS_YAML"'"
     export PROJECT_ROOT="'"$PROJ"'" PROJECT_PATH="'"$PROJ"'"
     export GAIA_SKIP_ORPHAN_SWEEP=1
+    export GAIA_SPRINT_LOCK_TIMEOUT=8
     bash "'"$SPRINT_STATE"'" rollover --from old-sprint --to new-sprint --keys ETEST-S1
   '
+  elapsed=$(( $(date +%s) - start_s ))
   # Contention-observable: with the lock held, rollover must time out rather
   # than proceed. Deleting its acquire_lock call makes this succeed instead.
   [ "$status" -ne 0 ] || {
     echo "rollover succeeded despite held lock — no contention (flock-absent branch is unlocked)" >&2
     false
   }
+  [[ "$output" == *"lock timeout acquiring $lock_file"* ]] || {
+    echo "rollover does not name the lock: $output" >&2
+    false
+  }
+  [ "$elapsed" -ge 7 ] || {
+    echo "rollover gave up after ${elapsed}s, before its configured 8s" >&2
+    false
+  }
+}
+
+# Two rollovers of one story start while its rollover lock is held for longer
+# than 5 s. Both must wait, succeed, and leave the story listed once.
+_two_rollovers_outwait_holder() {
+  export MEMORY_PATH="$PROJ/.gaia/memory"
+  mkdir -p "$MEMORY_PATH"
+  _create_story "ETEST-S1" "in-progress" "\"old-sprint\""
+  cat > "$SPRINT_STATUS_YAML" << 'YAMLEOF'
+sprint_id: "new-sprint"
+status: active
+total_points: 0
+goals: []
+items: []
+YAMLEOF
+  local story="$IMPL/epic-test/stories/ETEST-S1-test-story.md"
+  local ready="$TEST_TMP/rollover-held" rc1=0 rc2=0
+  bash -c '
+    . "$1"
+    acquire_lock "$2" 5 200 || exit 1
+    : > "$3"
+    sleep 8
+    release_lock 200
+  ' _ "$HELPER" "${story}.rollover.lock" "$ready" >/dev/null 2>&1 3>&- &
+  _wait_for_file "$ready" || { echo "holder never got the lock" >&2; return 1; }
+  bash "$SPRINT_STATE" rollover --from old-sprint --to new-sprint --keys ETEST-S1 > "$TEST_TMP/o1" 2>&1 3>&- &
+  local p1=$!
+  bash "$SPRINT_STATE" rollover --from old-sprint --to new-sprint --keys ETEST-S1 > "$TEST_TMP/o2" 2>&1 3>&- &
+  local p2=$!
+  wait "$p1" || rc1=$?
+  wait "$p2" || rc2=$?
+  [ "$rc1" -eq 0 ] || { echo "first rollover exited $rc1: $(cat "$TEST_TMP/o1")" >&2; return 1; }
+  [ "$rc2" -eq 0 ] || { echo "second rollover exited $rc2: $(cat "$TEST_TMP/o2")" >&2; return 1; }
+  grep -F 'sprint_id: "new-sprint"' "$story" >/dev/null || { echo "story not moved" >&2; return 1; }
+  [ "$(grep -c 'key:.*ETEST-S1' "$SPRINT_STATUS_YAML")" -eq 1 ] || {
+    echo "story not listed exactly once:" >&2
+    cat "$SPRINT_STATUS_YAML" >&2
+    return 1
+  }
+}
+
+@test "two rollovers of one story wait out a rollover-lock holder of more than 5 s" {
+  _two_rollovers_outwait_holder
+}
+
+@test "two rollovers of one story wait out a holder of more than 5 s without flock" {
+  # In a subshell, so that bats itself keeps its own PATH.
+  ( export PATH="$SAFE_PATH" GAIA_LOCK_FORCE_FALLBACK=1; _two_rollovers_outwait_holder )
 }
 
 # ============================================================

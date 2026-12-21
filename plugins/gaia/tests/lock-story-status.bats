@@ -37,6 +37,8 @@ setup() {
     echo "FATAL: flock still reachable via scratch bin — test setup broken" >&2
     return 1
   fi
+  # The caller's lock settings must not reach the scripts under test.
+  unset GAIA_PARALLEL_EXECUTION GAIA_SPRINT_LOCK_TIMEOUT GAIA_LOCK_REAP_SECONDS
   PROJ="$TEST_TMP/project"
   STATE="$PROJ/.gaia/state"
   MEMORY="$PROJ/.gaia/memory"
@@ -159,6 +161,8 @@ _wait_for_file() {
     export MEMORY_PATH="'"$MEMORY"'" STORY_STATUS_LOCK="'"$MEMORY/.story-status.lock"'"
     export SPRINT_STATUS_YAML="'"$SPRINT_STATUS_YAML"'"
     export GAIA_SKIP_ORPHAN_SWEEP=1
+    # The default wait is much longer; this test only needs the refusal.
+    export GAIA_SPRINT_LOCK_TIMEOUT=2
     bash "'"$TSS"'" ETEST-S1 --to in-progress
   '
   # Contention-observable: with the lock held by a live PID, the transition
@@ -187,6 +191,8 @@ _wait_for_file() {
     export MEMORY_PATH="'"$MEMORY"'" STORY_STATUS_LOCK="'"$MEMORY/.story-status.lock"'"
     export SPRINT_STATUS_YAML="'"$SPRINT_STATUS_YAML"'"
     export GAIA_SKIP_ORPHAN_SWEEP=1
+    # The default wait is much longer; this test only needs the refusal.
+    export GAIA_SPRINT_LOCK_TIMEOUT=2
     bash "'"$SSS"'" ETEST-S2 --sprint test-sprint
   '
   # Contention-observable: with the lock held, set-story-sprint must block
@@ -584,4 +590,187 @@ _assert_no_leaked_lock() {
   chmod 755 "$story_dir"
   [ "$status" -ne 0 ] || { echo "expected failure on an unwritable story dir: $output" >&2; false; }
   _assert_no_leaked_lock "the set-story-sprint early-abort path"
+}
+
+# ============================================================
+# Bounded, configurable wait for the story-status lock
+# ============================================================
+
+# Hold a lock from another process for some seconds, then release it.
+# Returns once the lock is really held. Runs in the caller's lock mode.
+_hold_lock() {
+  local lock_path="$1" seconds="$2" ready="$TEST_TMP/held.$RANDOM"
+  bash -c '
+    . "$1"
+    acquire_lock "$2" 5 200 || exit 1
+    : > "$3"
+    sleep "$4"
+    release_lock 200
+  ' _ "$HELPER" "$lock_path" "$ready" "$seconds" >/dev/null 2>&1 3>&- &
+  _LOCK_HOLDER=$!
+  _wait_for_file "$ready"
+}
+
+_drop_holder() {
+  # The holder's sleep inherited the lock descriptor, so stop it as well.
+  pkill -P "$_LOCK_HOLDER" 2>/dev/null || true
+  kill "$_LOCK_HOLDER" 2>/dev/null || true
+  wait "$_LOCK_HOLDER" 2>/dev/null || true
+}
+
+# Create a story that the sprint file and the epics file both know.
+_mk_sprint_story() {
+  _mk_story "$1" "backlog" "\"test-sprint\"" > /dev/null
+  yq eval '.items += [{"key": "'"$1"'", "status": "backlog", "points": 1}]' -i "$SPRINT_STATUS_YAML"
+  printf '| %s | Test | backlog | 1 |\n' "$1" >> "$PLAN/epics-and-stories.md"
+}
+
+# Content and names of every project file except the locks themselves.
+_project_state() {
+  find "$PROJ" -type f ! -name '*.lock' -exec cksum {} + | sort
+}
+
+# Give a lock file an age in seconds (GNU date, then BSD date).
+_age_file() {
+  local when=$(( $(date +%s) - $2 )) stamp
+  stamp="$(date -d "@$when" +%Y%m%d%H%M.%S 2>/dev/null || date -r "$when" +%Y%m%d%H%M.%S)"
+  touch -t "$stamp" "$1"
+}
+
+_dead_pid() {
+  sleep 0 3>&- &
+  _DEAD_PID=$!
+  wait "$_DEAD_PID" 2>/dev/null || true
+}
+
+# A transition and a set-story-sprint both start while the lock is held for
+# longer than 5 s. Both must wait for it and then do their work.
+_both_writers_outwait_holder() {
+  _mk_sprint_story "ETEST-S30"
+  local sf_set rc1=0 rc2=0
+  sf_set="$(_mk_story "ETEST-S31" "backlog" "null")"
+  _hold_lock "$STORY_STATUS_LOCK" 8 || { echo "holder never got the lock" >&2; return 1; }
+  bash "$TSS" ETEST-S30 --to in-progress > "$TEST_TMP/o1" 2>&1 3>&- &
+  local p1=$!
+  bash "$SSS" ETEST-S31 --sprint test-sprint > "$TEST_TMP/o2" 2>&1 3>&- &
+  local p2=$!
+  wait "$p1" || rc1=$?
+  wait "$p2" || rc2=$?
+  [ "$rc1" -eq 0 ] || { echo "transition exited $rc1: $(cat "$TEST_TMP/o1")" >&2; return 1; }
+  [ "$rc2" -eq 0 ] || { echo "set-story-sprint exited $rc2: $(cat "$TEST_TMP/o2")" >&2; return 1; }
+  grep -F "status: in-progress" "$IMPL/epic-test/stories/ETEST-S30-test.md" >/dev/null || return 1
+  grep -F 'sprint_id: "test-sprint"' "$sf_set" >/dev/null
+}
+
+@test "both story writers wait out a story-status holder of more than 5 s" {
+  command -v yq >/dev/null 2>&1 || skip "yq not installed"
+  _both_writers_outwait_holder
+}
+
+@test "both story writers wait out a holder of more than 5 s without flock" {
+  command -v yq >/dev/null 2>&1 || skip "yq not installed"
+  # In a subshell, so that bats itself keeps its own PATH.
+  ( export PATH="$SAFE_PATH" GAIA_LOCK_FORCE_FALLBACK=1; _both_writers_outwait_holder )
+}
+
+@test "a transition waits while another one queues for the sprint lock, in one lock order" {
+  command -v yq >/dev/null 2>&1 || skip "yq not installed"
+  _mk_sprint_story "ETEST-S32"
+  _mk_sprint_story "ETEST-S33"
+  local sprint_lock="${SPRINT_STATUS_YAML}.lock" trace="$TEST_TMP/order.log"
+  local rc1=0 rc2=0 tries=0
+  _hold_lock "$sprint_lock" 9 || { echo "holder never got the lock" >&2; false; }
+  export ACQUIRE_LOCK_DEBUG=1 ACQUIRE_LOCK_DEBUG_LOG="$trace"
+  bash "$TSS" ETEST-S32 --to in-progress > "$TEST_TMP/o1" 2>&1 3>&- &
+  local p1=$!
+  # Start the second one only once the first holds the story-status lock.
+  while ! grep -F "acquire $STORY_STATUS_LOCK" "$trace" >/dev/null 2>&1 && [ "$tries" -lt 50 ]; do
+    sleep 0.1; tries=$((tries + 1))
+  done
+  bash "$TSS" ETEST-S33 --to in-progress > "$TEST_TMP/o2" 2>&1 3>&- &
+  local p2=$!
+  wait "$p1" || rc1=$?
+  wait "$p2" || rc2=$?
+  [ "$rc1" -eq 0 ] || { echo "first transition exited $rc1: $(cat "$TEST_TMP/o1")" >&2; false; }
+  [ "$rc2" -eq 0 ] || { echo "second transition exited $rc2: $(cat "$TEST_TMP/o2")" >&2; false; }
+  # The sprint lock is only ever taken inside the story-status lock.
+  awk -v outer="$STORY_STATUS_LOCK" -v inner="$sprint_lock" '
+    $1 == "acquire" && $2 == outer { if (o || i) bad = 1; o = 1 }
+    $1 == "release" && $2 == outer { if (i) bad = 1; o = 0 }
+    $1 == "acquire" && $2 == inner { if (!o) bad = 1; i = 1; n++ }
+    $1 == "release" && $2 == inner { i = 0 }
+    END { exit (bad || n < 2) ? 1 : 0 }
+  ' "$trace" || { echo "unexpected lock order:" >&2; cat "$trace" >&2; false; }
+}
+
+@test "both story writers give up at the configured limit, name lock and limit, change nothing" {
+  command -v yq >/dev/null 2>&1 || skip "yq not installed"
+  _mk_sprint_story "ETEST-S34"
+  _hold_lock "$STORY_STATUS_LOCK" 60 || { echo "holder never got the lock" >&2; false; }
+  local before
+  before="$(_project_state)"
+  export GAIA_SPRINT_LOCK_TIMEOUT=2
+  local name
+  for name in transition set-sprint; do
+    case "$name" in
+      transition) run bash "$TSS" ETEST-S34 --to in-progress ;;
+      set-sprint) run bash "$SSS" ETEST-S34 --sprint other-sprint ;;
+    esac
+    [ "$status" -eq 6 ] || { echo "$name exited $status, want 6: $output" >&2; false; }
+    [[ "$output" == *"$STORY_STATUS_LOCK"*"2s"* ]] \
+      || { echo "$name does not name the lock and the limit: $output" >&2; false; }
+    [ "$(_project_state)" = "$before" ] || { echo "$name changed a file" >&2; false; }
+  done
+  _drop_holder
+}
+
+@test "an unusable wait setting gets the same warning and default in every script" {
+  command -v yq >/dev/null 2>&1 || skip "yq not installed"
+  local bad key n=40 want
+  for bad in 0 601 07 5s -1; do
+    key="ETEST-S$n"; n=$((n + 1))
+    _mk_sprint_story "$key"
+    want="warning: ignoring GAIA_SPRINT_LOCK_TIMEOUT='$bad' (want a whole number from 1 to 600); using 60"
+    GAIA_SPRINT_LOCK_TIMEOUT="$bad" run bash "$SCRIPTS_DIR/sprint-state.sh" get --story "$key"
+    [[ "$output" == *"$want"* ]] || { echo "sprint-state, '$bad': $output" >&2; false; }
+    GAIA_SPRINT_LOCK_TIMEOUT="$bad" run bash "$SSS" "$key" --sprint test-sprint
+    [ "$status" -eq 0 ] || { echo "set-story-sprint, '$bad': $output" >&2; false; }
+    [[ "$output" == *"set-story-sprint.sh: $want"* ]] || { echo "set-story-sprint, '$bad': $output" >&2; false; }
+    GAIA_SPRINT_LOCK_TIMEOUT="$bad" run bash "$TSS" "$key" --to in-progress
+    [ "$status" -eq 0 ] || { echo "transition, '$bad': $output" >&2; false; }
+    [[ "$output" == *"transition-story-status.sh: $want"* ]] || { echo "transition, '$bad': $output" >&2; false; }
+  done
+  # The two ends of the range are accepted without a warning.
+  for bad in 1 600; do
+    GAIA_SPRINT_LOCK_TIMEOUT="$bad" run bash "$SSS" "$key" --sprint test-sprint
+    [ "$status" -eq 0 ] || { echo "set-story-sprint, '$bad': $output" >&2; false; }
+    [[ "$output" != *"ignoring"* ]] || { echo "'$bad' was refused: $output" >&2; false; }
+  done
+}
+
+@test "without flock a dead holder's lock is cleared after 60 s, whatever the wait" {
+  command -v yq >/dev/null 2>&1 || skip "yq not installed"
+  export GAIA_LOCK_FORCE_FALLBACK=1
+  _mk_sprint_story "ETEST-S50"
+  _dead_pid
+  local name
+  for name in transition set-sprint; do
+    # Younger than 60 s: still respected.
+    printf '%s %s\n' "$_DEAD_PID" "$(date +%s)" > "$STORY_STATUS_LOCK"
+    _age_file "$STORY_STATUS_LOCK" 30
+    export GAIA_SPRINT_LOCK_TIMEOUT=2
+    case "$name" in
+      transition) run env PATH="$SAFE_PATH" bash "$TSS" ETEST-S50 --to in-progress ;;
+      set-sprint) run env PATH="$SAFE_PATH" bash "$SSS" ETEST-S50 --sprint other-sprint ;;
+    esac
+    [ "$status" -eq 6 ] || { echo "$name cleared a 30 s old lock ($status): $output" >&2; false; }
+    # Older than 60 s: cleared, although 3 times this wait is 120 s.
+    _age_file "$STORY_STATUS_LOCK" 65
+    export GAIA_SPRINT_LOCK_TIMEOUT=40
+    case "$name" in
+      transition) run env PATH="$SAFE_PATH" bash "$TSS" ETEST-S50 --to in-progress ;;
+      set-sprint) run env PATH="$SAFE_PATH" bash "$SSS" ETEST-S50 --sprint other-sprint ;;
+    esac
+    [ "$status" -eq 0 ] || { echo "$name kept waiting for a dead holder ($status): $output" >&2; false; }
+  done
 }
