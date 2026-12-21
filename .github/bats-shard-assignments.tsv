@@ -485,6 +485,7 @@
 3	setup-root-resolution.bats	3
 3	shell-idioms.bats	1
 3	sm-capacity-check-unchanged.bats	1
+3	sprint-review-changed-suites.bats	17
 3	sprint-state-advance.bats	1
 3	sprint-state-detect-auto-close.bats	1
 3	sprint-state-goals-and-state-machine.bats	3
