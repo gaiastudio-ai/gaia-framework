@@ -98,7 +98,7 @@ This loads the story file, walks all six reviewers in canonical order, writes on
 
 - A story key argument MUST be provided. If missing, fail fast with "usage: /gaia-run-all-reviews [story-key] [--force] [--bind-head <sha>]".
 - The story file MUST be resolvable via the shared `scripts/resolve-story-file.sh` helper which honors the canonical-first contract: `.gaia/artifacts/implementation-artifacts/epic-*/{story_key}-{slug}/story.md` first, then legacy `.gaia/artifacts/implementation-artifacts/epic-*/stories/{story_key}-*.md`, then legacy flat as final fallback. If the helper exits 1 (zero matches), fail with "story file not found for key {story_key}". Do NOT inline-hardcode the `docs/` glob — that breaks on `.gaia/`-canonical projects. After resolving, parse the resolved story file's YAML frontmatter `key:` field and compare it to the explicit story-key argument. If they differ, halt immediately before writing any report, gate row, or register entry.
-- **Story worktree delivery.** The code tree resolved during the round-start sequence (step 1 of the round-start) is passed to every dispatched reviewer as `--worktree {code_tree}` in the skill args string. The orchestrator's own gate writes also use this resolved path to compute `_sha`. `--worktree` must be the LAST option in the args string; its value is the remainder of the string (supports paths with spaces).
+- **Story worktree delivery.** The code tree resolved during the round-start sequence (step 1 of the round-start) is passed to every dispatched reviewer as `--worktree {code_tree}` in the skill args string. The orchestrator's own gate writes also use this resolved path to compute `_sha`. A merged-commit checkout is passed the same way, as `--worktree {code_tree}`; `review-order.sh check-worktree` accepts it, so the reviewers and the gate writes in this skill leave `{merged_commit}` empty. `--worktree` must be the LAST option in the args string; its value is the remainder of the string (supports paths with spaces).
 - The story MUST be in `review` status. If not, fail with "story must be in review status before running reviews".
 - `--force` and `--bind-head <sha>` are the ONLY supported flags. `--bind-head` re-runs every PASSED row bound to a commit other than `<sha>`. Any other flag (e.g., `--frce`) MUST be rejected with a usage error and a non-zero exit (AC-EC2).
 - Reviews MUST run in this exact canonical order — never reordered, never parallel:
@@ -163,7 +163,7 @@ The script emits a single line of JSON: `{"skip":[...],"run":[...]}`. If `--forc
 
 **Substep 2.2b — Round-start sequence.** Before dispatching any gate, record the review round in the findings register. Execute these steps in order:
 
-1. **Resolve the story's code tree.** Read the dev-story checkpoint (`resume-checkpoint.sh read --skill gaia-dev-story --latest`) and extract `.key_variables.worktree_path`, but **only when `.key_variables.story_key` equals the current story key** (parallel stories write their own checkpoints — a mismatched key must fall through). Verify the path still appears in `git worktree list`. Otherwise match `refs/heads/feat/{story_key}-` in `git worktree list --porcelain` and use that worktree only when exactly one entry matches. Fall back to `${PROJECT_PATH}`. The resolved path is the code tree for the round.
+1. **Resolve the story's code tree.** Read the dev-story checkpoint (`resume-checkpoint.sh read --skill gaia-dev-story --latest`) and extract `.key_variables.worktree_path`, but **only when `.key_variables.story_key` equals the current story key** (parallel stories write their own checkpoints — a mismatched key must fall through). Verify the path still appears in `git worktree list`. Otherwise use the worktree `review-order.sh find-worktree --story-key {story_key}` prints: one on a branch of the story — `feat/`, `feature/`, `fix/`, `hotfix/` or `bugfix/`, then the key in any letter case, then `-` or the end of the name. For a merged story with no worktree, pass `--commit <sha>` to this skill: the code tree is then the checkout printed by `review-order.sh commit-checkout --story-key {story_key} --commit <sha>`, which refuses a commit that is not on the integration branch and is never changed by the reviews. Remove it at the end of the round with the same command and `--remove` (a changed checkout is refused and kept). Fall back to `${PROJECT_PATH}`. The resolved path is the code tree for the round.
 
 2. **Call `round-info`** to discover the previous round:
    ```
@@ -210,22 +210,26 @@ HALT on any non-zero exit from a `register-write.sh` subcommand, except `round-i
 
 ```bash
 _wt_arg="{worktree}"   # value of --worktree resolved from round-start step 1; empty when not available
+_commit_arg="{merged_commit}"   # value of --commit (a merged story with no worktree); empty when not given
+_ro="${CLAUDE_PLUGIN_ROOT}/skills/gaia-dev-story/scripts/review-order.sh"
 unset STORY_WORKTREE_PATH
+[ -z "$_wt_arg" ] || [ -z "$_commit_arg" ] || { echo "pass --worktree or --commit, not both" >&2; exit 1; }
 if [ -n "$_wt_arg" ]; then
   [ -d "$_wt_arg" ] || { echo "--worktree path does not exist or is not a directory: $_wt_arg" >&2; exit 1; }
   git -C "$_wt_arg" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
     || { echo "--worktree path is not a git work tree: $_wt_arg" >&2; exit 1; }
-  _wt_branch="$(git -C "$_wt_arg" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
-  case "$_wt_branch" in feat/{story_key}-*) ;; *) echo "--worktree branch '$_wt_branch' does not match expected feat/{story_key}-*" >&2; exit 1 ;; esac
+  "$_ro" check-worktree --story-key "{story_key}" --path "$_wt_arg" || exit 1
   STORY_WORKTREE_PATH="$_wt_arg"
+elif [ -n "$_commit_arg" ]; then
+  _wt_path="$("$_ro" commit-checkout --story-key "{story_key}" --commit "$_commit_arg")" || exit 1
+  STORY_WORKTREE_PATH="$_wt_path"
 else
   _wt_path="$("${CLAUDE_PLUGIN_ROOT}/skills/gaia-dev-story/scripts/review-order.sh" find-worktree --story-key "{story_key}" 2>/dev/null)" \
-    || { echo "cannot resolve story worktree for {story_key} — pass --worktree or ensure a feat/{story_key}-* worktree exists" >&2; exit 1; }
+    || { echo "cannot resolve story worktree for {story_key} — pass --worktree or --commit, or ensure a worktree on a branch of {story_key} exists" >&2; exit 1; }
   [ -d "$_wt_path" ] || { echo "resolved worktree path does not exist: $_wt_path" >&2; exit 1; }
   git -C "$_wt_path" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
     || { echo "resolved worktree is not a git work tree: $_wt_path" >&2; exit 1; }
-  _wt_branch="$(git -C "$_wt_path" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
-  case "$_wt_branch" in feat/{story_key}-*) ;; *) echo "resolved worktree branch '$_wt_branch' does not match expected feat/{story_key}-*" >&2; exit 1 ;; esac
+  "$_ro" check-worktree --story-key "{story_key}" --path "$_wt_path" || exit 1
   STORY_WORKTREE_PATH="$_wt_path"
 fi
 # Derive the project root by walking up from the worktree (canonicalised).
@@ -249,6 +253,8 @@ PROJECT_ROOT="$PROJECT_ROOT" bash ${CLAUDE_PLUGIN_ROOT}/scripts/review-gate.sh u
   --verdict {PASSED|FAILED} --sha "$_sha" --repo "$STORY_WORKTREE_PATH" \
   --report <absolute-path-to-per-review-report> \
   [--execution-evidence <absolute-path-to-execution-evidence.json>]
+# A merged-commit checkout is removed once the row is recorded (never forced).
+[ -z "$_commit_arg" ] || "$_ro" commit-checkout --story-key "{story_key}" --commit "$_commit_arg" --remove
 ```
 
 The `--sha` is obtained from the story worktree resolved during the round-start sequence. Set `STORY_WORKTREE_PATH` to the resolved code tree path before computing `_sha`. The same path is passed to each dispatched reviewer via `--worktree {code_tree}` in the skill args string. If `STORY_WORKTREE_PATH` is unset, empty, or does not resolve to a valid commit, the gate write MUST fail explicitly — never fall back silently to the current working directory or `PROJECT_PATH`.
@@ -287,22 +293,26 @@ For each short_name in run:
 
      ```bash
      _wt_arg="{worktree}"   # value of --worktree resolved from round-start step 1; empty when not available
+     _commit_arg="{merged_commit}"   # value of --commit (a merged story with no worktree); empty when not given
+     _ro="${CLAUDE_PLUGIN_ROOT}/skills/gaia-dev-story/scripts/review-order.sh"
      unset STORY_WORKTREE_PATH
+     [ -z "$_wt_arg" ] || [ -z "$_commit_arg" ] || { echo "pass --worktree or --commit, not both" >&2; exit 1; }
      if [ -n "$_wt_arg" ]; then
        [ -d "$_wt_arg" ] || { echo "--worktree path does not exist or is not a directory: $_wt_arg" >&2; exit 1; }
        git -C "$_wt_arg" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
          || { echo "--worktree path is not a git work tree: $_wt_arg" >&2; exit 1; }
-       _wt_branch="$(git -C "$_wt_arg" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
-       case "$_wt_branch" in feat/{story_key}-*) ;; *) echo "--worktree branch '$_wt_branch' does not match expected feat/{story_key}-*" >&2; exit 1 ;; esac
+       "$_ro" check-worktree --story-key "{story_key}" --path "$_wt_arg" || exit 1
        STORY_WORKTREE_PATH="$_wt_arg"
+     elif [ -n "$_commit_arg" ]; then
+       _wt_path="$("$_ro" commit-checkout --story-key "{story_key}" --commit "$_commit_arg")" || exit 1
+       STORY_WORKTREE_PATH="$_wt_path"
      else
        _wt_path="$("${CLAUDE_PLUGIN_ROOT}/skills/gaia-dev-story/scripts/review-order.sh" find-worktree --story-key "{story_key}" 2>/dev/null)" \
-         || { echo "cannot resolve story worktree for {story_key} — pass --worktree or ensure a feat/{story_key}-* worktree exists" >&2; exit 1; }
+         || { echo "cannot resolve story worktree for {story_key} — pass --worktree or --commit, or ensure a worktree on a branch of {story_key} exists" >&2; exit 1; }
        [ -d "$_wt_path" ] || { echo "resolved worktree path does not exist: $_wt_path" >&2; exit 1; }
        git -C "$_wt_path" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
          || { echo "resolved worktree is not a git work tree: $_wt_path" >&2; exit 1; }
-       _wt_branch="$(git -C "$_wt_path" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
-       case "$_wt_branch" in feat/{story_key}-*) ;; *) echo "resolved worktree branch '$_wt_branch' does not match expected feat/{story_key}-*" >&2; exit 1 ;; esac
+       "$_ro" check-worktree --story-key "{story_key}" --path "$_wt_path" || exit 1
        STORY_WORKTREE_PATH="$_wt_path"
      fi
      _wt_abs="$(cd "$STORY_WORKTREE_PATH" 2>/dev/null && pwd -P)" \
@@ -327,6 +337,8 @@ For each short_name in run:
        --token-estimate {token_estimate_from_throughput_telemetry} \
        --telemetry-round {round_ordinal} \
        --telemetry-run-id {run_id}
+     # A merged-commit checkout is removed once the row is recorded (never forced).
+     [ -z "$_commit_arg" ] || "$_ro" commit-checkout --story-key "{story_key}" --commit "$_commit_arg" --remove
      ```
 
      **Value sources:**
