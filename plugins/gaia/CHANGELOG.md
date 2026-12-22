@@ -3,6 +3,27 @@
 All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https:/keepachangelog.com/en/1.1.0).
 
+## [1.230.0] — 2026-12-22
+
+### Fixed
+
+- (sprint-state) Parallel sprints no longer lose updates: the lock wait is bounded and retries, the sprint-state writers, goal setters and layout migrations all take the sprint lock, and story-status transitions are locked.
+- (git-push) git-push.sh retries a locked remote ref and classifies push failures, so a hook decline is not retried.
+- (review-gate) Review gates record verdicts for fix/ branches and merged commits, a Test Automation PASSED is tied to the tested commit, and an empty test file is reported as no executed test on macOS.
+- (orchestrator) The phase-parallel orchestrator exports its session directory and keeps pre-existing worktrees on admission failure; a sprint run with several stacks and no file marker stops with the dev-story message.
+- (sprint-review) The sprint review runs the changed suites.
+
+## [1.229.0] — 2026-12-16
+
+### Fixed
+
+- (dev-story) Activating the story sprint in concurrent mode now works, and finalize no longer fails when there is no remote; commit titles are cut on a word, not mid-word (#2652, #2657).
+- (dev-story) dod-check.sh --help and unknown flags stop before any check runs; the PR-merge Definition of Done item is not applicable when there is no remote or promotion chain; the declared stack in project-config.yaml is honoured (#2655, #2657).
+- (code-review) The File List check ignores status annotations after file names (#2654).
+- (review) Scanner results are registered only for the lines a story changed; review verdicts are scoped per gate with the resolver authoritative (#2651, #2658).
+- (review-test) The test review is invoked from the main turn only, with one reviewer (#2653).
+- (test-automate) A pending test plan now says how to approve it, and stays UNVERIFIED until then (#2658).
+
 ## [1.228.0] — 2026-11-18
 
 ### Added
