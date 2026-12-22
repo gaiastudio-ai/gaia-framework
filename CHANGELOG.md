@@ -9,6 +9,23 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
 
 ## [Unreleased]
 
+### Parallel sprint runs: no early end, and each run keeps its own session
+
+#### Fixed
+- When the last waiting stories of a phase were already done (or had an
+  invalid key), the parallel scheduler reported the sprint as complete although
+  later phases still had work. The same `next` call now closes the phase,
+  starts the next one and dispatches its stories. The sprint is reported
+  complete only when no phase has waiting or running work.
+- A story that was merged but not done, was put back in the queue and then
+  turned done is now closed out like any other done story: its teammate is shut
+  down, its worktree is removed and its outcome is recorded as done. Later
+  stories are no longer reported as started before it was done.
+- The `/gaia-run-sprint` commands for `next`, `record` and `status` now carry a
+  placeholder for the session path that `plan` prints. They used a shell
+  variable that is empty in a new shell, so with two sprints on one machine a
+  command could act on the other sprint.
+
 ### Sprint file layout changes no longer lose a parallel write
 
 #### Fixed
