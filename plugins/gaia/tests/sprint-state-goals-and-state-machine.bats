@@ -377,47 +377,60 @@ PAYLOAD
 }
 
 # ============================================================
-# set-phase rejects sprint flags
+# set-phase sprint argument (single-file mode)
 # ============================================================
 
-@test "set-phase rejects --sprint" {
+@test "set-phase refuses --sprint naming another sprint" {
   _seed_mismatch_yaml "sprint-82"
   seed_story S1 done
   run "$SCRIPT" set-phase --story S1 --phase 1 --sprint sprint-1
   [ "$status" -eq 1 ]
-  [[ "$output" == *"unknown flag for set-phase: --sprint"* ]]
+  [[ "$output" == *"set-phase: --sprint 'sprint-1' does not name the sprint"* ]]
+  ! grep -q 'phase:' "$YAML"
 }
 
-@test "set-phase rejects --sprint-id" {
+@test "set-phase refuses --sprint-id naming another sprint" {
   _seed_mismatch_yaml "sprint-82"
   seed_story S1 done
   run "$SCRIPT" set-phase --story S1 --phase 1 --sprint-id sprint-1
   [ "$status" -eq 1 ]
-  [[ "$output" == *"unknown flag for set-phase: --sprint-id"* ]]
+  [[ "$output" == *"set-phase: --sprint-id 'sprint-1' does not name the sprint"* ]]
+  ! grep -q 'phase:' "$YAML"
 }
 
-@test "set-phase rejects --sprint with empty value" {
+@test "set-phase refuses --sprint with empty value" {
   _seed_mismatch_yaml "sprint-82"
   seed_story S1 done
   run "$SCRIPT" set-phase --story S1 --phase 1 --sprint ""
   [ "$status" -eq 1 ]
-  [[ "$output" == *"unknown flag for set-phase: --sprint"* ]]
+  [[ "$output" == *"set-phase: --sprint requires a sprint id"* ]]
 }
 
-@test "set-phase rejects --sprint= (equals form)" {
+@test "set-phase refuses --sprint= (equals form)" {
   _seed_mismatch_yaml "sprint-82"
   seed_story S1 done
   run "$SCRIPT" set-phase --story S1 --phase 1 --sprint=
   [ "$status" -eq 1 ]
-  [[ "$output" == *"unknown flag for set-phase: --sprint"* ]]
+  [[ "$output" == *"set-phase: --sprint requires a sprint id"* ]]
 }
 
-@test "set-phase rejects --sprint-id= (equals form)" {
+@test "set-phase refuses --sprint-id= (equals form)" {
   _seed_mismatch_yaml "sprint-82"
   seed_story S1 done
   run "$SCRIPT" set-phase --story S1 --phase 1 --sprint-id=
   [ "$status" -eq 1 ]
-  [[ "$output" == *"unknown flag for set-phase: --sprint-id"* ]]
+  [[ "$output" == *"set-phase: --sprint-id requires a sprint id"* ]]
+}
+
+@test "set-phase accepts --sprint and --sprint-id naming the sprint that holds the story" {
+  _seed_mismatch_yaml "sprint-82"
+  seed_story S1 done
+  run "$SCRIPT" set-phase --story S1 --phase 1 --sprint sprint-82
+  [ "$status" -eq 0 ]
+  grep -q '^    phase: 1$' "$YAML"
+  run "$SCRIPT" set-phase --story S1 --phase 2 --sprint-id=sprint-82
+  [ "$status" -eq 0 ]
+  grep -q '^    phase: 2$' "$YAML"
 }
 
 @test "bare trailing --sprint with no value fails in the parser" {

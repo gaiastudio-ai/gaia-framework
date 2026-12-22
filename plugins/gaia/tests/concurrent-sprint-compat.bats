@@ -303,7 +303,7 @@ YAML
   [ "$snap900" = "$snap900_after" ]
 }
 
-@test "dropping --sprint-id from reconcile misses the non-proxy sprint" {
+@test "reconcile without --sprint-id works on the last activated sprint only" {
   rm -f "$STATE_DIR/sprint-status.yaml"
 
   cat > "$CONFIG_DIR/project-config.yaml" <<YAML
@@ -331,25 +331,30 @@ YAML
   run bash "$SPRINT_STATE" transition --sprint sprint-901 --to active
   [ "$status" -eq 0 ]
 
-  # Inject story into sprint-901 (non-proxy).
-  create_story_file "E900-S6" "sprint-901" "backlog"
-  run bash "$SPRINT_STATE" inject --story E900-S6 --sprint-id sprint-901
+  # Inject a story into sprint-900, which is not the last activated sprint.
+  create_story_file "E900-S6" "sprint-900" "backlog"
+  run bash "$SPRINT_STATE" inject --story E900-S6 --sprint-id sprint-900
   [ "$status" -eq 0 ]
 
   # Update story to in-progress.
-  create_story_file "E900-S6" "sprint-901" "in-progress"
+  create_story_file "E900-S6" "sprint-900" "in-progress"
 
-  # Reconcile WITHOUT --sprint-id — targets the proxy (sprint-900).
-  # The story is in sprint-901's file, so the proxy reconcile finds nothing.
+  # Reconcile WITHOUT --sprint-id works on the last activated sprint
+  # (sprint-901) and names it; sprint-900's file is not reached.
   run bash "$SPRINT_STATE" reconcile
   [ "$status" -eq 0 ]
+  [[ "$output" == *"using sprint sprint-901"* ]]
 
-  # sprint-901's file should NOT have been updated (reconcile hit the proxy).
-  local sprint901_file="$STATE_DIR/sprint-status-sprint-901.yaml"
-  local s901_status
-  s901_status="$(awk '/key:.*E900-S6/{found=1} found && /status:/{gsub(/"/, ""); print $2; exit}' "$sprint901_file")"
-  # Still "backlog" because reconcile without --sprint-id targeted the proxy.
-  [ "$s901_status" = "backlog" ]
+  local sprint900_file="$STATE_DIR/sprint-status-sprint-900.yaml"
+  local s900_status
+  s900_status="$(awk '/key:.*E900-S6/{found=1} found && /status:/{gsub(/"/, ""); print $2; exit}' "$sprint900_file")"
+  [ "$s900_status" = "backlog" ]
+
+  # Naming the sprint reaches it.
+  run bash "$SPRINT_STATE" reconcile --sprint-id sprint-900
+  [ "$status" -eq 0 ]
+  s900_status="$(awk '/key:.*E900-S6/{found=1} found && /status:/{gsub(/"/, ""); print $2; exit}' "$sprint900_file")"
+  [ "$s900_status" = "in-progress" ]
 }
 
 # ============================================================

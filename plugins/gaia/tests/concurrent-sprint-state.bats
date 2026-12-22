@@ -1915,3 +1915,348 @@ YAML
   [ "$interrupted" -gt 0 ]
   [ "$bad" -eq 0 ]
 }
+
+# ============================================================
+# Commands without a sprint argument write the sprint's own file
+# ============================================================
+#
+# Two open sprints: sprint-900 holds E900-S1, sprint-901 (activated last)
+# holds E900-S2, and sprint-status.yaml is a copy of sprint-901. E900-S3
+# belongs to sprint-900 but is in no file yet (for inject).
+
+_unbind_session() {
+  unset GAIA_BINDING_DIR GAIA_BOUND_SPRINT_ID CLAUDE_CODE_SESSION_ID CLAUDE_SESSION_ID
+}
+
+_story_md() {
+  local key="$1" sid="$2" epic="${3:-E900}"
+  local dir="$IMPL_DIR/epic-${epic}-test/${key}-test-story"
+  mkdir -p "$dir"
+  cat > "$dir/story.md" <<MD
+---
+template: 'story'
+key: "${key}"
+epic: "${epic}"
+title: "Test story ${key}"
+status: ready-for-dev
+points: 3
+risk: medium
+sprint_id: ${sid}
+predicted_touch_set: ["gaia-public/plugins/gaia/tests/fixture-${key}.txt"]
+depends_on: []
+blocks: []
+---
+
+> **Status:** ready-for-dev
+MD
+}
+
+_sprint_with_row() {
+  local sid="$1" key="$2" status="${3:-active}"
+  cat > "$STATE_DIR/sprint-status-${sid}.yaml" <<YAML
+sprint_id: "${sid}"
+status: ${status}
+total_points: 3
+goals: []
+stories:
+  - key: "${key}"
+    title: "Test story ${key}"
+    status: "ready-for-dev"
+    points: 3
+    risk: "medium"
+YAML
+}
+
+_seed_two_open_sprints() {
+  _unbind_session
+  set_max_concurrent 2
+  _sprint_with_row sprint-900 E900-S1
+  _sprint_with_row sprint-901 E900-S2
+  cp "$STATE_DIR/sprint-status-sprint-901.yaml" "$STATE_DIR/sprint-status.yaml"
+  write_last_activated sprint-901
+  write_migration_marker sprint-900
+  _story_md E900-S1 '"sprint-900"'
+  _story_md E900-S2 '"sprint-901"'
+  _story_md E900-S3 '"sprint-900"'
+}
+
+# Print one field of one story row: _row_field <file> <key> <field>.
+_row_field() {
+  awk -v k="$2" -v f="$3" '
+    /^[[:space:]]*-[[:space:]]*key:/ { v=$0; sub(/.*key:[[:space:]]*/, "", v); gsub(/"/, "", v); cur=v; next }
+    cur == k && $1 == f ":" { v=$2; gsub(/"/, "", v); print v; exit }
+  ' "$1"
+}
+
+# Checksum of every state file and story file.
+_all_sums() {
+  find "$STATE_DIR" "$IMPL_DIR" -type f \( -name '*.yaml' -o -name 'story.md' \) | LC_ALL=C sort | xargs cksum
+}
+
+@test "unbound set-phase writes the last activated sprint's file and survives a refresh" {
+  _seed_two_open_sprints
+  run bash "$SPRINT_STATE" set-phase --story E900-S2 --phase 2
+  [ "$status" -eq 0 ]
+  [ "$(_row_field "$STATE_DIR/sprint-status-sprint-901.yaml" E900-S2 phase)" = "2" ]
+  [ "$(_row_field "$STATE_DIR/sprint-status.yaml" E900-S2 phase)" = "2" ]
+  run bash "$SPRINT_STATE" set-goals --sprint sprint-901 --goals g
+  [ "$status" -eq 0 ]
+  [ "$(_row_field "$STATE_DIR/sprint-status-sprint-901.yaml" E900-S2 phase)" = "2" ]
+  [ "$(_row_field "$STATE_DIR/sprint-status.yaml" E900-S2 phase)" = "2" ]
+}
+
+@test "unbound set-phase for a story of the other open sprint writes that sprint's file" {
+  _seed_two_open_sprints
+  local before_copy
+  before_copy="$(cksum < "$STATE_DIR/sprint-status.yaml")"
+  run bash "$SPRINT_STATE" set-phase --story E900-S1 --phase 3
+  [ "$status" -eq 0 ]
+  [ "$(_row_field "$STATE_DIR/sprint-status-sprint-900.yaml" E900-S1 phase)" = "3" ]
+  [ "$(cksum < "$STATE_DIR/sprint-status.yaml")" = "$before_copy" ]
+}
+
+@test "unbound transition writes the last activated sprint's file and the copy" {
+  _seed_two_open_sprints
+  run bash "$SPRINT_STATE" transition --story E900-S2 --to in-progress
+  [ "$status" -eq 0 ]
+  [ "$(_row_field "$STATE_DIR/sprint-status-sprint-901.yaml" E900-S2 status)" = "in-progress" ]
+  [ "$(_row_field "$STATE_DIR/sprint-status.yaml" E900-S2 status)" = "in-progress" ]
+}
+
+@test "unbound transition for a story of the other open sprint writes that sprint's file" {
+  _seed_two_open_sprints
+  run bash "$SPRINT_STATE" transition --story E900-S1 --to in-progress
+  [ "$status" -eq 0 ]
+  [ "$(_row_field "$STATE_DIR/sprint-status-sprint-900.yaml" E900-S1 status)" = "in-progress" ]
+  /usr/bin/grep -q '^status: in-progress' "$IMPL_DIR/epic-E900-test/E900-S1-test-story/story.md"
+}
+
+@test "unbound transition into a sprint that is planned writes that sprint's file" {
+  _seed_two_open_sprints
+  sed -i.bak 's/^status: active/status: planned/' "$STATE_DIR/sprint-status-sprint-900.yaml"
+  rm -f "$STATE_DIR/sprint-status-sprint-900.yaml.bak"
+  run bash "$SPRINT_STATE" transition --story E900-S1 --to in-progress
+  [ "$status" -eq 0 ]
+  [ "$(_row_field "$STATE_DIR/sprint-status-sprint-900.yaml" E900-S1 status)" = "in-progress" ]
+}
+
+@test "unbound inject adds the story to the file of its own sprint" {
+  _seed_two_open_sprints
+  # Concurrent sprints may not share an epic: give sprint-901 a story of
+  # another epic so the independence check passes.
+  rm -rf "$IMPL_DIR/epic-E900-test/E900-S2-test-story"
+  _story_md E999-S2 '"sprint-901"' E999
+  _sprint_with_row sprint-901 E999-S2
+  cp "$STATE_DIR/sprint-status-sprint-901.yaml" "$STATE_DIR/sprint-status.yaml"
+  printf '\n## E999 — Other Epic\n' >> "$TEST_DIR/.gaia/artifacts/planning-artifacts/epics-and-stories.md"
+  run bash "$SPRINT_STATE" inject --story E900-S3
+  [ "$status" -eq 0 ]
+  [ "$(_row_field "$STATE_DIR/sprint-status-sprint-900.yaml" E900-S3 status)" = "ready-for-dev" ]
+  [ -z "$(_row_field "$STATE_DIR/sprint-status-sprint-901.yaml" E900-S3 status)" ]
+  [ -z "$(_row_field "$STATE_DIR/sprint-status.yaml" E900-S3 status)" ]
+}
+
+@test "unbound reconcile works on the last activated sprint and names it" {
+  _seed_two_open_sprints
+  local f
+  for f in "$STATE_DIR"/sprint-status*.yaml; do
+    sed -i.bak 's/"ready-for-dev"/"backlog"/' "$f"; rm -f "$f.bak"
+  done
+  run bash "$SPRINT_STATE" reconcile
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"sprint-901"* ]]
+  [ "$(_row_field "$STATE_DIR/sprint-status-sprint-901.yaml" E900-S2 status)" = "ready-for-dev" ]
+  [ "$(_row_field "$STATE_DIR/sprint-status.yaml" E900-S2 status)" = "ready-for-dev" ]
+  [ "$(_row_field "$STATE_DIR/sprint-status-sprint-900.yaml" E900-S1 status)" = "backlog" ]
+}
+
+@test "unbound record-escalation-override lands in the last activated sprint's file and the copy" {
+  _seed_two_open_sprints
+  run bash "$SPRINT_STATE" record-escalation-override --item-ids AI-1 --user t --reason x
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"sprint-901"* ]]
+  /usr/bin/grep -q 'escalation' "$STATE_DIR/sprint-status-sprint-901.yaml"
+  /usr/bin/grep -q 'escalation' "$STATE_DIR/sprint-status.yaml"
+  ! /usr/bin/grep -q 'escalation' "$STATE_DIR/sprint-status-sprint-900.yaml"
+  # A later refresh of the copy keeps it.
+  run bash "$SPRINT_STATE" set-goals --sprint sprint-901 --goals g
+  [ "$status" -eq 0 ]
+  /usr/bin/grep -q 'escalation' "$STATE_DIR/sprint-status.yaml"
+}
+
+@test "unbound record-escalation-override uses the last activated sprint also when it is closed" {
+  _seed_two_open_sprints
+  local f
+  for f in "$STATE_DIR/sprint-status-sprint-901.yaml" "$STATE_DIR/sprint-status.yaml"; do
+    sed -i.bak 's/^status: active/status: closed/' "$f"; rm -f "$f.bak"
+  done
+  run bash "$SPRINT_STATE" record-escalation-override --item-ids AI-2 --user t --reason x
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"sprint-901"* ]]
+  /usr/bin/grep -q 'escalation' "$STATE_DIR/sprint-status-sprint-901.yaml"
+  /usr/bin/grep -q 'escalation' "$STATE_DIR/sprint-status.yaml"
+}
+
+@test "a story without a sprint_id is refused and no file changes" {
+  _seed_two_open_sprints
+  _story_md E900-S2 null
+  local before
+  before="$(_all_sums)"
+  run bash "$SPRINT_STATE" set-phase --story E900-S2 --phase 2
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"sprint_id"* ]]
+  run bash "$SPRINT_STATE" transition --story E900-S2 --to in-progress
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"sprint_id"* ]]
+  [ "$(_all_sums)" = "$before" ]
+}
+
+@test "a story whose sprint file is missing is refused and no file changes" {
+  _seed_two_open_sprints
+  _story_md E900-S2 '"sprint-902"'
+  local before
+  before="$(_all_sums)"
+  run bash "$SPRINT_STATE" set-phase --story E900-S2 --phase 2
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"sprint-902"* ]]
+  run bash "$SPRINT_STATE" transition --story E900-S2 --to in-progress
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"sprint-902"* ]]
+  [ "$(_all_sums)" = "$before" ]
+}
+
+@test "a missing last activated record refuses reconcile and record-escalation-override" {
+  _seed_two_open_sprints
+  rm -f "$STATE_DIR/.last-activated-sprint"
+  local before
+  before="$(_all_sums)"
+  run bash "$SPRINT_STATE" record-escalation-override --item-ids AI-1 --user t --reason x
+  [ "$status" -ne 0 ]
+  run bash "$SPRINT_STATE" reconcile
+  [ "$status" -ne 0 ]
+  [ "$(_all_sums)" = "$before" ]
+}
+
+@test "a transition refused because the row is missing leaves the story file unchanged" {
+  _seed_two_open_sprints
+  # E900-S3 belongs to sprint-900 but has no row there.
+  local story="$IMPL_DIR/epic-E900-test/E900-S3-test-story/story.md" before
+  before="$(_all_sums)"
+  run bash "$SPRINT_STATE" transition --story E900-S3 --to in-progress
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"not found"* ]]
+  [ "$(_all_sums)" = "$before" ]
+  /usr/bin/grep -q '^status: ready-for-dev' "$story"
+}
+
+@test "a refused transition in single-file mode leaves the story file unchanged" {
+  _unbind_session
+  _story_md E900-S7 '"sprint-900"'
+  local story="$IMPL_DIR/epic-E900-test/E900-S7-test-story/story.md"
+  run bash "$SPRINT_STATE" transition --story E900-S7 --to in-progress
+  [ "$status" -ne 0 ]
+  /usr/bin/grep -q '^status: ready-for-dev' "$story"
+}
+
+@test "a limit above 1 before any per-sprint file exists writes sprint-status.yaml as today" {
+  _unbind_session
+  set_max_concurrent 2
+  _story_md E900-S1 '"sprint-900"'
+  run bash "$SPRINT_STATE" set-phase --story E900-S1 --phase 2
+  [ "$status" -eq 0 ]
+  [ "$(_row_field "$STATE_DIR/sprint-status.yaml" E900-S1 phase)" = "2" ]
+  [ "$(_per_sprint_count)" -eq 0 ]
+}
+
+@test "set-phase accepts a sprint argument that names the open sprint holding the story" {
+  _seed_two_open_sprints
+  run bash "$SPRINT_STATE" set-phase --story E900-S1 --phase 4 --sprint sprint-900
+  [ "$status" -eq 0 ]
+  [ "$(_row_field "$STATE_DIR/sprint-status-sprint-900.yaml" E900-S1 phase)" = "4" ]
+  run bash "$SPRINT_STATE" set-phase --story E900-S2 --phase 4 --sprint-id sprint-901
+  [ "$status" -eq 0 ]
+  [ "$(_row_field "$STATE_DIR/sprint-status-sprint-901.yaml" E900-S2 phase)" = "4" ]
+  [ "$(_row_field "$STATE_DIR/sprint-status.yaml" E900-S2 phase)" = "4" ]
+}
+
+@test "set-phase refuses a sprint argument that does not hold the story or does not exist" {
+  _seed_two_open_sprints
+  local before
+  before="$(_all_sums)"
+  run bash "$SPRINT_STATE" set-phase --story E900-S1 --phase 4 --sprint sprint-901
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"E900-S1"* ]]
+  run bash "$SPRINT_STATE" set-phase --story E900-S1 --phase 4 --sprint sprint-999
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"sprint-999"* ]]
+  run bash "$SPRINT_STATE" set-phase --story E900-S1 --phase 4 --sprint ""
+  [ "$status" -ne 0 ]
+  [ "$(_all_sums)" = "$before" ]
+}
+
+@test "set-phase refuses a sprint argument that names a closed sprint" {
+  _seed_two_open_sprints
+  sed -i.bak 's/^status: active/status: closed/' "$STATE_DIR/sprint-status-sprint-900.yaml"
+  rm -f "$STATE_DIR/sprint-status-sprint-900.yaml.bak"
+  local before
+  before="$(_all_sums)"
+  run bash "$SPRINT_STATE" set-phase --story E900-S1 --phase 4 --sprint sprint-900
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"closed"* ]]
+  [ "$(_all_sums)" = "$before" ]
+}
+
+@test "an exported binding still decides the file of an unbound-looking command" {
+  _seed_two_open_sprints
+  mkdir -p "$TEST_DIR/bind"
+  printf 'sprint-900\n' > "$TEST_DIR/bind/bound_sprint_id"
+  GAIA_BINDING_DIR="$TEST_DIR/bind" run bash "$SPRINT_STATE" reconcile
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"last activated"* ]]
+  GAIA_BINDING_DIR="$TEST_DIR/bind" run bash "$SPRINT_STATE" set-phase --story E900-S1 --phase 2
+  [ "$status" -eq 0 ]
+  [ "$(_row_field "$STATE_DIR/sprint-status-sprint-900.yaml" E900-S1 phase)" = "2" ]
+  [ -z "$(_row_field "$STATE_DIR/sprint-status.yaml" E900-S1 phase)" ]
+}
+
+@test "an explicit sprint argument on transition is used as today" {
+  _seed_two_open_sprints
+  run bash "$SPRINT_STATE" transition --story E900-S1 --sprint sprint-900 --to in-progress
+  [ "$status" -eq 0 ]
+  [ "$(_row_field "$STATE_DIR/sprint-status-sprint-900.yaml" E900-S1 status)" = "in-progress" ]
+}
+
+@test "a binding found only through the session id decides the file" {
+  _seed_two_open_sprints
+  export CLAUDE_CODE_SESSION_ID="sprintarg-sess"
+  mkdir -p "$STATE_DIR/sessions/sprintarg-sess"
+  chmod 700 "$STATE_DIR/sessions/sprintarg-sess"
+  printf 'sprint-901\n' > "$STATE_DIR/sessions/sprintarg-sess/bound_sprint_id"
+  run bash "$SPRINT_STATE" set-phase --story E900-S2 --phase 2
+  [ "$status" -eq 0 ]
+  [ "$(_row_field "$STATE_DIR/sprint-status-sprint-901.yaml" E900-S2 phase)" = "2" ]
+  [ "$(_row_field "$STATE_DIR/sprint-status.yaml" E900-S2 phase)" = "2" ]
+  # Bound to the sprint that was not activated last: reconcile works there.
+  printf 'sprint-900\n' > "$STATE_DIR/sessions/sprintarg-sess/bound_sprint_id"
+  local f
+  for f in "$STATE_DIR"/sprint-status*.yaml; do
+    sed -i.bak 's/"ready-for-dev"/"backlog"/' "$f"; rm -f "$f.bak"
+  done
+  run bash "$SPRINT_STATE" reconcile
+  [ "$status" -eq 0 ]
+  [ "$(_row_field "$STATE_DIR/sprint-status-sprint-900.yaml" E900-S1 status)" = "ready-for-dev" ]
+  [ "$(_row_field "$STATE_DIR/sprint-status-sprint-901.yaml" E900-S2 status)" = "backlog" ]
+}
+
+@test "an unbound write waits for the lock of the sprint file it chose" {
+  _seed_two_open_sprints
+  local before
+  before="$(_all_sums)"
+  _hold_lock_until "$STATE_DIR/sprint-status-sprint-900.yaml.lock" "$TEST_DIR/go"
+  GAIA_SPRINT_LOCK_TIMEOUT=1 run bash "$SPRINT_STATE" set-phase --story E900-S1 --phase 2
+  : > "$TEST_DIR/go"
+  wait "$_LOCK_HOLDER" 2>/dev/null || true
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"sprint-status-sprint-900.yaml.lock"* ]]
+  [ "$(_all_sums)" = "$before" ]
+}
