@@ -239,6 +239,78 @@ _not_eligible() {
   _not_eligible
 }
 
+# Put $TEST_TMP/bin first on PATH for the test command. The runner restores the
+# path bats was started with, so that is the one to change.
+_use_fake_bats() {
+  chmod +x "$TEST_TMP/bin/bats"
+  export BATS_SAVED_PATH="$TEST_TMP/bin:${BATS_SAVED_PATH:-$PATH}"
+}
+
+# _failing_bats [quiet]: use a bats that runs the real one and then exits 1, as bats does on some hosts when a file holds no test. With
+# "quiet" the TAP plan is dropped as well, so no line tells what ran.
+_failing_bats() {
+  local real
+  real="$(PATH="${BATS_SAVED_PATH:-$PATH}" command -v bats)"
+  mkdir -p "$TEST_TMP/bin"
+  { printf '#!/bin/sh\n'
+    if [ "${1:-}" = quiet ]; then
+      printf '"%s" "$@" | grep -v "^1\\.\\."\n' "$real"
+    else
+      printf '"%s" "$@"\n' "$real"
+    fi
+    printf 'exit 1\n'; } > "$TEST_TMP/bin/bats"
+  _use_fake_bats
+}
+
+# The check ends without evidence although the test command itself failed.
+_nothing_executed() {
+  _check
+  _exit_is 3
+  [[ "$output" == *"exit code 1"* ]]
+  grep -qF 'no test was executed' "$(_report)"
+  grep -qF '0 passed, 0 failed' "$(_report)"
+  [ "$(jq 'has("head_sha")' "$(_evidence)")" = false ]
+  _not_eligible
+}
+
+@test "check-merged: an empty test file is not a failed test when bats exits non-zero for it" {
+  printf '#!/usr/bin/env bats\n' > "$TREE/tests/listed.bats"
+  _commit empty
+  _failing_bats
+  _nothing_executed
+}
+
+@test "check-merged: an empty test file is not a failed test when bats exits non-zero without a plan" {
+  printf '#!/usr/bin/env bats\n' > "$TREE/tests/listed.bats"
+  _commit empty
+  _failing_bats quiet
+  _nothing_executed
+}
+
+@test "check-merged: all tests skipped is not a failed test when bats exits non-zero" {
+  _bats_file listed 'skip "not here"'
+  _commit skipped
+  _failing_bats
+  _nothing_executed
+}
+
+@test "check-merged: a non-zero exit after an executed test still fails the check" {
+  _failing_bats
+  _check
+  _exit_is 2
+  _not_eligible
+}
+
+@test "check-merged: a test run that times out before any result still fails the check" {
+  mkdir -p "$TEST_TMP/bin"
+  printf '#!/bin/sh\nexec sleep 5\n' > "$TEST_TMP/bin/bats"
+  _use_fake_bats
+  sed 's/timeout_seconds: 60/timeout_seconds: 1/' "$CONFIG" > "$TEST_TMP/short.yaml"
+  _check --config "$TEST_TMP/short.yaml"
+  _exit_is 2
+  _not_eligible
+}
+
 @test "check-merged: skipped tests are not counted as executed" {
   { printf '#!/usr/bin/env bats\n'
     printf '%s\n' '@test "runs" { true; }' '@test "skips" { skip "x"; }'; } > "$TREE/tests/listed.bats"

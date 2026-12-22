@@ -59,6 +59,9 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
 #### Fixed
 - `qa-test-runner.sh` records zero tests, instead of one passed test, when a
   bats run contains no tests.
+- `/gaia-test-automate --check-merged` reports that no test was executed
+  (exit 3), instead of a failed test (exit 2), when a listed file is empty or
+  has only skipped tests and the installed bats exits non-zero for it.
 
 ### Review verdicts: each gate judged on its own findings
 
