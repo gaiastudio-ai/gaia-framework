@@ -218,7 +218,7 @@ Usage:
   sprint-state.sh set-review-justification   --sprint <id> --file <path>
   sprint-state.sh set-shape                  --sprint <id> --shape <thrust|completion-pass>
   sprint-state.sh set-story-sprint           --story <key> --sprint <id>
-  sprint-state.sh set-phase                  --story <key> --phase <n>
+  sprint-state.sh set-phase                  --story <key> --phase <n> [--sprint <id>]
   sprint-state.sh reconcile                  [--sprint-id <id>] [--dry-run]
   sprint-state.sh lint-dependencies          [--sprint-id <id>] [--format json|text]
   sprint-state.sh record-escalation-override --item-ids <ids> --user <name> --reason <text>
@@ -277,6 +277,8 @@ Subcommands:
                     in the yaml. The phase is a scheduling attribute of ONE
                     sprint, so `rollover` deliberately clears it when moving
                     a story between sprints; the next sprint plan re-derives.
+                    `--sprint <id>` (or `--sprint-id <id>`) must name the open
+                    sprint that holds the story; any other id is refused.
   get               Print the story's current status (from the story file)
                     to stdout and exit 0.
   validate          Compare story file status to sprint-status.yaml. Exit 0
@@ -339,6 +341,21 @@ Config:
   SPRINT_STATUS_YAML          overrides the default yaml path (tests).
   GAIA_SPRINT_LOCK_TIMEOUT    seconds a command waits for the sprint-status
                               lock, 1 to 600 (default 60).
+
+Sprint file without a sprint argument:
+  With per-sprint files (sprint-status-<id>.yaml), sprint-status.yaml is only
+  a copy of the last activated sprint. A command given no sprint argument in a
+  session that is not bound to a sprint therefore writes the sprint's own file:
+    set-phase, transition --story, inject   the file of the story's sprint_id,
+                                            which must be an open sprint
+                                            (planned, active, review,
+                                            correction)
+    reconcile, record-escalation-override   the file of the last activated
+                                            sprint, named on stderr
+  When that sprint cannot be determined or its file is missing, the command
+  exits 1 and changes no file. A session binding or an explicit sprint
+  argument decides the file as before. While no per-sprint file exists,
+  sprint-status.yaml is the sprint file and is written directly.
 
 Exit codes:
   0  success
@@ -630,6 +647,123 @@ _resolve_sprint_file() {
   # Priority 3: single-file default (the proxy or the only file).
   printf '%s' "$SPRINT_STATUS_YAML"
   return 0
+}
+
+# _choose_unbound_sprint_file — pick the sprint's own file for a command that
+# changes a sprint but got no sprint argument and no session binding.
+#
+# With per-sprint files, sprint-status.yaml is only a copy of the last
+# activated sprint, and the next refresh of that copy overwrites any change
+# written to it. So, once the per-sprint layout is in use:
+#   * a story command (set-phase, story transition, inject) works on the file
+#     of the story's own sprint_id, which must be an open sprint;
+#   * reconcile and record-escalation-override work on the file of the last
+#     activated sprint (open or closed) and say so on stderr.
+# A pre-set SPRINT_STATUS_YAML that names a per-sprint file, an explicit
+# sprint argument, and a session binding are left as they are (the caller
+# only calls this when the resolver fell back to sprint-status.yaml).
+#
+# On success sets SPRINT_STATUS_YAML, SPRINT_STATUS_LOCK and _GAIA_SPRINT_ARG
+# together. Returns 1 with a message, changing nothing, when the sprint cannot
+# be determined or its file is missing.
+# $1 = subcommand, $2 = story key (may be empty).
+_choose_unbound_sprint_file() {
+  local subcmd="$1" story_key="$2"
+  local state_dir sid="" target="" sst=""
+  state_dir="$(dirname "$SPRINT_STATUS_YAML")"
+
+  [ "$(basename "$SPRINT_STATUS_YAML")" = "sprint-status.yaml" ] || return 0
+  [ "$(_sprint_layout "$state_dir")" = "per-sprint" ] || return 0
+  if [ -n "${GAIA_BINDING_DIR:-}" ] && [ -f "${GAIA_BINDING_DIR}/bound_sprint_id" ]; then
+    return 0
+  fi
+
+  case "$subcmd" in
+    set-phase|transition|inject)
+      [ -n "$story_key" ] || return 0
+      local sf=""
+      sf="$(locate_story_file "$story_key" 2>/dev/null && printf '%s' "$STORY_FILE")" || sf=""
+      if [ -z "$sf" ]; then
+        printf '%s: error: %s: cannot tell which sprint holds %s: no story file found; nothing was changed\n' \
+          "$SCRIPT_NAME" "$subcmd" "$story_key" >&2
+        return 1
+      fi
+      sid="$(read_story_frontmatter_field "$sf" sprint_id 2>/dev/null || true)"
+      case "$sid" in
+        ''|null|'~')
+          printf '%s: error: %s: %s has no sprint_id in %s, so its sprint file is unknown; nothing was changed\n' \
+            "$SCRIPT_NAME" "$subcmd" "$story_key" "$sf" >&2
+          return 1 ;;
+      esac
+      _validate_sprint_id "$sid" || return 1
+      target="$(_sprint_file_path "$state_dir" "$sid")"
+      _check_path_length "$target" || return 1
+      if [ ! -f "$target" ]; then
+        printf '%s: error: %s: %s belongs to sprint %s, which has no sprint file (%s); nothing was changed\n' \
+          "$SCRIPT_NAME" "$subcmd" "$story_key" "$sid" "$target" >&2
+        return 1
+      fi
+      sst="$(_yaml_sprint_status "$target" 2>/dev/null || true)"
+      case "$sst" in
+        planned|active|review|correction) ;;
+        *)
+          printf '%s: error: %s: %s belongs to sprint %s, which is %s, not open; pass the sprint argument to change it; nothing was changed\n' \
+            "$SCRIPT_NAME" "$subcmd" "$story_key" "$sid" "${sst:-of unknown status}" >&2
+          return 1 ;;
+      esac
+      ;;
+    reconcile|record-escalation-override)
+      sid="$(_read_last_activated "$state_dir")"
+      if [ -z "$sid" ]; then
+        printf '%s: error: %s: no sprint given and no last activated sprint recorded in %s; pass the sprint argument; nothing was changed\n' \
+          "$SCRIPT_NAME" "$subcmd" "$state_dir" >&2
+        return 1
+      fi
+      target="$(_sprint_file_path "$state_dir" "$sid")"
+      _check_path_length "$target" || return 1
+      if [ ! -f "$target" ]; then
+        printf '%s: error: %s: the last activated sprint %s has no sprint file (%s); nothing was changed\n' \
+          "$SCRIPT_NAME" "$subcmd" "$sid" "$target" >&2
+        return 1
+      fi
+      printf '%s: %s: no sprint given; using sprint %s, the last activated sprint\n' \
+        "$SCRIPT_NAME" "$subcmd" "$sid" >&2
+      ;;
+    *)
+      return 0 ;;
+  esac
+
+  SPRINT_STATUS_YAML="$target"
+  SPRINT_STATUS_LOCK="${target}.lock"
+  _GAIA_SPRINT_ARG="$sid"
+  return 0
+}
+
+# set-phase with an explicit sprint argument: the resolved file must be that
+# sprint's own file, the sprint must be open and must hold the story.
+# $1 = sprint id, $2 = story key, $3 = flag label.
+_check_set_phase_sprint() {
+  local sid="$1" story_key="$2" label="$3" file_sid="" sst=""
+  if [ -z "$sid" ]; then
+    die "set-phase: $label requires a sprint id"
+  fi
+  if _is_concurrent_mode \
+     && [ "$(_sprint_layout "$(dirname "$SPRINT_STATUS_YAML")")" = "per-sprint" ] \
+     && [ "$(basename "$SPRINT_STATUS_YAML")" = "sprint-status.yaml" ]; then
+    die "set-phase: sprint '$sid' has no sprint file"
+  fi
+  [ -f "$SPRINT_STATUS_YAML" ] || die "set-phase: sprint '$sid' has no sprint file"
+  file_sid="$(read_yaml_sprint_id "$SPRINT_STATUS_YAML" 2>/dev/null || true)"
+  if [ "$file_sid" != "$sid" ]; then
+    die "set-phase: $label '$sid' does not name the sprint in $SPRINT_STATUS_YAML ('${file_sid}')"
+  fi
+  sst="$(_yaml_sprint_status "$SPRINT_STATUS_YAML" 2>/dev/null || true)"
+  case "$sst" in
+    planned|active|review|correction) ;;
+    *) die "set-phase: sprint '$sid' is ${sst:-of unknown status}, not open" ;;
+  esac
+  yaml_has_story_key "$SPRINT_STATUS_YAML" "$story_key" \
+    || die "set-phase: sprint '$sid' does not hold story '$story_key'"
 }
 
 # ---------- Completed-migration marker ----------
@@ -1686,6 +1820,12 @@ do_transition_locked() {
         fi
       fi
     fi
+  fi
+
+  # The sprint file must hold the story's row before the story file is
+  # written, so a refused transition changes no file.
+  if ! yaml_has_story_key "$SPRINT_STATUS_YAML" "$story_key"; then
+    die "story '$story_key' not found in $SPRINT_STATUS_YAML; the story file was not changed"
   fi
 
   # (b, c) Atomic updates: story file first (source of truth), then yaml.
@@ -5944,6 +6084,29 @@ main() {
   # existing writers use it automatically.
   _GAIA_SPRINT_ARG="${reconcile_sprint_id:-}"
   _record_sprint_layout "$(dirname "$SPRINT_STATUS_YAML")"
+
+  # Find the session binding BEFORE the target file and its lock are chosen:
+  # a binding known only through the session id must decide the file, or the
+  # write lands in the compatibility copy and the next refresh loses it.
+  local _sb_provisioned=0
+  if _is_concurrent_mode; then
+    case "$subcmd" in
+      transition|inject|set-goals|update-goals|set-shape|set-phase|\
+      set-review-justification|set-story-sprint|reconcile|\
+      record-escalation-override|init|advance|rollover)
+        if [ -f "${SPRINT_STATE_SCRIPT_DIR}/lib/session-binding.sh" ]; then
+          # shellcheck source=lib/session-binding.sh
+          source "${SPRINT_STATE_SCRIPT_DIR}/lib/session-binding.sh"
+          # Derives from the session id and validates an inherited
+          # GAIA_BINDING_DIR. No session id (CI, scripts): no validation.
+          if provision_binding_dir 2>/dev/null; then
+            _sb_provisioned=1
+          fi
+        fi
+        ;;
+    esac
+  fi
+
   if _is_concurrent_mode; then
     local _resolved_yaml=""
     _resolved_yaml="$(_resolve_sprint_file "${reconcile_sprint_id:-}" 2>/dev/null)" || true
@@ -5979,88 +6142,81 @@ main() {
       set-review-justification|set-story-sprint|reconcile|\
       record-escalation-override|init|advance|rollover)
 
-        # Source the binding library for validate_binding / read_binding.
-        local _sb_lib="${SPRINT_STATE_SCRIPT_DIR}/lib/session-binding.sh"
-        if [ -f "$_sb_lib" ]; then
-          # shellcheck source=lib/session-binding.sh
-          source "$_sb_lib"
+        # The binding library was sourced and the binding dir provisioned
+        # above, before the target file was chosen. Without a session id
+        # (non-interactive context like CI) binding validation is skipped.
+        if [ "$_sb_provisioned" = "1" ]; then
 
-          # Provision binding dir (derives from session ID, validates
-          # inherited GAIA_BINDING_DIR). If no session ID is available,
-          # skip binding validation (non-interactive context like CI).
-          if provision_binding_dir 2>/dev/null; then
+          # Cross-validate env var vs binding file.
+          if ! validate_binding; then
+            exit 1
+          fi
 
-            # Cross-validate env var vs binding file.
-            if ! validate_binding; then
-              exit 1
-            fi
+          # Read binding state once for the guards below.
+          local _bound_id="" _rb_exit=0
+          _bound_id="$(read_binding 2>/dev/null)" || _rb_exit=$?
 
-            # Read binding state once for the guards below.
-            local _bound_id="" _rb_exit=0
-            _bound_id="$(read_binding 2>/dev/null)" || _rb_exit=$?
-
-            # Closed-sprint guard for planning subcommands. Runs BEFORE the
-            # override check because closed-bound refusal takes precedence
-            # over any explicit --sprint override on these subcommands.
-            # Only init/advance/rollover/set-story-sprint are refused;
-            # other mutating subcommands proceed normally.
-            case "$subcmd" in
-              init|advance|rollover|set-story-sprint)
-                if [ "$_rb_exit" -eq 2 ]; then
-                  printf '%s: error: your bound sprint is closed -- start a new session to plan or run the next sprint\n' \
-                    "$SCRIPT_NAME" >&2
-                  exit 1
-                fi
-                ;;
-            esac
-
-            # Per-subcommand --sprint override semantics.
-            if [ -n "$_bound_id" ] && [ -n "${reconcile_sprint_id:-}" ]; then
-              # Check for explicit --sprint override vs binding.
-              if [ "${reconcile_sprint_id}" != "$_bound_id" ]; then
-                case "$subcmd" in
-                  init|advance)
-                    # In a bound session, init/advance with --sprint-id naming no
-                    # existing sprint are refused.
-                    local _override_file=""
-                    _override_file="$(dirname "$SPRINT_STATUS_YAML")/sprint-status-${reconcile_sprint_id}.yaml"
-                    if [ ! -f "$_override_file" ]; then
-                      printf '%s: error: start a new session to plan the next sprint\n' "$SCRIPT_NAME" >&2
-                      exit 1
-                    fi
-                    ;;
-                  set-story-sprint)
-                    # --sprint names the destination sprint, not an override.
-                    # No override log emitted.
-                    ;;
-                  *)
-                    # Verify the target sprint exists and is not closed.
-                    local _override_file=""
-                    _override_file="$(dirname "$SPRINT_STATUS_YAML")/sprint-status-${reconcile_sprint_id}.yaml"
-                    if [ -f "$_override_file" ]; then
-                      local _override_status=""
-                      _override_status="$(yq '.status' "$_override_file" 2>/dev/null)" || _override_status=""
-                      case "$_override_status" in
-                        active|review|correction)
-                          printf 'sprint override: bound=%s target=%s command=%s\n' \
-                            "$_bound_id" "$reconcile_sprint_id" "$subcmd" >&2
-                          ;;
-                        closed)
-                          printf '%s: error: target sprint %s is closed\n' "$SCRIPT_NAME" "$reconcile_sprint_id" >&2
-                          exit 1 ;;
-                        *)
-                          printf '%s: error: target sprint %s has invalid status: %s\n' \
-                            "$SCRIPT_NAME" "$reconcile_sprint_id" "$_override_status" >&2
-                          exit 1 ;;
-                      esac
-                    else
-                      printf '%s: error: target sprint %s does not exist\n' \
-                        "$SCRIPT_NAME" "$reconcile_sprint_id" >&2
-                      exit 1
-                    fi
-                    ;;
-                esac
+          # Closed-sprint guard for planning subcommands. Runs BEFORE the
+          # override check because closed-bound refusal takes precedence
+          # over any explicit --sprint override on these subcommands.
+          # Only init/advance/rollover/set-story-sprint are refused;
+          # other mutating subcommands proceed normally.
+          case "$subcmd" in
+            init|advance|rollover|set-story-sprint)
+              if [ "$_rb_exit" -eq 2 ]; then
+                printf '%s: error: your bound sprint is closed -- start a new session to plan or run the next sprint\n' \
+                  "$SCRIPT_NAME" >&2
+                exit 1
               fi
+              ;;
+          esac
+
+          # Per-subcommand --sprint override semantics.
+          if [ -n "$_bound_id" ] && [ -n "${reconcile_sprint_id:-}" ]; then
+            # Check for explicit --sprint override vs binding.
+            if [ "${reconcile_sprint_id}" != "$_bound_id" ]; then
+              case "$subcmd" in
+                init|advance)
+                  # In a bound session, init/advance with --sprint-id naming no
+                  # existing sprint are refused.
+                  local _override_file=""
+                  _override_file="$(dirname "$SPRINT_STATUS_YAML")/sprint-status-${reconcile_sprint_id}.yaml"
+                  if [ ! -f "$_override_file" ]; then
+                    printf '%s: error: start a new session to plan the next sprint\n' "$SCRIPT_NAME" >&2
+                    exit 1
+                  fi
+                  ;;
+                set-story-sprint)
+                  # --sprint names the destination sprint, not an override.
+                  # No override log emitted.
+                  ;;
+                *)
+                  # Verify the target sprint exists and is not closed.
+                  local _override_file=""
+                  _override_file="$(dirname "$SPRINT_STATUS_YAML")/sprint-status-${reconcile_sprint_id}.yaml"
+                  if [ -f "$_override_file" ]; then
+                    local _override_status=""
+                    _override_status="$(yq '.status' "$_override_file" 2>/dev/null)" || _override_status=""
+                    case "$_override_status" in
+                      active|review|correction)
+                        printf 'sprint override: bound=%s target=%s command=%s\n' \
+                          "$_bound_id" "$reconcile_sprint_id" "$subcmd" >&2
+                        ;;
+                      closed)
+                        printf '%s: error: target sprint %s is closed\n' "$SCRIPT_NAME" "$reconcile_sprint_id" >&2
+                        exit 1 ;;
+                      *)
+                        printf '%s: error: target sprint %s has invalid status: %s\n' \
+                          "$SCRIPT_NAME" "$reconcile_sprint_id" "$_override_status" >&2
+                        exit 1 ;;
+                    esac
+                  else
+                    printf '%s: error: target sprint %s does not exist\n' \
+                      "$SCRIPT_NAME" "$reconcile_sprint_id" >&2
+                    exit 1
+                  fi
+                  ;;
+              esac
             fi
           fi
         fi
@@ -6086,6 +6242,23 @@ main() {
           unset SPRINT_STATUS_YAML
           resolve_paths
           SPRINT_STATUS_LOCK="${SPRINT_STATUS_YAML}.lock"
+        fi
+        ;;
+    esac
+  fi
+
+  # No sprint argument and no binding: in the per-sprint layout, choose the
+  # sprint's own file (and its lock) instead of the compatibility copy. Runs
+  # after a possible reverse migration, which brings back the single file.
+  if _is_concurrent_mode && [ -z "${reconcile_sprint_id:-}" ] \
+     && [ -z "$_GAIA_SPRINT_FLAG_LABEL" ]; then
+    case "$subcmd" in
+      set-phase|transition|inject|reconcile|record-escalation-override)
+        local _before_choice="$SPRINT_STATUS_YAML"
+        _choose_unbound_sprint_file "$subcmd" "$story_key" || exit 1
+        if [ "$SPRINT_STATUS_YAML" != "$_before_choice" ] && [ -f "$SPRINT_STATUS_YAML" ]; then
+          migrate_items_to_stories "$SPRINT_STATUS_YAML" --lock "$SPRINT_STATUS_LOCK" \
+            --timeout "$_SPRINT_LOCK_WAIT"
         fi
         ;;
     esac
@@ -6190,14 +6363,13 @@ main() {
       cmd_inject "$story_key" "${reconcile_sprint_id:-}" "${phase_arg:-}" ;;
     set-phase)
       [ -n "$story_key" ] || die "set-phase requires --story <key>"
-      if [ -n "$_GAIA_SPRINT_FLAG_LABEL" ]; then
-        printf '%s: error: unknown flag for set-phase: %s\n' \
-          "$SCRIPT_NAME" "$_GAIA_SPRINT_FLAG_LABEL" >&2
-        exit 1
-      fi
       # Clearing must be deliberate, never the residue of a forgotten flag.
       [ "$_GAIA_PHASE_FLAG_SEEN" = "1" ] \
         || die "set-phase requires --phase <n> (use --phase \"\" to clear)"
+      # An explicit sprint must be the open sprint that holds the story.
+      if [ -n "$_GAIA_SPRINT_FLAG_LABEL" ]; then
+        _check_set_phase_sprint "$reconcile_sprint_id" "$story_key" "$_GAIA_SPRINT_FLAG_LABEL"
+      fi
       cmd_set_phase "$story_key" "$phase_arg" ;;
     set-story-sprint)
       # Bind a pre-materialized backlog story's sprint_id (currently null)
