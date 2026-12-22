@@ -41,6 +41,25 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
   lifecycle lock, preventing a race when two dev-story runs activate the
   same planned sprint concurrently.
 
+### Test Automation: PASSED is tied to the tested commit
+
+#### Added
+- `/gaia-test-automate --check-merged` runs the test files a merged story
+  lists against a pinned checkout, without changing it, and writes evidence
+  and a report that name the full commit.
+- `qa-test-runner.sh` names the commit of its `--code-tree` in the execution
+  evidence (`head_sha`), and has a `--listed-tests-only` option.
+
+#### Changed
+- `review-gate.sh update` refuses a Test Automation PASSED unless the evidence
+  names the commit the row is bound to and reports at least one executed test.
+  It also refuses it when `jq` is not available. Before, evidence from another
+  commit was accepted. FAILED and the other gates are not affected.
+
+#### Fixed
+- `qa-test-runner.sh` records zero tests, instead of one passed test, when a
+  bats run contains no tests.
+
 ### Review verdicts: each gate judged on its own findings
 
 #### Fixed

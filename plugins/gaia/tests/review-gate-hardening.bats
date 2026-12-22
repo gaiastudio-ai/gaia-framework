@@ -448,13 +448,17 @@ _extract_code_review_link() {
 
 @test "evidence with all per-suite exit_code zero allows PASSED" {
   local ev_file="$TEST_TMP/evidence.json"
-  _write_evidence "$ev_file" '{"suites":[{"name":"unit","required":true,"fail_count":0,"exit_code":0},{"name":"integration","required":true,"fail_count":0,"exit_code":0}]}'
+  # A Test Automation PASSED also needs evidence of the row commit and at least
+  # one executed test.
+  local head="1234567890abcdef1234567890abcdef12345678"
+  _write_evidence "$ev_file" '{"head_sha":"'"$head"'","suites":[{"name":"unit","required":true,"pass_count":2,"fail_count":0,"exit_code":0},{"name":"integration","required":true,"pass_count":1,"fail_count":0,"exit_code":0}]}'
   local report="$TEST_TMP/report.md"
   _write_report "$report"
 
   run bash "$SCRIPT" update \
     --story "$STORY_KEY" \
     --gate "Test Automation" \
+    --sha "$head" \
     --verdict PASSED \
     --report "$report" \
     --execution-evidence "$ev_file"

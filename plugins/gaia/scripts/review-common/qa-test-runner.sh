@@ -5,7 +5,7 @@
 # execution-evidence.json into the per-story workdir.
 #
 # Public API:
-#   qa-test-runner.sh --story-key <key> --workdir <dir> --config <yaml> [--context <ctx>] [--story-file <path> [--require-story-scope]] [--code-tree <path>]
+#   qa-test-runner.sh --story-key <key> --workdir <dir> --config <yaml> [--context <ctx>] [--story-file <path> [--require-story-scope [--listed-tests-only]]] [--code-tree <path>]
 #   qa-test-runner.sh --check-evidence --workdir <dir> [--code-tree <path>]
 #   qa-test-runner.sh --help
 #
@@ -45,7 +45,7 @@ usage() {
 $SCRIPT_NAME — project-config-driven test execution for /gaia-review-qa.
 
 Usage:
-  $SCRIPT_NAME --story-key <key> --workdir <dir> --config <yaml> [--context <ctx>] [--story-file <path> [--require-story-scope]] [--code-tree <path>]
+  $SCRIPT_NAME --story-key <key> --workdir <dir> --config <yaml> [--context <ctx>] [--story-file <path> [--require-story-scope [--listed-tests-only]]] [--code-tree <path>]
   $SCRIPT_NAME --check-evidence --workdir <dir> [--code-tree <path>]
   $SCRIPT_NAME --help
 
@@ -80,8 +80,19 @@ Optional:
                       and the runner exits 3. An optional tier in either
                       state is recorded as skipped rather than run in full. Requires --story-file
                       and the local context.
+  --listed-tests-only Run only the File List entries that are themselves test
+                      files; tests are not discovered from listed sources.
+                      Every listed test must be a .bats file that is part of
+                      the code tree's current commit, otherwise nothing runs
+                      and the runner exits 3. The files are run directly, so
+                      an enabled Test Execution Bridge is not used. Skipped
+                      tests are not counted as passed, and a run that prints
+                      no test results counts zero tests. Requires
+                      --require-story-scope and --code-tree.
   --code-tree <path>  Working directory for tier commands (the story worktree).
                       When absent, tier commands run in the caller's cwd.
+                      When given and inside a git repository, the evidence of
+                      a run names the tree's full HEAD commit in "head_sha".
 
 Behavior:
   - Parses test_execution.tier_{1,2,3}.placement and matches against the
@@ -107,6 +118,7 @@ STORY_FILE=""
 CODE_TREE=""
 CHECK_EVIDENCE=false
 REQUIRE_SCOPE=false
+LISTED_ONLY=false
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -133,6 +145,8 @@ while [ $# -gt 0 ]; do
       CHECK_EVIDENCE=true; shift ;;
     --require-story-scope)
       REQUIRE_SCOPE=true; shift ;;
+    --listed-tests-only)
+      LISTED_ONLY=true; shift ;;
     *) die "unknown flag: $1" ;;
   esac
 done
@@ -231,6 +245,10 @@ if [ "$REQUIRE_SCOPE" = "true" ]; then
   [ -n "$STORY_FILE" ] || die "--require-story-scope requires --story-file"
   [ "$CONTEXT" = "local" ] \
     || die "--require-story-scope applies only in the local context (got '$CONTEXT')"
+fi
+if [ "$LISTED_ONLY" = "true" ]; then
+  [ "$REQUIRE_SCOPE" = "true" ] || die "--listed-tests-only requires --require-story-scope"
+  [ -n "$CODE_TREE" ] || die "--listed-tests-only requires --code-tree"
 fi
 
 # ---------- YAML helpers (awk-based, bash 3.2 portable) ----------
@@ -488,6 +506,44 @@ EOF
   done
 
   printf '%s' "$found"
+}
+
+# Print the absolute path of every File List entry that is itself a test file,
+# once each. Prints nothing when no entry is a test file. Returns 1, with the
+# reason in LISTED_TESTS_ERROR, when a listed test cannot be run as part of the
+# tree's current commit: running the others would leave the story's own list
+# only partly checked.
+# Sets LISTED_TESTS instead of printing, so the error survives the call.
+listed_story_tests() {
+  local tree="$1" src rel
+  shift
+  LISTED_TESTS=""
+  LISTED_TESTS_ERROR=""
+  for src in "$@"; do
+    case "${src##*/}" in
+      *.bats|*.test.*|*_test.*|*.spec.*|*_spec.*|test_*.py) ;;
+      *) continue ;;
+    esac
+    rel="${src#"${tree}"/}"
+    rel="${rel#./}"
+    case "$rel" in
+      *.bats) ;;
+      *) LISTED_TESTS_ERROR="listed test $src is not a .bats file and cannot be run by this check"; return 1 ;;
+    esac
+    # A path outside the tree is never an object of its commit.
+    if [ "$(git -C "$tree" cat-file -t "HEAD:$rel" 2>/dev/null)" != "blob" ] || [ ! -f "$tree/$rel" ] || [ -L "$tree/$rel" ]; then
+      LISTED_TESTS_ERROR="listed test $src is not a file of the code tree's current commit"
+      return 1
+    fi
+    case "
+$LISTED_TESTS" in
+      *"
+$tree/$rel
+"*) ;;
+      *) LISTED_TESTS="${LISTED_TESTS}${tree}/${rel}
+" ;;
+    esac
+  done
 }
 
 # Decide whether a configured tier command runs the SAME test runner the
@@ -834,8 +890,20 @@ TIER_LOG="${WORKDIR}/qa-tier-output-${_head_sha}.log"
 # A re-run overwrites any prior log for this SHA.
 rm -f "$TIER_LOG"
 
+# The commit the evidence names. Only an explicit --code-tree says which tree
+# the run belongs to; without one, or outside git, the evidence names none.
+HEAD_SHA_FIELD=""
+if [ -n "$CODE_TREE" ] && [[ "$_head_sha" =~ ^[0-9a-f]{40}$ ]]; then
+  HEAD_SHA_FIELD="  \"head_sha\": \"${_head_sha}\",
+"
+fi
+
 # Required story scope cannot be honoured by the bridge: it takes no file
 # list, so a bridge call would run whatever the bridge runs in full.
+# The listed-tests-only mode runs its files directly and leaves the bridge out.
+if [ "$LISTED_ONLY" = "true" ]; then
+  BRIDGE_ENABLED=false
+fi
 if [ "$REQUIRE_SCOPE" = "true" ] && [ "$BRIDGE_ENABLED" = "true" ] && [ -n "$BRIDGE_PATH" ]; then
   refuse_unscoped "the Test Execution Bridge is enabled and cannot be narrowed to the story's tests"
 fi
@@ -854,7 +922,7 @@ if [ "$BRIDGE_ENABLED" = "true" ] && [ -n "$BRIDGE_PATH" ]; then
     tier_label="bridge"
     cat > "$EVIDENCE" <<EOF
 {
-  "tier": $(json_str "$tier_label"),
+${HEAD_SHA_FIELD}  "tier": $(json_str "$tier_label"),
   "context": $(json_str "$CONTEXT"),
   "wall_clock_seconds": $wall,
   "skipped": false,
@@ -927,7 +995,14 @@ if [ -n "$STORY_FILE" ] && [ "$CONTEXT" = "local" ]; then
 $_file_list
 EOF
       if [ "${#_files[@]}" -gt 0 ]; then
-        _test_paths="$(discover_story_tests "$_project_path" "${_files[@]}" || true)"
+        if [ "$LISTED_ONLY" = "true" ]; then
+          listed_story_tests "$_project_path" "${_files[@]}" \
+            || refuse_unscoped "$LISTED_TESTS_ERROR"
+          _test_paths="$LISTED_TESTS"
+          [ -n "$_test_paths" ] || refuse_unscoped "the File List names no test file"
+        else
+          _test_paths="$(discover_story_tests "$_project_path" "${_files[@]}" || true)"
+        fi
         if [ -n "$(printf '%s' "$_test_paths" | tr -d '[:space:]')" ]; then
           # Build a bats command from the discovered test files. The command
           # runs through `sh -c`, so a path holding anything beyond plain path
@@ -1092,10 +1167,22 @@ for i in $(seq 0 $((${#ACTIVE_TIERS[@]} - 1))); do
     _bats_pass=$(grep -cE '^ok [0-9]+' "$RT_OUTPUT_FILE" 2>/dev/null || true)
     _bats_fail=$(grep -cE '^not ok [0-9]+' "$RT_OUTPUT_FILE" 2>/dev/null || true)
   fi
+  # An empty bats plan means that no test exists, and a listed-tests-only run
+  # counts results only: neither may fall back to one pass per suite.
+  _count_results_only="$LISTED_ONLY"
+  if [ -f "$RT_OUTPUT_FILE" ] && grep -qE '^1\.\.0([[:space:]]|$)' "$RT_OUTPUT_FILE"; then
+    _count_results_only=true
+  fi
   if [ "${_bats_pass:-0}" -gt 0 ] || [ "${_bats_fail:-0}" -gt 0 ]; then
     # Whole-stream tally wins.
     pass_count=${_bats_pass:-0}
     fail_count=${_bats_fail:-0}
+    if [ "$LISTED_ONLY" = "true" ]; then
+      _bats_skip=$(grep -cE '^ok [0-9]+ .*# skip' "$RT_OUTPUT_FILE" 2>/dev/null || true)
+      pass_count=$((pass_count - ${_bats_skip:-0}))
+    fi
+  elif [ "$_count_results_only" = "true" ]; then
+    : # zero tests ran; a non-zero exit is recorded as a failure below
   else
     # Summary-line runners: "<N> passed" / "<N> failed" — last match wins.
     _case_parse_out=""
@@ -1162,7 +1249,7 @@ suites_json="${suites_json}]"
 
 cat > "$EVIDENCE" <<EOF
 {
-  "tier": $(json_str "$TIER_LABEL"),
+${HEAD_SHA_FIELD}  "tier": $(json_str "$TIER_LABEL"),
   "context": $(json_str "$CONTEXT"),
   "wall_clock_seconds": $wall,
   "skipped": false,

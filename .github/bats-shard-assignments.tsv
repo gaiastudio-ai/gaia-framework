@@ -866,4 +866,5 @@
 5	robot-framework-adapter.bats	3
 1	sprint-plan-doc-and-gates.bats	16
 4	dev-story-activate-story-sprint.bats	3
+4	test-automate-check-merged.bats	8
 2	test-review-main-turn-only.bats	1
