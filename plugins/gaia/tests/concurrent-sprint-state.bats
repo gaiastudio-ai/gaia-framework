@@ -1533,3 +1533,385 @@ SH
   }
   [ "$bad" -eq 0 ]
 }
+
+# ============================================================
+# Layout migrations take the sprint lock
+# ============================================================
+
+# Per-sprint layout under limit $1: sprint-900 in status $2 (with the fixture's
+# story and total_points 10), sprint-899 closed, marker, last-activated, proxy.
+_seed_per_sprint_layout() {
+  set_max_concurrent "$1"
+  sed "s/^status: .*/status: $2/" "$STATE_DIR/sprint-status.yaml" \
+    > "$STATE_DIR/sprint-status-sprint-900.yaml"
+  seed_per_sprint_file "sprint-899" "closed"
+  write_migration_marker "sprint-899"
+  write_last_activated "sprint-900"
+  cp "$STATE_DIR/sprint-status-sprint-900.yaml" "$STATE_DIR/sprint-status.yaml"
+}
+
+# Count the per-sprint files left in the state folder.
+_per_sprint_count() {
+  find "$STATE_DIR" -maxdepth 1 -name 'sprint-status-*.yaml' | wc -l | tr -d ' '
+}
+
+# Hold a lock without writing until the go file appears (or 20 s pass).
+_hold_lock_until() {
+  local lock="$1" go="$2" ready="$1.held" waited=0
+  rm -f "$ready"
+  bash -c '
+    . "$1"
+    acquire_lock "$2" 5 200 || exit 1
+    : > "$3"
+    n=0
+    while [ ! -f "$4" ] && [ "$n" -lt 200 ]; do sleep 0.1; n=$((n + 1)); done
+    release_lock 200
+  ' _ "$SPRINT_STATE_SCRIPT_DIR/lib/acquire-lock.sh" "$lock" "$ready" "$go" \
+    >/dev/null 2>&1 3>&- &
+  _LOCK_HOLDER=$!
+  while [ ! -f "$ready" ] && [ "$waited" -lt 50 ]; do
+    sleep 0.1; waited=$((waited + 1))
+  done
+  [ -f "$ready" ]
+}
+
+@test "forward migration waits for the sprint lock and keeps the writer's update" {
+  set_max_concurrent 2
+  _slow_locked_writer "$STATE_DIR/sprint-status.yaml" 2
+  run bash "$SPRINT_STATE" init --sprint-id sprint-901
+  wait "$_LOCK_HOLDER" || true
+  [ "$status" -eq 0 ]
+  /usr/bin/grep -q '^total_points: 77$' "$STATE_DIR/sprint-status-sprint-900.yaml"
+  /usr/bin/grep -q '^total_points: 77$' "$STATE_DIR/sprint-status.yaml"
+  [ -f "$STATE_DIR/.sprint-migration-complete" ]
+}
+
+@test "reverse migration waits for the per-sprint lock and keeps the writer's update" {
+  _seed_per_sprint_layout 1 active
+  _slow_locked_writer "$STATE_DIR/sprint-status-sprint-900.yaml" 2
+  run bash "$SPRINT_STATE" set-shape --sprint sprint-900 --shape thrust
+  wait "$_LOCK_HOLDER" || true
+  [ "$status" -eq 0 ]
+  [ "$(_per_sprint_count)" -eq 0 ]
+  /usr/bin/grep -q '^total_points: 77$' "$STATE_DIR/sprint-status.yaml"
+  /usr/bin/grep -q '^sprint_shape: thrust$' "$STATE_DIR/sprint-status.yaml"
+}
+
+# Start every sprint-file writer in the background against sprint-900, plus
+# the extra command in "$@"; results go to $TEST_DIR/par/<name>.rc|.out.
+_start_parallel_writers() {
+  _write_justification
+  create_story_file "E900-S2" "sprint-900"
+  mkdir -p "$TEST_DIR/par"
+  local name
+  for name in inject set-goals set-shape set-review-justification to-review extra; do
+    (
+      rc=0
+      case "$name" in
+        inject) bash "$SPRINT_STATE" inject --story E900-S2 --sprint-id sprint-900 ;;
+        extra) [ "$#" -eq 0 ] || bash "$SPRINT_STATE" "$@" ;;
+        *) _run_writer "$name" sprint-900 ;;
+      esac > "$TEST_DIR/par/$name.out" 2>&1 || rc=$?
+      echo "$rc" > "$TEST_DIR/par/$name.rc"
+    ) 3>&- &
+  done
+  wait
+}
+
+# Every writer that exited 0 must have its change in $1.
+_assert_parallel_writers_landed() {
+  local yaml="$1" name bad=0 want
+  for name in inject set-goals set-shape set-review-justification to-review; do
+    [ "$(cat "$TEST_DIR/par/$name.rc")" = "0" ] || continue
+    case "$name" in
+      inject) want='key: "E900-S2"' ;;
+      set-shape) want='^sprint_shape: completion-pass$' ;;
+      *) _assert_writer_landed "$name" "$yaml" && continue
+         bad=$((bad + 1)); echo "$name exited 0 but its change is not in $yaml" >&2; continue ;;
+    esac
+    /usr/bin/grep -q "$want" "$yaml" || {
+      bad=$((bad + 1)); echo "$name exited 0 but its change is not in $yaml" >&2
+    }
+  done
+  [ "$bad" -eq 0 ]
+}
+
+@test "real writers racing a forward migration all land in the per-sprint file" {
+  set_max_concurrent 2
+  sed 's/"in-progress"/"done"/' "$STATE_DIR/sprint-status.yaml" > "$TEST_DIR/s" \
+    && mv "$TEST_DIR/s" "$STATE_DIR/sprint-status.yaml"
+  _start_parallel_writers init --sprint-id sprint-901
+  [ "$(cat "$TEST_DIR/par/extra.rc")" = "0" ]
+  [ -f "$STATE_DIR/.sprint-migration-complete" ]
+  _assert_parallel_writers_landed "$STATE_DIR/sprint-status-sprint-900.yaml"
+}
+
+@test "real writers racing a reverse migration all land in the single file" {
+  _seed_per_sprint_layout 1 active
+  sed 's/"in-progress"/"done"/' "$STATE_DIR/sprint-status-sprint-900.yaml" > "$TEST_DIR/s" \
+    && mv "$TEST_DIR/s" "$STATE_DIR/sprint-status-sprint-900.yaml"
+  _start_parallel_writers
+  [ "$(_per_sprint_count)" -eq 0 ]
+  _assert_parallel_writers_landed "$STATE_DIR/sprint-status.yaml"
+}
+
+@test "a writer queued under the single layout never writes the proxy after a forward migration" {
+  set_max_concurrent 2
+  create_story_file "E900-S2" "sprint-900"
+  _hold_lock_until "$STATE_DIR/sprint-status.yaml.lock" "$TEST_DIR/go"
+  local rc=0
+  bash "$SPRINT_STATE" inject --story E900-S2 --sprint-id sprint-900 \
+    > "$TEST_DIR/out" 2>&1 3>&- &
+  local writer=$!
+  sleep 1
+  # The layout changes while the writer waits, as a forward migration does.
+  cp "$STATE_DIR/sprint-status.yaml" "$STATE_DIR/sprint-status-sprint-900.yaml"
+  write_migration_marker "sprint-900"
+  write_last_activated "sprint-900"
+  : > "$TEST_DIR/go"
+  wait "$writer" || rc=$?
+  wait "$_LOCK_HOLDER" || true
+  if [ "$rc" -eq 0 ]; then
+    /usr/bin/grep -q 'E900-S2' "$STATE_DIR/sprint-status-sprint-900.yaml"
+  else
+    /usr/bin/grep -q 'layout changed' "$TEST_DIR/out"
+    ! /usr/bin/grep -q 'E900-S2' "$STATE_DIR/sprint-status.yaml"
+    ! /usr/bin/grep -q 'E900-S2' "$STATE_DIR/sprint-status-sprint-900.yaml"
+  fi
+}
+
+@test "a writer queued under the per-sprint layout never writes a removed file after a reverse migration" {
+  _seed_per_sprint_layout 2 active
+  create_story_file "E900-S2" "sprint-900"
+  local per="$STATE_DIR/sprint-status-sprint-900.yaml" rc=0
+  _hold_lock_until "${per}.lock" "$TEST_DIR/go"
+  bash "$SPRINT_STATE" inject --story E900-S2 --sprint-id sprint-900 \
+    > "$TEST_DIR/out" 2>&1 3>&- &
+  local writer=$!
+  sleep 1
+  # The layout changes while the writer waits, as a reverse migration does.
+  cp "$per" "$STATE_DIR/sprint-status.yaml"
+  rm -f "$STATE_DIR"/sprint-status-*.yaml "$STATE_DIR/.sprint-migration-complete" \
+    "$STATE_DIR/.last-activated-sprint"
+  : > "$TEST_DIR/go"
+  wait "$writer" || rc=$?
+  wait "$_LOCK_HOLDER" || true
+  [ ! -f "$per" ]
+  if [ "$rc" -eq 0 ]; then
+    /usr/bin/grep -q 'E900-S2' "$STATE_DIR/sprint-status.yaml"
+  else
+    /usr/bin/grep -q 'layout changed' "$TEST_DIR/out"
+    ! /usr/bin/grep -q 'E900-S2' "$STATE_DIR/sprint-status.yaml"
+  fi
+}
+
+@test "forward migration refuses when the sprint lock is held past the limit" {
+  set_max_concurrent 2
+  local before
+  before="$(cat "$STATE_DIR/sprint-status.yaml")"
+  _hold_lock_until "$STATE_DIR/sprint-status.yaml.lock" "$TEST_DIR/go"
+  GAIA_SPRINT_LOCK_TIMEOUT=1 run bash "$SPRINT_STATE" init --sprint-id sprint-901
+  : > "$TEST_DIR/go"
+  wait "$_LOCK_HOLDER" || true
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"forward migration not run"* ]]
+  [[ "$output" == *"sprint-status.yaml.lock"* ]]
+  [[ "$output" == *"within 1 s"* ]]
+  [ "$(_per_sprint_count)" -eq 0 ]
+  [ ! -f "$STATE_DIR/.sprint-migration-complete" ]
+  [ ! -f "$STATE_DIR/.last-activated-sprint" ]
+  [ "$(cat "$STATE_DIR/sprint-status.yaml")" = "$before" ]
+}
+
+@test "reverse migration before a command: a held lock skips it with a message" {
+  _seed_per_sprint_layout 1 active
+  local before
+  before="$(cat "$STATE_DIR/sprint-status.yaml")"
+  # The proxy lock is the last one the migration takes; the command itself
+  # only needs it for the non-fatal proxy refresh.
+  _hold_lock_until "$STATE_DIR/.sprint-proxy.lock" "$TEST_DIR/go"
+  run bash "$SPRINT_STATE" set-shape --sprint sprint-900 --shape thrust
+  : > "$TEST_DIR/go"
+  wait "$_LOCK_HOLDER" || true
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"reverse migration not run"* ]]
+  [[ "$output" == *".sprint-proxy.lock"* ]]
+  [[ "$output" == *"within 2 s"* ]]
+  # The layout did not change; the command's own write went to its file.
+  [ -f "$STATE_DIR/sprint-status-sprint-899.yaml" ]
+  [ -f "$STATE_DIR/.sprint-migration-complete" ]
+  /usr/bin/grep -q '^sprint_shape: thrust$' "$STATE_DIR/sprint-status-sprint-900.yaml"
+  [ "$(cat "$STATE_DIR/sprint-status.yaml")" = "$before" ]
+}
+
+@test "reverse migration after transition --sprint: a held lock keeps the exit code and shows a message" {
+  _seed_per_sprint_layout 1 active
+  seed_per_sprint_file "sprint-899" "review"
+  _hold_lock_until "$STATE_DIR/sprint-status-sprint-900.yaml.lock" "$TEST_DIR/go"
+  GAIA_ALLOW_SPRINT_REVIEW_TO_CLOSED_WITHOUT_SENTINEL=1 GAIA_SPRINT_LOCK_TIMEOUT=1 \
+    run bash "$SPRINT_STATE" transition --sprint sprint-899 --to closed
+  : > "$TEST_DIR/go"
+  wait "$_LOCK_HOLDER" || true
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"reverse migration not run"* ]] || {
+    echo "$output" >&2; false; }
+  /usr/bin/grep -q '^status: closed$' "$STATE_DIR/sprint-status-sprint-899.yaml"
+  [ -f "$STATE_DIR/sprint-status-sprint-900.yaml" ]
+  [ -f "$STATE_DIR/.sprint-migration-complete" ]
+}
+
+# Wait for the given background pids for at most $1 seconds; fail on a hang.
+_wait_all_within() {
+  local limit="$1" pid waited=0
+  shift
+  while [ "$waited" -lt $((limit * 10)) ]; do
+    local alive=0
+    for pid in "$@"; do
+      kill -0 "$pid" 2>/dev/null && alive=1
+    done
+    [ "$alive" -eq 0 ] && return 0
+    sleep 0.1; waited=$((waited + 1))
+  done
+  for pid in "$@"; do kill -9 "$pid" 2>/dev/null || true; done
+  echo "commands still running after ${limit}s" >&2
+  return 1
+}
+
+@test "an activation and a forward migration started together both end" {
+  set_max_concurrent 2
+  sed 's/^status: .*/status: planned/' "$STATE_DIR/sprint-status.yaml" > "$TEST_DIR/s" \
+    && mv "$TEST_DIR/s" "$STATE_DIR/sprint-status.yaml"
+  bash "$SPRINT_STATE" transition --sprint sprint-900 --to active > "$TEST_DIR/a.out" 2>&1 3>&- &
+  local a=$!
+  bash "$SPRINT_STATE" init --sprint-id sprint-901 > "$TEST_DIR/i.out" 2>&1 3>&- &
+  local i=$!
+  # Both must end within the sprint-lock wait limit (60 s).
+  _wait_all_within 60 "$a" "$i"
+  local arc=0; wait "$a" || arc=$?
+  if [ "$arc" -ne 0 ]; then
+    # Queued behind the migration: refused without a change; a retry works.
+    /usr/bin/grep -q 'layout changed' "$TEST_DIR/a.out" || { cat "$TEST_DIR/a.out" >&2; false; }
+    run bash "$SPRINT_STATE" transition --sprint sprint-900 --to active
+    [ "$status" -eq 0 ]
+  fi
+  # Wherever sprint-900 lives now, it is active.
+  if [ -f "$STATE_DIR/sprint-status-sprint-900.yaml" ]; then
+    /usr/bin/grep -q '^status: active$' "$STATE_DIR/sprint-status-sprint-900.yaml"
+  else
+    /usr/bin/grep -q '^status: active$' "$STATE_DIR/sprint-status.yaml"
+  fi
+}
+
+@test "an activation and a reverse migration started together both end" {
+  _seed_per_sprint_layout 1 planned
+  bash "$SPRINT_STATE" transition --sprint sprint-900 --to active > "$TEST_DIR/a.out" 2>&1 3>&- &
+  local a=$!
+  bash "$SPRINT_STATE" set-shape --sprint sprint-900 --shape thrust > "$TEST_DIR/s.out" 2>&1 3>&- &
+  local s=$!
+  _wait_all_within 60 "$a" "$s"
+  [ "$(_per_sprint_count)" -eq 0 ]
+  local arc=0; wait "$a" || arc=$?
+  if [ "$arc" -eq 0 ]; then
+    /usr/bin/grep -q '^status: active$' "$STATE_DIR/sprint-status.yaml"
+  fi
+}
+
+# PATH shims for cp and mv that count their calls and, at call number
+# $SHIM_KILL_AT, do half the work (cp writes the first 3 lines; mv does
+# nothing), send TERM to the shell that ran them and fail.
+_make_interrupt_shims() {
+  mkdir -p "$TEST_DIR/shim"
+  local tool real
+  for tool in cp mv; do
+    real="$(command -v "$tool")"
+    cat > "$TEST_DIR/shim/$tool" <<SH
+#!/usr/bin/env bash
+n=\$(( \$(cat "\$SHIM_COUNT" 2>/dev/null || echo 0) + 1 ))
+printf '%s\n' "\$n" > "\$SHIM_COUNT"
+if [ "\$n" -eq "\$SHIM_KILL_AT" ]; then
+  if [ "$tool" = cp ]; then
+    src=""; dst=""
+    for a in "\$@"; do case "\$a" in -*) ;; *) src="\$dst"; dst="\$a" ;; esac; done
+    [ -f "\$src" ] && head -n 3 "\$src" > "\$dst" 2>/dev/null
+  fi
+  kill -TERM "\$PPID" 2>/dev/null
+  exit 1
+fi
+exec "$real" "\$@"
+SH
+    chmod +x "$TEST_DIR/shim/$tool"
+  done
+}
+
+# True when the file holds the whole fixture sprint: its story and points.
+_sprint_data_complete() {
+  [ -f "$1" ] || return 1
+  /usr/bin/grep -q 'key: "E900-S1"' "$1" && /usr/bin/grep -q '^total_points: 10$' "$1" \
+    && /usr/bin/grep -q 'risk: "medium"' "$1"
+}
+
+@test "a forward migration interrupted at any step leaves the data whole and a re-run finishes it" {
+  set_max_concurrent 2
+  _make_interrupt_shims
+  cp "$STATE_DIR/sprint-status.yaml" "$TEST_DIR/orig.yaml"
+  local k bad=0 interrupted=0
+  for k in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    rm -f "$STATE_DIR"/sprint-status-*.yaml "$STATE_DIR"/.sprint-migration-complete \
+      "$STATE_DIR"/.last-activated-sprint "$TEST_DIR/count"
+    cp "$TEST_DIR/orig.yaml" "$STATE_DIR/sprint-status.yaml"
+    SHIM_COUNT="$TEST_DIR/count" SHIM_KILL_AT="$k" PATH="$TEST_DIR/shim:$PATH" \
+      bash "$SPRINT_STATE" init --sprint-id sprint-901 > "$TEST_DIR/out" 2>&1 3>&- || true
+    # Fewer calls than k: this run was not interrupted, every step is covered.
+    [ "$(cat "$TEST_DIR/count" 2>/dev/null || echo 0)" -ge "$k" ] || break
+    interrupted=$((interrupted + 1))
+    if ! _sprint_data_complete "$STATE_DIR/sprint-status.yaml" \
+       && ! _sprint_data_complete "$STATE_DIR/sprint-status-sprint-900.yaml"; then
+      bad=$((bad + 1)); echo "step $k: no complete copy of the sprint" >&2
+    fi
+    bash "$SPRINT_STATE" init --sprint-id sprint-901 > "$TEST_DIR/out2" 2>&1 3>&- || true
+    if [ ! -f "$STATE_DIR/.sprint-migration-complete" ] \
+       || ! _sprint_data_complete "$STATE_DIR/sprint-status-sprint-900.yaml" \
+       || ! _sprint_data_complete "$STATE_DIR/sprint-status.yaml"; then
+      bad=$((bad + 1)); echo "step $k: the re-run did not finish the migration: $(tail -n 2 "$TEST_DIR/out2")" >&2
+    fi
+  done
+  [ "$interrupted" -gt 0 ]
+  [ "$bad" -eq 0 ]
+}
+
+@test "a reverse migration interrupted at any step leaves the data whole and a re-run finishes it" {
+  _make_interrupt_shims
+  local k bad=0 interrupted=0
+  for k in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    rm -f "$STATE_DIR"/sprint-status-*.yaml "$TEST_DIR/count"
+    cat > "$STATE_DIR/sprint-status.yaml" <<'YAML'
+sprint_id: "sprint-900"
+status: active
+total_points: 10
+goals: []
+stories:
+  - key: "E900-S1"
+    title: "Test story"
+    status: "in-progress"
+    points: 5
+    risk: "medium"
+YAML
+    _seed_per_sprint_layout 1 active
+    SHIM_COUNT="$TEST_DIR/count" SHIM_KILL_AT="$k" PATH="$TEST_DIR/shim:$PATH" \
+      bash "$SPRINT_STATE" set-shape --sprint sprint-900 --shape thrust > "$TEST_DIR/out" 2>&1 3>&- || true
+    [ "$(cat "$TEST_DIR/count" 2>/dev/null || echo 0)" -ge "$k" ] || break
+    interrupted=$((interrupted + 1))
+    if ! _sprint_data_complete "$STATE_DIR/sprint-status.yaml" \
+       && ! _sprint_data_complete "$STATE_DIR/sprint-status-sprint-900.yaml"; then
+      bad=$((bad + 1)); echo "step $k: no complete copy of the sprint" >&2
+    fi
+    bash "$SPRINT_STATE" set-shape --sprint sprint-900 --shape thrust > "$TEST_DIR/out2" 2>&1 3>&- || true
+    if [ "$(_per_sprint_count)" -ne 0 ] || [ -f "$STATE_DIR/.sprint-migration-complete" ] \
+       || ! _sprint_data_complete "$STATE_DIR/sprint-status.yaml" \
+       || ! /usr/bin/grep -q '^sprint_shape: thrust$' "$STATE_DIR/sprint-status.yaml"; then
+      bad=$((bad + 1)); echo "step $k: the re-run did not finish the migration: $(tail -n 2 "$TEST_DIR/out2")" >&2
+    fi
+  done
+  [ "$interrupted" -gt 0 ]
+  [ "$bad" -eq 0 ]
+}

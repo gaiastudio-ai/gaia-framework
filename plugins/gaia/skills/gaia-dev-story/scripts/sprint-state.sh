@@ -520,6 +520,55 @@ _check_path_length() {
   return 0
 }
 
+# ---------- Layout change guard ----------
+#
+# The sprint files use one of two layouts: "single" (sprint-status.yaml only)
+# or "per-sprint" (sprint-status-<id>.yaml files plus a proxy). A migration
+# switches between them under the sprint lock. A writer resolves its file and
+# lock path before it waits for the lock, so after it gets the lock it checks
+# that the layout is still the one it resolved against; otherwise its file is
+# now a proxy or a removed file, and it stops without changing anything.
+
+_GAIA_LAYOUT_AT_START=""
+
+# Print "per-sprint" when any per-sprint state file exists, else "single".
+_sprint_layout() {
+  local state_dir="$1" f
+  for f in "$state_dir"/sprint-status-*.yaml; do
+    [ -f "$f" ] && { printf 'per-sprint'; return 0; }
+  done
+  printf 'single'
+}
+
+# Record the layout. Call it BEFORE the file is resolved, so a migration that
+# lands in between is seen as a change, never missed.
+_record_sprint_layout() {
+  _GAIA_LAYOUT_AT_START="$(_sprint_layout "$1")"
+}
+
+# After a sprint lock is acquired: return 1 with a message when the layout
+# changed since it was recorded. $1 = the acquired lock path.
+_assert_layout_unchanged() {
+  local lock_path="$1"
+  [ -n "$_GAIA_LAYOUT_AT_START" ] || return 0
+  local now
+  now="$(_sprint_layout "$(dirname "$lock_path")")"
+  [ "$now" = "$_GAIA_LAYOUT_AT_START" ] && return 0
+  printf '%s: error: the sprint file layout changed from %s to %s while this command waited for %s; nothing was changed, run the command again\n' \
+    "$SCRIPT_NAME" "$_GAIA_LAYOUT_AT_START" "$now" "$lock_path" >&2
+  return 1
+}
+
+# True when the sprint is still kept in the single file: the layout is single,
+# its per-sprint file does not exist, and the single file holds that sprint.
+# $1 = state dir, $2 = per-sprint path, $3 = sprint id.
+_sprint_in_single_file() {
+  [ ! -f "$2" ] || return 1
+  [ "$(_sprint_layout "$1")" = "single" ] || return 1
+  [ -f "$SPRINT_STATUS_YAML" ] || return 1
+  [ "$(read_yaml_sprint_id "$SPRINT_STATUS_YAML" 2>/dev/null || true)" = "$3" ]
+}
+
 # _resolve_sprint_file — the central resolver for sprint state files.
 #
 # Resolution order (per R19):
@@ -549,6 +598,12 @@ _resolve_sprint_file() {
     local p
     p="$(_sprint_file_path "$state_dir" "$sprint_arg")"
     _check_path_length "$p" || return 1
+    # A limit above 1 before the second sprint exists: the sprint is still
+    # kept in the single file, and the per-sprint file does not exist yet.
+    if _sprint_in_single_file "$state_dir" "$p" "$sprint_arg"; then
+      printf '%s' "$SPRINT_STATUS_YAML"
+      return 0
+    fi
     printf '%s' "$p"
     return 0
   fi
@@ -563,6 +618,10 @@ _resolve_sprint_file() {
       local bp
       bp="$(_sprint_file_path "$state_dir" "$bound_id")"
       _check_path_length "$bp" || return 1
+      if _sprint_in_single_file "$state_dir" "$bp" "$bound_id"; then
+        printf '%s' "$SPRINT_STATUS_YAML"
+        return 0
+      fi
       printf '%s' "$bp"
       return 0
     fi
@@ -643,10 +702,109 @@ _write_last_activated() {
   mv "$tmp" "$p"
 }
 
+# ---------- Migration locks ----------
+#
+# A layout migration copies, replaces and removes sprint files, so it holds
+# every lock a writer of those files can hold, in this order:
+#   1. fd 9 — the single-file sprint lock (sprint-status.yaml.lock)
+#   2. fd 6 — the per-sprint lock of the sprint whose file it copies
+#   3. fd 8 — the sprint lifecycle lock (strict)
+#   4. fd 7 — the compatibility-proxy lock
+# Sprint locks come before the lifecycle lock, as in every other path that
+# takes both, and nothing waits for another lock while it holds the proxy
+# lock, so the order cannot deadlock. A lock that is not free in time stops
+# the migration before it writes anything.
+
+# Message for a migration lock that could not be taken. Names the lock and
+# the limit. $1 = what, $2 = lock path, $3 = limit in seconds, $4 = rc.
+_migration_lock_failed() {
+  local what="$1" lock_path="$2" limit="$3" rc="$4"
+  if [ "$rc" -eq "$ACQUIRE_LOCK_EXIT_TIMEOUT" ]; then
+    printf '%s: error: %s not run: the lock %s was not free within %s s; the sprint files were not changed\n' \
+      "$SCRIPT_NAME" "$what" "$lock_path" "$limit" >&2
+  else
+    printf '%s: error: %s not run: could not take the lock %s (exit %s); the sprint files were not changed\n' \
+      "$SCRIPT_NAME" "$what" "$lock_path" "$rc" >&2
+  fi
+}
+
+# Take the four migration locks. Call it inside a subshell whose traps run
+# _release_migration_locks. Returns the acquire_lock exit code on failure.
+_take_migration_locks() {
+  local what="$1" state_dir="$2" sprint_id="$3"
+  local single_lock="${state_dir}/sprint-status.yaml.lock"
+  local sprint_lock
+  sprint_lock="$(_sprint_file_path "$state_dir" "$sprint_id").lock"
+  local l4_path="${state_dir}/${GAIA_LOCK_L4_PATH}"
+  local l5_path="${state_dir}/${GAIA_LOCK_L5_PATH}"
+  local rc=0
+  acquire_lock "$single_lock" "$_SPRINT_LOCK_WAIT" 9 || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    _migration_lock_failed "$what" "$single_lock" "$_SPRINT_LOCK_WAIT" "$rc"; return "$rc"
+  fi
+  acquire_lock "$sprint_lock" "$_SPRINT_LOCK_WAIT" 6 || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    _migration_lock_failed "$what" "$sprint_lock" "$_SPRINT_LOCK_WAIT" "$rc"; return "$rc"
+  fi
+  acquire_lock "$l4_path" "$GAIA_LOCK_L4_TIMEOUT" 8 --strict || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    _migration_lock_failed "$what" "$l4_path" "$GAIA_LOCK_L4_TIMEOUT" "$rc"; return "$rc"
+  fi
+  acquire_lock "$l5_path" "$GAIA_LOCK_L5_TIMEOUT" 7 || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    _migration_lock_failed "$what" "$l5_path" "$GAIA_LOCK_L5_TIMEOUT" "$rc"; return "$rc"
+  fi
+  return 0
+}
+
+_release_migration_locks() {
+  release_lock 7 2>/dev/null || true
+  release_lock 8 2>/dev/null || true
+  release_lock 6 2>/dev/null || true
+  release_lock 9 2>/dev/null || true
+}
+
+# True when the file parses as YAML (python3 + PyYAML), or, without them,
+# when its first non-comment line looks like a mapping entry.
+_yaml_file_valid() {
+  if python3 -c "import sys,yaml; yaml.safe_load(open(sys.argv[1]))" "$1" 2>/dev/null; then
+    return 0
+  fi
+  awk '/^[^#]/ { print; exit }' "$1" 2>/dev/null | grep -q ':'
+}
+
+# Copy a file into place through a temp file and a rename, so the target is
+# either absent or complete, never partial.
+_copy_atomic() {
+  local src="$1" dst="$2" tmp
+  tmp="$(mktemp "${dst}.XXXXXX")" || return 1
+  _GAIA_TMP_PATHS+=("$tmp")
+  cp "$src" "$tmp" || { rm -f "$tmp"; return 1; }
+  sync "$tmp" 2>/dev/null || true
+  mv "$tmp" "$dst" || { rm -f "$tmp"; return 1; }
+  return 0
+}
+
 # ---------- Forward migration ----------
 
-# Migrate from single-file layout to per-sprint files. Called under L4 (strict).
-# Idempotent: skips when the completed-migration marker is present.
+# Run the forward migration under the migration locks. Returns non-zero, with
+# a message, when a lock is not free in time or the migration fails.
+_run_forward_migration() {
+  local state_dir="$1" existing_id="$2" new_id="$3"
+  _validate_sprint_id "$existing_id" || return 1
+  (
+    trap '_release_migration_locks; _cleanup_tmps' EXIT
+    trap '_release_migration_locks; _cleanup_tmps; exit 130' INT
+    trap '_release_migration_locks; _cleanup_tmps; exit 143' TERM
+    _take_migration_locks "forward migration" "$state_dir" "$existing_id" || exit $?
+    _forward_migration "$state_dir" "$existing_id" "$new_id"
+  )
+}
+
+# Migrate from single-file layout to per-sprint files. Called under the
+# migration locks. Idempotent: skips when the completed-migration marker and
+# the per-sprint file are both present. Every step leaves the sprint data
+# complete in at least one valid file, and a repeated run finishes the job.
 _forward_migration() {
   local state_dir="$1" existing_id="$2" new_id="$3"
 
@@ -654,8 +812,6 @@ _forward_migration() {
   _validate_sprint_id "$existing_id" || return 1
   _validate_sprint_id "$new_id" || return 1
 
-  local marker
-  marker="$(_migration_marker_path "$state_dir")"
   local original="${state_dir}/sprint-status.yaml"
 
   # Idempotent: already migrated — but only if the per-sprint file also exists.
@@ -667,29 +823,24 @@ _forward_migration() {
     return 0
   fi
 
-  # Incomplete migration detection: per-sprint files exist but marker absent
-  # (or marker present but per-sprint file missing). Re-run verification.
+  # Incomplete migration: the per-sprint file exists but the marker is absent
+  # (or not valid). The file is written by a rename, so it is complete, and
+  # since it exists writers use it: keep it when it is valid YAML, and copy
+  # the original only over a file that is not.
   if [ -f "$existing_per_sprint" ]; then
-    # Verify byte-equality and valid YAML.
-    if ! diff -q "$existing_per_sprint" "$original" >/dev/null 2>&1; then
-      # Not byte-equal — re-copy.
-      cp "$original" "$existing_per_sprint"
-      sync "$existing_per_sprint" 2>/dev/null || true
+    if ! _yaml_file_valid "$existing_per_sprint"; then
+      _copy_atomic "$original" "$existing_per_sprint" || return 1
     fi
-    # Verify YAML validity.
-    if ! python3 -c "import sys,yaml; yaml.safe_load(open(sys.argv[1]))" "$existing_per_sprint" 2>/dev/null; then
-      if ! awk '/^[^#]/' "$existing_per_sprint" | head -1 | grep -q ':' 2>/dev/null; then
-        printf '%s: error: forward migration — per-sprint file is not valid YAML: %s\n' \
-          "$SCRIPT_NAME" "$existing_per_sprint" >&2
-        return 1
-      fi
+    if ! _yaml_file_valid "$existing_per_sprint"; then
+      printf '%s: error: forward migration — per-sprint file is not valid YAML: %s\n' \
+        "$SCRIPT_NAME" "$existing_per_sprint" >&2
+      return 1
     fi
-    # Write the completed-migration marker atomically.
-    _write_migration_marker "$state_dir" "$existing_id"
-    # Seed the last-activated record with the already-active sprint.
+    # Seed the last-activated record and the proxy, then write the marker
+    # last, so an interrupted repair is repaired again on the next run.
     _write_last_activated "$state_dir" "$existing_id"
-    # Update the proxy to mirror the existing (already-active) sprint.
-    _write_proxy_from_file "$state_dir" "$existing_per_sprint"
+    _write_proxy_from_file "$state_dir" "$existing_per_sprint" || return 1
+    _write_migration_marker "$state_dir" "$existing_id"
     return 0
   fi
 
@@ -702,8 +853,7 @@ _forward_migration() {
     done
   }
 
-  cp "$original" "$existing_per_sprint" || { _migration_cleanup; return 1; }
-  sync "$existing_per_sprint" 2>/dev/null || true
+  _copy_atomic "$original" "$existing_per_sprint" || return 1
   created_files+=("$existing_per_sprint")
 
   # Post-migration verification: byte-equality and valid YAML.
@@ -714,30 +864,24 @@ _forward_migration() {
     return 1
   fi
 
-  # Verify the per-sprint file parses as valid YAML.
-  if ! python3 -c "import sys,yaml; yaml.safe_load(open(sys.argv[1]))" "$existing_per_sprint" 2>/dev/null; then
-    # Fallback: check with awk if python3 or PyYAML is unavailable.
-    if ! awk '/^[^#]/' "$existing_per_sprint" | head -1 | grep -q ':' 2>/dev/null; then
-      printf '%s: error: forward migration — per-sprint file is not valid YAML\n' "$SCRIPT_NAME" >&2
-      _migration_cleanup
-      return 1
-    fi
+  if ! _yaml_file_valid "$existing_per_sprint"; then
+    printf '%s: error: forward migration — per-sprint file is not valid YAML\n' "$SCRIPT_NAME" >&2
+    _migration_cleanup
+    return 1
   fi
 
-  # Seed the last-activated record with the already-active sprint under L4.
+  # Seed the last-activated record with the already-active sprint.
   _write_last_activated "$state_dir" "$existing_id"
   created_files+=("$(_last_activated_path "$state_dir")")
 
   # Write the proxy (mirrors the already-active sprint).
-  _write_proxy_from_file "$state_dir" "$existing_per_sprint"
+  _write_proxy_from_file "$state_dir" "$existing_per_sprint" || { _migration_cleanup; return 1; }
 
   # Verify the proxy parses as valid YAML.
-  if ! python3 -c "import sys,yaml; yaml.safe_load(open(sys.argv[1]))" "${state_dir}/sprint-status.yaml" 2>/dev/null; then
-    if ! awk '/^[^#]/' "${state_dir}/sprint-status.yaml" | head -1 | grep -q ':' 2>/dev/null; then
-      printf '%s: error: forward migration — proxy is not valid YAML\n' "$SCRIPT_NAME" >&2
-      _migration_cleanup
-      return 1
-    fi
+  if ! _yaml_file_valid "${state_dir}/sprint-status.yaml"; then
+    printf '%s: error: forward migration — proxy is not valid YAML\n' "$SCRIPT_NAME" >&2
+    _migration_cleanup
+    return 1
   fi
 
   # Write the completed-migration marker ONLY after all verification passes.
@@ -748,8 +892,9 @@ _forward_migration() {
 
 # ---------- Reverse migration ----------
 
-# Migrate from per-sprint files back to single-file layout. Called under L4.
-# Precondition: max_concurrent_active = 1, only one sprint remains active.
+# Migrate from per-sprint files back to single-file layout. Called under the
+# migration locks. Precondition: max_concurrent_active = 1, only one sprint
+# remains active.
 _reverse_migration() {
   local state_dir="$1" active_id="$2"
 
@@ -772,37 +917,53 @@ _reverse_migration() {
   fi
 
   # Atomically copy the active sprint's per-sprint file back to sprint-status.yaml.
-  local proxy="${state_dir}/sprint-status.yaml"
-  local tmp
-  tmp="$(mktemp "${proxy}.XXXXXX")"
-  cp "$per_sprint" "$tmp" || { rm -f "$tmp"; return 1; }
-  sync "$tmp" 2>/dev/null || true
-  mv "$tmp" "$proxy" || { rm -f "$tmp"; return 1; }
+  _copy_atomic "$per_sprint" "${state_dir}/sprint-status.yaml" || return 1
 
-  # Remove the active sprint's per-sprint file.
-  rm -f "$per_sprint" 2>/dev/null || true
-
-  # Remove per-sprint files of closed sprints (already archived).
+  # Remove the per-sprint files of closed sprints (already archived).
   local f
   for f in "${state_dir}"/sprint-status-*.yaml; do
     [ -f "$f" ] || continue
-    # Skip lock files and result files.
-    case "$f" in *.lock|*.result) continue ;; esac
+    [ "$f" = "$per_sprint" ] && continue
     rm -f "$f" 2>/dev/null || true
   done
 
-  # Remove the last-activated record.
+  # Remove the last-activated record and the completed-migration marker.
   rm -f "$(_last_activated_path "$state_dir")" 2>/dev/null || true
-
-  # Remove the completed-migration marker.
   rm -f "$(_migration_marker_path "$state_dir")" 2>/dev/null || true
+
+  # Remove the active sprint's per-sprint file last: until it is gone, the
+  # layout stays per-sprint and a repeated run finishes the migration.
+  rm -f "$per_sprint" 2>/dev/null || true
 
   return 0
 }
 
-# Check if reverse migration should run and execute it under L4.
-# Preconditions: max_concurrent_active = 1, per-sprint files exist,
-# only one active sprint remains.
+# Print the id of the one non-closed sprint left in the per-sprint files, or
+# nothing when there are none or more than one.
+_reverse_migration_candidate() {
+  local state_dir="$1"
+  local active_count=0 active_id="" f st
+  for f in "${state_dir}"/sprint-status-*.yaml; do
+    [ -f "$f" ] || continue
+    st="$(_yaml_sprint_status "$f" 2>/dev/null || true)"
+    case "$st" in
+      active|planned|review|correction)
+        active_count=$((active_count + 1))
+        active_id="$(read_yaml_sprint_id "$f" 2>/dev/null || true)"
+        ;;
+    esac
+  done
+  [ "$active_count" -eq 1 ] || return 0
+  [ -n "$active_id" ] || return 0
+  # Validate the ID from the file before it builds any path.
+  _validate_sprint_id "$active_id" 2>/dev/null || return 0
+  printf '%s' "$active_id"
+}
+
+# Check if reverse migration should run and execute it under the migration
+# locks. Preconditions: max_concurrent_active = 1, per-sprint files exist,
+# only one non-closed sprint remains. Returns non-zero, with a message, when
+# a lock is not free in time; the files then keep the per-sprint layout.
 _maybe_reverse_migration() {
   local state_dir="$1"
   local max
@@ -814,38 +975,19 @@ _maybe_reverse_migration() {
   # Per-sprint files must exist (transitional state).
   _per_sprint_files_exist "$state_dir" || return 0
 
-  # Count active sprints across per-sprint files.
-  local active_count=0 active_id=""
-  local f
-  for f in "${state_dir}"/sprint-status-*.yaml; do
-    [ -f "$f" ] || continue
-    case "$f" in *.lock|*.result) continue ;; esac
-    local st=""
-    st="$(_yaml_sprint_status "$f" 2>/dev/null || true)"
-    case "$st" in
-      active|planned|review|correction)
-        active_count=$((active_count + 1))
-        active_id="$(read_yaml_sprint_id "$f" 2>/dev/null || true)"
-        ;;
-    esac
-  done
-
-  # Reverse migration only when exactly one non-closed sprint remains.
-  [ "$active_count" -eq 1 ] || return 0
+  local active_id
+  active_id="$(_reverse_migration_candidate "$state_dir")"
   [ -n "$active_id" ] || return 0
-  # Validate the ID from the file before building paths.
-  _validate_sprint_id "$active_id" 2>/dev/null || return 0
 
-  # Run under L4 (strict mode).
-  local l4_path="${state_dir}/${GAIA_LOCK_L4_PATH}"
   (
-    if ! acquire_lock "$l4_path" "$GAIA_LOCK_L4_TIMEOUT" 8 --strict; then
-      printf '%s: error: reverse migration — lifecycle lock timeout\n' "$SCRIPT_NAME" >&2
-      return "$ACQUIRE_LOCK_EXIT_TIMEOUT"
-    fi
-    trap 'release_lock 8 2>/dev/null || true' EXIT
-    trap 'release_lock 8 2>/dev/null || true; exit 130' INT
-    trap 'release_lock 8 2>/dev/null || true; exit 143' TERM
+    trap '_release_migration_locks; _cleanup_tmps' EXIT
+    trap '_release_migration_locks; _cleanup_tmps; exit 130' INT
+    trap '_release_migration_locks; _cleanup_tmps; exit 143' TERM
+    _take_migration_locks "reverse migration" "$state_dir" "$active_id" || exit $?
+    # Check again under the locks: another command may have run the
+    # migration, or a sprint may have changed status, while this one waited.
+    [ -f "$(_sprint_file_path "$state_dir" "$active_id")" ] || exit 0
+    [ "$(_reverse_migration_candidate "$state_dir")" = "$active_id" ] || exit 0
     _reverse_migration "$state_dir" "$active_id"
   )
 }
@@ -894,6 +1036,9 @@ _update_compatibility_proxy() {
     trap 'release_lock 7 2>/dev/null || true' EXIT
     trap 'release_lock 7 2>/dev/null || true; exit 130' INT
     trap 'release_lock 7 2>/dev/null || true; exit 143' TERM
+    # A reverse migration that ran while this waited has removed the
+    # per-sprint file and made sprint-status.yaml the sprint's own file.
+    [ -f "$per_sprint_file" ] || exit 0
     _write_proxy_from_file "$state_dir" "$per_sprint_file"
   ) || true  # Proxy failure is non-fatal (per-sprint file is authoritative).
 }
@@ -1651,6 +1796,7 @@ cmd_transition() {
     trap 'release_lock 9 2>/dev/null || true; _cleanup_tmps' EXIT
     trap 'release_lock 9 2>/dev/null || true; _cleanup_tmps; exit 130' INT
     trap 'release_lock 9 2>/dev/null || true; _cleanup_tmps; exit 143' TERM
+    _assert_layout_unchanged "$SPRINT_STATUS_LOCK" || exit 1
     do_transition_locked "$story_key" "$to_state"
   )
 }
@@ -2198,6 +2344,7 @@ cmd_inject() {
     trap 'release_lock 9 2>/dev/null || true; _cleanup_tmps' EXIT
     trap 'release_lock 9 2>/dev/null || true; _cleanup_tmps; exit 130' INT
     trap 'release_lock 9 2>/dev/null || true; _cleanup_tmps; exit 143' TERM
+    _assert_layout_unchanged "$SPRINT_STATUS_LOCK" || exit 1
     do_inject_locked "$story_key" "$phase"
   )
 }
@@ -2475,6 +2622,7 @@ cmd_reconcile() {
     trap 'release_lock 9 2>/dev/null || true; _cleanup_tmps' EXIT
     trap 'release_lock 9 2>/dev/null || true; _cleanup_tmps; exit 130' INT
     trap 'release_lock 9 2>/dev/null || true; _cleanup_tmps; exit 143' TERM
+    _assert_layout_unchanged "$SPRINT_STATUS_LOCK" || exit 1
     do_reconcile_locked "$dry_run"
     printf '_RECON_COUNTERS_ %s %s %s\n' "$RECONCILE_CHECKED" "$RECONCILE_DIVERGENCES" "$RECONCILE_ERRORS"
   )
@@ -3084,6 +3232,7 @@ cmd_record_escalation_override() {
     trap 'release_lock 9 2>/dev/null || true; _cleanup_tmps' EXIT
     trap 'release_lock 9 2>/dev/null || true; _cleanup_tmps; exit 130' INT
     trap 'release_lock 9 2>/dev/null || true; _cleanup_tmps; exit 143' TERM
+    _assert_layout_unchanged "$SPRINT_STATUS_LOCK" || exit 1
     do_record_override_locked "$ids_raw" "$user" "$reason"
   )
 }
@@ -3403,6 +3552,7 @@ cmd_set_phase() {
     trap 'release_lock 9 2>/dev/null || true; _cleanup_tmps' EXIT
     trap 'release_lock 9 2>/dev/null || true; _cleanup_tmps; exit 130' INT
     trap 'release_lock 9 2>/dev/null || true; _cleanup_tmps; exit 143' TERM
+    _assert_layout_unchanged "$SPRINT_STATUS_LOCK" || exit 1
     do_set_phase_locked "$story_key" "$new_phase"
   )
 }
@@ -3717,6 +3867,7 @@ _cmd_rollover_concurrent() {
         trap 'release_lock 9 2>/dev/null || true' EXIT
         trap 'release_lock 9 2>/dev/null || true; exit 130' INT
         trap 'release_lock 9 2>/dev/null || true; exit 143' TERM
+        _assert_layout_unchanged "$from_lock" || exit 1
 
         # Rewrite sprint_id in the story file BEFORE removing from
         # source, so a crash never leaves the key only in the target
@@ -4057,35 +4208,18 @@ cmd_init() {
         return 1
       fi
 
-      # Forward migration under L4 if still in single-file mode.
-      local l4_path="${state_dir}/${GAIA_LOCK_L4_PATH}"
+      # Forward migration under the migration locks if still in single-file mode.
       if ! _per_sprint_files_exist "$state_dir"; then
         local existing_id
         existing_id="$(read_yaml_sprint_id "$yaml" 2>/dev/null || true)"
         [ -n "$existing_id" ] || die "${init_verb}: cannot read sprint_id from existing $yaml"
-        (
-          if ! acquire_lock "$l4_path" "$GAIA_LOCK_L4_TIMEOUT" 8 --strict; then
-            printf '%s: error: lifecycle lock timeout during forward migration\n' "$SCRIPT_NAME" >&2
-            exit "$ACQUIRE_LOCK_EXIT_TIMEOUT"
-          fi
-          trap 'release_lock 8 2>/dev/null || true' EXIT
-          trap 'release_lock 8 2>/dev/null || true; exit 130' INT
-          trap 'release_lock 8 2>/dev/null || true; exit 143' TERM
-          _forward_migration "$state_dir" "$existing_id" "$sprint_id"
-        ) || return $?
+        _run_forward_migration "$state_dir" "$existing_id" "$sprint_id" || return $?
       elif ! _migration_is_complete "$state_dir"; then
         # Per-sprint files exist but marker absent — incomplete migration.
         local existing_id
         existing_id="$(read_yaml_sprint_id "$yaml" 2>/dev/null || true)"
-        (
-          if ! acquire_lock "$l4_path" "$GAIA_LOCK_L4_TIMEOUT" 8 --strict; then
-            exit "$ACQUIRE_LOCK_EXIT_TIMEOUT"
-          fi
-          trap 'release_lock 8 2>/dev/null || true' EXIT
-          trap 'release_lock 8 2>/dev/null || true; exit 130' INT
-          trap 'release_lock 8 2>/dev/null || true; exit 143' TERM
-          _forward_migration "$state_dir" "$existing_id" "$sprint_id"
-        ) || return $?
+        [ -n "$existing_id" ] || die "${init_verb}: cannot read sprint_id from existing $yaml"
+        _run_forward_migration "$state_dir" "$existing_id" "$sprint_id" || return $?
       fi
 
       # Seed the new per-sprint file as planned.
@@ -4275,6 +4409,7 @@ _with_sprint_lock() {
     trap 'release_lock 9 2>/dev/null || true; _cleanup_tmps' EXIT
     trap 'release_lock 9 2>/dev/null || true; _cleanup_tmps; exit 130' INT
     trap 'release_lock 9 2>/dev/null || true; _cleanup_tmps; exit 143' TERM
+    _assert_layout_unchanged "${yaml}.lock" || exit 1
     [ -r "$yaml" ] || die "${verb}: yaml not readable: $yaml"
     _assert_sprint_id_matches "$verb" "--sprint" "$sprint_id" "$yaml" "$mismatch_rc"
     "$@"
@@ -4919,6 +5054,7 @@ _cmd_close_single() {
     trap 'release_lock 9 2>/dev/null || true' EXIT
     trap 'release_lock 9 2>/dev/null || true; exit 130' INT
     trap 'release_lock 9 2>/dev/null || true; exit 143' TERM
+    _assert_layout_unchanged "$SPRINT_STATUS_LOCK" || exit 1
 
     # Re-read status under lock.
     local locked_status
@@ -5089,6 +5225,7 @@ _cmd_close_concurrent() {
     trap 'release_lock 9 2>/dev/null || true' EXIT
     trap 'release_lock 9 2>/dev/null || true; exit 130' INT
     trap 'release_lock 9 2>/dev/null || true; exit 143' TERM
+    _assert_layout_unchanged "$l1_path" || exit 1
 
     # Re-read status under L1.
     local locked_status
@@ -5558,6 +5695,7 @@ _cmd_set_story_sprint_clear() {
         trap 'release_lock 9 2>/dev/null || true' EXIT
         trap 'release_lock 9 2>/dev/null || true; exit 130' INT
         trap 'release_lock 9 2>/dev/null || true; exit 143' TERM
+        _assert_layout_unchanged "$cur_lock" || exit 1
         _remove_story_from_yaml "$cur_yaml" "$story_key"
       ) || die "set-story-sprint --clear: failed to remove $story_key from $cur_yaml"
     fi
@@ -5805,6 +5943,7 @@ main() {
   # override SPRINT_STATUS_YAML to point at the per-sprint file so all
   # existing writers use it automatically.
   _GAIA_SPRINT_ARG="${reconcile_sprint_id:-}"
+  _record_sprint_layout "$(dirname "$SPRINT_STATUS_YAML")"
   if _is_concurrent_mode; then
     local _resolved_yaml=""
     _resolved_yaml="$(_resolve_sprint_file "${reconcile_sprint_id:-}" 2>/dev/null)" || true
@@ -5943,6 +6082,7 @@ main() {
         if ! _is_concurrent_mode; then
           # Reverse migration completed — fall back to single file.
           # Clear SPRINT_STATUS_YAML so resolve_paths re-resolves it.
+          _record_sprint_layout "$_rm_state_dir"
           unset SPRINT_STATUS_YAML
           resolve_paths
           SPRINT_STATUS_LOCK="${SPRINT_STATUS_YAML}.lock"

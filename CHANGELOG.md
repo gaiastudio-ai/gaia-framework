@@ -9,6 +9,28 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
 
 ## [Unreleased]
 
+### Sprint file layout changes no longer lose a parallel write
+
+#### Fixed
+- The move to per-sprint files (when a second sprint starts) and the move back
+  to a single file (when the limit returns to 1) now hold the sprint locks
+  before they copy, replace or remove a sprint file. A command writing the
+  sprint at the same time is no longer silently lost.
+- A command that was waiting for the sprint lock while the layout changed now
+  stops with a message and changes nothing, instead of writing the proxy or a
+  removed file and reporting success. Run it again.
+- When a sprint lock is held past its wait limit, the layout change does not
+  run and the message names the lock and the limit. `init` exits non-zero; a
+  command whose own change was already saved keeps its exit code.
+- Both layout changes copy through a temporary file, so an interrupted change
+  always leaves the sprint complete in at least one file, and a repeated run
+  finishes it. An interrupted move to per-sprint files now keeps the
+  per-sprint file instead of copying the older single file over it.
+- With a limit above 1 but only one sprint so far, `set-goals`, `set-shape`,
+  `set-review-justification` and `transition --sprint` with `--sprint` now
+  use the single sprint file instead of failing on a per-sprint file that
+  does not exist yet.
+
 ### Changed
 - dev-story Step 2a now resolves the story's own sprint file in concurrent
   mode and auto-activates it, instead of reading the compatibility proxy.
