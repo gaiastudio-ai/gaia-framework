@@ -89,9 +89,12 @@
       <p>Steps 2-4 repeat until every story in every phase has reported a
       final outcome.</p>
 
-      <p>When two sprints share the same machine, each run captures the session
-      path from the plan step and passes it to every subsequent scheduler call,
-      so the two runs never read each other's state.</p>
+      <p>The plan step prints a <code>session=&lt;path&gt;</code> line. Each
+      later scheduler call (admit, report, and the status check) is given that
+      literal path as <code>GAIA_SESSION_DIR</code>, so each call uses the
+      session directory of its own run even when two sprints share one
+      machine. Every call runs in its own shell, so a variable set in the plan
+      step does not carry over.</p>
 
       <h2>Turning concurrency on</h2>
 

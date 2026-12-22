@@ -1173,3 +1173,258 @@ CFG
   [[ "$next2" != *"dispatch story=K3"* ]] \
     || { printf 'next dispatched done story K3 in phase 2:\n%s\n' "$next2" >&2; return 1; }
 }
+
+# ---------------------------------------------------------------------------
+# A phase that empties without a dispatch, a re-queued story that turns done,
+# and the session path in the commands of the skill.
+#
+# These tests run the script itself, one process per call, with the real
+# dispatch and worktree libraries. Each fixture has its own project root,
+# TMPDIR and worktree parent.
+# ---------------------------------------------------------------------------
+
+# _step_env <name> — an isolated project, TMPDIR and session under TEST_TMP.
+# Sets FX. A missing script or lock tool is a failure, never a skip.
+_step_env() {
+  [ -f "$ORCH" ] || { printf 'script under test is missing: %s\n' "$ORCH" >&2; return 1; }
+  local flock_dir
+  flock_dir="$(_ensure_flock)" || { printf 'no flock provider (flock binary or python3 shim) available\n' >&2; return 1; }
+  FX="$TEST_TMP/$1"
+  mkdir -p "$FX/tmp" "$FX/session" "$FX/proj/.gaia/config" "$FX/bin"
+  printf 'ci_cd:\n  promotion_chain:\n    - branch: staging\n' \
+    > "$FX/proj/.gaia/config/project-config.yaml"
+  # Exit 4 means "merged but not done".
+  printf '#!/usr/bin/env bash\nexit 4\n' > "$FX/bin/audit"
+  chmod +x "$FX/bin/audit"
+  export PATH="${flock_dir}:$PATH"
+  export PROJECT_ROOT="$FX/proj" TMPDIR="$FX/tmp" GAIA_SESSION_DIR="$FX/session"
+  export GAIA_PPO_AUDIT_CMD="$FX/bin/audit"
+}
+
+_step() { "$BASH" "$ORCH" "$@" 2>/dev/null; }
+
+# _set_done <yaml> <key> — turn one story done in the sprint file.
+_set_done() {
+  awk -v key="$2" '
+    /- key:/ { cur=$NF }
+    cur==key && /^    status:/ { print "    status: done"; next }
+    { print }
+  ' "$1" > "$1.tmp" && mv "$1.tmp" "$1"
+}
+
+_has()   { [[ "$1" == *"$2"* ]] || { printf 'expected "%s" in:\n%s\n' "$2" "$1" >&2; return 1; }; }
+_hasnt() { [[ "$1" != *"$2"* ]] || { printf 'unexpected "%s" in:\n%s\n' "$2" "$1" >&2; return 1; }; }
+
+@test "last story of a phase turned done: the same next call starts the next phase" {
+  _step_env skip-advance
+  local repo yaml out
+  repo="$(_mk_repo "$FX/repo")"
+  yaml="$(_mk_yaml_with_titles "$FX/sprint.yaml" "K1:1:Alpha" "K2:2:Beta")"
+  _step plan --repo "$repo" --yaml "$yaml" --slots 2 >/dev/null
+  _set_done "$yaml" K1
+
+  out="$(_step next)"
+  _has "$out" "event=story_skipped story=K1 reason=already-done"
+  _has "$out" "event=phase_complete phase=1"
+  _has "$out" "event=phase_start phase=2"
+  _has "$out" "dispatch story=K2 phase=2"
+  _has "$out" "barrier phase=2 waiting=1"
+  _hasnt "$out" "sprint_complete"
+  # A skipped story that was never dispatched gets no outcome.
+  _hasnt "$out" "event=story_complete"
+}
+
+@test "a whole middle phase turned done is passed in the same next call" {
+  _step_env skip-two
+  local repo yaml out
+  repo="$(_mk_repo "$FX/repo")"
+  yaml="$(_mk_yaml_with_titles "$FX/sprint.yaml" "K1:1:Alpha" "K2:2:Beta" "K3:3:Gamma")"
+  _step plan --repo "$repo" --yaml "$yaml" --slots 2 >/dev/null
+  _set_done "$yaml" K1
+  _set_done "$yaml" K2
+
+  out="$(_step next)"
+  _has "$out" "event=phase_complete phase=2"
+  _has "$out" "dispatch story=K3 phase=3"
+  _hasnt "$out" "sprint_complete"
+}
+
+@test "a phase with only an invalid key is refused and the next phase starts in the same call" {
+  _step_env bad-key
+  local repo yaml out
+  repo="$(_mk_repo "$FX/repo")"
+  yaml="$(_mk_yaml_with_titles "$FX/sprint.yaml" "K..1:1:Alpha" "K2:2:Beta")"
+  _step plan --repo "$repo" --yaml "$yaml" --slots 2 >/dev/null
+
+  out="$(_step next)"
+  _has "$out" "event=story_refused story=K..1 phase=1 outcome=invalid-key"
+  _has "$out" "dispatch story=K2 phase=2"
+  _hasnt "$out" "sprint_complete"
+}
+
+@test "all remaining stories turned done: next prints sprint_complete once" {
+  _step_env all-done
+  local repo yaml out
+  repo="$(_mk_repo "$FX/repo")"
+  yaml="$(_mk_yaml_with_titles "$FX/sprint.yaml" "K1:1:Alpha" "K2:2:Beta")"
+  _step plan --repo "$repo" --yaml "$yaml" --slots 2 >/dev/null
+  _set_done "$yaml" K1
+  _set_done "$yaml" K2
+
+  out="$(_step next)"
+  _hasnt "$out" "dispatch story="
+  [ "$(grep -c '^sprint_complete$' <<<"$out")" -eq 1 ] \
+    || { printf 'expected one sprint_complete:\n%s\n' "$out" >&2; return 1; }
+}
+
+@test "a skipped last story does not end the phase while a sibling still runs" {
+  _step_env sibling
+  local repo yaml out
+  repo="$(_mk_repo "$FX/repo")"
+  yaml="$(_mk_yaml_with_titles "$FX/sprint.yaml" \
+    "K1:1:Alpha" "K2:1:Beta" "K3:1:Gamma" "K4:2:Delta")"
+  _step plan --repo "$repo" --yaml "$yaml" --slots 2 >/dev/null
+  _has "$(_step next)" "barrier phase=1 waiting=2"
+  _set_done "$yaml" K3
+
+  # K3 frees the queue, but K2 is still running: hold the barrier.
+  _step record K1 "done" >/dev/null
+  out="$(_step next)"
+  _has "$out" "event=story_skipped story=K3"
+  _has "$out" "barrier phase=1 waiting=1"
+  _hasnt "$out" "event=phase_complete"
+  _hasnt "$out" "sprint_complete"
+
+  _step record K2 "done" >/dev/null
+  _has "$(_step next)" "dispatch story=K4 phase=2"
+}
+
+@test "a re-queued merged story that turns done is closed out like any done story" {
+  _step_env requeued-done
+  local repo yaml out wt
+  repo="$(_mk_repo "$FX/repo")"
+  yaml="$(_mk_yaml_with_titles "$FX/sprint.yaml" \
+    "K1:1:Alpha:review" "K2:1:Beta" "K3:1:Gamma" "K4:1:Delta")"
+  _step plan --repo "$repo" --yaml "$yaml" --slots 2 >/dev/null
+  out="$(_step next)"
+  _has "$out" "dispatch story=K1"
+  wt="$(sed -n 's/^dispatch story=K1 .*worktree=\([^ ]*\) .*/\1/p' <<<"$out")"
+
+  _has "$(_step record K1 merged)" "outcome=resume-requeued"
+  # The state the clean-up has to remove is really there first.
+  [ -n "$wt" ] && [ -d "$wt" ]
+  [ -f "$FX/session/ppo-state/mndopen-K1" ]
+  [ -f "$FX/session/registry/tm-bash-dev-K1" ]
+  [ -f "$FX/session/ppo-live-teammates/tm-bash-dev-K1" ]
+  _set_done "$yaml" K1
+
+  out="$(_step next)"
+  _has "$out" "event=story_skipped story=K1 reason=already-done"
+  _has "$out" "event=story_complete story=K1 phase=1 outcome=done"
+  _has "$out" "dispatch story=K3"
+  _hasnt "$out" "backfill_before_done"
+  [ ! -e "$FX/session/ppo-state/mndopen-K1" ] || { echo "open mark left" >&2; return 1; }
+  [ ! -e "$FX/session/registry/tm-bash-dev-K1" ] || { echo "teammate left in the registry" >&2; return 1; }
+  [ ! -e "$FX/session/ppo-live-teammates/tm-bash-dev-K1" ] || { echo "teammate still tracked as live" >&2; return 1; }
+  [ ! -e "$wt" ] || { echo "worktree left: $wt" >&2; return 1; }
+
+  _step record K2 "done" >/dev/null
+  out="$(_step next)"
+  _has "$out" "dispatch story=K4"
+  _hasnt "$out" "backfill_before_done"
+  [ "$(grep -c '^story=K1 ' <<<"$(_step report)")" -eq 1 ] \
+    || { echo "K1 must have exactly one outcome" >&2; return 1; }
+}
+
+# _skill_command <verb> — the fenced command of the skill that runs <verb> on
+# the scheduler, without its list indent and with line continuations joined.
+_skill_command() {
+  awk -v verb="$1" '
+    /^ *```bash$/ { inside=1; buf=""; next }
+    /^ *```$/ {
+      if (inside && buf ~ ("phase-parallel-orchestrator\\.sh\" +" verb "( |\n)")) printf "%s", buf
+      inside=0; next
+    }
+    inside {
+      line=$0; sub(/^ +/, "", line)
+      if (line ~ /\\$/) { sub(/\\$/, "", line); buf=buf line } else buf=buf line "\n"
+    }
+  ' "$PLUGIN_ROOT/skills/gaia-run-sprint/SKILL.md"
+}
+
+# _run_skill_command <verb> <session> [<key> <outcome>] — fill in the
+# placeholders and run the command in a new shell that has no session variable.
+_run_skill_command() {
+  local cmd
+  cmd="$(_skill_command "$1")"
+  [ -n "$cmd" ] || { printf 'no %s command in the skill\n' "$1" >&2; return 1; }
+  cmd="${cmd//<session-path>/$2}"
+  cmd="${cmd//<key>/${3:-}}"
+  cmd="${cmd//<done|failed|timeout|merged|deferred>/${4:-}}"
+  env -u GAIA_SESSION_DIR -u PPO_SESSION CLAUDE_PLUGIN_ROOT="$PLUGIN_ROOT" \
+    "$BASH" -c "$cmd" 2>/dev/null
+}
+
+@test "each skill command, in its own shell, acts on the session it was given" {
+  _step_env two-runs
+  unset GAIA_SESSION_DIR
+  local repo_a repo_b yaml_a yaml_b sess_a sess_b out
+  repo_a="$(_mk_repo "$FX/a/repo")"
+  repo_b="$(_mk_repo "$FX/b/repo")"
+  yaml_a="$(_mk_yaml_with_titles "$FX/a/sprint.yaml" "K1:1:Alpha")"
+  yaml_b="$(_mk_yaml_with_titles "$FX/b/sprint.yaml" "K2:1:Beta")"
+  sess_a="$(sed -n 's/^session=//p' <<<"$(_step plan --repo "$repo_a" --yaml "$yaml_a" --slots 2)")"
+  # The second plan takes over the shared breadcrumb.
+  sess_b="$(sed -n 's/^session=//p' <<<"$(_step plan --repo "$repo_b" --yaml "$yaml_b" --slots 2)")"
+  [ -n "$sess_a" ] && [ -n "$sess_b" ] && [ "$sess_a" != "$sess_b" ]
+
+  out="$(_run_skill_command next "$sess_a")"
+  _has "$out" "dispatch story=K1"
+  _hasnt "$out" "story=K2"
+  out="$(_run_skill_command next "$sess_b")"
+  _has "$out" "dispatch story=K2"
+
+  out="$(_run_skill_command status "$sess_a")"
+  _has "$out" "running story=K1"
+  _hasnt "$out" "story=K2"
+
+  out="$(_run_skill_command record "$sess_a" K1 "done")"
+  _has "$out" "event=story_complete story=K1 phase=1 outcome=done"
+  _has "$(_run_skill_command status "$sess_b")" "running story=K2"
+}
+
+@test "skill and documentation page both give the session path as a literal value" {
+  local skill="$PLUGIN_ROOT/skills/gaia-run-sprint/SKILL.md"
+  local page="$PLUGIN_ROOT/../../documentation/gaia-run-sprint.html"
+  local verb
+  for verb in next record status; do
+    _has "$(_skill_command "$verb")" 'GAIA_SESSION_DIR="<session-path>"'
+  done
+  run grep -c 'PPO_SESSION' "$skill"
+  [ "$output" = "0" ]
+  grep -q 'session=<path>' "$skill"
+  grep -q 'session=&lt;path&gt;' "$page"
+  grep -q 'GAIA_SESSION_DIR' "$page"
+}
+
+# _stub_step <verb-function> [args] — one call in a new process with the spawn
+# stub: the dispatch library itself needs an explicit session path, and this
+# checks only that the scheduler finds its own state without one.
+_stub_step() {
+  "$BASH" -c ". '$ORCH'
+${_spawn_stub}
+$*" 2>/dev/null
+}
+
+@test "one run without a session path: next, status and record still find it" {
+  _step_env single-run
+  unset GAIA_SESSION_DIR
+  local repo yaml
+  repo="$(_mk_repo "$FX/repo")"
+  yaml="$(_mk_yaml_with_titles "$FX/sprint.yaml" "K1:1:Alpha")"
+  _step plan --repo "$repo" --yaml "$yaml" --slots 2 >/dev/null
+  _has "$(_stub_step ppo_next)" "dispatch story=K1"
+  _has "$(_step status)" "running story=K1"
+  _has "$(_stub_step ppo_record_outcome K1 "done")" "outcome=done"
+  _has "$(_stub_step ppo_next)" "sprint_complete"
+}

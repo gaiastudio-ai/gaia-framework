@@ -1322,6 +1322,7 @@ _ppo_next_locked() {
     if _ppo_is_done_in_yaml "$yaml_file" "$key"; then
       _ppo_emit "event=story_skipped story=${key} reason=already-done"
       pending="$rest"; _ppo_engine_put pending "$pending"
+      _ppo_finish_requeued_done "$key" "$p" "$repo"
       continue
     fi
 
@@ -1436,6 +1437,9 @@ _ppo_next_locked() {
     local persona handle
     persona="$(printf '%s\n' "$out" | sed -n 's/^persona://p')"
     handle="$(printf '%s\n' "$out" | sed -n 's/^handle://p')"
+    # Kept next to the worktree path: a re-queued story loses its running file,
+    # and its clean-up still needs both.
+    printf '%s' "$handle" > "$(ppo_slot_scratch_for "$key")/handle" 2>/dev/null || true
 
     {
       printf 'phase:%s\n' "$p"
@@ -1456,11 +1460,21 @@ _ppo_next_locked() {
     _ppo_engine_put pending "$pending"
   done
 
+  # The admission loop can empty the queue without dispatching anything: every
+  # story it looked at was already done, or had an invalid key. With nothing
+  # running either, this phase is drained, which is not the same as the sprint
+  # being complete. Re-enter: the phase loop above alone decides between starting
+  # the next phase and ending the sprint. Each pass moves to a higher phase, so
+  # the depth is bounded by the number of phases. The engine lock is already
+  # held here, so this calls the locked body and not ppo_next.
+  if [ -z "$pending" ] && [ "${running_count:-0}" -eq 0 ]; then
+    _ppo_next_locked
+    return $?
+  fi
+
   running_count="$(find "$(_ppo_engine_dir)/running" -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ')"
   if [ "${running_count:-0}" -gt 0 ]; then
     _ppo_emit "barrier phase=${p} waiting=${running_count}"
-  elif [ -z "$pending" ]; then
-    _ppo_emit "sprint_complete"
   fi
   return 0
 }
@@ -1674,6 +1688,28 @@ _ppo_apply_mnd_clean() {
   _ppo_mnd_open_clear "$key"
   rm -f "$running_file" 2>/dev/null || true
   _ppo_record "$key" "done" "$p"
+}
+
+# _ppo_finish_requeued_done <key> <phase> <repo> — close out a story that was
+# re-queued as merged-not-done and then turned done before it was dispatched
+# again. Without this its open mark would outlive it, every later admission
+# would count as a backfill before done, and its teammate and worktree would
+# stay behind. A story without an open mark was never dispatched and re-queued,
+# so there is nothing to clean up and nothing is recorded. The running file is
+# already gone at this point; the worktree path and the handle come from the
+# slot scratch files written at dispatch.
+_ppo_finish_requeued_done() {
+  local key="$1" p="$2" repo="$3" scratch wt="" handle=""
+  case "$(_ppo_mnd_open_keys)" in
+    *"|${key}|"*) : ;;
+    *) return 0 ;;
+  esac
+  scratch="$(ppo_slot_scratch_for "$key")"
+  [ -f "$scratch/worktree" ] && wt="$(cat "$scratch/worktree" 2>/dev/null)"
+  [ -f "$scratch/handle" ] && handle="$(cat "$scratch/handle" 2>/dev/null)"
+  _ppo_load_dispatch_lib 2>/dev/null || true
+  _ppo_load_worktree_lib 2>/dev/null || true
+  _ppo_apply_mnd_clean "$key" "$p" "$wt" "$repo" "$handle" "$(_ppo_engine_dir)/running/${key}"
 }
 
 # _ppo_requeue <key> — release this story's admission WITHOUT recording any
