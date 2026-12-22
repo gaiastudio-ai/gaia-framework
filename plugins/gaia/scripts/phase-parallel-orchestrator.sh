@@ -361,7 +361,28 @@ _ppo_lib() {
 
 _ppo_load_worktree_lib()  { _ppo_lib story-worktree.sh; }
 _ppo_load_lock_lib()      { _ppo_lib acquire-lock.sh; }
-_ppo_load_dispatch_lib()  { _ppo_lib dispatch-teammate.sh; }
+_ppo_load_dispatch_lib()  { _ppo_export_session_dir; _ppo_lib dispatch-teammate.sh; }
+
+# _ppo_export_session_dir — export the resolved session directory before the
+# dispatch library is used. The library reads GAIA_SESSION_DIR directly and
+# aborts the whole shell when it is unset, so a caller that relies on the
+# breadcrumb fallback (no GAIA_SESSION_DIR of its own) would otherwise fail on
+# every spawn and every teammate shutdown -- in `next`, in `record`, in a
+# re-queue and in the exit trap alike. Every one of those paths loads the
+# library through _ppo_load_dispatch_lib first, so exporting here covers them
+# all, in the CLI and when this file is sourced. An empty resolution is never
+# exported: the library's own check then reports it.
+_ppo_export_session_dir() {
+  local sd
+  sd="$(_ppo_session_fallback)"
+  if [ -n "$sd" ]; then
+    GAIA_SESSION_DIR="$sd"
+    export GAIA_SESSION_DIR
+  else
+    _ppo_log "event=session_dir_unresolved action=not-exported — the session directory resolved to an empty path"
+  fi
+  return 0
+}
 
 # resolve-story-file.sh sits one level up from lib/ (it is a shared root-level
 # script, not a lib/ helper), so it does not go through _ppo_lib.
@@ -686,8 +707,18 @@ _ppo_is_bogus_slug_branch() {
   return 0
 }
 
+# _ppo_worktree_is_dirty <worktree> — return 0 when the worktree holds
+# uncommitted or untracked work, or when its status cannot be read at all
+# (an unreadable tree is treated as dirty so it is never removed).
+_ppo_worktree_is_dirty() {
+  local wt="${1:-}" st=""
+  st="$(git -C "$wt" status --porcelain 2>/dev/null)" || return 0
+  [ -n "$st" ]
+}
+
 # _ppo_prune_bogus_slug_worktrees <repo> — remove any worktree whose branch
 # matches the bogus feat/<KEY>-slug pattern left by the pre-fix orchestrator.
+# A worktree holding uncommitted work is kept and reported instead.
 _ppo_prune_bogus_slug_worktrees() {
   local repo="${1:-}"
   [ -n "$repo" ] || return 0
@@ -704,7 +735,9 @@ _ppo_prune_bogus_slug_worktrees() {
         ;;
       "")
         if [ -n "$branch" ] && [ -n "$wt_path" ] && [ -d "$wt_path" ]; then
-          if _ppo_is_bogus_slug_branch "$branch"; then
+          if _ppo_is_bogus_slug_branch "$branch" && _ppo_worktree_is_dirty "$wt_path"; then
+            _ppo_emit "event=worktree_preserved_dirty branch=${branch} path=${wt_path}"
+          elif _ppo_is_bogus_slug_branch "$branch"; then
             git -C "$repo" worktree unlock "$wt_path" 2>/dev/null || true
             git -C "$repo" worktree remove --force "$wt_path" 2>/dev/null || rm -rf "$wt_path" 2>/dev/null || true
           fi
@@ -1358,13 +1391,40 @@ _ppo_next_locked() {
       esac
     fi
 
-    mkdir -p "$(ppo_slot_scratch_for "$key")" 2>/dev/null || true
+    local scratch
+    scratch="$(ppo_slot_scratch_for "$key")"
+    mkdir -p "$scratch" 2>/dev/null || true
+    # Record whether THIS admission creates the worktree, so an admission
+    # failure removes only what it made. The slot scratch dir outlives a run,
+    # so a marker an earlier run left is dropped first. The checks run before
+    # worktree_create: on re-entry it returns an existing path with exit 0,
+    # which on its own says nothing about who created it. Any doubt (the path
+    # cannot be computed, it exists, git still lists it, or the branch is
+    # checked out somewhere) counts as pre-existing.
+    rm -f "$scratch/created-by-admission" 2>/dev/null || true
+    local planned_wt="" wt_parent="" wt_preexisting=1
+    _ppo_load_worktree_lib 2>/dev/null || true
+    wt_parent="$(worktree_parent_dir "$repo" 2>/dev/null)" || wt_parent=""
+    if [ -n "$wt_parent" ]; then
+      planned_wt="${wt_parent}/${key}"
+      wt_preexisting=0
+      [ -e "$planned_wt" ] && wt_preexisting=1
+      if git -C "$repo" worktree list --porcelain 2>/dev/null | grep -Fxq "worktree ${planned_wt}"; then
+        wt_preexisting=1
+      fi
+      case "$bstate" in
+        checked-out:*) wt_preexisting=1 ;;
+      esac
+    fi
     local wt=""
     wt="$(worktree_create "$repo" "$key" "$story_slug" 2>/dev/null)" || wt=""
     if [ -n "$wt" ]; then
       _PPO_WORKTREES="${_PPO_WORKTREES}${_PPO_WORKTREES:+$'\n'}${wt}"
       _ppo_state_append worktrees "$wt"
-      printf '%s' "$wt" > "$(ppo_slot_scratch_for "$key")/worktree" 2>/dev/null || true
+      printf '%s' "$wt" > "$scratch/worktree" 2>/dev/null || true
+      if [ "$wt_preexisting" -eq 0 ] && [ "$wt" = "$planned_wt" ]; then
+        printf '%s\n' "$wt" > "$scratch/created-by-admission" 2>/dev/null || true
+      fi
     fi
 
     local out="" arc=0
@@ -1412,15 +1472,29 @@ _ppo_next_locked() {
           # parallel admission for the remaining stories.
           _ppo_emit "event=admission_failure story=${key} reason=unclassified-rc-${arc}"
 
-          # Clean up orphaned worktree created before the failed bookkeeping
+          # Clean up orphaned worktree -- only when this admission created it
+          # (its marker, read before the scratch dir is cleared below) and it
+          # holds no uncommitted work. Anything else is left exactly as it was.
           if [ -n "$wt" ] && [ -d "$wt" ]; then
-            _ppo_load_worktree_lib 2>/dev/null || true
-            git -C "$repo" worktree unlock "$wt" 2>/dev/null || true
-            git -C "$repo" worktree remove --force "$wt" 2>/dev/null || rm -rf "$wt" 2>/dev/null || true
-            git -C "$repo" worktree prune 2>/dev/null || true
+            local marked=0
+            [ -f "$scratch/created-by-admission" ] \
+              && [ "$(cat "$scratch/created-by-admission" 2>/dev/null)" = "$wt" ] \
+              && marked=1
+            if [ "$marked" -ne 1 ]; then
+              _ppo_emit "event=worktree_preserved_preexisting story=${key} path=${wt} reason=no-admission-marker"
+            elif _ppo_worktree_is_dirty "$wt"; then
+              _ppo_emit "event=worktree_preserved_dirty story=${key} path=${wt}"
+            else
+              git -C "$repo" worktree unlock "$wt" 2>/dev/null || true
+              git -C "$repo" worktree remove --force "$wt" 2>/dev/null || rm -rf "$wt" 2>/dev/null || true
+              git -C "$repo" worktree prune 2>/dev/null || true
+            fi
           fi
-          # Clean up the slot scratch directory
-          rm -rf "$(ppo_slot_scratch_for "$key")" 2>/dev/null || true
+          # Clean up the slot scratch directory -- only ever a slots/<key>
+          # child of the session dir, never the session dir itself.
+          case "$scratch" in
+            */slots/?*) rm -rf "$scratch" 2>/dev/null || true ;;
+          esac
 
           _ppo_engine_put mode "mode=sequential reason=admission-error — an unclassified admission failure; running sequentially"
           _ppo_emit "mode=sequential reason=admission-error — an unclassified admission failure; running sequentially"
