@@ -9,6 +9,21 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
 
 ## [Unreleased]
 
+### Dev-story finalize refuses when the push remote is missing
+
+#### Fixed
+- With a promotion chain configured, `/gaia-dev-story` finalize no longer
+  closes a story when the repository has no push remote. It used to skip push
+  verification and report success although the branch was never pushed. It
+  now exits 1, names the missing remote (`origin`, or the name in
+  `GAIA_VERIFY_PUSH_REMOTE`) and writes no checkpoint and no lifecycle event.
+  Without a promotion chain, finalize still completes with its skip notice.
+- `verify-push.sh` reports a missing remote by name only, with no git error
+  text, URL or credentials. A `GAIA_VERIFY_PUSH_REMOTE` value that is not a
+  plain remote name (it contains `:`, `/` or `@`) is refused without printing
+  it. The detached-HEAD, `main`/`staging` and `GAIA_PUSH_VERIFY=skip` skips
+  still apply first.
+
 ### Parallel sprint runs: no early end, and each run keeps its own session
 
 #### Fixed

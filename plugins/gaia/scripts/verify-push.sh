@@ -29,7 +29,10 @@
 #   2. Skip exit-0 silently when current branch is `main` / `staging`
 #      (those workflows never push from a feature flow).
 #   3. Skip exit-0 when GAIA_PUSH_VERIFY=skip.
-#   4. Run `git ls-remote --heads <remote> <branch>`.
+#   4. Refuse (exit 1) when the remote is not configured in the repository,
+#      naming the remote only. A value that is not a plain remote name
+#      (contains ':', '/' or '@', e.g. a URL) is refused without printing it.
+#   5. Run `git ls-remote --heads <remote> <branch>`.
 #      - No output / branch missing on remote -> exit 1 (diagnostic includes
 #        branch name, sprint-37 incident reference).
 #      - Output's sha != local HEAD sha -> exit 1 (diagnostic names both shas).
@@ -37,7 +40,8 @@
 #
 # Exit codes:
 #   0 — verification passed (or skipped per guard / env).
-#   1 — verification failed (sha mismatch or branch absent on remote).
+#   1 — verification failed (remote not configured, sha mismatch or branch
+#       absent on remote).
 
 set -euo pipefail
 LC_ALL=C
@@ -80,11 +84,27 @@ case "$BRANCH" in
     ;;
 esac
 
-# ---------- 4. Local HEAD sha ----------
+# ---------- 4. Push remote must be configured ----------
+# Checked after every skip above and before any remote query. The message
+# names the remote only: no git error text, no URL, no credentials. A value
+# that is not a plain remote name (a URL, a path, user@host) is never echoed,
+# since it may carry credentials.
+case "$REMOTE" in
+  *:*|*/*|*@*|-*)
+    die "GAIA_VERIFY_PUSH_REMOTE is not a remote name (value not shown) — set it to the name of a configured git remote"
+    ;;
+esac
+if ! git remote get-url "$REMOTE" >/dev/null 2>&1; then
+  log "remote '$REMOTE' is not configured in this repository — the branch cannot have been pushed"
+  log "  hint: add the remote (git remote add $REMOTE <url>) and push, or set GAIA_VERIFY_PUSH_REMOTE to the remote you push to"
+  exit 1
+fi
+
+# ---------- 5. Local HEAD sha ----------
 LOCAL_SHA="$(git rev-parse HEAD 2>/dev/null || echo "")"
 [ -n "$LOCAL_SHA" ] || die "cannot resolve local HEAD sha"
 
-# ---------- 5. Query remote ----------
+# ---------- 6. Query remote ----------
 LSREMOTE_OUTPUT_FILE="$(mktemp)"
 trap 'rm -f "$LSREMOTE_OUTPUT_FILE"' EXIT
 
@@ -99,7 +119,7 @@ if [ "$rc" -ne 0 ]; then
   exit 1
 fi
 
-# ---------- 6. Parse remote sha ----------
+# ---------- 7. Parse remote sha ----------
 REMOTE_LINE="$(head -n 1 "$LSREMOTE_OUTPUT_FILE" 2>/dev/null || true)"
 
 if [ -z "$REMOTE_LINE" ]; then
@@ -114,7 +134,7 @@ if [ -z "$REMOTE_SHA" ]; then
   die "could not parse remote sha from ls-remote output: '$REMOTE_LINE'"
 fi
 
-# ---------- 7. Compare ----------
+# ---------- 8. Compare ----------
 if [ "$REMOTE_SHA" != "$LOCAL_SHA" ]; then
   log "sha mismatch — local HEAD differs from remote '$REMOTE/$BRANCH'"
   log "  local:  $LOCAL_SHA"

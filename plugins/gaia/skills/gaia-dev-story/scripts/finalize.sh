@@ -10,7 +10,9 @@
 #
 # Exit codes:
 #   0 — finalize succeeded
-#   1 — checkpoint write or lifecycle event emission failed
+#   1 — push verification failed (including a push remote that is not
+#       configured while a promotion chain is), or the checkpoint write or
+#       lifecycle event emission failed
 
 set -euo pipefail
 LC_ALL=C
@@ -35,11 +37,12 @@ die() { log "$*"; exit 1; }
 # allowed to leave the local branch unpublished while finalize claims success.
 #
 # The push step only runs when the promotion-chain guard reports a configured
-# chain (PRESENT). When the guard reports ABSENT, or the repository has no
-# remote to push to, nothing was pushed, so there is nothing to verify: skip
-# the check instead of querying a remote that does not exist.
+# chain (PRESENT). When the guard reports ABSENT, nothing was pushed, so there
+# is nothing to verify: skip the check. With a chain configured, verify-push.sh
+# decides everything about the remote, including refusing when the push remote
+# is not configured, so a story is never closed while its branch was never
+# pushed.
 PROMOTION_GUARD="$SCRIPT_DIR/promotion-chain-guard.sh"
-PUSH_REMOTE="${GAIA_VERIFY_PUSH_REMOTE:-origin}"
 SKIP_PUSH_REASON=""
 if [ -x "$PROMOTION_GUARD" ]; then
   guard_out="$( (cd "${PROJECT_PATH:-.}" && "$PROMOTION_GUARD") 2>/dev/null || true)"
@@ -47,10 +50,6 @@ if [ -x "$PROMOTION_GUARD" ]; then
     PRESENT:*) ;;
     *) SKIP_PUSH_REASON="no promotion chain configured, so no push was made" ;;
   esac
-fi
-if [ -z "$SKIP_PUSH_REASON" ] && git rev-parse --is-inside-work-tree >/dev/null 2>&1 \
-   && ! git remote get-url "$PUSH_REMOTE" >/dev/null 2>&1; then
-  SKIP_PUSH_REASON="repository has no '$PUSH_REMOTE' remote, so no push was made"
 fi
 
 if [ -n "$SKIP_PUSH_REASON" ]; then
