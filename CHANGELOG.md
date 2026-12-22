@@ -31,6 +31,21 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
 - Without `yq`, the lookup now also reads a `stacks:` list that is not
   indented, and only the `language:` of the stack entry itself.
 
+### Dev-story finalize refuses when the push remote is missing
+
+#### Fixed
+- With a promotion chain configured, `/gaia-dev-story` finalize no longer
+  closes a story when the repository has no push remote. It used to skip push
+  verification and report success although the branch was never pushed. It
+  now exits 1, names the missing remote (`origin`, or the name in
+  `GAIA_VERIFY_PUSH_REMOTE`) and writes no checkpoint and no lifecycle event.
+  Without a promotion chain, finalize still completes with its skip notice.
+- `verify-push.sh` reports a missing remote by name only, with no git error
+  text, URL or credentials. A `GAIA_VERIFY_PUSH_REMOTE` value that is not a
+  plain remote name (it contains `:`, `/` or `@`) is refused without printing
+  it. The detached-HEAD, `main`/`staging` and `GAIA_PUSH_VERIFY=skip` skips
+  still apply first.
+
 ### Review gates record verdicts for fix/ branches and merged commits
 
 #### Fixed
@@ -54,6 +69,32 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
   recorded. A checkout the review changed is refused and kept. No `feat/`
   worktree is made. `/gaia-review-all` reviews a merged commit through that
   checkout, passed to each reviewer as its worktree.
+
+### Sprint commands without a sprint argument change the sprint's own file
+
+#### Fixed
+- With per-sprint files, `sprint-state.sh` commands run without a sprint
+  argument in a session that is not bound to a sprint wrote only
+  `sprint-status.yaml`, which is a copy of the last activated sprint. They
+  reported success, and the next refresh of the copy lost the change. This hit
+  `set-phase`, story `transition`, `inject`, `reconcile` and
+  `record-escalation-override` (so a recorded override of an escalation stop
+  could vanish). Story commands now write the file of the story's own sprint
+  (its `sprint_id`, which must be an open sprint), also when that sprint is not
+  the last activated one. `reconcile` and `record-escalation-override` write
+  the file of the last activated sprint and name it on stderr. When the sprint
+  cannot be determined or its file is missing, the command exits 1 and changes
+  no file.
+- A session bound to a sprint only through its session id now has its binding
+  read before the target file and its lock are chosen, so the bound sprint's
+  file is written.
+- A story `transition` refused because the sprint file has no row for the story
+  no longer changes the story file first.
+
+#### Changed
+- `set-phase` accepts `--sprint <id>` / `--sprint-id <id>` naming the open
+  sprint that holds the story. A sprint that does not hold the story, a closed
+  sprint, an unknown sprint or an empty value is refused with a message.
 
 ### Parallel sprint runs: no early end, and each run keeps its own session
 

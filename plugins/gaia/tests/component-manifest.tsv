@@ -155,6 +155,7 @@ core	detect-signals-proposal.bats
 core	detect-ux-scope.bats
 core	dev-story-activate-story-sprint.bats
 core	dev-story-promotion-chain-detect.bats
+core	dev-story-push-verification.bats
 core	dev-story-review-before-merge.bats
 core	dev-story-script-wiring.bats
 core	dev-story-stack-dev-delegation.bats
@@ -564,7 +565,6 @@ scripts-core	design-stale-transition.bats
 scripts-core	detect-affected.bats
 scripts-core	detect-open-questions.bats
 scripts-core	detect-orchestration-mode.bats
-scripts-core	dev-story-push-verification.bats
 scripts-core	dev-story-tdd-review-config.bats
 scripts-core	discovery-board-render.bats
 scripts-core	discovery-board-state.bats
