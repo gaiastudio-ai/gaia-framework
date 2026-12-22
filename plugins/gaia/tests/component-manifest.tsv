@@ -352,6 +352,7 @@ core	retirement-fixture-traceability.bats
 core	retirement-sweep-clean.bats
 core	retro-finalize-sentinel.bats
 core	review-gate-commit-bound.bats
+core	review-gate-merged-commit.bats
 core	review-gate-resolver-authority.bats
 core	review-packet-builder.bats
 core	review-parity/gaia-atdd/action-skill-contract.bats
@@ -933,6 +934,7 @@ skills	preflight-gate.bats
 skills	promotion-chain-guard.bats
 skills	publish-gate-release-commit.bats
 skills	release-strategy.bats
+skills	review-order-branch-rule.bats
 skills	skills/gaia-doctor-stray-snapshots.bats
 skills	sprint-review-track-b-failed-routing.bats
 skills	sprint-review-track-b-findings-pipeline.bats

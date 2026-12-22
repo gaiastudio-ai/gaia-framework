@@ -8,6 +8,12 @@
 #   check-layout --story <file>          Refuse a layout that cannot keep the tree clean.
 #   check-layout --worktree-mode-only    Only the worktree-mode half, for use before a worktree exists.
 #   find-worktree --story-key <key>      Print this story's worktree path.
+#   branch-matches --story-key <key> --branch <name>
+#                                        Decide whether a branch belongs to the story.
+#   check-worktree --story-key <key> --path <dir>
+#                                        Decide whether a work tree may be reviewed for the story.
+#   commit-checkout --story-key <key> --commit <sha> [--remove]
+#                                        Print (or remove) an unchanged checkout of a merged commit.
 #   merge-guard --story-key <key>        Allow or refuse review -> done for a pre-push story.
 #
 # Exit codes:
@@ -52,7 +58,7 @@ _die() {
 
 _die_usage() {
   printf '%s: %s\n' "$SCRIPT_NAME" "$*" >&2
-  printf 'Usage: %s {mode|ancestor-check|assert-reviewed-head|check-layout|find-worktree|merge-guard} [options]\n' "$SCRIPT_NAME" >&2
+  printf 'Usage: %s {mode|ancestor-check|assert-reviewed-head|check-layout|find-worktree|branch-matches|check-worktree|commit-checkout|merge-guard} [options]\n' "$SCRIPT_NAME" >&2
   exit 2
 }
 
@@ -492,14 +498,37 @@ _validate_story_key() {
   esac
 }
 
+# The one rule that decides whether a branch belongs to a story. The branch is
+# <prefix>/<key>-<anything> or <prefix>/<key>, where <prefix> is one of the
+# story branch types below and the key may be in any letter case. A key with
+# one more or one less trailing digit never matches, because the key must be
+# followed by "-" or the end of the name.
+STORY_BRANCH_PREFIXES="feat feature fix hotfix bugfix"
+
+_lower() { printf '%s' "$1" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz'; }
+
+_story_branch_matches() {
+  local key="$1" branch="$2" prefix rest lkey
+  [ -n "$key" ] && [ -n "$branch" ] || return 1
+  prefix="${branch%%/*}"
+  [ "$prefix" != "$branch" ] || return 1
+  case " $STORY_BRANCH_PREFIXES " in
+    *" $prefix "*) ;;
+    *) return 1 ;;
+  esac
+  rest="$(_lower "${branch#*/}")"
+  lkey="$(_lower "$key")"
+  case "$rest" in
+    "$lkey"|"$lkey"-*) return 0 ;;
+  esac
+  return 1
+}
+
 _on_story_branch() {
   local dir="$1" key="$2" branch
   [ -n "$dir" ] && [ -d "$dir" ] || return 1
   branch="$(git -C "$dir" branch --show-current 2>/dev/null)" || return 1
-  case "$branch" in
-    "feat/$key-"*) return 0 ;;
-  esac
-  return 1
+  _story_branch_matches "$key" "$branch"
 }
 
 _worktree_from_checkpoints() {
@@ -532,8 +561,9 @@ _worktree_from_git() {
         [ "$first" -eq 1 ] || path="${line#worktree }"
         first=0
         ;;
-      "branch refs/heads/feat/$key-"*)
-        if [ -n "$path" ] && _on_story_branch "$path" "$key"; then
+      "branch refs/heads/"*)
+        if [ -n "$path" ] && _story_branch_matches "$key" "${line#branch refs/heads/}" \
+          && _on_story_branch "$path" "$key"; then
           printf '%s\n' "$path"
           return 0
         fi
@@ -577,7 +607,203 @@ cmd_find_worktree() {
   _validate_story_key "$key"
   _worktree_from_checkpoints "$key" || _worktree_from_git "$key" \
     || _worktree_from_config_path "$key" \
-    || _die "no worktree on a feat/$key- branch for story $key"
+    || _die "no worktree on a branch of story $key (feat/, fix/ or another story branch type, then the key and '-')"
+}
+
+# ---------- Subcommand: branch-matches ----------
+# Exit 0 when the branch belongs to the story, 1 (naming both) when not.
+
+cmd_branch_matches() {
+  local key="" branch="" have_branch=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --story-key)
+        [ $# -ge 2 ] || _die_usage "branch-matches: --story-key requires a value"
+        key="$2"; shift 2 ;;
+      --branch)
+        [ $# -ge 2 ] || _die_usage "branch-matches: --branch requires a value"
+        branch="$2"; have_branch=1; shift 2 ;;
+      *) _die_usage "branch-matches: unknown flag: $1" ;;
+    esac
+  done
+  [ -n "$key" ] || _die_usage "branch-matches: --story-key <key> is required"
+  [ "$have_branch" -eq 1 ] || _die_usage "branch-matches: --branch <name> is required"
+  _validate_story_key "$key"
+  _story_branch_matches "$key" "$branch" \
+    || _die "branch '$branch' is not a branch of story $key"
+}
+
+# ---------- Merged-story checkouts ----------
+# A merged story has no worktree left. Its reviews read a detached, unchanged
+# checkout of one commit on the integration branch (the first promotion-chain
+# branch), at <project-root>/.gaia-worktrees/<key>-commit-<first 12 of sha>.
+
+_project_root_for_checkout() {
+  local root="${PROJECT_ROOT:-${CLAUDE_PROJECT_ROOT:-}}" pairs
+  if [ -z "$root" ]; then
+    pairs="$(_resolve 2>/dev/null)" || pairs=""
+    root="$(printf '%s\n' "$pairs" | sed -n "s/^project_root='\\(.*\\)'\$/\\1/p")"
+  fi
+  [ -n "$root" ] && [ -d "$root/.gaia/config" ] || return 1
+  (cd "$root" && pwd -P)
+}
+
+_code_path_for_checkout() {
+  local root="$1" pairs code
+  if [ -n "${PROJECT_PATH:-}" ]; then
+    code="$PROJECT_PATH"
+  else
+    pairs="$(_resolve 2>/dev/null)" || pairs=""
+    code="$(printf '%s\n' "$pairs" | sed -n "s/^project_path='\\(.*\\)'\$/\\1/p")"
+    case "$code" in
+      "") return 1 ;;
+      /*) ;;
+      *) code="$root/$code" ;;
+    esac
+  fi
+  [ -d "$code" ] || return 1
+  git -C "$code" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 1
+  printf '%s\n' "$code"
+}
+
+# Exit 0 when <sha> is reachable from the integration branch, known locally as
+# origin/<base> or <base>. Nothing is fetched.
+_on_integration_branch() {
+  local repo="$1" sha="$2" root="$3" base ref
+  base="$(PROJECT_ROOT="$root" _promotion_base "$repo")" \
+    || _die "the integration branch could not be read from the promotion chain"
+  [ -n "$base" ] || _die "no integration branch is configured (ci_cd.promotion_chain); a merged commit cannot be checked"
+  INTEGRATION_BRANCH="$base"
+  for ref in "refs/remotes/origin/$base" "refs/heads/$base"; do
+    git -C "$repo" show-ref --verify --quiet "$ref" || continue
+    git -C "$repo" merge-base --is-ancestor "$sha" "$ref" 2>/dev/null && return 0
+  done
+  return 1
+}
+
+# Exit 0 when <path> is a detached, clean checkout whose HEAD is <sha>.
+_checkout_unchanged() {
+  local path="$1" sha="$2" head changes
+  [ -d "$path" ] || return 1
+  head="$(git -C "$path" rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null)" || return 1
+  [ "$head" = "$sha" ] || { CHECKOUT_PROBLEM="its HEAD is $head, not $sha"; return 1; }
+  if git -C "$path" symbolic-ref -q HEAD >/dev/null 2>&1; then
+    CHECKOUT_PROBLEM="it is on a branch, not detached"
+    return 1
+  fi
+  changes="$(git -C "$path" status --porcelain --untracked-files=all 2>/dev/null)" \
+    || { CHECKOUT_PROBLEM="its status cannot be read"; return 1; }
+  [ -z "$changes" ] || { CHECKOUT_PROBLEM="it has changed, new or deleted files:"$'\n'"$changes"; return 1; }
+  return 0
+}
+
+# ---------- Subcommand: commit-checkout ----------
+# Prints the checkout of a merged story's commit, making it when absent.
+# With --remove, removes it (never forced); a changed checkout is kept.
+
+cmd_commit_checkout() {
+  local key="" commit="" remove=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --story-key)
+        [ $# -ge 2 ] || _die_usage "commit-checkout: --story-key requires a value"
+        key="$2"; shift 2 ;;
+      --commit)
+        [ $# -ge 2 ] || _die_usage "commit-checkout: --commit requires a value"
+        commit="$2"; shift 2 ;;
+      --remove) remove=1; shift ;;
+      *) _die_usage "commit-checkout: unknown flag: $1" ;;
+    esac
+  done
+  [ -n "$key" ] || _die_usage "commit-checkout: --story-key <key> is required"
+  [ -n "$commit" ] || _die_usage "commit-checkout: --commit <sha> is required"
+  _validate_story_key "$key"
+  case "$commit" in
+    *[!0-9a-fA-F]*) _die "invalid commit: $commit (give a hexadecimal commit id)" ;;
+  esac
+  [ "${#commit}" -ge 7 ] && [ "${#commit}" -le 40 ] || _die "invalid commit: $commit (7 to 40 hexadecimal digits)"
+
+  local root code full path
+  root="$(_project_root_for_checkout)" || _die "cannot find the project root (a directory holding .gaia/config); set PROJECT_ROOT"
+  code="$(_code_path_for_checkout "$root")" || _die "cannot find the code repository; set PROJECT_PATH"
+  full="$(git -C "$code" rev-parse --verify --quiet "${commit}^{commit}" 2>/dev/null)" \
+    || _die "commit $commit is not in the code repository $code"
+  path="$root/.gaia-worktrees/$key-commit-$(printf '%s' "$full" | cut -c1-12)"
+
+  CHECKOUT_PROBLEM=""
+  if [ "$remove" -eq 1 ]; then
+    [ -e "$path" ] || exit 0
+    _checkout_unchanged "$path" "$full" \
+      || _die "kept the checkout $path: $CHECKOUT_PROBLEM"
+    git -C "$code" worktree remove "$path" >/dev/null 2>&1 \
+      || _die "cannot remove the checkout $path"
+    exit 0
+  fi
+
+  INTEGRATION_BRANCH=""
+  _on_integration_branch "$code" "$full" "$root" \
+    || _die "commit $full is not on the integration branch $INTEGRATION_BRANCH; nothing is recorded"
+
+  if [ -e "$path" ]; then
+    _checkout_unchanged "$path" "$full" \
+      || _die "the checkout $path cannot be used: $CHECKOUT_PROBLEM"
+  else
+    mkdir -p "$root/.gaia-worktrees" || _die "cannot create $root/.gaia-worktrees"
+    git -C "$code" worktree add --detach "$path" "$full" >/dev/null 2>&1 \
+      || _die "cannot check out $full at $path"
+  fi
+  printf '%s\n' "$path"
+}
+
+# ---------- Subcommand: check-worktree ----------
+# Exit 0 when <path> may be reviewed for the story: a work tree on a branch of
+# the story, or the story's unchanged checkout of a commit on the integration
+# branch (as commit-checkout makes it). Anything else exits 1 naming the path.
+
+cmd_check_worktree() {
+  local key="" path=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --story-key)
+        [ $# -ge 2 ] || _die_usage "check-worktree: --story-key requires a value"
+        key="$2"; shift 2 ;;
+      --path)
+        [ $# -ge 2 ] || _die_usage "check-worktree: --path requires a value"
+        path="$2"; shift 2 ;;
+      *) _die_usage "check-worktree: unknown flag: $1" ;;
+    esac
+  done
+  [ -n "$key" ] || _die_usage "check-worktree: --story-key <key> is required"
+  [ -n "$path" ] || _die_usage "check-worktree: --path <dir> is required"
+  _validate_story_key "$key"
+  [ -d "$path" ] || _die "worktree path does not exist or is not a directory: $path"
+  git -C "$path" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+    || _die "worktree path is not a git work tree: $path"
+
+  local branch
+  branch="$(git -C "$path" symbolic-ref -q --short HEAD 2>/dev/null)" || branch=""
+  if [ -n "$branch" ]; then
+    _story_branch_matches "$key" "$branch" \
+      || _die "worktree branch '$branch' is not a branch of story $key"
+    exit 0
+  fi
+
+  # Detached: only the story's own commit checkout is accepted.
+  local abs top head parent root
+  abs="$(cd "$path" && pwd -P)" || _die "cannot resolve $path"
+  top="$(cd "$(git -C "$abs" rev-parse --show-toplevel)" && pwd -P)" || _die "cannot resolve the work tree of $path"
+  head="$(git -C "$top" rev-parse --verify --quiet 'HEAD^{commit}')" || _die "cannot read the HEAD of $path"
+  parent="$(dirname "$top")"
+  root="$(dirname "$parent")"
+  [ "$(basename "$parent")" = ".gaia-worktrees" ] && [ -d "$root/.gaia/config" ] \
+    && [ "$(basename "$top")" = "$key-commit-$(printf '%s' "$head" | cut -c1-12)" ] \
+    || _die "worktree $path is detached and is not the checkout of a merged commit of story $key"
+  CHECKOUT_PROBLEM=""
+  _checkout_unchanged "$top" "$head" || _die "the checkout $path cannot be used: $CHECKOUT_PROBLEM"
+  INTEGRATION_BRANCH=""
+  _on_integration_branch "$top" "$head" "$root" \
+    || _die "commit $head is not on the integration branch $INTEGRATION_BRANCH; nothing is recorded"
+  exit 0
 }
 
 # ---------- Subcommand: merge-guard ----------
@@ -682,9 +908,12 @@ case "$subcmd" in
   assert-reviewed-head) cmd_assert_reviewed_head "$@" ;;
   check-layout)         cmd_check_layout "$@" ;;
   find-worktree)        cmd_find_worktree "$@" ;;
+  branch-matches)       cmd_branch_matches "$@" ;;
+  check-worktree)       cmd_check_worktree "$@" ;;
+  commit-checkout)      cmd_commit_checkout "$@" ;;
   merge-guard)          cmd_merge_guard "$@" ;;
   --help|-h)
-    printf 'Usage: %s {mode|ancestor-check|assert-reviewed-head|check-layout|find-worktree|merge-guard} [options]\n' "$SCRIPT_NAME"
+    printf 'Usage: %s {mode|ancestor-check|assert-reviewed-head|check-layout|find-worktree|branch-matches|check-worktree|commit-checkout|merge-guard} [options]\n' "$SCRIPT_NAME"
     exit 0 ;;
   *) _die_usage "unknown subcommand: $subcmd" ;;
 esac
