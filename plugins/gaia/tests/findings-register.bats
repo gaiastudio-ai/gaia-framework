@@ -1003,7 +1003,7 @@ YAML
   [ "$verdict_a" = "REQUEST_CHANGES" ]
 }
 
-@test "cross-gate integration: gate A runs without B blocking, B adds blocker, consolidation makes both FAILED" {
+@test "cross-gate integration: without a gate scope, gate B blocker fails the aggregate view for both skills" {
   export IMPLEMENTATION_ARTIFACTS="$TEST_TMP/.gaia/artifacts/implementation-artifacts"
   local story_dir="$IMPLEMENTATION_ARTIFACTS/epic-test/$_FK-test-story"
   _write_story_file "$story_dir/story.md" "$_FK"
@@ -1030,7 +1030,9 @@ YAML
     --gate security-review --outcome completed
   [ "$status" -eq 0 ]
 
-  # After consolidation re-resolution, BOTH gates see REQUEST_CHANGES
+  # Without --gate the resolver reads the whole register (aggregate view),
+  # so both skills see REQUEST_CHANGES. Per-gate scope is covered in
+  # verdict-resolver-per-gate.bats.
   reg="$("$REPORT_PATH" --key $_FK --type findings-register)"
   run --separate-stderr "$RESOLVER" --register "$reg" --skill gaia-code-review
   [ "$status" -eq 0 ]

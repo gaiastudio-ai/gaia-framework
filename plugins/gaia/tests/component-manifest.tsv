@@ -153,6 +153,7 @@ core	design-registration-completeness.bats
 core	design-review.bats
 core	detect-signals-proposal.bats
 core	detect-ux-scope.bats
+core	dev-story-activate-story-sprint.bats
 core	dev-story-promotion-chain-detect.bats
 core	dev-story-review-before-merge.bats
 core	dev-story-script-wiring.bats
@@ -280,6 +281,7 @@ core	gaia-sprint-wiring-orchestration.bats
 core	gaia-test-a11y.bats
 core	gaia-test-dast.bats
 core	git-branch-dedup.bats
+core	git-push-ref-lock.bats
 core	git-workflow-worktree-docs.bats
 core	ground-truth-lifecycle-wiring.bats
 core	ground-truth-staleness-capstone.bats
@@ -350,6 +352,7 @@ core	retirement-fixture-traceability.bats
 core	retirement-sweep-clean.bats
 core	retro-finalize-sentinel.bats
 core	review-gate-commit-bound.bats
+core	review-gate-resolver-authority.bats
 core	review-packet-builder.bats
 core	review-parity/gaia-atdd/action-skill-contract.bats
 core	review-parity/gaia-code-review/evidence-judgment-parity.bats
@@ -363,8 +366,10 @@ core	review-parity/gaia-review-security/evidence-judgment-parity.bats
 core	review-parity/gaia-test-automate/action-skill-contract.bats
 core	review-parity/gaia-test-e2e/action-skill-contract.bats
 core	review-parity/gaia-test-perf/action-skill-contract.bats
+core	review-round-abandon.bats
 core	review-rubric-rebind.bats
 core	review-semaphore.bats
+core	robot-framework-adapter.bats
 core	round-lifecycle-integration.bats
 core	round-lifecycle.bats
 core	round-wiring.bats
@@ -392,6 +397,7 @@ core	sprint-close-resolver.bats
 core	sprint-close-yq-fallback-and-dual-event.bats
 core	sprint-plan-phase-rendering.bats
 core	sprint-progress-snapshot-hook.bats
+core	sprint-review-changed-suites.bats
 core	sprint-review-yolo-fallback.bats
 core	sprint-state-goals-root-isolation.bats
 core	sprint-state-inject.bats
@@ -420,11 +426,15 @@ core	step-token-capture-wiring.bats
 core	taxonomy-ssot-audit.bats
 core	tdd-reviewer-agent-contract.bats
 core	test-automate-adr-051-preservation.bats
+core	test-automate-approval-pending-hint.bats
+core	test-automate-check-merged.bats
 core	test-automate-phase2.bats
 core	test-hygiene-guard.bats
 core	test-manual-evidence.bats
 core	test-manual-surface-docs.bats
 core	test-plan-schema-detection.bats
+core	test-review-main-turn-only.bats
+core	test-strategy-tool-coverage.bats
 core	transition-story-status-legacy-flat-mirror.bats
 core	transition-story-status-lifecycle-emit.bats
 core	transition-story-status-untriaged-findings.bats
@@ -472,6 +482,7 @@ core	vcp-ci-01-03-ci-setup-retry-loop.bats
 core	vcp-mem-04-scope-boundary.bats
 core	vcp-rc-02-06-readiness-conflicts.bats
 core	verdict-resolver-parameterized.bats
+core	verdict-resolver-per-gate.bats
 core	verdict-resolver-required-false-malformed-json.bats
 core	verdict-resolver.bats
 core	worktree-chain-scripts.bats
@@ -659,6 +670,7 @@ scripts-core	run-tests.bats
 scripts-core	run-with-retry.bats
 scripts-core	sarif-multitool-merge.bats
 scripts-core	scanner-pins.bats
+scripts-core	scripts/review-common/qa/qa-test-runner-story-scope.bats
 scripts-core	selective-test-driver.bats
 scripts-core	setup-root-resolution.bats
 scripts-core	sgr-velocity-003-floor-scaling.bats
@@ -817,6 +829,7 @@ scripts-sprint	resolve-story-file-coverage-stub.bats
 scripts-sprint	resolve-story-file.bats
 scripts-sprint	sprint-close-env-isolation-guard.bats
 scripts-sprint	sprint-close-sentinel-unconditional.bats
+scripts-sprint	sprint-plan-doc-and-gates.bats
 scripts-sprint	sprint-progress-audit.bats
 scripts-sprint	sprint-state-advance.bats
 scripts-sprint	sprint-state-detect-auto-close.bats

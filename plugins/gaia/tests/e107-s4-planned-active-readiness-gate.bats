@@ -89,14 +89,18 @@ all_ready() {
 
 # ---------- a not-ready story blocks ----------
 
-@test "a not-ready (in-progress) story REFUSES activation and is named" {
+@test "an in-flight (in-progress) story does NOT block activation" {
   all_ready
-  mk_story E900-S1 in-progress low   # flip S1 to in-progress
+  mk_story E900-S1 in-progress low   # flip S1 to in-progress (in-flight)
   run bash "$GATE" --sprint-yaml "$SPRINT_YAML" --impl-root "$IMPL" --test-artifacts "$TA"
-  [ "$status" -ne 0 ]
-  grep -Eq 'E900-S1' <<<"$output" \
-    || { echo "refusal should name the not-ready story E900-S1, got:" >&2; echo "$output" >&2; false; }
-  grep -Eiq 'not.ready|not ready-for-dev|in-progress' <<<"$output"
+  [ "$status" -eq 0 ] \
+    || { echo "in-flight story should not block activation, got exit $status: $output" >&2; false; }
+  # The in-progress story should NOT appear as a blocker
+  if grep -Eq 'not.ready.*E900-S1|E900-S1.*not.ready' <<<"$output"; then
+    echo "in-progress story should not be named as not-ready, got:" >&2
+    echo "$output" >&2
+    false
+  fi
 }
 
 # ---------- a high-risk story missing ATDD blocks ----------
@@ -298,4 +302,57 @@ _make_pag_fixture() {
     --sprint-yaml "$SPRINT_YAML" --impl-root "$IMPL" --test-artifacts "$TA"
   [ "$status" -eq 2 ] \
     || { echo "gate should refuse when resolver missing and no flat ATDD, got exit $status" >&2; echo "$output" >&2; false; }
+}
+
+# ---------- in-flight acceptance tests ----------
+
+@test "a backlog story still REFUSES activation and is named" {
+  all_ready
+  mk_story E900-S1 backlog low   # flip S1 to backlog
+  run bash "$GATE" --sprint-yaml "$SPRINT_YAML" --impl-root "$IMPL" --test-artifacts "$TA"
+  [ "$status" -eq 2 ] \
+    || { echo "backlog story should refuse with exit 2, got $status: $output" >&2; false; }
+  grep -Eq 'E900-S1' <<<"$output" \
+    || { echo "refusal should name the backlog story E900-S1, got:" >&2; echo "$output" >&2; false; }
+}
+
+@test "a high-risk in-flight story with no ATDD is reported but does not refuse" {
+  all_ready
+  mk_story E900-S2 in-progress high   # S2 is high-risk and in-flight
+  rm -f "$TA/atdd-E900-S2.md"          # remove its ATDD  # lint-pack:allow leaked-identifiers — synthetic fixture story key
+  run bash "$GATE" --sprint-yaml "$SPRINT_YAML" --impl-root "$IMPL" --test-artifacts "$TA"
+  [ "$status" -eq 0 ] \
+    || { echo "in-flight high-risk missing ATDD should pass (advisory only), got exit $status: $output" >&2; false; }
+  # Advisory line should mention the story
+  grep -Eiq 'E900-S2' <<<"$output" \
+    || { echo "advisory should name the in-flight high-risk story, got:" >&2; echo "$output" >&2; false; }
+  # Should NOT contain "REFUSED"
+  if grep -Eiq 'REFUSED' <<<"$output"; then
+    echo "gate should NOT refuse for in-flight high-risk missing ATDD, got:" >&2
+    echo "$output" >&2
+    false
+  fi
+}
+
+@test "a high-risk ready-for-dev story with no ATDD still REFUSES activation" {
+  all_ready
+  rm -f "$TA/atdd-E900-S2.md"   # S2 is high-risk ready-for-dev, remove ATDD  # lint-pack:allow leaked-identifiers — synthetic fixture story key
+  run bash "$GATE" --sprint-yaml "$SPRINT_YAML" --impl-root "$IMPL" --test-artifacts "$TA"
+  [ "$status" -eq 2 ] \
+    || { echo "ready-for-dev high-risk missing ATDD should refuse with exit 2, got $status: $output" >&2; false; }
+  local _hr_key2="E900-S2"  # lint-pack:allow leaked-identifiers — synthetic fixture story key
+  grep -Eq "$_hr_key2" <<<"$output" \
+    || { echo "refusal should name the missing-ATDD story, got:" >&2; echo "$output" >&2; false; }
+}
+
+# ---------- gate call-site documentation in sprint-plan SKILL.md ----------
+
+@test "sprint-plan SKILL.md documents the gate call site with exit-status check" {
+  SPRINT_PLAN_SKILL="$REPO_ROOT/plugins/gaia/skills/gaia-sprint-plan/SKILL.md"
+  # Gate name must be present
+  grep -Eiq 'planned-active-gate' "$SPRINT_PLAN_SKILL" \
+    || { echo "sprint-plan SKILL.md should document the gate" >&2; false; }
+  # AND an exit-status check reference (exit 2, $?, or status)
+  grep -Eq 'exit.*2|\$\?|status' "$SPRINT_PLAN_SKILL" \
+    || { echo "sprint-plan SKILL.md should document the gate exit-status check" >&2; false; }
 }

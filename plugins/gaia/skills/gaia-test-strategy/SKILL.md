@@ -100,6 +100,7 @@ Read upstream context (gracefully degrade on missing files):
 - `.gaia/artifacts/planning-artifacts/architecture.md` — extract system components, interactions, high-risk areas. If missing: log WARNING, use generic risk ratings.
 - PRD — extract requirements (functional and non-functional). Resolve via the sharded-fallback rule: try `.gaia/artifacts/planning-artifacts/prd.md` (flat layout); fall back to `.gaia/artifacts/planning-artifacts/prd/prd.md` (sharded layout). If NEITHER exists: log WARNING, reduced scope.
 - `.gaia/artifacts/planning-artifacts/project-context.md` — extract project-level context.
+- Tool inventory — run `${CLAUDE_PLUGIN_ROOT}/skills/gaia-test-strategy/scripts/tool-inventory.sh` from the project root and pass its output to Sable. It resolves the project the same way the finalize checks do (`CLAUDE_PROJECT_ROOT`, else `PROJECT_ROOT`, else the working directory) and stops with an error, rather than printing a partial list, when the config or an adapter definition cannot be read. The provider checks only confirm that each tool is named; whether its placement is right stays a review judgement. It lists every `tools.<category>` provider configured in `project-config.yaml` (with the adapter that runs it, or "no adapter") and the adapter registry: the adapters the plugin ships, grouped by category, plus the project's own adapters under `.gaia/custom/adapters/`. The strategy is built from this inventory, not from tools the model happens to prefer.
 
 Detect subsequent-invocation: if `.gaia/artifacts/planning-artifacts/test-strategy.md` (canonical) OR the legacy `.gaia/artifacts/test-artifacts/strategy/test-strategy.md` already exists, read it and prepare the incremental-update flow — ask the user what to add (new test type, new perf scenarios, new contract suite) and only generate the incremental pieces.
 
@@ -125,6 +126,7 @@ Delegate to Sable for test strategy and plan authoring.
 - Apply test pyramid — most tests at the lowest effective level.
 - Define coverage targets, naming conventions, fixture/mock requirements.
 - Define quality gates for the CI pipeline.
+- Write a `## Tools and adapters` section from the Step 1 tool inventory: a table that maps every configured provider (gate and scheduled) and every relevant adapter category to the test level or quality gate where it runs, naming the adapter. Prefer a shipped or project adapter over an unregistered tool for the same job; when the strategy recommends a tool with no adapter, say so. End the section with a `Not covered:` list naming each adapter category the strategy does not use and why (for example, no deployed environment for `dast`, no UI for `a11y-scanner`). A configured provider with "no adapter" is still named, with how it will be run.
 
 > `!${CLAUDE_PLUGIN_ROOT}/scripts/write-checkpoint.sh gaia-test-strategy 3 mode=plan stage=test-strategy`
 
@@ -160,6 +162,7 @@ Per detected stack, recommend and apply:
 - Java: JUnit 5 for unit/integration; Selenium or Playwright for E2E.
 - Flutter/Dart: `flutter_test` for unit; `integration_test` for integration.
 - Go: built-in `testing` package; `testify` for assertions.
+- Acceptance / keyword-driven tests (any stack): Robot Framework, run by the `robot-framework` adapter. Choose it when the strategy calls for readable acceptance suites or one suite style across web, API and mobile. Load `knowledge/robot-framework.md` for layout, argument file and smoke wiring.
 
 Prefer extending existing project conventions over replacing them. Load the relevant knowledge fragments JIT.
 
@@ -193,6 +196,8 @@ After successful scaffolding:
 - [script-verifiable] SV-04 — Coverage targets / quality gates documented.
 - [script-verifiable] SV-05 — Scaffold mode generated config file(s) for the detected stack.
 - [script-verifiable] SV-06 — Scaffold mode created test directory structure.
+- [script-verifiable] SV-07 — When `project-config.yaml` configures `tools:`, a `Tools and adapters` section is present and states which categories are not covered.
+- [script-verifiable] SV-08 — When `project-config.yaml` configures `tools:`, every configured provider (gate and scheduled) is named in the `Tools and adapters` section.
 - [LLM-checkable] LLM-01 — Project stack detected correctly.
 - [LLM-checkable] LLM-02 — Framework recommendation matches stack.
 - [LLM-checkable] LLM-03 — No actual test implementations created beyond smoke wiring.

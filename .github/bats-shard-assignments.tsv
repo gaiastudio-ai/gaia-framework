@@ -478,6 +478,7 @@
 3	retirement-fixture-traceability.bats	1
 3	retirement-sweep.bats	2
 3	review-gate-commit-bound.bats	46
+3	review-gate-resolver-authority.bats	9
 3	review-gate-sprint-scope.bats	1
 3	scan-stranded-ready.bats	3
 3	scanner-pins.bats	7
@@ -485,6 +486,7 @@
 3	setup-root-resolution.bats	3
 3	shell-idioms.bats	1
 3	sm-capacity-check-unchanged.bats	1
+3	sprint-review-changed-suites.bats	18
 3	sprint-state-advance.bats	1
 3	sprint-state-detect-auto-close.bats	1
 3	sprint-state-goals-and-state-machine.bats	3
@@ -496,6 +498,7 @@
 3	tdd-reviewer-agent-contract.bats	1
 3	template-overrides.bats	2
 3	test-automate-adr-051-preservation.bats	1
+3	test-automate-approval-pending-hint.bats	1
 3	test-manual-surface-dormancy.bats	1
 3	test-policy-schema.bats	4
 3	test-val-integration.bats	1
@@ -782,6 +785,7 @@
 5	gaia-sprint-review-mode-a-anti-pattern.bats	1
 5	gaia-tree-segments.bats	1
 5	generate-multi-stack-ci.bats	52
+5	git-push-ref-lock.bats	3
 5	git-workflow-worktree-docs.bats	1
 5	ground-truth-lifecycle-wiring.bats	4
 5	ground-truth-stale-check.bats	2
@@ -816,6 +820,7 @@
 5	quality-gates.bats	6
 5	resolve-publish-adapter.bats	1
 5	review-gate-proof-of-execution.bats	8
+5	review-round-abandon.bats	6
 5	review-rubric-rebind.bats	3
 5	review-runner.bats	2
 5	review-summary-gen-canonical-relpaths.bats	1
@@ -853,6 +858,13 @@
 5	vcp-chk-35-36-ci-setup.bats	3
 5	vcp-cpt-09-phase2.bats	2
 5	vcp-cpt-09-phase3-solutioning.bats	6
+5	verdict-resolver-per-gate.bats	14
 5	worktree-chain-scripts.bats	62
 5	yolo-mode-sentinel.bats	1
 1	dev-story-review-before-merge.bats
+1	test-strategy-tool-coverage.bats	3
+5	robot-framework-adapter.bats	3
+1	sprint-plan-doc-and-gates.bats	16
+4	dev-story-activate-story-sprint.bats	3
+4	test-automate-check-merged.bats	8
+2	test-review-main-turn-only.bats	1

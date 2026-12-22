@@ -160,6 +160,76 @@ teardown() { common_teardown; }
   [[ "$output" == *"does not exist on disk"* ]]
 }
 
+# ---------- A FAILED verdict on a review-only test gate needs a report only ----------
+# Test Automation and Test Review can run as review-only passes that execute
+# no tests. A FAILED verdict from such a pass must still be recordable with its
+# report alone; PASSED keeps every execution-evidence requirement.
+
+_poe_row() { # _poe_row <gate> -> the Status cell of that gate's row
+  awk -F'|' -v g="$1" '{ n=$2; gsub(/^ +| +$/, "", n); if (n == g) { s=$3; gsub(/^ +| +$/, "", s); print s } }' "$STORY_FILE"
+}
+
+@test "POE: Test Automation gate records FAILED with --report only" {
+  REPORT="$TST/${STORY_KEY}-test-automation.md"
+  echo "report" > "$REPORT"
+  run bash "$SCRIPT" update --story "$STORY_KEY" --gate "Test Automation" \
+    --verdict FAILED --report "$REPORT" --sha none
+  [ "$status" -eq 0 ]
+  [ "$(_poe_row "Test Automation")" = "FAILED" ]
+}
+
+@test "POE: Test Review gate records FAILED with --report only" {
+  REPORT="$TST/${STORY_KEY}-test-review.md"
+  echo "report" > "$REPORT"
+  run bash "$SCRIPT" update --story "$STORY_KEY" --gate "Test Review" \
+    --verdict FAILED --report "$REPORT" --sha none
+  [ "$status" -eq 0 ]
+  [ "$(_poe_row "Test Review")" = "FAILED" ]
+}
+
+@test "POE: review-only FAILED still refuses a missing report or a report that is not on disk" {
+  run bash "$SCRIPT" update --story "$STORY_KEY" --gate "Test Automation" --verdict FAILED --sha none
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"requires --report"* ]]
+  run bash "$SCRIPT" update --story "$STORY_KEY" --gate "Test Review" \
+    --verdict FAILED --report "$TST/absent-report.md" --sha none
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"does not exist on disk"* ]]
+  [ "$(_poe_row "Test Automation")" = "UNVERIFIED" ]
+  [ "$(_poe_row "Test Review")" = "UNVERIFIED" ]
+}
+
+@test "POE: review-only FAILED still refuses --execution-evidence that is not on disk" {
+  REPORT="$TST/${STORY_KEY}-test-review.md"
+  echo "report" > "$REPORT"
+  run bash "$SCRIPT" update --story "$STORY_KEY" --gate "Test Review" \
+    --verdict FAILED --report "$REPORT" --execution-evidence "$TST/absent.json" --sha none
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"does not exist on disk"* ]]
+  [ "$(_poe_row "Test Review")" = "UNVERIFIED" ]
+}
+
+@test "POE: PASSED on Test Automation and Test Review still needs execution evidence" {
+  for g in "Test Automation" "Test Review"; do
+    REPORT="$TST/${STORY_KEY}-r.md"
+    echo "report" > "$REPORT"
+    run bash "$SCRIPT" update --story "$STORY_KEY" --gate "$g" --verdict PASSED --report "$REPORT" --sha none
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"--execution-evidence"* ]]
+    [ "$(_poe_row "$g")" = "UNVERIFIED" ]
+  done
+}
+
+@test "POE: QA Tests gate still refuses FAILED without --execution-evidence" {
+  REPORT="$TST/${STORY_KEY}-qa-tests.md"
+  echo "report" > "$REPORT"
+  run bash "$SCRIPT" update --story "$STORY_KEY" --gate "QA Tests" \
+    --verdict FAILED --report "$REPORT" --sha none
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"--execution-evidence"* ]]
+  [ "$(_poe_row "QA Tests")" = "UNVERIFIED" ]
+}
+
 # ---------- review-summary-gen.sh proof-of-execution surfacing ----------
 
 # Helper: seed the gate to PASSED across all 6 rows WITHOUT writing the report
@@ -431,4 +501,315 @@ _seed_all_passed_no_reports() {
   section="$(sed -n '/[Gg]ate row update/,/review-gate-check\|^### \|^## /p' "$skill_md")"
   grep -q '\-\-report' <<< "$section"
   grep -q '\-\-execution-evidence' <<< "$section"
+}
+
+# ---------------------------------------------------------------------------
+# Test Automation PASSED is bound to the commit the evidence names
+# ---------------------------------------------------------------------------
+# The evidence document names the commit whose tests ran (head_sha). A PASSED on
+# the Test Automation row is recorded only when that commit is the row's own
+# commit and at least one test was executed. FAILED, and every other gate, keep
+# their rules. The story fixture has no findings register, so a refusal here
+# never comes from the verdict resolver.
+
+_ta_repo() { # sets REPO, OLD (first commit) and HEAD_X (current head)
+  REPO="$TEST_TMP/code"
+  mkdir -p "$REPO"
+  git -C "$REPO" init -q
+  git -C "$REPO" config user.email t@example.com
+  git -C "$REPO" config user.name t
+  git -C "$REPO" config commit.gpgsign false
+  printf 'one\n' > "$REPO/f"
+  git -C "$REPO" add f
+  git -C "$REPO" commit -qm one
+  OLD="$(git -C "$REPO" rev-parse HEAD)"
+  printf 'two\n' > "$REPO/f"
+  git -C "$REPO" commit -qam two
+  HEAD_X="$(git -C "$REPO" rev-parse HEAD)"
+  REPORT="$TST/${STORY_KEY}-test-automation.md"
+  printf 'report\n' > "$REPORT"
+  EVIDENCE="$TST/${STORY_KEY}-evidence.json"
+}
+
+_ta_evidence() { # _ta_evidence <head_sha> [pass_count] [fail_count] [exit_code]
+  jq -n --arg h "$1" --argjson p "${2:-3}" --argjson f "${3:-0}" --argjson x "${4:-0}" \
+    '{head_sha:$h, tier:"tier_1", context:"local", wall_clock_seconds:1, skipped:false,
+      suites:[{name:"tier_1",command:"bats x",exit_code:$x,duration_seconds:1,
+               pass_count:$p,fail_count:$f,required:true}]}' > "$EVIDENCE"
+}
+
+_ta_update() { # _ta_update <gate> <verdict> <args...>
+  local g="$1" v="$2"; shift 2
+  run bash "$SCRIPT" update --story "$STORY_KEY" --gate "$g" --verdict "$v" --report "$REPORT" "$@"
+}
+
+_ta_refused() { # the last update failed and the story file is byte-identical
+  [ "$status" -eq 1 ] || { printf 'status %s: %s\n' "$status" "$output" >&2; return 1; }
+  cmp "$STORY_FILE" "$TEST_TMP/story.before"
+}
+
+_ta_snapshot() { cp "$STORY_FILE" "$TEST_TMP/story.before"; }
+
+_ta_row_sha() { # the Reviewed SHA cell of a gate's row
+  awk -F'|' -v g="$1" '{ n=$2; gsub(/^ +| +$/, "", n); if (n == g) { s=$5; gsub(/^ +| +$/, "", s); print s } }' "$STORY_FILE"
+}
+
+# A PATH holding every tool of the current one except jq.
+_ta_path_without_jq() {
+  local d="$TEST_TMP/nojq" p _ifs="$IFS"
+  mkdir -p "$d"
+  IFS=:
+  for p in $PATH; do
+    IFS="$_ifs"
+    [ -d "$p" ] || continue
+    find "$p" -maxdepth 1 ! -type d ! -name jq -exec ln -s {} "$d/" \; 2>/dev/null || true
+  done
+  IFS="$_ifs"
+  [ ! -e "$d/jq" ]
+  printf '%s' "$d"
+}
+
+@test "TA head: PASSED is recorded when the evidence names the row commit" {
+  _ta_repo
+  _ta_evidence "$HEAD_X"
+  _ta_update "Test Automation" PASSED --sha "$HEAD_X" --repo "$REPO" --execution-evidence "$EVIDENCE"
+  [ "$status" -eq 0 ]
+  [ "$(_poe_row "Test Automation")" = "PASSED" ]
+  [ "$(_ta_row_sha "Test Automation")" = "$HEAD_X" ]
+}
+
+@test "TA head: PASSED is refused when the evidence names another commit, and both are named" {
+  _ta_repo
+  _ta_evidence "$OLD"
+  _ta_snapshot
+  _ta_update "Test Automation" PASSED --sha "$HEAD_X" --repo "$REPO" --execution-evidence "$EVIDENCE"
+  _ta_refused
+  [[ "$output" == *"$OLD"* ]]
+  [[ "$output" == *"$HEAD_X"* ]]
+}
+
+@test "TA head: omitting --sha binds the repository head and still compares it" {
+  _ta_repo
+  _ta_evidence "$OLD"
+  _ta_snapshot
+  _ta_update "Test Automation" PASSED --repo "$REPO" --execution-evidence "$EVIDENCE"
+  _ta_refused
+  [[ "$output" == *"$OLD"* ]]
+  [[ "$output" == *"$HEAD_X"* ]]
+  _ta_evidence "$HEAD_X"
+  _ta_update "Test Automation" PASSED --repo "$REPO" --execution-evidence "$EVIDENCE"
+  [ "$status" -eq 0 ]
+  [ "$(_ta_row_sha "Test Automation")" = "$HEAD_X" ]
+}
+
+@test "TA head: PASSED is refused when the evidence names no commit" {
+  _ta_repo
+  _ta_evidence "$HEAD_X"
+  jq 'del(.head_sha)' "$EVIDENCE" > "$EVIDENCE.2"
+  _ta_snapshot
+  _ta_update "Test Automation" PASSED --sha "$HEAD_X" --repo "$REPO" --execution-evidence "$EVIDENCE.2"
+  _ta_refused
+  [[ "$output" == *"missing or malformed"* ]]
+  [[ "$output" == *"$HEAD_X"* ]]
+}
+
+@test "TA head: a commit recorded only by the CI source block does not count as the evidence head" {
+  _ta_repo
+  _ta_evidence "$HEAD_X"
+  jq --arg h "$HEAD_X" 'del(.head_sha) | .ci_source = {provider:"x", runs:[], head_sha:$h}' "$EVIDENCE" > "$EVIDENCE.2"
+  _ta_snapshot
+  _ta_update "Test Automation" PASSED --sha "$HEAD_X" --repo "$REPO" --execution-evidence "$EVIDENCE.2"
+  _ta_refused
+  [[ "$output" == *"missing or malformed"* ]]
+}
+
+@test "TA head: a short, empty, non-hex, padded or non-string evidence head counts as no commit" {
+  _ta_repo
+  _ta_snapshot
+  local h
+  for h in "${HEAD_X:0:12}" "" "${HEAD_X:0:39}" "${HEAD_X}0" "zz${HEAD_X:2}" " $HEAD_X" "$HEAD_X"$'\n'"$HEAD_X"; do
+    _ta_evidence "$h"
+    _ta_update "Test Automation" PASSED --sha "$HEAD_X" --repo "$REPO" --execution-evidence "$EVIDENCE"
+    _ta_refused
+    [[ "$output" == *"missing or malformed"* ]]
+  done
+  for h in null 12345 '["'"$HEAD_X"'"]' '{"a":1}' true; do
+    _ta_evidence "$HEAD_X"
+    jq --argjson h "$h" '.head_sha = $h' "$EVIDENCE" > "$EVIDENCE.2"
+    _ta_update "Test Automation" PASSED --sha "$HEAD_X" --repo "$REPO" --execution-evidence "$EVIDENCE.2"
+    _ta_refused
+    [[ "$output" == *"missing or malformed"* ]]
+  done
+}
+
+@test "TA head: a short --sha binds to the full commit" {
+  _ta_repo
+  _ta_evidence "$HEAD_X"
+  _ta_update "Test Automation" PASSED --sha "${HEAD_X:0:10}" --repo "$REPO" --execution-evidence "$EVIDENCE"
+  [ "$status" -eq 0 ]
+  [ "$(_ta_row_sha "Test Automation")" = "$HEAD_X" ]
+}
+
+@test "TA head: a short --sha that does not resolve is refused" {
+  _ta_repo
+  _ta_evidence "$HEAD_X"
+  _ta_snapshot
+  _ta_update "Test Automation" PASSED --sha "deadbeef00" --repo "$REPO" --execution-evidence "$EVIDENCE"
+  _ta_refused
+}
+
+@test "TA head: --sha none, and a short --sha outside a git work tree, cannot bind a PASSED" {
+  _ta_repo
+  _ta_evidence "$HEAD_X"
+  _ta_snapshot
+  _ta_update "Test Automation" PASSED --sha none --execution-evidence "$EVIDENCE"
+  _ta_refused
+  [[ "$output" == *"no full commit"* ]]
+  # PROJECT_PATH is a plain directory here, so nothing expands the short sha.
+  run git -C "$PROJECT_PATH" rev-parse --is-inside-work-tree
+  [ "$status" -ne 0 ]
+  _ta_update "Test Automation" PASSED --sha "${HEAD_X:0:10}" --execution-evidence "$EVIDENCE"
+  _ta_refused
+  [[ "$output" == *"no full commit"* ]]
+  # No --sha at all outside a work tree binds 'none' and is refused as well.
+  _ta_update "Test Automation" PASSED --execution-evidence "$EVIDENCE"
+  _ta_refused
+  [[ "$output" == *"no full commit"* ]]
+}
+
+@test "TA head: missing, empty, malformed and non-object evidence is refused" {
+  _ta_repo
+  _ta_snapshot
+  _ta_update "Test Automation" PASSED --sha "$HEAD_X" --repo "$REPO" --execution-evidence "$TST/absent.json"
+  _ta_refused
+  local body
+  for body in '' 'not json' '[]' '"x"' '{"suites":'; do
+    printf '%s' "$body" > "$EVIDENCE"
+    _ta_update "Test Automation" PASSED --sha "$HEAD_X" --repo "$REPO" --execution-evidence "$EVIDENCE"
+    _ta_refused
+  done
+}
+
+@test "TA head: evidence whose required suites executed no test is refused" {
+  _ta_repo
+  _ta_snapshot
+  _ta_evidence "$HEAD_X" 0 0 0
+  _ta_update "Test Automation" PASSED --sha "$HEAD_X" --repo "$REPO" --execution-evidence "$EVIDENCE"
+  _ta_refused
+  [[ "$output" == *"no executed test"* ]]
+  # Counts that are absent, or not numbers, are not executed tests.
+  local f
+  for f in 'del(.suites[0].pass_count, .suites[0].fail_count)' '.suites[0].pass_count = "3"' '.suites[0].pass_count = -3'; do
+    _ta_evidence "$HEAD_X"
+    jq "$f" "$EVIDENCE" > "$EVIDENCE.2"
+    _ta_update "Test Automation" PASSED --sha "$HEAD_X" --repo "$REPO" --execution-evidence "$EVIDENCE.2"
+    _ta_refused
+    [[ "$output" == *"no executed test"* ]]
+  done
+  # Tests of an optional or a skipped suite do not count for the required ones.
+  _ta_evidence "$HEAD_X" 0 0 0
+  jq '.suites += [{name:"opt",required:false,exit_code:0,pass_count:9,fail_count:0},
+                  {name:"skp",required:true,exit_code:0,pass_count:9,fail_count:0,skip_reason:"x"}]' \
+    "$EVIDENCE" > "$EVIDENCE.2"
+  _ta_update "Test Automation" PASSED --sha "$HEAD_X" --repo "$REPO" --execution-evidence "$EVIDENCE.2"
+  _ta_refused
+  [[ "$output" == *"no executed test"* ]]
+}
+
+@test "TA head: evidence with a failing test is refused for PASSED and FAILED is recordable" {
+  _ta_repo
+  _ta_evidence "$HEAD_X" 2 1 1
+  _ta_snapshot
+  _ta_update "Test Automation" PASSED --sha "$HEAD_X" --repo "$REPO" --execution-evidence "$EVIDENCE"
+  _ta_refused
+  _ta_update "Test Automation" FAILED --sha "$HEAD_X" --repo "$REPO" --execution-evidence "$EVIDENCE"
+  [ "$status" -eq 0 ]
+  [ "$(_poe_row "Test Automation")" = "FAILED" ]
+}
+
+@test "TA head: without jq a Test Automation PASSED is refused, whatever the evidence says" {
+  _ta_repo
+  local nojq body; nojq="$(_ta_path_without_jq)"
+  _ta_evidence "$HEAD_X"
+  cp "$EVIDENCE" "$TEST_TMP/good.json"
+  _ta_snapshot
+  for body in "$(cat "$TEST_TMP/good.json")" 'not json' '{}' ''; do
+    printf '%s' "$body" > "$EVIDENCE"
+    run env PATH="$nojq" bash "$SCRIPT" update --story "$STORY_KEY" --gate "Test Automation" \
+      --verdict PASSED --report "$REPORT" --sha "$HEAD_X" --repo "$REPO" --execution-evidence "$EVIDENCE"
+    _ta_refused
+    [[ "$output" == *"jq"* ]]
+    [ "$(_poe_row "Test Automation")" = "UNVERIFIED" ]
+  done
+}
+
+@test "TA head: without jq the other test gates and a Test Automation FAILED behave as before" {
+  _ta_repo
+  local nojq g; nojq="$(_ta_path_without_jq)"
+  _ta_evidence "$OLD"
+  for g in "QA Tests" "Test Review"; do
+    run env PATH="$nojq" bash "$SCRIPT" update --story "$STORY_KEY" --gate "$g" \
+      --verdict PASSED --report "$REPORT" --sha "$HEAD_X" --repo "$REPO" --execution-evidence "$EVIDENCE"
+    [ "$status" -eq 0 ]
+    [ "$(_poe_row "$g")" = "PASSED" ]
+  done
+  run env PATH="$nojq" bash "$SCRIPT" update --story "$STORY_KEY" --gate "Test Automation" \
+    --verdict FAILED --report "$REPORT" --sha "$HEAD_X" --repo "$REPO"
+  [ "$status" -eq 0 ]
+  [ "$(_poe_row "Test Automation")" = "FAILED" ]
+}
+
+@test "TA head: FAILED and the other gates follow their own rules" {
+  _ta_repo
+  local g
+  # Evidence naming no commit and no executed test, bound to 'none'.
+  printf '{"suites":[{"name":"unit","required":true,"fail_count":0,"exit_code":0}]}' > "$EVIDENCE"
+  for g in "QA Tests" "Test Review"; do
+    _ta_update "$g" PASSED --sha none --execution-evidence "$EVIDENCE"
+    [ "$status" -eq 0 ]
+    [ "$(_poe_row "$g")" = "PASSED" ]
+  done
+  for g in "Code Review" "Security Review" "Performance Review"; do
+    _ta_update "$g" PASSED --sha "$HEAD_X" --repo "$REPO"
+    [ "$status" -eq 0 ]
+    [ "$(_poe_row "$g")" = "PASSED" ]
+  done
+  _ta_evidence "$OLD"
+  _ta_update "Test Automation" FAILED --sha "$HEAD_X" --repo "$REPO" --execution-evidence "$EVIDENCE"
+  [ "$status" -eq 0 ]
+  _ta_update "Test Automation" FAILED --sha none
+  [ "$status" -eq 0 ]
+  _ta_update "Test Automation" UNVERIFIED --sha none
+  [ "$status" -eq 0 ]
+}
+
+@test "TA head: the proof off switch is the only bypass, and --report-missing-reason is not one" {
+  _ta_repo
+  _ta_evidence "$OLD"
+  # The reason text never yields PASSED: the row becomes UNVERIFIED.
+  run bash "$SCRIPT" update --story "$STORY_KEY" --gate "Test Automation" --verdict PASSED \
+    --sha "$HEAD_X" --repo "$REPO" --report-missing-reason "no evidence"
+  [ "$status" -eq 0 ]
+  [ "$(_poe_row "Test Automation")" = "UNVERIFIED" ]
+  _ta_snapshot
+  # Any value other than the documented 'off' leaves the check on.
+  local v
+  for v in on OFF 0 false ""; do
+    run env REVIEW_GATE_PROOF_OF_EXECUTION="$v" bash "$SCRIPT" update --story "$STORY_KEY" \
+      --gate "Test Automation" --verdict PASSED --report "$REPORT" --sha "$HEAD_X" --repo "$REPO" \
+      --execution-evidence "$EVIDENCE"
+    _ta_refused
+  done
+  run env REVIEW_GATE_PROOF_OF_EXECUTION=off bash "$SCRIPT" update --story "$STORY_KEY" \
+    --gate "Test Automation" --verdict PASSED --report "$REPORT" --sha "$HEAD_X" --repo "$REPO" \
+    --execution-evidence "$EVIDENCE"
+  [ "$status" -eq 0 ]
+  [ "$(_poe_row "Test Automation")" = "PASSED" ]
+}
+
+@test "TA head: the usage text documents the commit rule and the off switch" {
+  run bash "$SCRIPT" --help
+  [ "$status" -eq 0 ]
+  grep -qF 'head_sha' <<<"$output"
+  grep -qF 'REVIEW_GATE_PROOF_OF_EXECUTION=off' <<<"$output"
 }

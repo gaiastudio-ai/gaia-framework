@@ -70,7 +70,7 @@ CACHE_FILE="${CACHE_DIR}/latest-release.json"
 # fallback to $PROJECT_PATH/gaia-framework/... double-stacked when cwd was
 # already inside gaia-framework/ (e.g. agent operating in that subdir).
 PROJECT_PATH="${PROJECT_PATH:-$PWD}"
-PLUGIN_CACHE_DIR="$HOME/.claude/plugins/cache/gaiastudio-ai-gaia-framework/gaia"
+PLUGIN_CACHE_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/plugins/cache/gaiastudio-ai-gaia-framework/gaia"
 PLUGIN_JSON=""
 
 # Tier 1: scan plugin cache for highest semver subdirectory.

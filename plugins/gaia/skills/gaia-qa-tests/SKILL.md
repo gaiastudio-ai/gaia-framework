@@ -155,7 +155,7 @@ Exit semantics: exit 0 always writes `analysis-results.json` (even with an error
 
 **AC-coverage analyzer** (`skills/gaia-qa-tests/scripts/ac-coverage-analyzer.sh`). The analyzer is invoked by the collector and produces a single `ac-coverage` check. It performs test-discovery bounded by `--test-dir`, then matches each story AC against discovered tests via a dual-strategy:
 
-1. **Test discovery.** Look up the test-file globs in the Stack Toolkit Table above using the canonical stack name from Phase 1. Discovery is bounded by `--test-dir` (default `.`); wall-clock cap: 30 s (graceful degrade when `timeout` is absent). Any non-zero discovery status — a timeout, a permission or I/O error, or a traversal that stopped part-way — fails the analyzer with a diagnostic; partial results are discarded, the collector writes an errored check carrying that diagnostic, and the resolver returns BLOCKED. For `ts-dev`, the `__tests__` form counts only when the `__tests__` directory sits at or below `--test-dir` (or `--test-dir` is itself a `__tests__` directory). For `mobile-dev`, Swift test identifiers are `func test…` methods; Kotlin test identifiers are functions annotated `@Test`, `@ParameterizedTest` or `@RepeatedTest` (backtick-quoted names included), plus unannotated functions whose name starts with `test`.
+1. **Test discovery.** Look up the test-file globs in the Stack Toolkit Table above using the canonical stack name from Phase 1. Discovery is bounded by `--test-dir` (default `.`); wall-clock cap: 30 s (graceful degrade when `timeout` is absent). Any non-zero discovery status — a timeout, a permission or I/O error, or a traversal that stopped part-way — fails the analyzer with a diagnostic; partial results are discarded, the collector writes an errored check carrying that diagnostic, and the resolver returns BLOCKED. Discovery walks the physical test root, so an absolute `--test-dir`, a relative one, and `.` run from inside the root find the same files. For `ts-dev`, the `__tests__` form counts only when the `__tests__` directory sits at or below `--test-dir` (or `--test-dir` is itself a `__tests__` directory). For `flutter-dev`, a `*_test.dart` file counts only when a `test` directory sits at or below `--test-dir` on its path (or `--test-dir` is itself a `test` directory); a `test` directory above `--test-dir` confers nothing. For `mobile-dev`, Swift test identifiers are `func test…` methods; Kotlin test identifiers are functions annotated `@Test`, `@ParameterizedTest` or `@RepeatedTest` (backtick-quoted names included), plus unannotated functions whose name starts with `test`.
 
 2. **AC parser.** Extract ACs from the story file (lines matching `^- [<space-or-xX>] **AC`, accepting both unchecked `- [ ]` and checked-off `- [x]`/`- [X]` forms). AC id = the leading token matching `AC[A-Za-z0-9_-]*` from the bold label between `**` markers; decorated forms like `**AC2 — Export works:**` or `**AC1 (P0):**` yield `AC2` / `AC1`. A label that contains `*`, or whose bold is never closed, is not dropped: its text runs from the opening `**` to the last `**` on the line, or to the end of the line when no closing `**` follows, and the rules below then apply (`**AC*2:**` is a malformed label; `**AC2 handles * glob:**` yields `AC2`). A bold label whose text has no such leading token is treated as malformed; malformed labels with Given/When/Then structure produce a blocking `ac-coverage-malformed` finding (fail closed); malformed labels without Given/When/Then structure are skipped with `skip_reason` and a non-blocking `ac-quality` finding (severity warning, `blocking: false`). A label whose extracted id is followed by `.` and an alphanumeric (e.g. `AC1.1`, `AC1.2`) is a truncated dotted label — it produces a blocking `ac-coverage-truncated` finding (the `.` character is not part of the id grammar). A repeated AC id (literal or produced by truncation) produces a blocking `ac-coverage-duplicate` finding. An AC is an edge case only when its id is exactly `AC-EC` followed by digits and at most one lowercase letter (for example `AC-EC3` or `AC-EC6a`), matched case-sensitively; every other id, including ids such as `AC-SEC1`, is a primary AC. Given/When/Then structure = all three keywords present (case-insensitive) after `:**`. ACs without Given/When/Then structure (and with a valid id) are reported with `status: skipped` and a `skip_reason`, plus a non-blocking `ac-quality` finding (rule `ac-quality`, severity warning, `blocking: false`). Unknown `--stack` values cause the analyzer to exit non-zero; the collector writes an errored check and the resolver returns BLOCKED.
 
@@ -206,10 +206,13 @@ ${CLAUDE_PLUGIN_ROOT}/scripts/review-common/qa-test-runner.sh \
   --story-key {story_key} \
   --workdir .gaia/state/review/qa-tests/{story_key} \
   --config .gaia/config/project-config.yaml \
-  --story-file {story_file_path}
+  --story-file {story_file_path} \
+  --require-story-scope
 ```
 
 The runner emits `.gaia/state/review/qa-tests/{story_key}/execution-evidence.json` validating against `plugins/gaia/schemas/execution-evidence.schema.json`. The QA report states which unavailability reason applied.
+
+`--require-story-scope` keeps the review bounded to the story: the runner reads the story's File List (a `## File List` or `### File List` section, sub-headings included), runs only the tests it discovers for those files, and never falls back to the full suite. When the story's tests cannot be determined (unreadable story, missing or empty File List, no discovered tests), when the Test Execution Bridge is enabled, when no local tier is configured, when no local tier uses a runner that can be narrowed, or when a required local tier (tiers are required unless they set `required: false`) declares no command or uses a different test runner, the runner exits 3 without running anything and writes a skipped evidence document stating the reason. Treat exit 3 as "no execution evidence": record the reason as a blocked finding, and do not run the full suite instead. An optional tier with no command or a different test runner is recorded as skipped, not run in full. Discovered test file names are passed to the test runner as literal arguments.
 
 ### Phase 3A.2 — Mutation-score check
 
@@ -334,10 +337,14 @@ ${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh record-run \
 
 # Resolve against the register:
 ${CLAUDE_PLUGIN_ROOT}/scripts/verdict-resolver.sh \
-  --register {register_path} \
+  --register {register_path} --gate qa-tests \
   --analysis-results .gaia/state/review/qa-tests/{story_key}/analysis-results.json \
   [--execution-evidence .gaia/state/review/qa-tests/{story_key}/execution-evidence.json]
 ```
+
+`--gate qa-tests` scopes the register rule to the findings this gate raised or rated; another gate's open blocker does not fail this gate.
+
+**Resolver authority (register path).** The Review Gate verdict is the resolver's stdout, mapped mechanically: APPROVE → PASSED; REQUEST_CHANGES → FAILED; BLOCKED → FAILED. Never replace it with a verdict from your own reading of the findings, even when you believe the resolver is wrong. Report the disagreement in the review report and write the mapped verdict unchanged.
 
 **Legacy path.** Without a story key (and therefore no register), write the LLM findings to disk first, then invoke the resolver:
 

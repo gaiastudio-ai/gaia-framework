@@ -9,7 +9,7 @@
 # checklist never ran.
 #
 # This adapts the gaia-test-design/scripts/finalize.sh pattern to the
-# gaia-test-strategy artifact name + the 6-item SV checklist documented
+# gaia-test-strategy artifact name + the 8-item SV checklist documented
 # in gaia-test-strategy/SKILL.md §Validation.
 #
 # Responsibilities:
@@ -20,7 +20,7 @@
 #   4. Emit a lifecycle event via lifecycle-event.sh.
 #
 # Exit codes:
-#   0 — finalize succeeded; all 6 script-verifiable items PASS (or no
+#   0 — finalize succeeded; all 8 script-verifiable items PASS (or no
 #       artifact was requested — no-artifact behaviour).
 #   1 — one or more script-verifiable checklist items FAIL; or a
 #       checkpoint/lifecycle-event failure.
@@ -28,7 +28,7 @@
 # Environment:
 #   TEST_STRATEGY_ARTIFACT  Absolute path to the test-strategy.md artifact
 #                           to validate. When set, the script runs the
-#                           6-item checklist against it. When set but the
+#                           8-item checklist against it. When set but the
 #                           file does not exist or is empty, a
 #                           "no artifact to validate" violation
 #                           is emitted and the script exits non-zero.
@@ -169,8 +169,8 @@ if [ "$ARTIFACT_REQUESTED" -eq 1 ] && { [ ! -f "$ARTIFACT" ] || [ ! -s "$ARTIFAC
   printf 'Remediation: rerun /gaia-test-strategy --plan to produce .gaia/artifacts/test-artifacts/strategy/test-strategy.md, then rerun finalize.sh.\n' >&2
   CHECKLIST_STATUS=1
 elif [ -n "$ARTIFACT" ] && [ -f "$ARTIFACT" ] && [ -s "$ARTIFACT" ]; then
-  log "running 6-item checklist against $ARTIFACT"
-  printf '\nChecklist: /gaia-test-strategy (6 items — script-verifiable)\n' >&2
+  log "running 8-item checklist against $ARTIFACT"
+  printf '\nChecklist: /gaia-test-strategy (8 items — script-verifiable)\n' >&2
 
   # ---------- 0c. Producer-side test-plan.md alias ----------
   # /gaia-test-strategy --plan writes test-strategy.md but
@@ -224,6 +224,67 @@ elif [ -n "$ARTIFACT" ] && [ -f "$ARTIFACT" ] && [ -s "$ARTIFACT" ]; then
       "$([ -d "$SCAFFOLD_TEST_DIR" ] && echo pass || echo fail)"
   else
     item_check "SV-06" "Scaffold-mode test directory check (--plan mode: skipped)" pass
+  fi
+
+  # SV-07 / SV-08: tool coverage. When project-config.yaml configures
+  # `tools:`, the strategy must carry a "Tools and adapters" section that
+  # names every configured provider (gate and scheduled) and states which
+  # categories are not covered. Without configured tools both items pass.
+  # The configured providers come from the same checked reader the tool
+  # inventory uses, with the same project root (CLAUDE_PROJECT_ROOT, else
+  # PROJECT_ROOT, else the working directory). A config that cannot be read
+  # or parsed, or a malformed tools: entry, fails both items.
+  _tc_providers=""
+  _tc_read_error=""
+  if _tc_out="$("$SCRIPT_DIR/configured-tools.sh" 2>&1)"; then
+    _tc_providers="$(printf '%s\n' "$_tc_out" | sed '/^#/d' | cut -f2 | sed '/^$/d')"
+  else
+    _tc_read_error="$(printf '%s' "$_tc_out" | tail -n 1)"
+    [ -n "$_tc_read_error" ] || _tc_read_error="could not read the configured tools"
+  fi
+
+  # Print the "Tools and adapters" section body: from its heading to the next
+  # heading at the same or a higher level.
+  _tools_section() {
+    awk '
+      BEGIN { lvl = 0 }
+      /^#+[[:space:]]/ {
+        h = $0; sub(/[[:space:]].*/, "", h); l = length(h)
+        if (lvl > 0 && l <= lvl) { exit }
+        t = tolower($0)
+        if (lvl == 0 && l >= 2 && l <= 3 && t ~ /^#+[[:space:]]+([0-9]+(\.[0-9]+)*\.?[[:space:]]+)?tools and adapters([[:space:]]|[[:punct:]]|$)/) {
+          lvl = l; next
+        }
+      }
+      lvl > 0 { print }
+    ' "$1"
+  }
+
+  if [ -n "$_tc_read_error" ]; then
+    item_check "SV-07" "Tools and adapters section check ($_tc_read_error)" fail
+    item_check "SV-08" "Every configured tool provider named ($_tc_read_error)" fail
+  elif [ -z "$_tc_providers" ]; then
+    item_check "SV-07" "Tools and adapters section (no tools configured: skipped)" pass
+    item_check "SV-08" "Configured tool providers named (no tools configured: skipped)" pass
+  else
+    _tc_section="$(_tools_section "$ARTIFACT")"
+    if [ -n "$_tc_section" ] && printf '%s\n' "$_tc_section" | grep -Eqi 'not covered|uncovered'; then
+      item_check "SV-07" "Tools and adapters section present and states what is not covered" pass
+    else
+      item_check "SV-07" "Tools and adapters section present and states what is not covered" fail
+    fi
+    _tc_missing=""
+    while IFS= read -r _p; do
+      [ -n "$_p" ] || continue
+      if ! printf '%s\n' "$_tc_section" | grep -Fqi -- "$_p"; then
+        _tc_missing="${_tc_missing:+$_tc_missing, }$_p"
+      fi
+    done <<<"$_tc_providers"
+    if [ -z "$_tc_missing" ]; then
+      item_check "SV-08" "Every configured tool provider named in the Tools and adapters section" pass
+    else
+      item_check "SV-08" "Every configured tool provider named in the Tools and adapters section (missing: $_tc_missing)" fail
+    fi
   fi
 
   printf '\nChecklist summary: %d/%d items passed\n' "$PASSED" "$CHECKED" >&2

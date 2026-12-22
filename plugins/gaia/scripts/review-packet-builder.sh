@@ -139,18 +139,26 @@ _rpb_resolve_base_sha() {
   fi
 
   if [ "$this_idx" -gt 0 ]; then
-    # Round N >= 2: base = previous round's commit_sha.
-    local prev_idx=$((this_idx - 1))
-    local prev_sha
-    prev_sha="$(printf '%s' "$rounds_json" | jq -r --argjson idx "$prev_idx" '.[$idx].commit_sha')" || return 1
-    if [ -n "$prev_sha" ] && [ "$prev_sha" != "null" ]; then
-      printf '%s\n' "$prev_sha"
-      return 0
+    # Later rounds: base = commit_sha of the latest earlier round that is not
+    # abandoned. An abandoned round was never a reviewed baseline, so when no
+    # earlier round qualifies the first-round base applies. (The packet file
+    # keeps its historical round number either way.)
+    local prev_count prev_sha
+    prev_count="$(printf '%s' "$rounds_json" | jq --argjson idx "$this_idx" \
+      '[.[:$idx][] | select(.status != "abandoned")] | length')" || return 1
+    if [ "$prev_count" != "0" ]; then
+      prev_sha="$(printf '%s' "$rounds_json" | jq -r --argjson idx "$this_idx" \
+        '[.[:$idx][] | select(.status != "abandoned")] | last | .commit_sha')" || return 1
+      if [ -n "$prev_sha" ] && [ "$prev_sha" != "null" ]; then
+        printf '%s\n' "$prev_sha"
+        return 0
+      fi
+      return 1
     fi
-    return 1
   fi
 
-  # Round 1: base = merge-base with first promotion-chain branch.
+  # First round (or no earlier round that is not abandoned): base =
+  # merge-base with first promotion-chain branch.
   local head_sha
   head_sha="$(printf '%s' "$rounds_json" | jq -r --argjson idx "$this_idx" '.[$idx].commit_sha')" || return 1
 
@@ -491,10 +499,26 @@ _rpb_build_scanner_sections() {
   return 0
 }
 
+# _rpb_previous_eligible_ordinal — print the 1-based ordinal of the latest
+# round before run_id that is not abandoned, or nothing when there is none.
+# This is the same round _rpb_resolve_base_sha uses as the diff base.
+_rpb_previous_eligible_ordinal() {
+  local register_path="$1" run_id="$2"
+  yq -o=json '.rounds // []' "$register_path" 2>/dev/null \
+    | jq -r --arg rid "$run_id" '
+        ([.[] | .run_id] | index($rid)) as $idx
+        | if $idx == null then empty
+          else [to_entries[] | select(.key < $idx and .value.status != "abandoned") | .key]
+               | if length == 0 then empty else (last + 1) end
+          end' 2>/dev/null
+}
+
 # _rpb_build_previous_round_section — build the previous round summary.
-# Args: story_dir, round_ordinal
+# Args: story_dir, round_ordinal, register_path, run_id
+# The previous round is the latest earlier round that is not abandoned; an
+# abandoned round's telemetry is never shown as the previous round.
 _rpb_build_previous_round_section() {
-  local story_dir="$1" round_ordinal="$2"
+  local story_dir="$1" round_ordinal="$2" register_path="$3" run_id="$4"
 
   if [ "$round_ordinal" -le 1 ]; then
     printf 'no previous round\n'
@@ -507,7 +531,14 @@ _rpb_build_previous_round_section() {
     return 0
   fi
 
-  local prev_round=$((round_ordinal - 1))
+  local prev_round
+  prev_round="$(_rpb_previous_eligible_ordinal "$register_path" "$run_id")" || prev_round=""
+  case "$prev_round" in
+    ''|*[!0-9]*)
+      printf 'no previous round\n'
+      return 0
+      ;;
+  esac
   # Extract the round-summary line for the previous round
   local round_line
   round_line="$(grep '"type":"round-summary"' "$telemetry_file" 2>/dev/null \
@@ -784,7 +815,8 @@ main() {
 
   # 6. Previous round section
   local prev_content
-  prev_content="$(_rpb_build_previous_round_section "$story_dir" "$round_ordinal")"
+  prev_content="$(_rpb_build_previous_round_section \
+    "$story_dir" "$round_ordinal" "$register_path" "$run_id")"
 
   # ── Assemble the packet in staging ───────────────────────────────
   local staged_packet="$_RPB_STAGING_DIR/packet.md"

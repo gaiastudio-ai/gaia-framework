@@ -5038,7 +5038,7 @@ _gate_invocations() {
 # repository. A writer outside the inventory fails the test, so a new
 # gate-writing skill cannot silently skip --repo.
 @test "inventory: every canonical gate-row write in any SKILL.md passes --sha and --repo" {
-  local in_scope=" gaia-code-review gaia-performance-review gaia-qa-tests gaia-review-security gaia-security-review gaia-test-review gaia-review-perf gaia-run-all-reviews "
+  local in_scope=" gaia-code-review gaia-performance-review gaia-qa-tests gaia-review-security gaia-security-review gaia-test-review gaia-review-perf gaia-run-all-reviews gaia-test-automate "
   # Known writers outside the review-skill gate contract, exempted by their
   # exact call only: story validation writes a row with no SHA, and the
   # trace skill documents its wire-verification helper's FAILED write.
@@ -5271,6 +5271,7 @@ YAML
     "gaia-test-review"
     "gaia-review-perf"
     "gaia-run-all-reviews"
+    "gaia-test-automate"
   )
   for skill in "${gate_skills[@]}"; do
     local skill_md="${PLUGIN_ROOT}/skills/${skill}/SKILL.md"
@@ -5764,4 +5765,83 @@ YAML
     --story "$_K" --row "Code Review" --from "$sha_a" --to "$sha_b"
   [ "$status" -ne 0 ]
   [[ "$output" == *"every item must be a non-empty string"* ]]
+}
+
+# ---------------------------------------------------------------------------
+# Test Review gate-write block: execution evidence is passed only when it exists
+# as a value. A report-only FAILED omits it, PASSED requires it, and a supplied
+# path is always forwarded (review-gate.sh refuses a path that is not on disk).
+# ---------------------------------------------------------------------------
+
+# _tr_gate_run <verdict> <evidence|-> : run the documented Test Review gate block
+# with a review-gate.sh stand-in that records each argument on its own line.
+_tr_gate_run() {
+  local verdict="$1" evidence="$2"
+  local _K="E$((900))-S$((951))"
+  local tmproot="${TEST_TMP}/tr_ev_${verdict}_${evidence##*/}"
+  mkdir -p "$tmproot/main"
+  _init_git "$tmproot/main"
+  _seed_worktree_fixture "$tmproot/wt" "$_K"
+  _seed_project_root_for_stub "$tmproot" "$_K"
+  _setup_gate_stubs "$tmproot"
+  cat > "$tmproot/fake-plugin/scripts/review-gate.sh" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$@" > "${tmproot}/argv"
+exit 0
+STUB
+  chmod +x "$tmproot/fake-plugin/scripts/review-gate.sh"
+  local block
+  block="$(awk '
+    /[Gg]ate row update/ { found = 1 }
+    found && /^[[:space:]]*```bash$/ { in_b = 1; next }
+    found && in_b && /^[[:space:]]*```$/ { exit }
+    found && in_b { print }
+  ' "$PLUGIN_ROOT/skills/gaia-test-review/SKILL.md" \
+    | sed "s/{story_key}/$_K/g" \
+    | sed "s|{worktree}|$tmproot/wt|g" \
+    | sed "s/{PASSED|FAILED}/$verdict/g")"
+  [ -n "$block" ] || { echo "empty gate block"; return 1; }
+  {
+    printf '#!/usr/bin/env bash\nset -euo pipefail\n'
+    printf 'cd "%s" || exit 99\n' "$tmproot/main"
+    printf 'REPORT_PATH="%s"\n' "$tmproot/report.md"
+    if [ "$evidence" != "-" ]; then printf 'EXECUTION_EVIDENCE_PATH="%s"\n' "$evidence"; fi
+    printf '%s\n' "$block"
+  } > "$tmproot/gate.sh"
+  TR_ROOT="$tmproot"
+  CLAUDE_PLUGIN_ROOT="$tmproot/fake-plugin" run bash "$tmproot/gate.sh"
+}
+
+@test "test-review gate block records a report-only FAILED without --execution-evidence" {
+  _tr_gate_run FAILED -
+  [ "$status" -eq 0 ]
+  [ -f "$TR_ROOT/argv" ]
+  ! grep -qx -- '--execution-evidence' "$TR_ROOT/argv"
+  grep -qx -- '--verdict' "$TR_ROOT/argv"
+  grep -qx 'FAILED' "$TR_ROOT/argv"
+  grep -qx -- '--report' "$TR_ROOT/argv"
+  grep -qx -- "$TR_ROOT/report.md" "$TR_ROOT/argv"
+  grep -qx -- '--repo' "$TR_ROOT/argv"
+  grep -qx -- "$(git -C "$TR_ROOT/wt" rev-parse HEAD)" "$TR_ROOT/argv"
+}
+
+@test "test-review gate block refuses PASSED when no execution evidence was produced" {
+  _tr_gate_run PASSED -
+  [ "$status" -ne 0 ]
+  [ ! -f "$TR_ROOT/argv" ]
+  [[ "$output" == *"execution evidence"* ]]
+}
+
+@test "test-review gate block passes --execution-evidence for PASSED" {
+  _tr_gate_run PASSED "${TEST_TMP}/ev-passed.json"
+  [ "$status" -eq 0 ]
+  grep -qx -- '--execution-evidence' "$TR_ROOT/argv"
+  grep -qx -- "${TEST_TMP}/ev-passed.json" "$TR_ROOT/argv"
+}
+
+@test "test-review gate block forwards a supplied evidence path on FAILED instead of dropping it" {
+  _tr_gate_run FAILED "${TEST_TMP}/ev-failed.json"
+  [ "$status" -eq 0 ]
+  grep -qx -- '--execution-evidence' "$TR_ROOT/argv"
+  grep -qx -- "${TEST_TMP}/ev-failed.json" "$TR_ROOT/argv"
 }

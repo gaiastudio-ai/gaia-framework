@@ -196,7 +196,7 @@ fi
 # envvar Claude Code sets only inside Skill() dispatches; the statusLine
 # command runs outside that context, so the env var is always empty and a
 # plugin.json lookup keyed on it always misses (the original "GAIA dev" bug).
-PLUGIN_CACHE_DIR="$HOME/.claude/plugins/cache/gaiastudio-ai-gaia-framework/gaia"
+PLUGIN_CACHE_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/plugins/cache/gaiastudio-ai-gaia-framework/gaia"
 PLUGIN_JSON=""
 GAIA_VERSION=""
 

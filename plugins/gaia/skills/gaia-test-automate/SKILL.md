@@ -1,14 +1,14 @@
 ---
 name: gaia-test-automate
 description: Expand automated test coverage for a story. Use when "automate tests" or /gaia-test-automate.
-argument-hint: "[story-key] [--status|--add-scenario|--scaffold]"
+argument-hint: "[story-key] [--status|--add-scenario|--scaffold|--check-merged]"
 allowed-tools: [Read, Grep, Glob, Bash]
 orchestration_class: light-procedural
 ---
 
 ## Sub-command Routing
 
-`/gaia-test-automate` accepts three orthogonal sub-commands in addition to its default fill-gaps mode. Each shares the same `[story-key]` argument but diverges at the routing step BEFORE Phase 1. Sub-command dispatch is the FIRST step the skill body performs after the Setup hook.
+`/gaia-test-automate` accepts these orthogonal sub-commands in addition to its default fill-gaps mode. Each shares the same `[story-key]` argument but diverges at the routing step BEFORE Phase 1. Sub-command dispatch is the FIRST step the skill body performs after the Setup hook.
 
 | Sub-command       | Helper script                                         | Side effects                                                                 |
 |-------------------|-------------------------------------------------------|------------------------------------------------------------------------------|
@@ -16,6 +16,7 @@ orchestration_class: light-procedural
 | `--add-scenario`  | `scripts/subcmd-add-scenario.sh`                      | Allocates next `CS-NNN`; writes story TC list + `custom/test-scenarios/index.yaml`. |
 | `--scaffold`      | `scripts/subcmd-scaffold.sh`                          | Generates placeholder skeletons. Review Gate is **NEVER** flipped to PASSED. |
 | `--mutation`      | `scripts/subcmd-mutation.sh`                          | Runs the mutation runner for a story. Writes mutation evidence. Wrapped in the heavy-reviewer slot semaphore. |
+| `--check-merged`  | `scripts/subcmd-check-merged.sh`                      | Runs a merged story's listed tests against a pinned checkout. Read-only for the checkout; writes evidence and a report outside it. Never writes the Review Gate. |
 | _default (no flag)_ | Phase 1..7 (existing flow below)                    | Plan-then-execute test generation.                                           |
 
 ### `--status` sub-command
@@ -90,6 +91,45 @@ usage: /gaia-test-automate {story_key} --scaffold
 - Side effects: one skeleton file per unmapped AC under the resolved out-dir. Each skeleton contains a stack-appropriate placeholder pattern (`test.skip`, `assert True`, `t.Skip(...)`, etc.) so the deterministic `placeholder-test-detector.sh` flags it as `low_quality_test_generated`.
 
 **Hard invariant.** `--scaffold` MUST NEVER write `PASSED` to the Test Automation Review Gate row. Skeleton-only output is not coverage. The skill body verifies this contract by checking for the explicit `review gate not updated` marker on stdout before returning.
+
+### `--check-merged` sub-command
+
+```
+usage: /gaia-test-automate {story_key} --check-merged --commit <sha> --code-tree <dir>
+```
+
+Use it when a story is already merged and its Test Automation row needs a verdict on the merged code. It plans, generates and edits nothing.
+
+```bash
+${CLAUDE_PLUGIN_ROOT}/skills/gaia-test-automate/scripts/subcmd-check-merged.sh {story_key} \
+  --commit <sha> --code-tree <dir> [--story-file <path>] [--config <yaml>] [--out-dir <dir>]
+```
+
+- `--code-tree` is the top directory of a clean git checkout whose HEAD is `--commit`; a separate worktree is the usual choice. Another HEAD, uncommitted or untracked files, or an output directory inside the checkout is refused (exit 1) and nothing is written.
+- Only the test files the File List itself names are run. Tests are not discovered from listed source files, and the Test Execution Bridge is not used. Every listed test must be a `.bats` file of that commit, and the project needs a local tier that runs bats; otherwise nothing runs.
+- The evidence and the report are written to `--out-dir` (default: the project's review state directory for this story), named per story and per commit. Both carry the full commit; in the evidence it is `head_sha`.
+
+| Exit | Meaning | Gate row |
+|------|---------|----------|
+| 0 | Every executed listed test passed | The evidence can back a PASSED |
+| 1 | Refused before anything ran | Nothing to record |
+| 2 | At least one listed test failed | FAILED can be recorded with the report |
+| 3 | No test file listed, no test executed (skipped tests do not count), or the run changed the checkout | No PASSED is possible; the report gives the reason |
+
+When a run changes the checkout, the report lists the changes. Nothing is deleted or restored.
+
+**Recording the verdict.** The sub-command never writes the Review Gate row. After reading the report, record it from the same checkout. Set `STORY_WORKTREE_PATH` to the `--code-tree` directory, `PROJECT_ROOT` to the project root that holds the story, and the two paths to the ones the sub-command printed:
+
+```bash
+_sha="$(git -C "${STORY_WORKTREE_PATH:?STORY_WORKTREE_PATH must be set to the checked code tree}" rev-parse --verify HEAD^{commit})" \
+  && [ "${#_sha}" -eq 40 ] \
+  || { echo "cannot resolve the HEAD of STORY_WORKTREE_PATH — refusing to record the gate" >&2; exit 1; }
+PROJECT_ROOT="${PROJECT_ROOT:?PROJECT_ROOT must be set to the project root}" ${CLAUDE_PLUGIN_ROOT}/scripts/review-gate.sh update --story "{story_key}" --gate "Test Automation" \
+  --verdict "{PASSED|FAILED}" --sha "$_sha" --repo "$STORY_WORKTREE_PATH" --report "$REPORT_PATH" \
+  --execution-evidence "$EXECUTION_EVIDENCE_PATH"
+```
+
+**Commit rule for a Test Automation PASSED.** `review-gate.sh` records it only when the evidence's `head_sha` is the full commit the row is bound to and a required suite executed at least one test. Evidence for another commit, evidence naming no commit, and any evidence on a host without `jq` are refused, and the row is left unchanged. FAILED and the other gates keep their own rules. Approving a plan is not a PASSED: it only approves the plan. `--report-missing-reason` records UNVERIFIED, never PASSED. The only bypass is `REVIEW_GATE_PROOF_OF_EXECUTION=off`, which turns off every proof check and exists for test fixtures.
 
 ## Action Skill — Trigger Model
 
@@ -406,9 +446,13 @@ ${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh add \
 ${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh record-run \
   --story {story_key} --run-id {run_id} --gate test-automate --outcome completed
 ${CLAUDE_PLUGIN_ROOT}/scripts/verdict-resolver.sh \
-  --register {register_path} \
+  --register {register_path} --gate test-automate \
   --analysis-results .gaia/state/review/test-automate/{story_key}/analysis-results.json
 ```
+
+`--gate test-automate` scopes the register rule to the findings this gate raised or rated; another gate's open blocker does not fail this gate.
+
+**Resolver authority (register path).** The verdict is the resolver's stdout, applied through the three-way mapping below. Never replace it with a verdict from your own reading of the findings, even when you believe the resolver is wrong. Report the disagreement in the review report and apply the mapped verdict unchanged.
 
 **Legacy path.** Without a story key (and therefore no register), write the LLM findings to disk first, then invoke the resolver:
 
@@ -528,10 +572,10 @@ The Approval Gate runs in the **parent (main) context** — NOT in the fork. The
   ```
 - In **YOLO mode**: auto-approve path:
   1. Load tier-directory allowlist by invoking `test-env-allowlist.sh --test-env .gaia/artifacts/test-artifacts/test-environment.yaml`.
-  2. If `test-environment.yaml` is missing: pause for explicit user approval. Log: "allowlist source absent — cannot auto-approve."
+  2. If `test-environment.yaml` is missing: pause for explicit user approval. Log: "allowlist source absent — cannot auto-approve." If the run ends without an answer, emit the Pending-approval summary below.
   3. For each `proposed_tests[].test_file` path in the plan, check whether it falls within any allowlisted tier directory (prefix match after path normalization).
   4. If ALL proposed test paths are within the allowlist: auto-approve. Set verdict = PASSED.
-  5. If ANY proposed test path is outside the allowlist: pause for explicit user approval even in YOLO. Log which path(s) are outside scope.
+  5. If ANY proposed test path is outside the allowlist: pause for explicit user approval even in YOLO. Log which path(s) are outside scope. If the run ends without an answer, emit the Pending-approval summary below.
 
 ### Step 4 — Plan-tamper detection
 
@@ -548,7 +592,7 @@ The Approval Gate runs in the **parent (main) context** — NOT in the fork. The
      - Set `approval.verdict_plan_id` to `{plan_id}`
   3. Use atomic write (per-PID temp file + `mv` rename) for the plan file patch (concurrency safety).
   4. Post-write verification: re-read the plan file and confirm `approval.verdict` = PASSED and `approval.verdict_plan_id` = `{plan_id}`. If divergence, HALT with message pointing at the tamper-detection contract.
-  5. Report: "Plan approved. Verdict PASSED recorded for plan_id={plan_id}. Ready for execution-phase execution."
+  5. Report: "Plan approved. Verdict PASSED recorded for plan_id={plan_id}. Ready for execution-phase execution. The Review Gate Test Automation row stays UNVERIFIED until the approved plan is executed."
   6. Invoke the composite review-gate-check informationally:
      ```bash
      ${CLAUDE_PLUGIN_ROOT}/scripts/review-gate.sh review-gate-check --story "{story_key}"
@@ -563,6 +607,21 @@ The Approval Gate runs in the **parent (main) context** — NOT in the fork. The
 
 - On **Abort**:
   1. Exit cleanly without recording any verdict. Do NOT invoke the execution phase.
+  2. Emit the Pending-approval summary below as the last lines of the run.
+
+### Pending-approval summary
+
+A run that ends with the plan written but no verdict recorded leaves the review gate untouched. This happens on Abort, when the prompt gets no answer (for example a non-interactive or orchestrated run outside YOLO mode), and when YOLO mode pauses for explicit approval (allowlist source absent, or a proposed test path outside the allowlist). In every one of these cases the final summary MUST end with this block, with `{story_key}`, `{plan_path}` and `{plan_id}` filled in:
+
+```
+Test Automation plan awaiting approval — nothing was recorded.
+  Plan: {plan_path} (plan_id={plan_id})
+  Review Gate: the Test Automation row stays UNVERIFIED until the plan is approved and executed.
+  To approve: run /gaia-test-automate {story_key} in an interactive session and answer
+  [a] Approve at the Approval Gate prompt.
+```
+
+Do not end the run with only the plan path: without this block the user cannot tell that the gate is still open or how to close it.
 
 ### Step 6 — Concurrency safety
 

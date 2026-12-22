@@ -32,7 +32,7 @@
 #   3  multiple story files match the glob
 #   4  malformed frontmatter (missing or unparseable status)
 #   5  epics-and-stories.md missing
-#   6  lock contention (5s lock-acquisition timeout)
+#   6  lock contention (no story-status lock within the wait limit)
 #   7  invalid state transition
 #   8  rollback after partial failure
 #   9  review -> done refused: a pre-push reviewed story's PR is not verified merged
@@ -51,6 +51,9 @@
 #                               (default: ${IMPLEMENTATION_ARTIFACTS}/epic-{epic_key}-{slug}/stories/story-index.yaml,
 #                                derived via lib/resolve-epic-slug.sh)
 #   STORY_STATUS_LOCK         — overrides default lock path
+#   GAIA_SPRINT_LOCK_TIMEOUT  — seconds to wait for the story-status lock, a whole
+#                               number from 1 to 600, default 60 (the same
+#                               setting as the sprint-status lock wait)
 #
 # story-index.yaml metadata enrichment:
 #   The script writes a 7-field metadata-rich entry to story-index.yaml plus
@@ -328,6 +331,27 @@ EPICS_AND_STORIES="${EPICS_AND_STORIES:-$(resolve_epics_and_stories_path)}"
 # resolve_story_index_path() and legacy_flat_index_lookup() below.
 LEGACY_FLAT_STORY_INDEX="${IMPLEMENTATION_ARTIFACTS}/story-index.yaml"
 STORY_STATUS_LOCK="${STORY_STATUS_LOCK:-${MEMORY_PATH}/.story-status.lock}"
+
+# How long to wait for the story-status lock, in seconds. The holder keeps it
+# while its sprint-state.sh reconcile child queues for the sprint-status lock,
+# so this wait must not be shorter than that one.
+# Same setting, range, default and warning as in sprint-state.sh; keep the
+# scripts in step.
+_STORY_LOCK_WAIT=60
+case "${GAIA_SPRINT_LOCK_TIMEOUT:-}" in
+  '') ;;
+  [1-9]|[1-9][0-9]|[1-5][0-9][0-9]|600) _STORY_LOCK_WAIT="$GAIA_SPRINT_LOCK_TIMEOUT" ;;
+  *)
+    printf "%s: warning: ignoring GAIA_SPRINT_LOCK_TIMEOUT='%s' (want a whole number from 1 to 600); using %s\n" \
+      "$SCRIPT_NAME" "$GAIA_SPRINT_LOCK_TIMEOUT" "$_STORY_LOCK_WAIT" >&2
+    ;;
+esac
+
+# Without flock, the lock helper clears the lock of a dead process once it is
+# older than 3 times the wait, and at least 60 seconds. Pin the 60 seconds, so
+# that a longer wait does not also delay recovery after a crash. A live holder
+# is never cleared, whatever its age.
+: "${GAIA_LOCK_REAP_SECONDS:=60}"
 
 # Forward SPRINT_STATUS_YAML untouched if caller pre-set it.
 
@@ -1535,8 +1559,8 @@ _tss_release_lock() {
 # Acquire the cross-file lock via the shared helper (flock fast path, or the
 # ln(2) hard-link fallback when flock is absent — the macOS default).
 mkdir -p "$(dirname "$STORY_STATUS_LOCK")"
-if ! acquire_lock "$STORY_STATUS_LOCK" 5 200; then
-  err "lock contention on '$STORY_STATUS_LOCK' (5s timeout) — retry shortly"
+if ! acquire_lock "$STORY_STATUS_LOCK" "$_STORY_LOCK_WAIT" 200; then
+  err "lock contention on '$STORY_STATUS_LOCK' (${_STORY_LOCK_WAIT}s timeout) — retry shortly"
   exit 6
 fi
 

@@ -5,7 +5,7 @@
 # execution-evidence.json into the per-story workdir.
 #
 # Public API:
-#   qa-test-runner.sh --story-key <key> --workdir <dir> --config <yaml> [--context <ctx>] [--story-file <path>] [--code-tree <path>]
+#   qa-test-runner.sh --story-key <key> --workdir <dir> --config <yaml> [--context <ctx>] [--story-file <path> [--require-story-scope [--listed-tests-only]]] [--code-tree <path>]
 #   qa-test-runner.sh --check-evidence --workdir <dir> [--code-tree <path>]
 #   qa-test-runner.sh --help
 #
@@ -19,6 +19,9 @@
 #   0  evidence written (regardless of suite pass/fail — verdict resolution
 #      is done by verdict-resolver.sh consuming the evidence)
 #   1  caller error (missing required flag, unparseable config)
+#   3  story scope required (--require-story-scope) but the run could not be
+#      narrowed to the story's tests; nothing was executed and a skipped
+#      evidence document records the reason
 #   --check-evidence: 0 both files exist for current HEAD,
 #                     1 file(s) missing or code tree not a git repo
 #
@@ -42,7 +45,7 @@ usage() {
 $SCRIPT_NAME — project-config-driven test execution for /gaia-review-qa.
 
 Usage:
-  $SCRIPT_NAME --story-key <key> --workdir <dir> --config <yaml> [--context <ctx>] [--code-tree <path>]
+  $SCRIPT_NAME --story-key <key> --workdir <dir> --config <yaml> [--context <ctx>] [--story-file <path> [--require-story-scope [--listed-tests-only]]] [--code-tree <path>]
   $SCRIPT_NAME --check-evidence --workdir <dir> [--code-tree <path>]
   $SCRIPT_NAME --help
 
@@ -63,9 +66,33 @@ Optional:
   --story-file <path> Path to the story markdown file. When provided in a
                       local context, the runner parses the File List section,
                       discovers adjacent test files, and runs only those tests
-                      instead of the full-suite tier command.
+                      instead of the full-suite tier command. Without
+                      --require-story-scope, a story whose tests cannot be
+                      found falls back to the full-suite tier command.
+  --require-story-scope
+                      Fail closed instead of falling back: when the story's
+                      tests cannot be determined (unreadable story, no or
+                      empty File List, no discovered tests), when the Test
+                      Execution Bridge is enabled, when no tier is active in
+                      this context, when no active tier can be narrowed, or
+                      when a required tier (the default) declares no command
+                      or runs a different test runner, nothing is executed
+                      and the runner exits 3. An optional tier in either
+                      state is recorded as skipped rather than run in full. Requires --story-file
+                      and the local context.
+  --listed-tests-only Run only the File List entries that are themselves test
+                      files; tests are not discovered from listed sources.
+                      Every listed test must be a .bats file that is part of
+                      the code tree's current commit, otherwise nothing runs
+                      and the runner exits 3. The files are run directly, so
+                      an enabled Test Execution Bridge is not used. Skipped
+                      tests are not counted as passed, and a run that prints
+                      no test results counts zero tests. Requires
+                      --require-story-scope and --code-tree.
   --code-tree <path>  Working directory for tier commands (the story worktree).
                       When absent, tier commands run in the caller's cwd.
+                      When given and inside a git repository, the evidence of
+                      a run names the tree's full HEAD commit in "head_sha".
 
 Behavior:
   - Parses test_execution.tier_{1,2,3}.placement and matches against the
@@ -90,6 +117,8 @@ CONTEXT_OVERRIDE=""
 STORY_FILE=""
 CODE_TREE=""
 CHECK_EVIDENCE=false
+REQUIRE_SCOPE=false
+LISTED_ONLY=false
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -114,6 +143,10 @@ while [ $# -gt 0 ]; do
       CODE_TREE="$2"; shift 2 ;;
     --check-evidence)
       CHECK_EVIDENCE=true; shift ;;
+    --require-story-scope)
+      REQUIRE_SCOPE=true; shift ;;
+    --listed-tests-only)
+      LISTED_ONLY=true; shift ;;
     *) die "unknown flag: $1" ;;
   esac
 done
@@ -207,6 +240,16 @@ case "$CONTEXT" in
   local|ci_pre_merge|ci_post_merge|deployment|post_deploy) : ;;
   *) die "invalid context '$CONTEXT' (expected one of: local, ci_pre_merge, ci_post_merge, deployment, post_deploy)" ;;
 esac
+
+if [ "$REQUIRE_SCOPE" = "true" ]; then
+  [ -n "$STORY_FILE" ] || die "--require-story-scope requires --story-file"
+  [ "$CONTEXT" = "local" ] \
+    || die "--require-story-scope applies only in the local context (got '$CONTEXT')"
+fi
+if [ "$LISTED_ONLY" = "true" ]; then
+  [ "$REQUIRE_SCOPE" = "true" ] || die "--listed-tests-only requires --require-story-scope"
+  [ -n "$CODE_TREE" ] || die "--listed-tests-only requires --code-tree"
+fi
 
 # ---------- YAML helpers (awk-based, bash 3.2 portable) ----------
 
@@ -305,25 +348,50 @@ placement_matches_context() {
 
 # Extract the File List section from a story markdown file and return bare
 # file paths (one per line). The section begins at a `## File List` or
-# `### File List` heading and ends at the next heading of equal or higher
-# level. Parenthetical annotations and backtick wrapping are stripped.
+# `### File List` heading (any level from two down) and ends at the next
+# heading of the same or a higher level; deeper sub-headings such as
+# `#### New` stay inside the section. Each list entry yields:
+#   - every backtick-quoted span that looks like a path (no whitespace, and
+#     a `/` or a `.`), so a labelled entry such as `- New: <quoted path>`
+#     and an entry naming several quoted paths both work; or, when the
+#     entry quotes nothing,
+#   - the entry text with a leading `Label:` and any trailing parenthetical
+#     or dash comment removed.
 extract_story_file_list() {
   local story="$1"
   [ -r "$story" ] || return 1
   awk '
-    BEGIN { in_section = 0 }
-    /^##+[[:space:]]+[Ff]ile [Ll]ist/ { in_section = 1; next }
-    in_section && /^#+[[:space:]]/       { in_section = 0 }
-    in_section { print }
+    BEGIN { lvl = 0 }
+    /^#+[[:space:]]/ {
+      match($0, /^#+/); h = RLENGTH
+      if (lvl > 0 && h <= lvl) { lvl = 0 }
+      if (lvl == 0 && h >= 2 && $0 ~ /^#+[[:space:]]+[Ff]ile [Ll]ist/) { lvl = h }
+      next
+    }
+    lvl > 0 { print }
   ' "$story" \
     | grep -E '^[[:space:]]*[-*][[:space:]]+' \
-    | sed -E 's/^[[:space:]]*[-*][[:space:]]+//; s/`//g' \
+    | sed -E 's/^[[:space:]]*[-*][[:space:]]+//' \
     | awk '{
         line = $0
+        quoted = 0
+        rest = line
+        while ((i = index(rest, "`")) > 0) {
+          rest = substr(rest, i + 1)
+          j = index(rest, "`")
+          if (j == 0) break
+          span = substr(rest, 1, j - 1)
+          rest = substr(rest, j + 1)
+          quoted = 1
+          if (span ~ /^[^[:space:]]+$/ && span ~ /[\/.]/) print span
+        }
+        if (quoted) next
         # Strip trailing parenthetical annotation.
         sub(/[[:space:]]*\(.*\)[[:space:]]*$/, "", line)
         # Strip trailing comment after em-dash or " -- ".
         sub(/[[:space:]]+(—|--|—).*$/, "", line)
+        # Strip a leading "Label:" such as "New:" or "Modified:".
+        sub(/^[A-Za-z][A-Za-z ]*:[[:space:]]+/, "", line)
         # Trim leading/trailing whitespace.
         sub(/^[[:space:]]+/, "", line); sub(/[[:space:]]+$/, "", line)
         if (length(line) > 0) print line
@@ -438,6 +506,44 @@ EOF
   done
 
   printf '%s' "$found"
+}
+
+# Print the absolute path of every File List entry that is itself a test file,
+# once each. Prints nothing when no entry is a test file. Returns 1, with the
+# reason in LISTED_TESTS_ERROR, when a listed test cannot be run as part of the
+# tree's current commit: running the others would leave the story's own list
+# only partly checked.
+# Sets LISTED_TESTS instead of printing, so the error survives the call.
+listed_story_tests() {
+  local tree="$1" src rel
+  shift
+  LISTED_TESTS=""
+  LISTED_TESTS_ERROR=""
+  for src in "$@"; do
+    case "${src##*/}" in
+      *.bats|*.test.*|*_test.*|*.spec.*|*_spec.*|test_*.py) ;;
+      *) continue ;;
+    esac
+    rel="${src#"${tree}"/}"
+    rel="${rel#./}"
+    case "$rel" in
+      *.bats) ;;
+      *) LISTED_TESTS_ERROR="listed test $src is not a .bats file and cannot be run by this check"; return 1 ;;
+    esac
+    # A path outside the tree is never an object of its commit.
+    if [ "$(git -C "$tree" cat-file -t "HEAD:$rel" 2>/dev/null)" != "blob" ] || [ ! -f "$tree/$rel" ] || [ -L "$tree/$rel" ]; then
+      LISTED_TESTS_ERROR="listed test $src is not a file of the code tree's current commit"
+      return 1
+    fi
+    case "
+$LISTED_TESTS" in
+      *"
+$tree/$rel
+"*) ;;
+      *) LISTED_TESTS="${LISTED_TESTS}${tree}/${rel}
+" ;;
+    esac
+  done
 }
 
 # Decide whether a configured tier command runs the SAME test runner the
@@ -701,6 +807,15 @@ emit_skipped_evidence() {
 EOF
 }
 
+# Fail closed under --require-story-scope: record why nothing ran (replacing
+# any earlier evidence, so it cannot be reused) and exit 3 before any test
+# command starts.
+refuse_unscoped() {
+  err "story scope required: $1; no tests were run"
+  emit_skipped_evidence "story scope required: $1; no tests were run"
+  exit 3
+}
+
 # Test execution absent — split path:
 #   - bridge_enabled=true + no tier configured → HARD FAIL with actionable
 #     error. The prior behavior emitted skip-green evidence even though the
@@ -718,6 +833,8 @@ if [ -z "$TIER1_PLACEMENT" ] && [ -z "$TIER2_PLACEMENT" ] && [ -z "$TIER3_PLACEM
     emit_skipped_evidence "HARD FAIL: bridge enabled but no test_execution tier resolves"
     exit 1
   fi
+  [ "$REQUIRE_SCOPE" = "false" ] \
+    || refuse_unscoped "test_execution has no configured tier"
   info "test_execution not configured; skipping test execution"
   emit_skipped_evidence "test_execution not configured; skipping test execution"
   attach_mutation_check
@@ -741,6 +858,8 @@ done
 
 # No tier matched the context — INFO + skipped.
 if [ "${#ACTIVE_TIERS[@]}" -eq 0 ]; then
+  [ "$REQUIRE_SCOPE" = "false" ] \
+    || refuse_unscoped "no test tier matches context '$CONTEXT'"
   info "no test tier matches context '$CONTEXT'; skipping"
   emit_skipped_evidence "no test tier matches context '$CONTEXT'"
   attach_mutation_check
@@ -771,6 +890,24 @@ TIER_LOG="${WORKDIR}/qa-tier-output-${_head_sha}.log"
 # A re-run overwrites any prior log for this SHA.
 rm -f "$TIER_LOG"
 
+# The commit the evidence names. Only an explicit --code-tree says which tree
+# the run belongs to; without one, or outside git, the evidence names none.
+HEAD_SHA_FIELD=""
+if [ -n "$CODE_TREE" ] && [[ "$_head_sha" =~ ^[0-9a-f]{40}$ ]]; then
+  HEAD_SHA_FIELD="  \"head_sha\": \"${_head_sha}\",
+"
+fi
+
+# Required story scope cannot be honoured by the bridge: it takes no file
+# list, so a bridge call would run whatever the bridge runs in full.
+# The listed-tests-only mode runs its files directly and leaves the bridge out.
+if [ "$LISTED_ONLY" = "true" ]; then
+  BRIDGE_ENABLED=false
+fi
+if [ "$REQUIRE_SCOPE" = "true" ] && [ "$BRIDGE_ENABLED" = "true" ] && [ -n "$BRIDGE_PATH" ]; then
+  refuse_unscoped "the Test Execution Bridge is enabled and cannot be narrowed to the story's tests"
+fi
+
 # Bridge delegation — single bridge call covers all active tiers.
 if [ "$BRIDGE_ENABLED" = "true" ] && [ -n "$BRIDGE_PATH" ]; then
   if run_bridge "$BRIDGE_PATH"; then
@@ -785,7 +922,7 @@ if [ "$BRIDGE_ENABLED" = "true" ] && [ -n "$BRIDGE_PATH" ]; then
     tier_label="bridge"
     cat > "$EVIDENCE" <<EOF
 {
-  "tier": $(json_str "$tier_label"),
+${HEAD_SHA_FIELD}  "tier": $(json_str "$tier_label"),
   "context": $(json_str "$CONTEXT"),
   "wall_clock_seconds": $wall,
   "skipped": false,
@@ -809,19 +946,30 @@ if [ -n "$STORY_FILE" ] && [ "$CONTEXT" = "local" ]; then
   # Resolve the discovery root for story-scoped test files. When --code-tree
   # is set, tests live there (the story worktree); otherwise fall back to the
   # config's project_path (backward compatible).
+  # The config's project_path names the product folder. Story File Lists
+  # are often written relative to the project root, so their entries start
+  # with that folder's name (for example `product/src/foo.sh`); joined onto a
+  # discovery root that already is the product folder, such an entry names
+  # nothing. _product_prefix holds the folder's last path segment.
+  _cfg_project_path="$(awk '
+    /^project_path[[:space:]]*:/ {
+      sub(/^project_path[[:space:]]*:[[:space:]]*/, "")
+      sub(/[[:space:]]*$/, "")
+      gsub(/"/, "")
+      gsub(/'\''/, "")
+      print
+      exit
+    }
+  ' "$CONFIG")"
+  _product_prefix="${_cfg_project_path%/}"
+  _product_prefix="${_product_prefix##*/}"
+  case "$_product_prefix" in
+    ''|.|..) _product_prefix="" ;;
+  esac
   if [ -n "$CODE_TREE" ]; then
     _project_path="$CODE_TREE"
   else
-    _project_path="$(awk '
-      /^project_path[[:space:]]*:/ {
-        sub(/^project_path[[:space:]]*:[[:space:]]*/, "")
-        sub(/[[:space:]]*$/, "")
-        gsub(/"/, "")
-        gsub(/'\''/, "")
-        print
-        exit
-      }
-    ' "$CONFIG")"
+    _project_path="$_cfg_project_path"
     [ -n "$_project_path" ] || _project_path="$(dirname "$CONFIG")"
   fi
 
@@ -832,17 +980,42 @@ if [ -n "$STORY_FILE" ] && [ "$CONTEXT" = "local" ]; then
       _files=()
       while IFS= read -r _line; do
         [ -n "$_line" ] || continue
+        # Drop a leading product-folder segment only when the entry does not
+        # exist as written under the discovery root.
+        if [ -n "$_product_prefix" ]; then
+          case "$_line" in
+            "${_product_prefix}"/*)
+              [ -e "${_project_path}/${_line}" ] \
+                || _line="${_line#"${_product_prefix}"/}"
+              ;;
+          esac
+        fi
         _files+=("$_line")
       done <<EOF
 $_file_list
 EOF
       if [ "${#_files[@]}" -gt 0 ]; then
-        _test_paths="$(discover_story_tests "$_project_path" "${_files[@]}" || true)"
+        if [ "$LISTED_ONLY" = "true" ]; then
+          listed_story_tests "$_project_path" "${_files[@]}" \
+            || refuse_unscoped "$LISTED_TESTS_ERROR"
+          _test_paths="$LISTED_TESTS"
+          [ -n "$_test_paths" ] || refuse_unscoped "the File List names no test file"
+        else
+          _test_paths="$(discover_story_tests "$_project_path" "${_files[@]}" || true)"
+        fi
         if [ -n "$(printf '%s' "$_test_paths" | tr -d '[:space:]')" ]; then
-          # Build a bats command from the discovered test files.
+          # Build a bats command from the discovered test files. The command
+          # runs through `sh -c`, so a path holding anything beyond plain path
+          # characters is single-quoted: it reaches bats as one literal
+          # argument and is never split, globbed or run as shell syntax.
           _scoped_args=""
           while IFS= read -r _tp; do
             [ -n "$_tp" ] || continue
+            case "$_tp" in
+              *[!A-Za-z0-9_./+@%=:,-]*)
+                _tp="'$(printf '%s' "$_tp" | sed "s/'/'\\\\''/g")'"
+                ;;
+            esac
             if [ -n "$_scoped_args" ]; then
               _scoped_args="${_scoped_args} ${_tp}"
             else
@@ -856,15 +1029,47 @@ EOF
           # is a per-tier decision made below. Announcing it at discovery time
           # stated an intent that a fallback tier never honored.
         else
+          [ "$REQUIRE_SCOPE" = "false" ] \
+            || refuse_unscoped "no story-scoped tests discovered from the File List"
           info "no story-scoped tests discovered from File List; falling back to full-suite tier command"
         fi
       fi
     else
+      [ "$REQUIRE_SCOPE" = "false" ] \
+        || refuse_unscoped "no File List entries in the story file"
       info "no File List in story file; falling back to full-suite tier command"
     fi
   else
+    [ "$REQUIRE_SCOPE" = "false" ] \
+      || refuse_unscoped "story file not readable: $STORY_FILE"
     info "story file not readable: $STORY_FILE; falling back to full-suite tier command"
   fi
+fi
+
+# Under required scope, check every active tier before anything runs. A
+# required tier (the default unless the tier sets `required: false`) that
+# declares no command, or whose runner cannot be narrowed, refuses the whole
+# run: skipping it would let the verdict pass without the suite the project
+# requires. An optional tier in either state is skipped, with the reason
+# recorded, in the loop below. At least one tier must be narrowable.
+if [ "$REQUIRE_SCOPE" = "true" ]; then
+  _narrowable=0
+  for _t in "${ACTIVE_TIERS[@]}"; do
+    _r="$(yaml_get_tier_field "$_t" required || true)"
+    _c="$(yaml_get_tier_field "$_t" command || true)"
+    if [ -z "$_c" ]; then
+      [ "$_r" = "false" ] \
+        || refuse_unscoped "required tier $_t declares no command"
+      continue
+    fi
+    if _runs_same_runner "$_c"; then
+      _narrowable=$((_narrowable + 1))
+    elif [ "$_r" != "false" ]; then
+      refuse_unscoped "required tier $_t runs a test runner that cannot be narrowed to the story's tests"
+    fi
+  done
+  [ "$_narrowable" -gt 0 ] \
+    || refuse_unscoped "no active test tier runs a test runner that can be narrowed to the story's tests"
 fi
 
 # Diagnostic messages accumulated across tiers (comma-separated JSON strings).
@@ -917,6 +1122,13 @@ for i in $(seq 0 $((${#ACTIVE_TIERS[@]} - 1))); do
     cmd="$SCOPED_TEST_CMD"
     _tier_narrowed=true
   fi
+  if [ "$REQUIRE_SCOPE" = "true" ] && [ "$_tier_narrowed" = "false" ]; then
+    info "optional $tier runs a different test runner and cannot be narrowed; skipped under required story scope: ${cmd}"
+    suite_json="$(printf '{"name":%s,"command":%s,"exit_code":0,"duration_seconds":0,"pass_count":0,"fail_count":0,"timeout":false,"required":%s,"skip_reason":"not narrowed to the story tests: this tier runs a different test runner"}' \
+      "$(json_str "$tier")" "$(json_str "$cmd")" "$required")"
+    SUITES_JSON_PARTS+=("$suite_json")
+    continue
+  fi
   # Announce per tier, after the decision, so the log states what ran.
   if [ -n "$SCOPED_TEST_CMD" ]; then
     if [ "$_tier_narrowed" = "true" ]; then
@@ -955,10 +1167,22 @@ for i in $(seq 0 $((${#ACTIVE_TIERS[@]} - 1))); do
     _bats_pass=$(grep -cE '^ok [0-9]+' "$RT_OUTPUT_FILE" 2>/dev/null || true)
     _bats_fail=$(grep -cE '^not ok [0-9]+' "$RT_OUTPUT_FILE" 2>/dev/null || true)
   fi
+  # An empty bats plan means that no test exists, and a listed-tests-only run
+  # counts results only: neither may fall back to one pass per suite.
+  _count_results_only="$LISTED_ONLY"
+  if [ -f "$RT_OUTPUT_FILE" ] && grep -qE '^1\.\.0([[:space:]]|$)' "$RT_OUTPUT_FILE"; then
+    _count_results_only=true
+  fi
   if [ "${_bats_pass:-0}" -gt 0 ] || [ "${_bats_fail:-0}" -gt 0 ]; then
     # Whole-stream tally wins.
     pass_count=${_bats_pass:-0}
     fail_count=${_bats_fail:-0}
+    if [ "$LISTED_ONLY" = "true" ]; then
+      _bats_skip=$(grep -cE '^ok [0-9]+ .*# skip' "$RT_OUTPUT_FILE" 2>/dev/null || true)
+      pass_count=$((pass_count - ${_bats_skip:-0}))
+    fi
+  elif [ "$_count_results_only" = "true" ]; then
+    : # zero tests ran; a non-zero exit is recorded as a failure below
   else
     # Summary-line runners: "<N> passed" / "<N> failed" — last match wins.
     _case_parse_out=""
@@ -1025,7 +1249,7 @@ suites_json="${suites_json}]"
 
 cat > "$EVIDENCE" <<EOF
 {
-  "tier": $(json_str "$TIER_LABEL"),
+${HEAD_SHA_FIELD}  "tier": $(json_str "$TIER_LABEL"),
   "context": $(json_str "$CONTEXT"),
   "wall_clock_seconds": $wall,
   "skipped": false,

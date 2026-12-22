@@ -62,6 +62,11 @@
         }
       }
     },
+    "head_sha": {
+      "description": "Full commit of the code tree the tests ran in. Written by qa-test-runner.sh when --code-tree names a git checkout and tests ran; absent otherwise. review-gate.sh records PASSED on the Test Automation row only when this equals the row's commit.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
     "tier": {
       "description": "The single tier name when one tier ran, the literal 'multi' when more than one tier ran, 'ci' when evidence was derived from CI JUnit artifacts, or 'none' when execution was skipped.",
       "type": "string",

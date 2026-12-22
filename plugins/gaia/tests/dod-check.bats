@@ -628,3 +628,99 @@ YAML
   grep -qF 'item: tests, status: PASSED' <<<"$output"
   grep -qE 'fallback-test-runner|fallback-test-runner executed' <<<"$output"
 }
+
+# ---------------------------------------------------------------------------
+# Argument handling: --help and unknown flags must stop before any check runs.
+# A `build` stub that leaves a marker file proves no check was started.
+# ---------------------------------------------------------------------------
+_stub_build_marker() {
+  cat > "$STUB_BIN/build" <<STUB
+#!/usr/bin/env bash
+: > "$TEST_TMP/build-ran"
+STUB
+  chmod +x "$STUB_BIN/build"
+}
+
+@test "dod-check: --help prints usage, exits 0, and runs no check" {
+  _stub_build_marker
+  run "$DOD_CHECK" --help
+  [ "$status" -eq 0 ]
+  grep -qF 'Usage: dod-check.sh' <<<"$output"
+  [[ "$output" != *'item:'* ]]
+  [ ! -e "$TEST_TMP/build-ran" ]
+}
+
+@test "dod-check: -h is an alias for --help" {
+  _stub_build_marker
+  run "$DOD_CHECK" -h
+  [ "$status" -eq 0 ]
+  grep -qF 'Usage: dod-check.sh' <<<"$output"
+  [ ! -e "$TEST_TMP/build-ran" ]
+}
+
+@test "dod-check: unknown flag exits 2 before any check runs" {
+  _stub_build_marker
+  run "$DOD_CHECK" --bogus-flag
+  [ "$status" -eq 2 ]
+  grep -qF 'unknown argument: --bogus-flag' <<<"$output"
+  [[ "$output" != *'item:'* ]]
+  [ ! -e "$TEST_TMP/build-ran" ]
+}
+
+@test "dod-check: unexpected positional argument exits 2 before any check runs" {
+  _stub_build_marker
+  run "$DOD_CHECK" extra
+  [ "$status" -eq 2 ]
+  [ ! -e "$TEST_TMP/build-ran" ]
+}
+
+# ---------------------------------------------------------------------------
+# PR-merge Definition of Done item adapts to the promotion chain.
+# ---------------------------------------------------------------------------
+
+_pr_merge_row() {
+  local line
+  while IFS= read -r line; do
+    case "$line" in *"item: pr_merge,"*) printf '%s\n' "$line"; return 0 ;; esac
+  done <<< "$output"
+  return 1
+}
+
+@test "dod-check pr_merge: no promotion chain -> not applicable, never FAILED" {
+  mkdir -p .gaia/config
+  printf 'project_name: demo\n' > .gaia/config/project-config.yaml
+  run env -u PROJECT_ROOT -u CLAUDE_PROJECT_ROOT -u PROJECT_PATH -u PROJECT_CONFIG "$DOD_CHECK"
+  [ "$status" -eq 0 ]
+  row="$(_pr_merge_row)"
+  [[ "$row" == *"status: SKIPPED"* ]]
+  [[ "$row" == *"not applicable: no promotion chain configured"* ]]
+}
+
+@test "dod-check pr_merge: promotion chain but no git remote -> not applicable" {
+  mkdir -p .gaia/config
+  printf 'ci_cd:\n  promotion_chain:\n    - branch: staging\n' > .gaia/config/project-config.yaml
+  run env -u PROJECT_ROOT -u CLAUDE_PROJECT_ROOT -u PROJECT_PATH -u PROJECT_CONFIG "$DOD_CHECK"
+  [ "$status" -eq 0 ]
+  row="$(_pr_merge_row)"
+  [[ "$row" == *"status: SKIPPED"* ]]
+  [[ "$row" == *"not applicable: no git remote"* ]]
+}
+
+@test "dod-check pr_merge: promotion chain and a remote -> pending on the target branch" {
+  mkdir -p .gaia/config
+  printf 'ci_cd:\n  promotion_chain:\n    - branch: staging\n' > .gaia/config/project-config.yaml
+  git remote add origin "$TEST_TMP/remote.git"
+  run env -u PROJECT_ROOT -u CLAUDE_PROJECT_ROOT -u PROJECT_PATH -u PROJECT_CONFIG "$DOD_CHECK"
+  [ "$status" -eq 0 ]
+  row="$(_pr_merge_row)"
+  [[ "$row" == *"status: SKIPPED"* ]]
+  [[ "$row" == *"pending: PR to staging"* ]]
+}
+
+@test "story template: PR-merge DoD item names the promotion target and its N/A case" {
+  tpl="$BATS_TEST_DIRNAME/../skills/gaia-create-story/story-template.md"
+  run grep -F -- "- [ ] PR merged to the promotion target branch with all CI checks passing (N/A when no promotion chain or git remote is configured)" "$tpl"
+  [ "$status" -eq 0 ]
+  run grep -F -- "PR merged to staging" "$tpl"
+  [ "$status" -ne 0 ]
+}

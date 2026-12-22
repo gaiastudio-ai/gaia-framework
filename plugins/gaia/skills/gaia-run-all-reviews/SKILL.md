@@ -159,6 +159,8 @@ The script emits a single line of JSON: `{"skip":[...],"run":[...]}`. If `--forc
 
 **Substep 2.2a — Resume detection.** Before starting a new round, call `register-write.sh round-info --story {key}` and check `escalation_state`. When it reads exactly `escalated`, the story was halted mid-escalation — skip the round-start sequence and re-present the three choices from Substep 2.4a without starting a new round or recounting. A `resolved:*` state means the user already acted — proceed normally. When the user picks a choice, call `register-write.sh resolve-escalation --story {key} --run-id {run_id} --choice {accept|descope|one-more-cycle}` to clear the escalation state, then execute the choice. This detection runs BEFORE `record-round` so the escalated round is not superseded.
 
+**Abandoning a stopped or obsolete round.** When a previous round was stopped before it finished, or its evidence is known to be obsolete, and it should not be resumed, close it with `register-write.sh abandon-round --story {key} --run-id {run_id} --reason "<why>"` before starting the next round. Ask the user before abandoning a round that holds an unresolved escalation. An abandoned round takes no further writes, its evidence is never offered for carry-forward (a carry from or through it is refused, also when it was abandoned after the carry), the security gate state and the next packet's diff base and previous-round summary ignore it, `round-info` and `assert-round-complete` skip it, and it counts toward the fix-cycle cap only when a gate ran in it. Always start the next round with a new run id.
+
 **Substep 2.2b — Round-start sequence.** Before dispatching any gate, record the review round in the findings register. Execute these steps in order:
 
 1. **Resolve the story's code tree.** Read the dev-story checkpoint (`resume-checkpoint.sh read --skill gaia-dev-story --latest`) and extract `.key_variables.worktree_path`, but **only when `.key_variables.story_key` equals the current story key** (parallel stories write their own checkpoints — a mismatched key must fall through). Verify the path still appears in `git worktree list`. Otherwise match `refs/heads/feat/{story_key}-` in `git worktree list --porcelain` and use that worktree only when exactly one entry matches. Fall back to `${PROJECT_PATH}`. The resolved path is the code tree for the round.
@@ -251,7 +253,7 @@ PROJECT_ROOT="$PROJECT_ROOT" bash ${CLAUDE_PLUGIN_ROOT}/scripts/review-gate.sh u
 
 The `--sha` is obtained from the story worktree resolved during the round-start sequence. Set `STORY_WORKTREE_PATH` to the resolved code tree path before computing `_sha`. The same path is passed to each dispatched reviewer via `--worktree {code_tree}` in the skill args string. If `STORY_WORKTREE_PATH` is unset, empty, or does not resolve to a valid commit, the gate write MUST fail explicitly — never fall back silently to the current working directory or `PROJECT_PATH`.
 
-For test-execution gates (`QA Tests`, `Test Automation`, `Test Review`), `--execution-evidence` is REQUIRED in addition to `--report` — the gate will refuse the verdict otherwise. The dispatched skill is responsible for producing both files; the orchestrator only asserts their existence.
+For test-execution gates (`QA Tests`, `Test Automation`, `Test Review`), `--execution-evidence` is REQUIRED in addition to `--report` — the gate will refuse the verdict otherwise. One exception: a FAILED verdict on `Test Automation` or `Test Review` from a review-only pass that executed no tests is recorded with `--report` alone. A PASSED verdict always needs the execution evidence, and `QA Tests` always needs it. The dispatched skill is responsible for producing both files (only the report for that report-only FAILED case); the orchestrator only asserts their existence.
 
 Skill-dispatch contract:
 
@@ -372,7 +374,7 @@ The consolidation steps are:
 
 1. **Gate status.** For each selected gate, call `register-write.sh gate-status --story {key} --run-id {run_id} --gate {register_gate_name}`. Result `RAN` means the gate completed this round. `UNVERIFIED` means the gate did not record a run (absent or errored). An `UNVERIFIED` gate is NEVER read as "zero blockers".
 2. **Triage non-blocking entries.** Call `register-write.sh triage-nonblocking --story {key} --run-id {run_id}` to deterministically move non-blocking open entries to disposition `triage` with auto-derived owner and priority. Disagreement entries (mixed blocking ratings, no resolution) stay open.
-3. **Re-resolve each gate.** For each selected gate whose `gate-status` returned `RAN`, re-resolve with `verdict-resolver.sh --register {register_path}`, adding `--analysis-results` and `--execution-evidence` when the gate produces those files. A gate whose `gate-status` returned `UNVERIFIED` is NOT re-resolved; its Review Gate row is written as `UNVERIFIED`. Rewrite each gate's row via `review-gate.sh update` with the re-resolved verdict, passing `--sha "$_sha" --repo "$STORY_WORKTREE_PATH"`, `--report` and `--execution-evidence` for the gates that require them (see the reference table above). Every consolidation gate write MUST compute its own `_sha` from `{worktree}` using the same guarded `_wt_arg` / validation / `unset STORY_WORKTREE_PATH` pattern shown in the Substep 2.3 block — never reuse a `_sha` variable from an earlier Bash call — and prefix the `review-gate.sh update` call with `PROJECT_ROOT="$PROJECT_ROOT"` (derived from the canonicalised walk-up).
+3. **Re-resolve each gate.** For each selected gate whose `gate-status` returned `RAN`, re-resolve with `verdict-resolver.sh --register {register_path} --gate {gate}` (the register gate name, so each gate is judged only on the findings it raised or rated), adding `--analysis-results` and `--execution-evidence` when the gate produces those files. A gate whose `gate-status` returned `UNVERIFIED` is NOT re-resolved; its Review Gate row is written as `UNVERIFIED`. Rewrite each gate's row via `review-gate.sh update` with the re-resolved verdict, passing `--sha "$_sha" --repo "$STORY_WORKTREE_PATH"`, `--report` and `--execution-evidence` for the gates that require them (see the reference table above). Every consolidation gate write MUST compute its own `_sha` from `{worktree}` using the same guarded `_wt_arg` / validation / `unset STORY_WORKTREE_PATH` pattern shown in the Substep 2.3 block — never reuse a `_sha` variable from an earlier Bash call — and prefix the `review-gate.sh update` call with `PROJECT_ROOT="$PROJECT_ROOT"` (derived from the canonicalised walk-up).
 
    The per-gate analysis-results and execution-evidence paths live in `.gaia/state/review/<gate>/{story_key}/` (written by each gate's Phase 3A, not alongside the review report):
 
@@ -389,16 +391,16 @@ The consolidation steps are:
 
    ```bash
    # code-review, test-automate, test-review (analysis-results only)
-   verdict-resolver.sh --register {register_path} \
+   verdict-resolver.sh --register {register_path} --gate {gate} \
      --analysis-results .gaia/state/review/{gate}/{story_key}/analysis-results.json
 
    # qa-tests (analysis-results + execution-evidence)
-   verdict-resolver.sh --register {register_path} \
+   verdict-resolver.sh --register {register_path} --gate qa-tests \
      --analysis-results .gaia/state/review/qa-tests/{story_key}/analysis-results.json \
      --execution-evidence .gaia/state/review/qa-tests/{story_key}/execution-evidence.json
 
    # security-review, performance-review (register only, no analysis document)
-   verdict-resolver.sh --register {register_path}
+   verdict-resolver.sh --register {register_path} --gate {gate}
    ```
 4. **Write findings rows.** Call `register-write.sh findings-rows --story {key} --run-id {run_id}` to write triage-disposition entries as pipe-delimited rows in the story's Findings section. Re-running is idempotent — existing rows are not duplicated.
 5. **Composite verdict.** An `UNVERIFIED` gate is passed as `BLOCKED` to `composite-verdict-aggregator.sh`. The composite comes from `review-gate.sh review-gate-check`.

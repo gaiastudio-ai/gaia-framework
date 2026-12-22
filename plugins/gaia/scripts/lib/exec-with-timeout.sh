@@ -24,6 +24,7 @@
 #
 # Exit code:
 #   - literal child exit code on normal termination
+#   - 128 + signal when the child is killed by a signal
 #   - 124 (GNU timeout) or 137 (SIGKILL) on timeout
 #
 # POSIX discipline: bash with [[ ]] only. macOS /bin/bash 3.2 compatible.
@@ -80,8 +81,11 @@ exec_with_timeout() {
     };
     alarm($timeout);
     waitpid($pid, 0);
-    my $rc = $? >> 8;
+    my $status = $?;
     alarm(0);
-    exit $rc;
+    # A child killed by a signal exits 128 + signal, as a shell reports it;
+    # never 0, which would turn a crash into success.
+    exit(128 + ($status & 127)) if ($status & 127);
+    exit($status >> 8);
   ' "$timeout_s" "$@"
 }

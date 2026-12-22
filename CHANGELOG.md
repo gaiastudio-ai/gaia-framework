@@ -26,6 +26,168 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
   variable that is empty in a new shell, so with two sprints on one machine a
   command could act on the other sprint.
 
+### Sprint file layout changes no longer lose a parallel write
+
+#### Fixed
+- The move to per-sprint files (when a second sprint starts) and the move back
+  to a single file (when the limit returns to 1) now hold the sprint locks
+  before they copy, replace or remove a sprint file. A command writing the
+  sprint at the same time is no longer silently lost.
+- A command that was waiting for the sprint lock while the layout changed now
+  stops with a message and changes nothing, instead of writing the proxy or a
+  removed file and reporting success. Run it again.
+- When a sprint lock is held past its wait limit, the layout change does not
+  run and the message names the lock and the limit. `init` exits non-zero; a
+  command whose own change was already saved keeps its exit code.
+- Both layout changes copy through a temporary file, so an interrupted change
+  always leaves the sprint complete in at least one file, and a repeated run
+  finishes it. An interrupted move to per-sprint files now keeps the
+  per-sprint file instead of copying the older single file over it.
+- With a limit above 1 but only one sprint so far, `set-goals`, `set-shape`,
+  `set-review-justification` and `transition --sprint` with `--sprint` now
+  use the single sprint file instead of failing on a per-sprint file that
+  does not exist yet.
+
+### Changed
+- dev-story Step 2a now resolves the story's own sprint file in concurrent
+  mode and auto-activates it, instead of reading the compatibility proxy.
+- The planned-to-active readiness gate accepts sprints with stories already
+  in progress, review, or done (in-flight), while still refusing backlog or
+  unmaterialized stories.
+- The sprint-level planned-to-active transition is now serialised under the
+  lifecycle lock, preventing a race when two dev-story runs activate the
+  same planned sprint concurrently.
+
+### Test Automation: PASSED is tied to the tested commit
+
+#### Added
+- `/gaia-test-automate --check-merged` runs the test files a merged story
+  lists against a pinned checkout, without changing it, and writes evidence
+  and a report that name the full commit.
+- `qa-test-runner.sh` names the commit of its `--code-tree` in the execution
+  evidence (`head_sha`), and has a `--listed-tests-only` option.
+
+#### Changed
+- `review-gate.sh update` refuses a Test Automation PASSED unless the evidence
+  names the commit the row is bound to and reports at least one executed test.
+  It also refuses it when `jq` is not available. Before, evidence from another
+  commit was accepted. FAILED and the other gates are not affected.
+
+#### Fixed
+- `qa-test-runner.sh` records zero tests, instead of one passed test, when a
+  bats run contains no tests.
+
+### Review verdicts: each gate judged on its own findings
+
+#### Fixed
+- When several review gates rate the same finding, each gate is now judged on
+  its own rating. Before, a finding one gate rated as blocking also failed
+  every other gate that had rated it as minor. A recorded severity resolution
+  still decides for all gates that rated the finding.
+- `/gaia-test-perf` and `/gaia-test-dast` no longer fail their gate because
+  of another gate's open findings.
+- `verdict-resolver.sh --gate` returns BLOCKED, with the reason, for a
+  register rating that names no gate and for an open blocker that belongs to
+  no known gate. Before, such a finding could be skipped silently.
+
+#### Changed
+- `review-gate.sh update` refuses a PASSED verdict while the story's findings
+  register holds an open blocker for that gate, or when the register cannot
+  be read. The message names the gate and the findings. `carry-forward`
+  applies the same check. FAILED and UNVERIFIED are always accepted, and
+  stories without a findings register are not affected.
+- `verdict-resolver.sh --gate` lists the open blockers of the gate, and those
+  of other gates, on stderr.
+
+### Parallel writes to one sprint
+
+#### Fixed
+- Parallel `sprint-state.sh inject` calls into one sprint no longer fail with
+  a lock timeout: each call waits for its turn for up to 60 seconds, instead
+  of 5. The same wait now applies to every `sprint-state.sh` command that
+  takes the sprint-status lock: transition, reconcile, set-phase, rollover,
+  close, clearing a story's sprint, and recording an escalation override.
+- `sprint-state.sh` set-goals, update-goals, set-shape,
+  set-review-justification and `transition --sprint` now take the
+  sprint-status lock too. Before, one of them running next to an inject could
+  silently undo the other's change, with both reporting success. They wait
+  like the other commands and, at the limit, fail without writing.
+- `transition-story-status.sh` and `set-story-sprint.sh` now wait up to
+  60 seconds for the story-status lock instead of 5, and a second rollover of
+  the same story waits as long for the first. Before, they could give up while
+  the holder was itself still queuing for the sprint. At the limit, the two
+  story scripts exit 6 and name the lock and the limit.
+
+#### Added
+- `GAIA_SPRINT_LOCK_TIMEOUT` sets these waits, from 1 to 600 seconds.
+
+### QA review: bounded story-scoped test runs
+
+#### Fixed
+- The QA test runner now reads every entry of a story's File List: deeper
+  sub-headings inside the section (for example `#### New` under
+  `### File List`) no longer end it, labelled entries such as
+  `- New: <path>` yield the path, and an entry quoting several paths yields
+  each of them.
+- File List entries that start with the configured product folder's name
+  now resolve inside the code tree instead of naming a doubled path, so
+  their tests are found rather than silently replaced by the full suite.
+  Only the final segment of the configured `project_path` is recognised,
+  and only when the entry does not already exist as written.
+- Story-scoped runs pass each discovered test file to the test runner as a
+  literal argument, so a file name holding spaces or shell syntax can no
+  longer widen the run or execute a command.
+
+#### Added
+- `qa-test-runner.sh --require-story-scope` fails closed instead of falling
+  back to the full suite: when the story's tests cannot be determined, when
+  the Test Execution Bridge is enabled, or when no active tier can be
+  narrowed, nothing runs, a skipped evidence document records the reason,
+  and the runner exits 3. The same refusal applies when no tier is active
+  in the local context and when a required tier (the default) declares no
+  command or uses a different test runner; an optional tier in either state
+  is recorded as skipped. The QA review's local-tier run now passes this flag.
+
+### Stack test command defaults for user projects
+
+#### Fixed
+- The CI stack test runner's bash default no longer points at the
+  framework's own test path. It runs `bats -r tests` (or `bats -r test`)
+  from the project root, and stops with a clear message naming the stack
+  when neither directory exists. The test command's exit status is passed
+  through unchanged.
+- Kotlin (`./gradlew test`, or `gradle test` without a wrapper), Swift
+  (`swift test`), React Native (`npm test`), Rust (`cargo test`) and .NET
+  (`dotnet test`) stacks now have defaults. Embedded stacks and other
+  languages without a default get a message asking for `test_cmd` on the
+  stack.
+
+### Scanner evidence and File List divergence check without a remote
+
+#### Fixed
+- Security Review scanner evidence no longer stops with "cannot resolve
+  diff base" in a project that has no remote. Each candidate branch is
+  looked up as a fully qualified remote-tracking ref and then as a local
+  branch, and the resolved commit is used directly, so a tag with the same
+  name cannot shadow the branch. A configured promotion-chain branch is
+  still the only branch tried; if it is missing, or it is the checked-out
+  commit, the run stays incomplete.
+- The File List divergence check uses the same lookup. A branch whose
+  commit is HEAD (checked out, or a detached checkout at its tip) is never
+  used as its own base, so committed files are no longer hidden. A base
+  given as origin/<branch>, refs/remotes/origin/<branch> or
+  refs/heads/<branch> is used exactly; if that ref is missing, or the base
+  is a tag or a commit, the check is skipped with a message instead of
+  using another branch.
+- Only in a repository with no remote and no usable integration branch do
+  both checks compare all tracked files present at HEAD, and they say so on
+  stderr. A failed read of the repository's remotes stops the check instead
+  of widening its scope.
+
+#### Known limitation
+- The review packet builder still needs a promotion-chain branch to find
+  its first-round base; without one it skips the packet with a warning.
+
 ### Stale-lock reaper safety hardening
 
 #### Changed

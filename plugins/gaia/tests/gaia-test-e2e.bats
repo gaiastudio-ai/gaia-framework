@@ -315,3 +315,83 @@ EOF
     --file-list "$file_list"
   echo "$output" | jq -e '.state' >/dev/null
 }
+
+# --- Collector reads the adapter's result fragment -------------------------
+
+# _collect_fragment <adapter.json source dir> <fragment body or MISSING>
+# Stages an adapter whose run.sh exits 0 after writing <fragment body> to
+# --output (nothing for MISSING), runs the collector and leaves the check in
+# $CHECK.
+_collect_fragment() {
+  local src="$1" body="$2"
+  local stage="$WORK_TMP/frag-stage" out="$WORK_TMP/frag-out"
+  rm -rf "$stage" "$out"
+  mkdir -p "$stage" "$out"
+  cp "$src/adapter.json" "$stage/adapter.json"
+  rm -f "$WORK_TMP/fragment-body"
+  if [ "$body" != "MISSING" ]; then
+    printf '%s' "$body" > "$WORK_TMP/fragment-body"
+  fi
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'out=""\n'
+    printf 'while [ "$#" -gt 0 ]; do\n'
+    printf '  case "$1" in --output) out="$2"; shift 2 ;; *) shift ;; esac\n'
+    printf 'done\n'
+    printf 'if [ -e "%s" ] && [ -n "$out" ]; then cp "%s" "$out"; fi\n' \
+      "$WORK_TMP/fragment-body" "$WORK_TMP/fragment-body"
+    printf 'exit 0\n'
+  } > "$stage/run.sh"
+  chmod +x "$stage/run.sh"
+  run "$SKILL_DIR/scripts/phase3a-collect.sh" --adapter-dir "$stage" --output-dir "$out"
+  [ "$status" -eq 0 ]
+  CHECK="$(jq -c '.checks[0]' "$out/analysis-results.json")"
+}
+
+_finding() {
+  printf '{"rule":"%s","severity":"error","file":"a.spec.ts","line":3,"message":"m","blocking":%s}' "$1" "$2"
+}
+
+@test "collector keeps a Playwright passed fragment as passed" {
+  _collect_fragment "$PLAYWRIGHT_DIR" \
+    '{"name":"playwright-e2e","status":"passed","findings":[],"raw":"{}","error_detail":null}'
+  jq -e '.status == "passed" and .findings == []' <<<"$CHECK" >/dev/null
+}
+
+@test "collector keeps a Cypress passed fragment as passed" {
+  _collect_fragment "$CYPRESS_DIR" \
+    '{"name":"cypress-e2e","status":"passed","findings":[],"raw":"","error_detail":null}'
+  jq -e '.status == "passed"' <<<"$CHECK" >/dev/null
+}
+
+@test "collector records a failed fragment with its blocking findings" {
+  _collect_fragment "$PLAYWRIGHT_DIR" \
+    "{\"name\":\"x\",\"status\":\"failed\",\"findings\":[$(_finding T1 true)]}"
+  jq -e '.status == "failed" and (.findings | length == 1) and .findings[0].rule == "T1"' \
+    <<<"$CHECK" >/dev/null
+}
+
+@test "collector keeps advisory findings on a passed fragment" {
+  _collect_fragment "$PLAYWRIGHT_DIR" \
+    "{\"name\":\"x\",\"status\":\"passed\",\"findings\":[$(_finding A1 false)]}"
+  jq -e '.status == "passed" and .findings[0].rule == "A1"' <<<"$CHECK" >/dev/null
+}
+
+@test "collector treats a passed fragment with a blocking finding as failed" {
+  _collect_fragment "$PLAYWRIGHT_DIR" \
+    "{\"name\":\"x\",\"status\":\"passed\",\"findings\":[$(_finding B1 true)]}"
+  jq -e '.status == "failed"' <<<"$CHECK" >/dev/null
+}
+
+@test "collector blocks on a missing, empty, malformed or status-less fragment" {
+  local body
+  for body in MISSING '' '{}' 'null' '[]' 'not json' '{"findings":[]}' \
+              '{"status":"passed"}' '{"status":"errored","findings":[]}' \
+              '{"status":"weird","findings":[]}' \
+              '{"status":"failed","findings":[]}' \
+              '{"status":"failed","findings":[{"rule":"x"}]}' \
+              '{"status":"passed","findings":[{"rule":"x","severity":"e","message":"m","blocking":"yes"}]}'; do
+    _collect_fragment "$PLAYWRIGHT_DIR" "$body"
+    jq -e '.status == "errored"' <<<"$CHECK" >/dev/null || { echo "not errored: $body"; return 1; }
+  done
+}

@@ -114,7 +114,7 @@ This loads `.gaia/artifacts/implementation-artifacts/.../<story-key>-*.md`, reso
 - Do NOT write implementation code during the Red phase.
 - Do NOT skip the Refactor phase even if Green code looks acceptable.
 - All tests MUST pass before marking complete.
-- Definition of Done checklist MUST be verified -- every item checked before moving to review.
+- Definition of Done checklist MUST be verified -- every item checked (or marked not applicable, as Step 9 directs) before moving to review.
 - When reading or running application source code, use the project path as the base directory.
 - All mechanical operations (git, checkpoint, sprint-state, sha256, PR, CI, merge) are handled by scripts -- do NOT inline shell commands in the conversation.
 - The PostToolUse hook fires `checkpoint.sh` automatically after every Edit/Write -- you do not need to manually checkpoint file mutations.
@@ -290,7 +290,7 @@ users with stale plugins do not break mid-upgrade. It will be removed in v1.132.
     applies.
 - For REWORK/RESUME: skip -- story is already in-progress.
 
-**Step 2a — Auto-activate sprint if planned.** After the story transition completes, read `.gaia/state/sprint-status.yaml` (the canonical sprint-status home). If the sprint's `status:` is `planned` AND the just-transitioned story belongs to that sprint (its `sprint_id:` matches), invoke `${CLAUDE_PLUGIN_ROOT}/scripts/sprint-state.sh transition --sprint {sprint_id} --to active` to flip the sprint to `active`. Log: `auto-activated sprint {sprint_id}: planned → active (first dev-story transition)`. Skip silently when the sprint is already `active` or when the story has no sprint binding (sprint_id: null / unset — a backlog dev). The planned→active readiness gate was specced as a separate skill but never wired into the actual create-story → sprint-plan → dev-story chain; without this auto-activation step the sprint stays `planned` for the entire lifecycle and `/gaia-sprint-review` Step 1 then refuses to open because it expects `active`. Operators previously had to manually `sprint-state.sh transition --to active` between stories. Auto-activation on the first dev-story transition closes the gap with no operator burden.
+**Step 2a — Auto-activate sprint if planned.** After the story transition completes, run `${CLAUDE_PLUGIN_ROOT}/skills/gaia-dev-story/scripts/activate-story-sprint.sh --story-file <story_file>`. The script resolves the story's own per-sprint state file via `sprint-state.sh resolve-file --sprint <id>` and, when the sprint is `planned`, activates it via `sprint-state.sh transition --sprint <id> --to active`. It updates `.last-activated-sprint` and the compatibility proxy. Skip silently when the sprint is already `active` or when the story has no sprint binding (sprint_id: null / unset — a backlog dev). On non-zero exit: WARN with the message and continue story work (a sprint-state problem should not block development). Step 2a activates the story's own sprint on its first dev-story run and does not depend on whole-sprint readiness; the planned-to-active readiness gate guards the manual / sprint-plan activation route only.
 
 <!-- step 2b atdd gate begin -->
 ### Step 2b -- ATDD Gate (high-risk stories only)
@@ -730,7 +730,7 @@ else:
 
 **Timing.** Run `${CLAUDE_PLUGIN_ROOT}/skills/gaia-dev-story/scripts/emit-step-boundary.sh 9 definition-of-done {story_key}` to record the step-boundary event.
 
-- Run `${CLAUDE_PLUGIN_ROOT}/skills/gaia-dev-story/scripts/dod-check.sh` (export `STORY_FILE` to the absolute story path so the subtask check fires). The script runs build / tests / lint / secrets / subtask checks and emits one YAML row per check: `- { item: <name>, status: PASSED|FAILED, output: <captured output> }`. Exit 0 = all PASSED; non-zero = at least one FAILED.
+- Run `${CLAUDE_PLUGIN_ROOT}/skills/gaia-dev-story/scripts/dod-check.sh` (export `STORY_FILE` to the absolute story path so the subtask check fires). The script runs build / tests / lint / secrets / subtask checks plus an informational PR-merge applicability row, and emits one YAML row per check: `- { item: <name>, status: PASSED|FAILED, output: <captured output> }`. Exit 0 = all PASSED; non-zero = at least one FAILED.
 - **Tool-presence guards.** Any optional tool invoked from
   `dod-check.sh` (coverage, mypy, ruff, black, eslint, etc.) MUST be wrapped
   with a presence guard before invocation. Pattern:
@@ -749,6 +749,7 @@ else:
 - Parse the YAML output and render a human-readable summary; the helper script holds the deterministic mechanics — DO NOT re-implement build/test/lint/secrets/subtask checks inline in this skill.
 - On any FAILED row: auto-fix the underlying issue (test failure, lint warning, staged secret, unchecked subtask) and re-run `dod-check.sh`. Cap at 3 auto-fix iterations; on cap exhaustion, HALT with the failing rows and direct the user to intervene.
 - ACs met / docs updated remain LLM-evaluated since they are intent-level checks, not script-checkable.
+- **PR-merge DoD item adapts to the promotion chain.** The `pr_merge` row is always SKIPPED and never blocks. When its output starts with `not applicable:` (no promotion chain configured, no git remote, or no git work tree), there is no PR to merge: mark the story's PR-merge Definition of Done item as `- [x] ... — N/A (<reason from the row>)` so the checklist can be completed. When it starts with `pending:`, leave the item unchecked here and tick it only after the merge is verified (Step 14).
 <!-- step 9 dod-check wire end -->
 
 <!-- step 9a pre-push review begin -->
@@ -993,7 +994,7 @@ preflight_commands:
 The leaked-identifier rule is configured through the `lint_pack.leaked_identifiers` key in project config or via a `.gaia/lint-pack.yaml`, which these commands pass with `--config` only when it exists. Without configuration, the rule is off and reported as skipped. All other rules are unconditional. Pass `--exclude <rule-id>` to suppress a rule; pass `--report <path>` to control the JSON report location (default: a temp file, never inside the working tree). See the recipes page for full usage.
 
 - **Pre-push guards (pre-push mode only).** Immediately before `git-push.sh`, run `review-order.sh ancestor-check --base "$PR_BASE"`, then `review-order.sh assert-reviewed-head --story {story_path}`. Exit 1 from either = HALT before push, and never rebase automatically. A re-entry at the push step skips Step 9a, so these are its only checks. In default mode neither runs.
-- Run `${CLAUDE_PLUGIN_ROOT}/scripts/git-push.sh` to push the current branch to `origin`. The shared helper (a) refuses to push from `main` / `staging` (delegating to `lib/dev-story-security-invariants.sh::assert_branch_not_protected` when present), (b) retries ONCE on transient network errors (e.g., `Could not resolve host`, `Operation timed out`) with a 5-second backoff, and (c) fails LOUDLY on auth / permission errors with no retry. DO NOT inline `git push` here — the helper is the single source of truth. The helper acts on `${PROJECT_PATH:-.}`, so in worktree mode it pushes the story worktree's branch; with the variable unset it uses the current directory exactly as before.
+- Run `${CLAUDE_PLUGIN_ROOT}/scripts/git-push.sh` to push the current branch to `origin`. The shared helper (a) refuses to push from `main` / `staging` (delegating to `lib/dev-story-security-invariants.sh::assert_branch_not_protected` when present), (b) retries ONCE on transient network errors (e.g., `Could not resolve host`, `Operation timed out`) with a 5-second backoff, (c) retries a temporary remote rejection (e.g., a locked ref) up to 3 times with growing delays — a network error during those retries uses up one of them; `GAIA_GIT_PUSH_MAX_RETRIES` (maximum 5) and `GAIA_GIT_PUSH_BACKOFF_BASE` (maximum 30 seconds) adjust this, and a value that is invalid or above the maximum is refused before any push — and (d) fails LOUDLY with no retry on auth / permission errors, permanent rejections (e.g., a declined hook or a protected branch), and unrecognised errors. DO NOT inline `git push` here — the helper is the single source of truth. The helper acts on `${PROJECT_PATH:-.}`, so in worktree mode it pushes the story worktree's branch; with the variable unset it uses the current directory exactly as before.
 - Run `${CLAUDE_PLUGIN_ROOT}/scripts/transition-story-status.sh {story_key} --to review` after all gates pass.
 <!-- step 10 git-push wire end -->
 

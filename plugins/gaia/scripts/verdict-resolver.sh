@@ -19,7 +19,17 @@
 #
 # Invocation:
 #   verdict-resolver.sh [--skill <skill-name>] --analysis-results <path> --llm-findings <path>
+#   verdict-resolver.sh [--gate <gate>] --register <path> [--analysis-results <path>]
 #   verdict-resolver.sh --help
+#
+# Per-gate register scope: the findings register is shared by every review
+# gate of a story. With --gate <gate>, only register entries that gate raised
+# or rated count toward its verdict, and an entry several gates rated counts
+# by this gate's own ratings, so one gate's open blocker never fails another
+# gate. Open blockers of other gates are reported on stderr only. A blocker
+# that cannot be attributed to a known gate is BLOCKED, never dropped.
+# Without --gate the whole register is read (aggregate view).
+# --skill stays provenance-only and does not imply a gate.
 #
 # The optional --skill <name> flag is the generalization hook: it accepts any
 # of the twelve verdict-producing skills' `analysis-results.json` inputs
@@ -59,6 +69,7 @@ $SCRIPT_NAME — verdict resolver for GAIA review skills
 
 Usage:
   $SCRIPT_NAME [--skill <name>] --analysis-results <path> --llm-findings <path>
+  $SCRIPT_NAME [--gate <gate>] --register <path> [--analysis-results <path>]
   $SCRIPT_NAME --action-mode --analysis-results <path>
   $SCRIPT_NAME --help
 
@@ -76,16 +87,27 @@ Options:
                              action-skill verdict table. --llm-findings is NOT
                              required in action-mode. blocking_failure is also
                              read from --execution-evidence when it is given.
+  --register <path>          Shared findings register YAML. Replaces
+                             --llm-findings; an unresolved blocker yields
+                             REQUEST_CHANGES.
+  --gate <gate>              Optional, with --register. Scopes the register
+                             rule to entries this gate raised or rated
+                             (code-review, qa-tests, security-review,
+                             test-automate, test-review, performance-review).
+                             An entry blocks this gate by its severity
+                             resolution, else by this gate's own ratings.
+                             Other gates' open blockers are only reported on
+                             stderr. Without it the whole register is read.
   --analysis-results <path>  Path to Phase 3A analysis-results.json (required)
   --llm-findings <path>      Path to Phase 3B LLM findings JSON (required;
                              ignored under --action-mode)
-  --coverage-delta <path>    Optional. Path to coverage-delta.sh JSON output.
+  --coverage-delta <path>    Optional. Path to the coverage-delta JSON output.
                              When present, a coverage_delta <= 0 yields
                              REQUEST_CHANGES — inserted between the LLM-Critical
                              rule and the default APPROVE branch. Omitting this
                              flag preserves the original four-rule behavior.
   --execution-evidence <p>   Optional. Path to execution-evidence.json produced
-                             by review-common/qa-test-runner.sh. When present,
+                             by the QA test runner. When present,
                              required-tier timeouts yield BLOCKED and
                              required-tier non-zero exits yield REQUEST_CHANGES,
                              a mutation_check with status errored yields BLOCKED
@@ -110,6 +132,7 @@ ACTION_MODE=0
 COVERAGE_DELTA=""
 EXECUTION_EVIDENCE=""
 REGISTER=""
+GATE=""
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -136,6 +159,10 @@ while [ "$#" -gt 0 ]; do
       # action-mode. The register rule replaces the LLM-Critical rule.
       [ "$#" -ge 2 ] || die 1 "--register requires a path"
       REGISTER="$2"; shift 2 ;;
+    --gate)
+      # Optional. Scopes the register rule to one review gate's entries.
+      [ "$#" -ge 2 ] || die 1 "--gate requires a name"
+      GATE="$2"; shift 2 ;;
     --coverage-delta)
       # Optional. Path to coverage-delta.sh JSON output. When present, a
       # coverage_delta <= 0 inserts REQUEST_CHANGES between the LLM-Critical
@@ -179,6 +206,16 @@ else
   fi
 fi
 
+if [ -n "$GATE" ] && [ -z "$REGISTER" ]; then
+  die 1 "--gate requires --register"
+fi
+if [ -n "$GATE" ]; then
+  case "$GATE" in
+    code-review|qa-tests|security-review|test-automate|test-review|performance-review) ;;
+    *) die 1 "unknown gate: $GATE" ;;
+  esac
+fi
+
 # Provenance: log --skill if provided. Stderr is informational; does not alter
 # the verdict (precedence is unchanged).
 if [ -n "$SKILL" ]; then
@@ -200,6 +237,87 @@ fi
 emit() {
   printf '%s\n' "$1"
   exit 0
+}
+
+# --- Register filters ---
+# yq filter: unresolved entries that block in the aggregate view.
+_VR_OPEN_BLOCKER='select(.disposition != "resolved")
+  | select(
+      (.material == true)
+      or (has("severity_resolution") and .severity_resolution.resolved_blocking == true)
+      or ((has("severity_resolution") | not) and
+          ([.gate_ratings[] | select(.blocking == true)] | length > 0))
+      or ((has("severity_resolution") | not) and
+          ([.gate_ratings[] | select(.blocking == true)] | length == 0) and
+          .blocking == true)
+    )'
+
+# yq condition: the entry blocks the gate named in _VR_GATE. The gate must have
+# raised or rated the entry. Then, in the order written:
+#   - a material rating of its own always blocks (a severity resolution cannot
+#     clear material);
+#   - a severity resolution decides for every gate that raised or rated it;
+#   - otherwise its own blocking rating decides;
+#   - an entry-level flag that no rating explains counts for all its gates, so
+#     whatever blocks the aggregate view blocks at least one gate.
+_VR_BLOCKS_GATE='(
+    ([(.originating_gates // [])[] | select(. == strenv(_VR_GATE))] | length > 0)
+    or ([.gate_ratings[] | select(.gate == strenv(_VR_GATE))] | length > 0)
+  ) and (
+    ([.gate_ratings[] | select(.gate == strenv(_VR_GATE) and .material == true)] | length > 0)
+    or (has("severity_resolution") and .severity_resolution.resolved_blocking == true)
+    or ((has("severity_resolution") | not) and
+        ([.gate_ratings[] | select(.gate == strenv(_VR_GATE) and .blocking == true)] | length > 0))
+    or (.material == true and ([.gate_ratings[] | select(.material == true)] | length == 0))
+    or ((has("severity_resolution") | not) and .blocking == true and
+        ([.gate_ratings[] | select(.blocking == true or .material == true)] | length == 0))
+  )'
+
+# yq condition: the gate name in the current node is a known review gate.
+_VR_KNOWN_GATE='test("^(code-review|qa-tests|security-review|test-automate|test-review|performance-review)$")'
+
+# _vr_ids <filter> — ids of the entries the filter keeps, comma-separated.
+# Any query error is BLOCKED: it is never read as "no such entry".
+_vr_ids() {
+  _VR_GATE="$GATE" yq "[.entries[] | $1 | .id | tostring] | join(\", \")" "$REGISTER" 2>/dev/null
+}
+
+# _vr_scope_to_gate — narrow _VR_HAS_BLOCKER to $GATE and report the rest.
+_vr_scope_to_gate() {
+  local _unnamed _unknown _own _others
+  printf '%s: register scope: gate=%s\n' "$SCRIPT_NAME" "$GATE" >&2
+
+  _unnamed="$(_vr_ids 'select([.gate_ratings[] | select((type != "!!map") or ((.gate | type) != "!!str") or .gate == "")] | length > 0)')" \
+    || _unnamed="(query failed)"
+  if [ -n "$_unnamed" ]; then
+    printf '%s: register entries with a rating that names no gate: %s -> BLOCKED\n' "$SCRIPT_NAME" "$_unnamed" >&2
+    emit "BLOCKED"
+  fi
+
+  _unknown="$(_vr_ids "$_VR_OPEN_BLOCKER"' | select(
+      ([.gate_ratings[] | select(.blocking == true or .material == true) | .gate | select('"$_VR_KNOWN_GATE"' | not)] | length > 0)
+      or (([.gate_ratings[].gate | select('"$_VR_KNOWN_GATE"')] | length == 0) and
+          ([(.originating_gates // [])[] | select('"$_VR_KNOWN_GATE"')] | length == 0))
+    )')" || _unknown="(query failed)"
+  if [ -n "$_unknown" ]; then
+    printf '%s: open blockers that belong to no known gate: %s -> BLOCKED\n' "$SCRIPT_NAME" "$_unknown" >&2
+    emit "BLOCKED"
+  fi
+
+  if ! _own="$(_vr_ids 'select(.disposition != "resolved") | select('"$_VR_BLOCKS_GATE"')')" \
+     || ! _others="$(_vr_ids "$_VR_OPEN_BLOCKER"' | select(('"$_VR_BLOCKS_GATE"') | not)')"; then
+    printf '%s: register query for gate %s failed -> BLOCKED\n' "$SCRIPT_NAME" "$GATE" >&2
+    emit "BLOCKED"
+  fi
+  if [ -n "$_others" ]; then
+    printf '%s: open blockers of other gates (reported only, they do not decide this verdict): %s\n' \
+      "$SCRIPT_NAME" "$_others" >&2
+  fi
+  _VR_HAS_BLOCKER="false"
+  if [ -n "$_own" ]; then
+    printf '%s: open blockers of gate %s: %s\n' "$SCRIPT_NAME" "$GATE" "$_own" >&2
+    _VR_HAS_BLOCKER="true"
+  fi
 }
 
 # --- Register structural pre-parse (before any rule) ---
@@ -244,20 +362,11 @@ if [ -n "$REGISTER" ]; then
       printf '%s: register query returned unexpected entry count: %s\n' "$SCRIPT_NAME" "$_vr_entry_count" >&2
       emit "BLOCKED" ;;
     *)
-      _VR_HAS_BLOCKER="$(yq '
-        [.entries[]
-          | select(.disposition != "resolved")
-          | select(
-              (.material == true)
-              or (has("severity_resolution") and .severity_resolution.resolved_blocking == true)
-              or ((has("severity_resolution") | not) and
-                  ([.gate_ratings[] | select(.blocking == true)] | length > 0))
-              or ((has("severity_resolution") | not) and
-                  ([.gate_ratings[] | select(.blocking == true)] | length == 0) and
-                  .blocking == true)
-            )
-        ] | length > 0
-      ' "$REGISTER" 2>/dev/null)" || _VR_HAS_BLOCKER="__err"
+      # The spliced filter is a constant of this script, never register data.
+      _VR_HAS_BLOCKER="$(yq "[.entries[] | $_VR_OPEN_BLOCKER] | length > 0" "$REGISTER" 2>/dev/null)" || _VR_HAS_BLOCKER="__err"  # lint-pack:allow spliced-yq-jq
+      if [ -n "$GATE" ]; then
+        _vr_scope_to_gate
+      fi
       case "$_VR_HAS_BLOCKER" in
         true|false) ;; # valid
         *)

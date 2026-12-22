@@ -316,15 +316,36 @@ fi
 
 # --- Subject construction + 72-char cap -----------------------------------
 #
-# Build the subject and truncate to 72 chars. bash parameter expansion is
+# Build the subject and cap it at 72 chars. bash parameter expansion is
 # byte-based; LC_ALL=C is set so length math is consistent.
+#
+# An over-long subject is cut at the last word boundary that fits, never in
+# the middle of a word. Only when the body holds no space inside the limit
+# (one very long word) does the cut fall back to the hard 72-char limit.
 if [ -n "$SCOPE" ]; then
-  SUBJECT="$(printf '%s(%s): %s' "$PREFIX" "$SCOPE" "$SUBJECT_BODY")"
+  SUBJECT_HEAD="$(printf '%s(%s): ' "$PREFIX" "$SCOPE")"
 else
-  SUBJECT="$(printf '%s: %s' "$PREFIX" "$SUBJECT_BODY")"
+  SUBJECT_HEAD="$(printf '%s: ' "$PREFIX")"
 fi
+SUBJECT="${SUBJECT_HEAD}${SUBJECT_BODY}"
 if [ "${#SUBJECT}" -gt 72 ]; then
-  SUBJECT="${SUBJECT:0:72}"
+  CUT="${SUBJECT:0:72}"
+  if [ "${SUBJECT:72:1}" != " " ]; then
+    # The limit falls inside a word: drop that partial word, but only when
+    # a space after the type prefix leaves some body text behind.
+    BODY_PART="${CUT:${#SUBJECT_HEAD}}"
+    case "$BODY_PART" in
+      *" "*) CUT="${CUT% *}" ;;
+    esac
+  fi
+  # Trim trailing whitespace and dangling separators left by the cut.
+  while :; do
+    case "$CUT" in
+      *" "|*","|*";"|*":"|*"-") CUT="${CUT%?}" ;;
+      *) break ;;
+    esac
+  done
+  SUBJECT="$CUT"
 fi
 
 # --- Emit ----------------------------------------------------------------

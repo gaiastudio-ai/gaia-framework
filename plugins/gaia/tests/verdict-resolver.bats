@@ -3059,6 +3059,133 @@ _assert_attr_result() {
 }
 
 # ===========================================================================
+# Test discovery does not depend on how --test-dir is spelled or on the
+# working directory (ts-dev __tests__ and flutter-dev test/ forms)
+# ===========================================================================
+
+_disc_story() {
+  _write_story_fixture "$1" "$_FK99" \
+    '- [ ] **AC1:** Given a user, when they log in, then they see the dashboard.'
+}
+
+# _disc_ac1 <story> <stack> <cwd> <test-dir>
+# Prints "<AC1 status>|<AC1 test_count>|<check status>|<blocking finding present>".
+_disc_ac1() {
+  local analyzer="$BATS_TEST_DIRNAME/../skills/gaia-qa-tests/scripts/ac-coverage-analyzer.sh" out
+  out="$(env GIT_CEILING_DIRECTORIES="$TEST_TMP" bash -c 'cd "$1" && shift && exec "$@"' _ "$3" \
+    "$analyzer" --story-file "$1" --story-key "$_FK99" --test-dir "$4" --stack "$2")" || return 1
+  printf '%s\n' "$out" | jq -r '[
+      (.ac_results[] | select(.ac_id == "AC1") | .status, (.test_count | tostring)),
+      .status,
+      ([.findings[] | select(.blocking == true)] | length > 0 | tostring)
+    ] | join("|")'
+}
+
+# _disc_three <story> <stack> <parent> <root-name>
+# Runs the analyzer with an absolute root, a relative root from its parent,
+# and "." from inside the root; prints one _disc_ac1 line per form.
+_disc_three() {
+  _disc_ac1 "$1" "$2" "$3" "$3/$4" || return 1
+  _disc_ac1 "$1" "$2" "$3" "$4" || return 1
+  _disc_ac1 "$1" "$2" "$3/$4" . || return 1
+}
+
+_DISC_MET="MET|1|passed|false"
+
+@test "analyzer: ts-dev finds a __tests__ file for every --test-dir form and working directory" {
+  local proj="$TEST_TMP/ts-forms" r
+  _disc_story "$TEST_TMP/story-df1.md"
+  mkdir -p "$proj/__tests__"
+  printf "test('%s AC1 shows the dashboard', () => {});\n" "$_FK99" > "$proj/__tests__/login.ts"
+  r="$(_disc_ac1 "$TEST_TMP/story-df1.md" ts-dev "$TEST_TMP" "$proj")"; [ "$r" = "$_DISC_MET" ]
+  r="$(_disc_ac1 "$TEST_TMP/story-df1.md" ts-dev "$TEST_TMP" "$proj/__tests__")"; [ "$r" = "$_DISC_MET" ]
+  r="$(_disc_ac1 "$TEST_TMP/story-df1.md" ts-dev "$proj" __tests__)"; [ "$r" = "$_DISC_MET" ]
+  r="$(_disc_ac1 "$TEST_TMP/story-df1.md" ts-dev "$proj/__tests__" .)"; [ "$r" = "$_DISC_MET" ]
+  r="$(_disc_ac1 "$TEST_TMP/story-df1.md" ts-dev "$proj" .)"; [ "$r" = "$_DISC_MET" ]
+}
+
+@test "analyzer: ts-dev __tests__ discovery is bounded by the test root in every form" {
+  local base="$TEST_TMP/ts-bounds" met3 not3
+  met3="$(printf '%s\n%s\n%s' "$_DISC_MET" "$_DISC_MET" "$_DISC_MET")"
+  # A root that is itself __tests__ includes a plain file directly inside it.
+  _disc_story "$TEST_TMP/story-db1.md"
+  mkdir -p "$base/p1/__tests__"
+  printf "test('%s AC1 shows the dashboard', () => {});\n" "$_FK99" > "$base/p1/__tests__/a.ts"
+  [ "$(_disc_three "$TEST_TMP/story-db1.md" ts-dev "$base/p1" __tests__)" = "$met3" ]
+  # A nested __tests__ directory below the root is included.
+  mkdir -p "$base/p2/src/__tests__"
+  printf "test('%s AC1 shows the dashboard', () => {});\n" "$_FK99" > "$base/p2/src/__tests__/a.ts"
+  [ "$(_disc_three "$TEST_TMP/story-db1.md" ts-dev "$base" p2)" = "$met3" ]
+  # A plain source file outside any __tests__ directory is not a test.
+  mkdir -p "$base/n1/src"
+  printf "test('%s AC1 shows the dashboard', () => {});\n" "$_FK99" > "$base/n1/src/util.ts"
+  not3="$(_disc_three "$TEST_TMP/story-db1.md" ts-dev "$base" n1)"
+  [ "$(printf '%s\n' "$not3" | cut -d'|' -f1,2 | sort -u)" = "NOT MET|0" ]
+  [ "$(printf '%s\n' "$not3" | wc -l | tr -d ' ')" = "3" ]
+  # A __tests__ directory above the root confers nothing on a plain file.
+  mkdir -p "$base/n2/__tests__/helpers"
+  printf "test('%s AC1 shows the dashboard', () => {});\n" "$_FK99" > "$base/n2/__tests__/helpers/fixture.ts"
+  not3="$(_disc_three "$TEST_TMP/story-db1.md" ts-dev "$base/n2/__tests__" helpers)"
+  [ "$(printf '%s\n' "$not3" | cut -d'|' -f1,2 | sort -u)" = "NOT MET|0" ]
+  [ "$(printf '%s\n' "$not3" | wc -l | tr -d ' ')" = "3" ]
+  # Suffix-form tests are found in every form, including under that root.
+  printf "test('%s AC1 shows the dashboard', () => {});\n" "$_FK99" > "$base/n2/__tests__/helpers/login.test.ts"
+  [ "$(_disc_three "$TEST_TMP/story-db1.md" ts-dev "$base/n2/__tests__" helpers)" = "$met3" ]
+}
+
+@test "analyzer: flutter-dev finds a test/ file for every --test-dir form and working directory" {
+  local proj="$TEST_TMP/fl-forms" r
+  _disc_story "$TEST_TMP/story-df2.md"
+  mkdir -p "$proj/test" "$proj/lib"
+  printf "void main() {\n  test('%s AC1 shows the dashboard', () {});\n}\n" "$_FK99" > "$proj/test/login_test.dart"
+  r="$(_disc_ac1 "$TEST_TMP/story-df2.md" flutter-dev "$TEST_TMP" "$proj")"; [ "$r" = "$_DISC_MET" ]
+  r="$(_disc_ac1 "$TEST_TMP/story-df2.md" flutter-dev "$TEST_TMP" "$proj/test")"; [ "$r" = "$_DISC_MET" ]
+  r="$(_disc_ac1 "$TEST_TMP/story-df2.md" flutter-dev "$proj" test)"; [ "$r" = "$_DISC_MET" ]
+  r="$(_disc_ac1 "$TEST_TMP/story-df2.md" flutter-dev "$proj/test" .)"; [ "$r" = "$_DISC_MET" ]
+  r="$(_disc_ac1 "$TEST_TMP/story-df2.md" flutter-dev "$proj" .)"; [ "$r" = "$_DISC_MET" ]
+}
+
+@test "analyzer: flutter-dev test/ discovery is bounded by the test root in every form" {
+  local base="$TEST_TMP/fl-bounds" met3 not3
+  met3="$(printf '%s\n%s\n%s' "$_DISC_MET" "$_DISC_MET" "$_DISC_MET")"
+  _disc_story "$TEST_TMP/story-db2.md"
+  # A root that is itself test/ includes a test file directly inside it.
+  mkdir -p "$base/p1/test"
+  printf "void main() {\n  test('%s AC1 shows the dashboard', () {});\n}\n" "$_FK99" > "$base/p1/test/a_test.dart"
+  [ "$(_disc_three "$TEST_TMP/story-db2.md" flutter-dev "$base/p1" test)" = "$met3" ]
+  # A nested directory under test/ is included.
+  mkdir -p "$base/p2/test/widgets"
+  printf "void main() {\n  test('%s AC1 shows the dashboard', () {});\n}\n" "$_FK99" > "$base/p2/test/widgets/a_test.dart"
+  [ "$(_disc_three "$TEST_TMP/story-db2.md" flutter-dev "$base" p2)" = "$met3" ]
+  # A _test.dart file outside test/ is not a test.
+  mkdir -p "$base/n1/lib"
+  printf "void main() {\n  test('%s AC1 shows the dashboard', () {});\n}\n" "$_FK99" > "$base/n1/lib/b_test.dart"
+  not3="$(_disc_three "$TEST_TMP/story-db2.md" flutter-dev "$base" n1)"
+  [ "$(printf '%s\n' "$not3" | cut -d'|' -f1,2 | sort -u)" = "NOT MET|0" ]
+  [ "$(printf '%s\n' "$not3" | wc -l | tr -d ' ')" = "3" ]
+  # A test directory above the project root confers nothing.
+  mkdir -p "$base/n2/test/app/lib"
+  printf "void main() {\n  test('%s AC1 shows the dashboard', () {});\n}\n" "$_FK99" > "$base/n2/test/app/lib/c_test.dart"
+  not3="$(_disc_three "$TEST_TMP/story-db2.md" flutter-dev "$base/n2/test" app)"
+  [ "$(printf '%s\n' "$not3" | cut -d'|' -f1,2 | sort -u)" = "NOT MET|0" ]
+  [ "$(printf '%s\n' "$not3" | wc -l | tr -d ' ')" = "3" ]
+}
+
+@test "analyzer: a discovery failure with a relative --test-dir is still an error" {
+  local analyzer="$BATS_TEST_DIRNAME/../skills/gaia-qa-tests/scripts/ac-coverage-analyzer.sh"
+  local stub="$TEST_TMP/find-stub-df" proj="$TEST_TMP/ts-fail"
+  _discovery_find_stub "$stub"
+  _disc_story "$TEST_TMP/story-df3.md"
+  mkdir -p "$proj/__tests__"
+  printf "test('%s AC1 shows the dashboard', () => {});\n" "$_FK99" > "$proj/__tests__/login.ts"
+  run --separate-stderr env PATH="$stub:$PATH" FIND_STUB_LINE="__tests__/login.ts" FIND_STUB_RC=1 \
+    bash -c 'cd "$1" && shift && exec "$@"' _ "$proj" \
+    "$analyzer" --story-file "$TEST_TMP/story-df3.md" --story-key "$_FK99" --test-dir __tests__ --stack ts-dev
+  [ "$status" -ne 0 ]
+  [[ "$stderr" == *"test discovery failed (find exit 1)"* ]]
+}
+
+# ===========================================================================
 # mobile-dev: Kotlin test identifiers
 # ===========================================================================
 

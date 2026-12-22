@@ -315,6 +315,18 @@ ls -1 ~/.claude/plugins/cache/gaiastudio-ai-gaia-framework/gaia/ | sort -V | tai
         use the same locking mode. Installs mixing GAIA framework versions
         must quiesce all GAIA processes before upgrading or recovering.</p>
 
+        <h3>Sprint command reports a lock timeout</h3>
+        <p>Commands that change the same sprint run one after the other. Each
+        one waits up to 60&nbsp;seconds for its turn, then exits with
+        <code>lock timeout acquiring &lt;path&gt;</code>. Run the command again
+        once the sprint is less busy. For larger parallel batches, set
+        <code>GAIA_SPRINT_LOCK_TIMEOUT</code> to a longer wait, from 1 to
+        600&nbsp;seconds.</p>
+        <p>Story status changes and sprint assignments queue in the same way
+        for the project-wide story lock, with the same limit and setting.
+        They exit with code&nbsp;6 and
+        <code>lock contention on '&lt;path&gt;'</code>.</p>
+
         <h3>Flock acquirer waiting for a stale fallback record</h3>
         <p>On hosts where both flock-mode and fallback-mode processes share
         a lock path, a flock-mode process that finds a crashed fallback
