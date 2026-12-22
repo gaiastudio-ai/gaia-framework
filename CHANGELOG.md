@@ -9,6 +9,28 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
 
 ## [Unreleased]
 
+### Several declared stacks: the file markers choose the developer persona
+
+#### Changed
+- When a project declares stacks that map to different developer personas, or a
+  supported language next to an unsupported or missing one, the file markers
+  in the project root now choose the persona (`go.mod` gives the Go developer),
+  and one line on stderr says so. Before, the first declared stack was used
+  without a note when no marker matched a declared stack. One declared stack,
+  or several that share one persona, work as before.
+- **Projects with several different stacks and no file marker in the project
+  root now get exit 2** from the persona lookup, so `/gaia-dev-story` and the
+  review skills stop instead of using the first declared stack. To choose the
+  developer, set `stack:` in the story file, or pass `--stack` to the lookup.
+- A parallel `/gaia-run-sprint` stops in that same case, with the same message,
+  instead of using the Bash developer. `next` exits 12 and names the story;
+  nothing is created for it, running stories continue, and after `stack:` is
+  set (or a marker is added) the next call dispatches it.
+
+#### Fixed
+- Without `yq`, the lookup now also reads a `stacks:` list that is not
+  indented, and only the `language:` of the stack entry itself.
+
 ### Review gates record verdicts for fix/ branches and merged commits
 
 #### Fixed

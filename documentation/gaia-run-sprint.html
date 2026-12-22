@@ -174,6 +174,17 @@
         rest of the phase keeps running, the failure is recorded for the sprint
         review, and the barrier waits for every story to finish — successfully
         or not — before the next phase begins.</li>
+        <li><strong>A story without a clear developer stops the queue.</strong>
+        When the project declares several different stacks, no file marker
+        decides between them, and the story has no <code>stack:</code> value,
+        the scheduler does not guess: the admit step exits with code 12 and
+        shows the story key and the reason. Nothing is created for that story,
+        and a worktree it already had is kept. Stories already running
+        continue, and stories admitted by the same call are started first;
+        later stories of the phase wait. Set <code>stack:</code> in the story
+        file (for example <code>stack: python</code>), or add the file marker,
+        and the next admit step dispatches it. Repeating the step without that
+        change stops again.</li>
         <li><strong>A saturated agent ceiling is never a story failure.</strong>
         The story is queued and retried once a slot frees.</li>
         <li><strong>A stalled story is bounded.</strong> After

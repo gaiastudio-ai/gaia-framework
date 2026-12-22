@@ -224,18 +224,73 @@ _cfg_with_languages() {
   [ "$got" = "typescript python " ]
 }
 
-@test "resolve_declared_stack: several declared stacks prefer the marker match" {
+@test "declared_stack_languages: an entry without a language prints a dash" {
+  _load_declared_helpers
+  local cfg="$TEST_TMP/no-lang.yaml"
+  cat > "$cfg" <<'YAML'
+stacks:
+  - name: web
+    language: typescript
+    paths:
+      - "src/**"
+  - name: infra
+    paths: ["ops/**"]
+  - name: blank
+    language:
+platforms: []
+YAML
+  local want got
+  want="$(printf 'typescript\n-\n-')"
+  got="$(declared_stack_languages "$cfg")"
+  [ "$got" = "$want" ]
+  # The awk reader (no usable yq) gives the same list.
+  yq() { return 1; }
+  got="$(declared_stack_languages "$cfg")"
+  [ "$got" = "$want" ]
+}
+
+@test "resolve_declared_stack: a matching marker does not make several different stacks an answer" {
   _load_declared_helpers
   local root="$TEST_TMP/proj-multi"
   _cfg_with_languages "$root" typescript python
   : > "$root/requirements.txt"
-  [ "$(resolve_declared_stack "$root")" = "python-dev" ]
+  run resolve_declared_stack "$root"
+  [ "$status" -eq 3 ]
+  [ -z "$output" ]
 }
 
-@test "resolve_declared_stack: marker outside the declared set yields the first declared" {
+@test "resolve_declared_stack: a marker outside the declared set does not yield the first declared" {
   _load_declared_helpers
   local root="$TEST_TMP/proj-first"
   _cfg_with_languages "$root" typescript python
+  : > "$root/go.mod"
+  run resolve_declared_stack "$root"
+  [ "$status" -eq 3 ]
+  [ -z "$output" ]
+}
+
+@test "resolve_declared_stack: a supported language next to an unsupported one gives no answer" {
+  _load_declared_helpers
+  local root="$TEST_TMP/proj-unsup"
+  _cfg_with_languages "$root" typescript rust
+  run resolve_declared_stack "$root"
+  [ "$status" -eq 3 ]
+  [ -z "$output" ]
+}
+
+@test "resolve_declared_stack: only unsupported languages count as nothing declared" {
+  _load_declared_helpers
+  local root="$TEST_TMP/proj-only-unsup"
+  _cfg_with_languages "$root" rust cobol
+  run resolve_declared_stack "$root"
+  [ "$status" -eq 1 ]
+  [ -z "$output" ]
+}
+
+@test "resolve_declared_stack: several declared stacks with one persona give that persona" {
+  _load_declared_helpers
+  local root="$TEST_TMP/proj-same"
+  _cfg_with_languages "$root" typescript javascript
   : > "$root/go.mod"
   [ "$(resolve_declared_stack "$root")" = "ts-dev" ]
 }
