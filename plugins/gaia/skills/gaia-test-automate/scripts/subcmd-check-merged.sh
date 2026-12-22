@@ -167,9 +167,23 @@ RESULT="" REASON=""
 _cm_facts="$(jq -r '
   [.suites[] | select(.required != false) | select(has("skip_reason") | not)] as $r
   | [([$r[].pass_count] | add // 0), ([$r[].fail_count] | add // 0),
-     ($r | any(.exit_code != 0)), (.skipped // false), (.head_sha // "none")]
+     ($r | any(.exit_code != 0)), (.skipped // false), (.head_sha // "none"),
+     ([$r[] | .exit_code | select(. != 0)] | first // 0),
+     ($r | any(.timeout == true or .exit_code > 128))]
   | join(" ")' "$_cm_ran" 2>/dev/null)" || _cm_facts=""
-read -r _cm_pass _cm_fail _cm_nonzero _cm_skipped _cm_named <<<"${_cm_facts:-0 0 false true none}"
+read -r _cm_pass _cm_fail _cm_nonzero _cm_skipped _cm_named _cm_exit _cm_killed \
+  <<<"${_cm_facts:-0 0 false true none 0 false}"
+
+# On some hosts bats exits non-zero for a file without tests, and the runner then
+# records a failure that no test had. Only a result line shows that a test was
+# executed. A run that timed out or was killed stays a failure.
+_cm_none_ran=false
+if [ "$_cm_nonzero" = "true" ] && [ "$_cm_killed" = "false" ] && [ "$_cm_pass" -eq 0 ]; then
+  _cm_log="$WORK/run/qa-tier-output-$HEAD_SHA.log"
+  if [ -r "$_cm_log" ] && ! grep -qE '^not ok [0-9]+' "$_cm_log"; then
+    _cm_none_ran=true _cm_fail=0
+  fi
+fi
 
 if [ -n "$_cm_changes" ]; then
   RESULT="NO EVIDENCE" REASON="the run changed the code tree"
@@ -179,6 +193,8 @@ elif [ "$_cm_rc" -ne 0 ] || [ "$_cm_skipped" = "true" ]; then
   [ -n "$REASON" ] || REASON="the test runner failed with exit code $_cm_rc"
 elif [ "$_cm_named" != "$HEAD_SHA" ]; then
   RESULT="NO EVIDENCE" REASON="the test runner did not name commit $HEAD_SHA in its evidence"
+elif [ "$_cm_none_ran" = "true" ]; then
+  RESULT="NO EVIDENCE" REASON="no test was executed (the test command ended with exit code $_cm_exit)"
 elif [ "$_cm_nonzero" = "true" ] || [ "$_cm_fail" -gt 0 ]; then
   RESULT="TESTS FAILED" REASON="at least one listed test failed"
 elif [ "$_cm_pass" -eq 0 ]; then
