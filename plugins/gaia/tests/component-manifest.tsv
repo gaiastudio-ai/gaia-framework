@@ -155,6 +155,7 @@ core	detect-signals-proposal.bats
 core	detect-ux-scope.bats
 core	dev-story-activate-story-sprint.bats
 core	dev-story-promotion-chain-detect.bats
+core	dev-story-push-verification.bats
 core	dev-story-review-before-merge.bats
 core	dev-story-script-wiring.bats
 core	dev-story-stack-dev-delegation.bats
@@ -326,6 +327,7 @@ core	per-sprint-release.bats
 core	phase-4b-cross-stack.bats
 core	phase-4b-reconciliation.bats
 core	phase-derivation.bats
+core	phase-parallel-orchestrator-admission-cleanup.bats
 core	phase-parallel-orchestrator-next-fix.bats
 core	phase-parallel-orchestrator.bats
 core	pixel-diff-ac1-capture-and-diff.bats
@@ -352,6 +354,7 @@ core	retirement-fixture-traceability.bats
 core	retirement-sweep-clean.bats
 core	retro-finalize-sentinel.bats
 core	review-gate-commit-bound.bats
+core	review-gate-merged-commit.bats
 core	review-gate-resolver-authority.bats
 core	review-packet-builder.bats
 core	review-parity/gaia-atdd/action-skill-contract.bats
@@ -562,7 +565,6 @@ scripts-core	design-stale-transition.bats
 scripts-core	detect-affected.bats
 scripts-core	detect-open-questions.bats
 scripts-core	detect-orchestration-mode.bats
-scripts-core	dev-story-push-verification.bats
 scripts-core	dev-story-tdd-review-config.bats
 scripts-core	discovery-board-render.bats
 scripts-core	discovery-board-state.bats
@@ -933,6 +935,7 @@ skills	preflight-gate.bats
 skills	promotion-chain-guard.bats
 skills	publish-gate-release-commit.bats
 skills	release-strategy.bats
+skills	review-order-branch-rule.bats
 skills	skills/gaia-doctor-stray-snapshots.bats
 skills	sprint-review-track-b-failed-routing.bats
 skills	sprint-review-track-b-findings-pipeline.bats

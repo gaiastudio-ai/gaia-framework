@@ -102,7 +102,7 @@ fi
 # with spaces). If given, validate the worktree:
 #   (1) directory exists
 #   (2) is inside a git work tree
-#   (3) current branch starts with feat/{story_key}-
+#   (3) it belongs to the story (review-order.sh check-worktree)
 # If not given, no validation — the skill body or gate-write block resolves
 # the worktree standalone.
 _worktree_path=""
@@ -119,13 +119,13 @@ if [ -n "$_worktree_path" ]; then
     die "--worktree path is not a git work tree: $_worktree_path"
   fi
   if [ -n "$_story_key" ]; then
-    _wt_branch="$(git -C "$_worktree_path" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
-    case "$_wt_branch" in
-      feat/"${_story_key}"-*) ;;  # matches — OK
-      *)
-        die "--worktree branch '${_wt_branch}' does not match expected feat/${_story_key}-*"
-        ;;
-    esac
+    # One shared rule decides whether the worktree belongs to the story: a
+    # branch of the story (feat/, fix/ and the other story branch types, the
+    # key in any letter case), or the story's unchanged merged-commit checkout.
+    _review_order="$SCRIPT_DIR/../../gaia-dev-story/scripts/review-order.sh"
+    [ -x "$_review_order" ] || die "review-order.sh not found or not executable at $_review_order"
+    _wt_msg="$("$_review_order" check-worktree --story-key "$_story_key" --path "$_worktree_path" 2>&1)" \
+      || die "--worktree refused: ${_wt_msg#review-order.sh: }"
   fi
   log "worktree validated: $_worktree_path"
 fi

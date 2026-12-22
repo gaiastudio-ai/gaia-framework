@@ -128,7 +128,9 @@
 1	republish-on-stale.bats	4
 1	resolve-config-e68-s1-coverage-stub.bats	1
 1	resolve-story-file-coverage-stub.bats	1
+1	review-gate-merged-commit.bats	4
 1	review-gate.bats	3
+1	review-order-branch-rule.bats	4
 1	round-lifecycle-integration.bats	6
 1	run-stack-tests.bats	1
 1	run-with-retry.bats	1
@@ -868,3 +870,4 @@
 4	dev-story-activate-story-sprint.bats	3
 4	test-automate-check-merged.bats	8
 2	test-review-main-turn-only.bats	1
+1	phase-parallel-orchestrator-admission-cleanup.bats	3
