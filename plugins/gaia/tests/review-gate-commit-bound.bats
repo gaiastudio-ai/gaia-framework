@@ -4032,6 +4032,7 @@ _extract_gate_block() {
   ' "$skill_md" \
     | sed "s/{story_key}/$story_key/g" \
     | sed "s/{worktree}/$(printf '%s' "$worktree_val" | sed 's/[&/\]/\\&/g')/g" \
+    | sed 's/{merged_commit}//g' \
     | sed 's/{PASSED|FAILED}/PASSED/g' \
     | sed 's/{verdict}/PASSED/g' \
     | sed 's/{gate_name}/Code Review/g' \
@@ -4077,6 +4078,10 @@ STUB
   chmod +x "$tmproot/fake-plugin/scripts/review-gate.sh"
   # Symlink resolve-story-file.sh so the gate block's story verification works
   ln -sf "$PLUGIN_ROOT/scripts/resolve-story-file.sh" "$tmproot/fake-plugin/scripts/resolve-story-file.sh"
+  # The gate block checks the worktree with the shared branch rule in the real
+  # review-order.sh, which loads the shared libraries next to it.
+  ln -sf "$PLUGIN_ROOT/scripts/lib" "$tmproot/fake-plugin/scripts/lib"
+  ln -sf "$PLUGIN_ROOT/skills" "$tmproot/fake-plugin/skills"
 }
 
 # Helper: build and run the extracted gate-write snippet.
@@ -5799,6 +5804,7 @@ STUB
   ' "$PLUGIN_ROOT/skills/gaia-test-review/SKILL.md" \
     | sed "s/{story_key}/$_K/g" \
     | sed "s|{worktree}|$tmproot/wt|g" \
+    | sed 's/{merged_commit}//g' \
     | sed "s/{PASSED|FAILED}/$verdict/g")"
   [ -n "$block" ] || { echo "empty gate block"; return 1; }
   {

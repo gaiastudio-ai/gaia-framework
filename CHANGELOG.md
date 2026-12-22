@@ -9,6 +9,30 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
 
 ## [Unreleased]
 
+### Review gates record verdicts for fix/ branches and merged commits
+
+#### Fixed
+- The review gates found and accepted a story's worktree only on a
+  `feat/<key>-` branch. A story developed on a `fix/` branch, or with the key
+  in lowercase (`fix/e12-s3-…`), could not get a recorded verdict, and a
+  merged story with no worktree could not be reviewed at all. One shared rule
+  now decides whether a branch belongs to a story: `feat/`, `feature/`,
+  `fix/`, `hotfix/` or `bugfix/`, then the key in any letter case, then `-`
+  or the end of the name. `review-order.sh find-worktree`, the new
+  `review-order.sh check-worktree`, every review skill's gate-write block and
+  the code-review setup use it. A branch of another story (a longer or shorter
+  key) or a branch that names no story is still refused, and no row is written.
+
+#### Added
+- `--commit <sha>` for the review skills, for a merged story with no
+  worktree. `review-order.sh commit-checkout` refuses a commit that is not on
+  the integration branch (the first promotion-chain branch), otherwise makes
+  an unchanged, detached checkout of it beside the story worktrees; the gate
+  row is bound to that commit and the checkout is removed once the row is
+  recorded. A checkout the review changed is refused and kept. No `feat/`
+  worktree is made. `/gaia-review-all` reviews a merged commit through that
+  checkout, passed to each reviewer as its worktree.
+
 ### Sprint commands without a sprint argument change the sprint's own file
 
 #### Fixed

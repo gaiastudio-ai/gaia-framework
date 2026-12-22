@@ -105,7 +105,7 @@ ${CLAUDE_PLUGIN_ROOT}/skills/gaia-test-automate/scripts/subcmd-check-merged.sh {
   --commit <sha> --code-tree <dir> [--story-file <path>] [--config <yaml>] [--out-dir <dir>]
 ```
 
-- `--code-tree` is the top directory of a clean git checkout whose HEAD is `--commit`; a separate worktree is the usual choice. Another HEAD, uncommitted or untracked files, or an output directory inside the checkout is refused (exit 1) and nothing is written.
+- `--code-tree` is the top directory of a clean git checkout whose HEAD is `--commit`; a separate worktree is the usual choice. `${CLAUDE_PLUGIN_ROOT}/skills/gaia-dev-story/scripts/review-order.sh commit-checkout --story-key {story_key} --commit <sha>` makes one: it refuses a commit that is not on the integration branch and prints a detached checkout of the commit; remove it with the same command and `--remove` once the row is recorded. Another HEAD, uncommitted or untracked files, or an output directory inside the checkout is refused (exit 1) and nothing is written.
 - Only the test files the File List itself names are run. Tests are not discovered from listed source files, and the Test Execution Bridge is not used. Every listed test must be a `.bats` file of that commit, and the project needs a local tier that runs bats; otherwise nothing runs.
 - The evidence and the report are written to `--out-dir` (default: the project's review state directory for this story), named per story and per commit. Both carry the full commit; in the evidence it is `head_sha`.
 
