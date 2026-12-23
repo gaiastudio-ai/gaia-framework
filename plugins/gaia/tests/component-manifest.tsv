@@ -315,7 +315,6 @@ core	never-built-commands.bats
 core	never-run-subdir-guard.bats
 core	no-bare-gaia-path-antipattern.bats
 core	no-bsd-awk-incompatible-anchors.bats
-core	no-leaked-ids-in-changed-files.bats
 core	no-leaked-ids-in-prose.bats
 core	no-leaked-ids-in-test-names.bats
 core	no-stray-gaia-dir.bats
@@ -650,6 +649,7 @@ scripts-core	mod-interleave.bats
 scripts-core	mod-sanitize.bats
 scripts-core	mod-shell-static-audit.bats
 scripts-core	next-step.bats
+scripts-core	no-leaked-ids-in-changed-files.bats
 scripts-core	observability-hardening.bats
 scripts-core	orchestration-warning-wiring.bats
 scripts-core	orchestration-warning.bats
