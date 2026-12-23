@@ -315,6 +315,7 @@ core	never-built-commands.bats
 core	never-run-subdir-guard.bats
 core	no-bare-gaia-path-antipattern.bats
 core	no-bsd-awk-incompatible-anchors.bats
+core	no-leaked-ids-in-changed-files.bats
 core	no-leaked-ids-in-prose.bats
 core	no-leaked-ids-in-test-names.bats
 core	no-stray-gaia-dir.bats
