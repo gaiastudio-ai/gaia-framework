@@ -873,3 +873,4 @@
 4	test-automate-check-merged.bats	8
 2	test-review-main-turn-only.bats	1
 1	phase-parallel-orchestrator-admission-cleanup.bats	3
+4	no-leaked-ids-in-changed-files.bats	24

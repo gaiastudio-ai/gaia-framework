@@ -649,6 +649,7 @@ scripts-core	mod-interleave.bats
 scripts-core	mod-sanitize.bats
 scripts-core	mod-shell-static-audit.bats
 scripts-core	next-step.bats
+scripts-core	no-leaked-ids-in-changed-files.bats
 scripts-core	observability-hardening.bats
 scripts-core	orchestration-warning-wiring.bats
 scripts-core	orchestration-warning.bats

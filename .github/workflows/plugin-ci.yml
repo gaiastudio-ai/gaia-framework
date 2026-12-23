@@ -99,6 +99,22 @@ jobs:
       - name: Lint agent frontmatter
         run: .github/scripts/lint-agent-frontmatter.sh
 
+  published-id-guard:
+    # Fails when the pull request adds an internal story key or requirement id
+    # to a published shell script, a documentation page or a changelog. Only
+    # added lines are read, so the job compares against the merge-base with the
+    # target branch and needs full history. The script takes the target branch
+    # from GITHUB_BASE_REF and fails when it cannot resolve a base.
+    name: published-id-guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4.2.2
+        with:
+          fetch-depth: 0
+      - name: Check added lines for internal identifiers
+        run: bash plugins/gaia/scripts/check-changed-published-ids.sh
+
   scanner-pin-check:
     name: scanner-pin-check
     runs-on: ubuntu-latest
@@ -1273,6 +1289,10 @@ jobs:
 
           echo "::group::qa-tests-test-ac-map.bats"
           bats plugins/gaia/tests/qa-tests-test-ac-map.bats
+          echo "::endgroup::"
+
+          echo "::group::no-leaked-ids-in-changed-files.bats"
+          bats plugins/gaia/tests/no-leaked-ids-in-changed-files.bats
           echo "::endgroup::"
 
           # --- Lock helper reaper overlap regression and race stability ---
