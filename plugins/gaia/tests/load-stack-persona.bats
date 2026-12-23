@@ -353,10 +353,91 @@ _assert_no_marker() {
   [ -z "$stderr" ]
 }
 
-@test "no supported declared language and no marker: only the usual message" {
-  _multi_project rust -
+# ---------------------------------------------------------------------------
+# No declared stack has a language with a persona: file markers, and one note.
+# ---------------------------------------------------------------------------
+
+UNSUPPORTED_NOTE='load-stack-persona.sh: note: no declared stack has a language with a developer persona'
+
+# _assert_unsupported_note <reason> <stack|-> — the file-marker result (`-` for
+# no marker) and exactly one note, which gives that reason.
+_assert_unsupported_note() {
+  [ "${stderr_lines[0]}" = "$UNSUPPORTED_NOTE ($1), so only the file markers decide" ] \
+    || { echo "wrong note: $stderr"; return 1; }
+  [[ "$stderr" != *"$NO_MARKER_TOKEN"* ]] || { echo "stop token in this note: $stderr"; return 1; }
+  if [ "$2" = "-" ]; then
+    [ "$status" -eq 2 ] || { echo "expected exit 2, got $status: $output"; return 1; }
+    [ -z "$output" ] || { echo "stdout not empty: $output"; return 1; }
+    [ "${#stderr_lines[@]}" -eq 2 ] || { echo "expected two stderr lines: $stderr"; return 1; }
+    [ "${stderr_lines[1]}" = "load-stack-persona.sh: unsupported stack: no canonical stack file detected under $PROJ" ] \
+      || { echo "usual message changed: $stderr"; return 1; }
+  else
+    [ "$status" -eq 0 ] || { echo "exit $status: $stderr"; return 1; }
+    [ "${lines[0]}" = "stack='$2'" ] || { echo "wrong stack: $output"; return 1; }
+    [ "${#stderr_lines[@]}" -eq 1 ] || { echo "expected one stderr line: $stderr"; return 1; }
+  fi
+}
+
+# _check_unsupported <reason> — without and with a marker, with and without yq.
+_check_unsupported() {
+  _persona
+  _assert_unsupported_note "$1" -
+  _persona_no_yq
+  _assert_unsupported_note "$1" -
+  : > "$PROJ/go.mod"
+  _persona
+  _assert_unsupported_note "$1" go-dev
+  _persona_no_yq
+  _assert_unsupported_note "$1" go-dev
+}
+
+@test "only declared language unsupported: file markers decide and the note names it" {
+  _multi_project cobol
+  _check_unsupported "'cobol'"
+}
+
+@test "only stack entry has no language: file markers decide and the note says so" {
+  _multi_project -
+  _check_unsupported "an entry without a language"
+}
+
+@test "several unsupported entries: one note names each reason once" {
+  _multi_project rust - cobol rust -
+  _check_unsupported "'rust', an entry without a language, 'cobol'"
+}
+
+@test "no declared stacks: no note, only the file-marker result" {
+  _multi_project
   _persona
   [ "$status" -eq 2 ]
-  [ "${#stderr_lines[@]}" -eq 1 ]
-  [[ "$stderr" == *"unsupported stack: no canonical stack file detected"* ]]
+  [ "$stderr" = "load-stack-persona.sh: unsupported stack: no canonical stack file detected under $PROJ" ] || { echo "$stderr"; return 1; }
+  : > "$PROJ/go.mod"
+  _persona
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "stack='go-dev'" ]
+  [ -z "$stderr" ] || { echo "$stderr"; return 1; }
+}
+
+@test "an unsupported declared language is silent when --stack or the story names the stack" {
+  _multi_project cobol
+  _persona --stack java-dev
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "stack='java-dev'" ]
+  [ -z "$stderr" ] || { echo "$stderr"; return 1; }
+  printf -- '---\nkey: demo-story\nstack: python\n---\n' > "$PROJ/.gaia/artifacts/story.md"
+  _persona --story-file "$PROJ/.gaia/artifacts/story.md"
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "stack='python-dev'" ]
+  [ -z "$stderr" ] || { echo "$stderr"; return 1; }
+}
+
+@test "the language names written by project setup resolve without a note" {
+  local pair
+  for pair in java-maven=java-dev java-gradle=java-dev c=embedded-dev cpp=embedded-dev; do
+    _multi_project "${pair%%=*}"
+    _persona
+    [ "$status" -eq 0 ] || { echo "$pair: exit $status: $stderr"; return 1; }
+    [ "${lines[0]}" = "stack='${pair#*=}'" ] || { echo "$pair: $output"; return 1; }
+    [ -z "$stderr" ] || { echo "$pair: $stderr"; return 1; }
+  done
 }

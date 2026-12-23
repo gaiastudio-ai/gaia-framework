@@ -205,10 +205,11 @@ _PPO_CEILING_GIVEUP=3
 _PPO_MND_RETRY_MAX=2
 
 # Exit code of `next` for a story whose persona cannot be decided, and the
-# start of the resolver's stderr line that names that case. The resolver exits
-# 2 for other reasons too, so only exit 2 TOGETHER with this line is the stop.
+# word in the resolver's stderr that names that case; the text around it is
+# free to change. The resolver exits 2 for other reasons too, so only exit 2
+# TOGETHER with this word is the stop.
 _PPO_STACK_STOP_RC=12
-_PPO_STACK_STOP_NOTE='load-stack-persona.sh: note: reason=several-stacks-no-marker '
+_PPO_STACK_STOP_TOKEN='reason=several-stacks-no-marker'
 
 # Run state. Bash 3.2: parallel indexed arrays and newline-delimited strings,
 # never associative arrays.
@@ -1096,8 +1097,8 @@ _ppo_probe_persona() {
   # note on stderr never starts with `stack=`.
   out="$(bash "$_PPO_DIR/load-stack-persona.sh" --story-file "$story_file" 2>&1)" || rc=$?
   if [ "$rc" -eq 2 ]; then
-    case $'\n'"$out" in
-      *$'\n'"$_PPO_STACK_STOP_NOTE"*)
+    case " $out " in
+      *[[:space:]]"$_PPO_STACK_STOP_TOKEN"[[:space:]]*)
         printf '%s\n' "$out" >&2
         return "$_PPO_STACK_STOP_RC"
         ;;

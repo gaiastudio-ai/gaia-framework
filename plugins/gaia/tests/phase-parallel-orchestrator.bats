@@ -4294,6 +4294,28 @@ _assert_ms_stopped() {
   [ -f "$wt/unsaved.txt" ] || { echo "the existing worktree was removed"; return 1; }
 }
 
+@test "the stop follows the resolver's reason token, not the wording around it" {
+  _mk_multi_stack_project
+  MS_YAML="$(_mk_yaml "$TEST_TMP/s.yaml" K1:1)"
+  _ms_story K1
+  _ms_plan 2
+  local copy="$TEST_TMP/plugin-copy"
+  mkdir -p "$copy"
+  cp -R "$PLUGIN_ROOT/scripts" "$PLUGIN_ROOT/agents" "$PLUGIN_ROOT/knowledge" "$copy/"
+  # The token inside other text, with another script name and punctuation.
+  printf '#!/usr/bin/env bash\nprintf "persona lookup stopped (%%s) reason=several-stacks-no-marker\\n" x >&2\nexit 2\n' \
+    > "$copy/scripts/load-stack-persona.sh"
+  run --separate-stderr bash "$copy/scripts/phase-parallel-orchestrator.sh" next
+  [ "$status" -eq "$STACK_STOP_RC" ] || { echo "exit $status: $output / $stderr"; return 1; }
+  [[ "$stderr" == *"persona lookup stopped"* ]] || { echo "message not shown: $stderr"; return 1; }
+  # A longer word that only starts like the token is not the token.
+  printf '#!/usr/bin/env bash\nprintf "note: reason=several-stacks-no-marker-found x\\n" >&2\nexit 2\n' \
+    > "$copy/scripts/load-stack-persona.sh"
+  run --separate-stderr bash "$copy/scripts/phase-parallel-orchestrator.sh" next
+  [ "$status" -eq 0 ] || { echo "exit $status: $output / $stderr"; return 1; }
+  [[ "$output" == *"dispatch story=K1 phase=1 persona=bash-dev "* ]] || { echo "not dispatched: $output"; return 1; }
+}
+
 @test "the stop gives an unused ledger grant back" {
   _mk_multi_stack_project
   MS_YAML="$(_mk_yaml "$TEST_TMP/s.yaml" K1:1 K2:1)"

@@ -9,6 +9,27 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
 
 ## [Unreleased]
 
+### Shortened commit subjects keep a title word; unsupported stack languages are named
+
+#### Changed
+- When no declared stack has a language with a developer persona (for example
+  only `rust`, or a stack entry without `language:`), the persona lookup still
+  uses the file markers, and one line on stderr now names the language or says
+  that it is missing. Before, it was skipped without a note.
+- The declared languages `java-maven` and `java-gradle` now give the Java
+  developer, and `c` and `cpp` the embedded developer.
+- The commit-message helper refuses a `--scope` that is so long that no title
+  text fits in the 72-byte subject. Before, it cut the scope itself.
+
+#### Fixed
+- A commit subject no longer shrinks to `feat: wire` when the first title word
+  is too long for the 72-byte limit; that word is cut instead.
+- A cut inside a word no longer splits a multibyte character, so the subject
+  stays valid UTF-8.
+- A parallel `/gaia-run-sprint` recognises an undecidable developer persona by
+  a fixed reason word instead of the full message text, so a reworded message
+  can no longer bring back the silent fallback to the Bash developer.
+
 ### Several declared stacks: the file markers choose the developer persona
 
 #### Changed

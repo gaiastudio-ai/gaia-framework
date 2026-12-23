@@ -6,17 +6,22 @@
 # Runs in the parent context BEFORE fork dispatch — the fork tool allowlist
 # stays `[Read, Grep, Glob, Bash]`.
 #
-# Stack resolution order:
-#   1. Explicit --stack <name> flag, then the story's `stack:` frontmatter
-#      (language names such as `typescript` or `bash` are accepted)
-#   2. resolve-config.sh project.stack field (when available)
-#   3. The stack declared in project-config.yaml (`stacks[].language`,
+# Stack resolution order (the first tier that gives an answer wins):
+#   1. Explicit --stack <name> flag
+#   2. The story's `stack:` frontmatter field (with --story-file)
+#   3. resolve-config.sh `project.stack` field, when that script is on PATH
+#      Tiers 1 to 3 also accept a language name such as `typescript` or `bash`.
+#   4. The stack declared in project-config.yaml (`stacks[].language`,
 #      e.g. typescript -> ts-dev), when every declared stack maps to the
 #      same persona (ts-dev with an angular.json marker gives angular-dev).
-#      Stacks that map to different personas, or a supported language next
-#      to an unsupported or missing one, give no answer here: the file
-#      markers alone decide, and one note on stderr says so.
-#   4. File-glob heuristics in --project-root:
+#      Two cases give no answer here, so the file markers alone decide:
+#        - Several different stacks: they map to different personas, or a
+#          supported language stands next to an unsupported or missing one.
+#          One note on stderr says so.
+#        - No declared stack has a language with a persona (an unsupported
+#          one such as rust, or no `language` at all). One note on stderr
+#          names each such language or says that it is missing.
+#   5. File markers in --project-root:
 #        angular.json                 -> angular-dev
 #        tsconfig.json or package.json -> ts-dev
 #        pom.xml or build.gradle      -> java-dev
@@ -54,11 +59,11 @@
 #   2  — missing resource: unsupported stack OR persona file not found
 #
 # With several different declared stacks and no file marker, exit 2 comes with
-# a stderr line that starts with
-#   load-stack-persona.sh: note: reason=several-stacks-no-marker
+# a note on stderr that has the word
+#   reason=several-stacks-no-marker
 # before the usual "unsupported stack" message. The phase-parallel scheduler
-# reads that prefix to tell this case from every other exit 2, so keep it
-# stable and never print it in another case.
+# reads that word (not the text around it) to tell this case from every other
+# exit 2, so keep it stable and never print it in another case.
 #
 
 set -euo pipefail
@@ -251,13 +256,13 @@ language_to_canonical() {
       echo "$v" ;;
     typescript|ts|javascript|js|node|nodejs|react|nextjs|next.js|express) echo "ts-dev" ;;
     angular)                         echo "angular-dev" ;;
-    java|kotlin|spring|spring-boot)  echo "java-dev" ;;
+    java|java-maven|java-gradle|kotlin|spring|spring-boot) echo "java-dev" ;;
     python|py|django|fastapi)        echo "python-dev" ;;
     go|golang)                       echo "go-dev" ;;
     dart|flutter)                    echo "flutter-dev" ;;
     swift|objective-c|objc|react-native|mobile) echo "mobile-dev" ;;
     bash|shell|sh|zsh)               echo "bash-dev" ;;
-    embedded|esp-idf|freertos|firmware) echo "embedded-dev" ;;
+    c|cpp|embedded|esp-idf|freertos|firmware) echo "embedded-dev" ;;
     *) return 1 ;;
   esac
 }
@@ -317,23 +322,33 @@ declared_stack_languages() {
 # Prints a persona only when every declared stack maps to that same one
 # (ts-dev becomes angular-dev when the file markers say so). Otherwise prints
 # nothing and returns:
-#   1 - nothing usable is declared (no config, or no supported language)
+#   1 - nothing usable is declared: no config or no stacks, or no declared
+#       stack has a language with a persona (then one note on stderr says why)
 #   3 - several different stacks: two or more personas, or a supported
 #       language next to an entry with an unsupported or missing one
 resolve_declared_stack() {
-  local root="$1" cfg lang canon persona="" differ=0
+  local root="$1" cfg lang canon persona="" differ=0 reason unusable=""
   cfg="$(find_project_config "$root")" || return 1
   while IFS= read -r lang; do
     [ -n "$lang" ] || continue
     if ! canon="$(language_to_canonical "$lang")"; then
       differ=1
+      if [ "$lang" = "-" ]; then reason="an entry without a language"; else reason="'$lang'"; fi
+      case ", $unusable, " in
+        *", $reason, "*) ;;
+        *) unusable="${unusable:+$unusable, }$reason" ;;
+      esac
     elif [ -z "$persona" ]; then
       persona="$canon"
     elif [ "$canon" != "$persona" ]; then
       differ=1
     fi
   done <<< "$(declared_stack_languages "$cfg")"
-  [ -n "$persona" ] || return 1
+  if [ -z "$persona" ]; then
+    [ -z "$unusable" ] || printf '%s: note: no declared stack has a language with a developer persona (%s), so only the file markers decide\n' \
+      "${SCRIPT_NAME:-load-stack-persona.sh}" "$unusable" >&2
+    return 1
+  fi
   [ "$differ" -eq 0 ] || return 3
   if [ "$persona" = "ts-dev" ] \
     && [ "$(detect_stack_from_files "$root" 2>/dev/null || true)" = "angular-dev" ]; then
