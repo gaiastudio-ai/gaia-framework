@@ -211,6 +211,23 @@ assert_cannot_scan() {
   has_line "$SH:6: $SAMPLE"
 }
 
+@test "every allowed identifier is limited to documentation pages and has a reason" {
+  local part="$TEST_TMP/allowed.sh" path id reason count=0
+  # Take the list function out of the guard and call it on its own.
+  { grep -E '^SAMPLE_(EPIC|STORY)=' "$GUARD"
+    sed -n '/^allowed_identifiers() {$/,/^}$/p' "$GUARD"; } > "$part"
+  # shellcheck disable=SC1090
+  . "$part"
+  allowed_identifiers > "$TEST_TMP/allowed.txt"
+  while read -r path id reason; do
+    count=$((count + 1))
+    [ "$path" = "documentation/" ]
+    [ "$id" = "$SAMPLE" ]
+    [ "${#reason}" -ge 20 ]
+  done < "$TEST_TMP/allowed.txt"
+  [ "$count" -eq 1 ]
+}
+
 @test "an allowed identifier without a written reason stops the scan" {
   local copy="$TEST_TMP/guard.sh"
   sed 's/ the sample key every.*$//' "$GUARD" > "$copy"
