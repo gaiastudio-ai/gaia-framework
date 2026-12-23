@@ -1,0 +1,251 @@
+#!/usr/bin/env bats
+# qa-tests-phase3a-collect.bats — the QA Tests collector on a large test tree
+# and on its failure paths.
+#
+# The collector must hand the analyzer output to jq through a file, because one
+# command-line argument is capped (128 KB on Linux). Whatever goes wrong once
+# the output directory is known, analysis-results.json must hold an errored
+# check, so the resolver returns BLOCKED and never reads an empty, partial or
+# leftover file.
+
+load 'test_helper.bash'
+
+setup() {
+  common_setup
+  KEY="E$((900))-S$((77))"
+  COLLECT_DIR="$BATS_TEST_DIRNAME/../skills/gaia-qa-tests/scripts"
+  COLLECTOR="$COLLECT_DIR/phase3a-collect.sh"
+  RESOLVER="$SCRIPTS_DIR/verdict-resolver.sh"
+  SCHEMA="$BATS_TEST_DIRNAME/../schemas/analysis-results.schema.json"
+  OUT="$TEST_TMP/out"
+  RESULT="$OUT/analysis-results.json"
+  STORY="$TEST_TMP/story.md"
+  STUBS="$TEST_TMP/stubs"
+  REAL_JQ="$(command -v jq)"
+  REAL_MV="$(command -v mv)"
+  export REAL_JQ REAL_MV
+  # A private TMPDIR, so leftovers of the collector are visible.
+  mkdir -p "$OUT" "$STUBS" "$TEST_TMP/tests" "$TEST_TMP/tmpdir"
+  export TMPDIR="$TEST_TMP/tmpdir"
+  printf '{"findings":[]}\n' > "$TEST_TMP/llm.json"
+  cat > "$STORY" <<STORY
+---
+key: "$KEY"
+title: "Test story"
+status: review
+priority: "P1"
+---
+
+# Story
+
+## Acceptance Criteria
+
+- [ ] **AC1:** Given a user, when they login, then they see the dashboard.
+STORY
+}
+teardown() { common_teardown; }
+
+# --- helpers ---
+
+collect() {
+  run "$COLLECTOR" --story-key "$KEY" --story-file "$STORY" \
+    --output-dir "$OUT" --test-dir "$TEST_TMP/tests" --stack bash-dev
+}
+
+# Same, with the stub directory first on PATH.
+collect_with_stubs() {
+  run env PATH="$STUBS:$PATH" "$COLLECTOR" --story-key "$KEY" --story-file "$STORY" \
+    --output-dir "$OUT" --test-dir "$TEST_TMP/tests" --stack bash-dev
+}
+
+# Put a copy of the collector next to an analyzer whose body is read from stdin.
+use_stub_analyzer() {
+  mkdir -p "$TEST_TMP/bin"
+  cp "$COLLECT_DIR/phase3a-collect.sh" "$TEST_TMP/bin/phase3a-collect.sh"
+  { printf '#!/usr/bin/env bash\n'; cat; } > "$TEST_TMP/bin/ac-coverage-analyzer.sh"
+  chmod +x "$TEST_TMP/bin/phase3a-collect.sh" "$TEST_TMP/bin/ac-coverage-analyzer.sh"
+  COLLECTOR="$TEST_TMP/bin/phase3a-collect.sh"
+}
+
+use_passing_analyzer() {
+  use_stub_analyzer <<'STUB'
+printf '{"name":"ac-coverage","status":"passed","findings":[],"ac_results":[]}\n'
+STUB
+}
+
+# Write an executable stub command, body on stdin.
+stub_command() {
+  { printf '#!/usr/bin/env bash\n'; cat; } > "$STUBS/$1"
+  chmod +x "$STUBS/$1"
+}
+
+verdict_is() {
+  run "$RESOLVER" --analysis-results "$RESULT" --llm-findings "$TEST_TMP/llm.json"
+  [ "$status" -eq 0 ]
+  [ "${lines[${#lines[@]}-1]}" = "$1" ]
+}
+
+# The result conforms to the published schema. Without a validator backend
+# (exit 3) the resolver's own structural check, run by every caller, decides.
+schema_valid() {
+  run bash -c '. "$1"; validate_artifact_schema "$2" "$3"' _ \
+    "$SCRIPTS_DIR/lib/validate-artifact-schema.sh" "$SCHEMA" "$RESULT"
+  [ "$status" -eq 0 ] || [ "$status" -eq 3 ]
+}
+
+# One errored ac-coverage check whose reason contains $1, and a BLOCKED verdict.
+errored_because() {
+  [ -s "$RESULT" ]
+  jq -e --arg want "$1" '(.checks | length) == 1
+    and .checks[0].name == "ac-coverage"
+    and .checks[0].status == "errored"
+    and (.checks[0].error_reason | contains($want))' "$RESULT"
+  schema_valid
+  verdict_is BLOCKED
+}
+
+no_leftovers() {
+  [ "$(ls -A "$OUT")" = "analysis-results.json" ]
+  [ -z "$(ls -A "$TMPDIR")" ]
+}
+
+# --- large test tree ---
+
+@test "collector: a test tree of 1500 files with over 1 MB of analyzer output gives a complete, valid result" {
+  # 1500 small files with 8 tests each. Over 1 MB, so it passes both the Linux
+  # cap on one argument and the macOS cap on the whole command line.
+  awk -v dir="$TEST_TMP/tests" 'BEGIN {
+    for (f = 1; f <= 1500; f++) {
+      out = sprintf("%s/module-%04d.bats", dir, f)
+      for (t = 1; t <= 8; t++)
+        printf "@%s \"module %04d handles generated input number %03d without losing any of the listed records\" { true; }\n", "test", f, t > out
+      close(out)
+    }
+  }'
+  printf '@%s "AC1 login shows the dashboard" { true; }\n' "test" > "$TEST_TMP/tests/$KEY.bats"
+
+  "$COLLECT_DIR/ac-coverage-analyzer.sh" --story-file "$STORY" --story-key "$KEY" \
+    --test-dir "$TEST_TMP/tests" --stack bash-dev > "$TEST_TMP/analyzer.json"
+  [ "$(find "$TEST_TMP/tests" -name '*.bats' | wc -l)" -ge 1500 ]
+  [ "$(wc -c < "$TEST_TMP/analyzer.json")" -gt 1048576 ]
+
+  collect
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  jq -e --arg key "$KEY" '.schema_version == "1.0" and .story_key == $key
+    and .skill == "gaia-qa-tests" and (.checks | length) == 1' "$RESULT"
+  # Nothing is lost or changed on the way through.
+  jq -S '.checks[0]' "$RESULT" > "$TEST_TMP/got.json"
+  jq -S . "$TEST_TMP/analyzer.json" > "$TEST_TMP/want.json"
+  cmp "$TEST_TMP/want.json" "$TEST_TMP/got.json"
+  schema_valid
+  verdict_is APPROVE
+  no_leftovers
+}
+
+# --- failure paths ---
+
+@test "collector: jq failing half-way through the envelope gives an errored check" {
+  use_passing_analyzer
+  stub_command jq <<'STUB'
+case "$*" in
+  *error_reason*) ;;
+  *schema_version*) printf '{ "schema_version": '; echo "jq: no space left" >&2; exit 5 ;;
+esac
+exec "$REAL_JQ" "$@"
+STUB
+  collect_with_stubs
+  [ "$status" -eq 0 ]
+  errored_because "envelope"
+  errored_because "no space left"
+  no_leftovers
+}
+
+@test "collector: jq failing on every call still gives an errored check" {
+  use_passing_analyzer
+  stub_command jq <<'STUB'
+exit 5
+STUB
+  collect_with_stubs
+  [ "$status" -eq 0 ]
+  errored_because "analyzer"
+  no_leftovers
+}
+
+@test "collector: the errored check stays valid JSON without jq when values need escaping" {
+  stub_command jq <<'STUB'
+exit 5
+STUB
+  run env PATH="$STUBS:$PATH" "$COLLECTOR" --story-key "$KEY" \
+    --story-file "$TEST_TMP/no \"such\" \\ story.md" --model 'odd"model\' \
+    --output-dir "$OUT" --test-dir "$TEST_TMP/tests" --stack bash-dev
+  [ "$status" -eq 0 ]
+  errored_because "story file not readable"
+}
+
+@test "collector: failing to move the result into place gives an errored check" {
+  use_passing_analyzer
+  # Refuse only the move of a finished result; an errored one goes through.
+  stub_command mv <<'STUB'
+for a in "$@"; do
+  if [ -f "$a" ] && ! grep -q errored "$a"; then echo "mv: refused" >&2; exit 1; fi
+done
+exec "$REAL_MV" "$@"
+STUB
+  collect_with_stubs
+  [ "$status" -eq 0 ]
+  errored_because "into place"
+  no_leftovers
+}
+
+@test "collector: no temporary directory gives an errored check" {
+  use_passing_analyzer
+  stub_command mktemp <<'STUB'
+exit 1
+STUB
+  collect_with_stubs
+  [ "$status" -eq 0 ]
+  errored_because "temporary directory"
+  no_leftovers
+}
+
+@test "collector: a killed run does not leave the previous passing result behind" {
+  use_passing_analyzer
+  collect
+  [ "$status" -eq 0 ]
+  verdict_is APPROVE
+  use_stub_analyzer <<'STUB'
+kill -9 "$PPID"
+sleep 1
+STUB
+  collect
+  errored_because "did not finish"
+}
+
+@test "collector: analyzer output that is empty, not an object, or several documents gives an errored check" {
+  local body
+  for body in ':' 'printf "[]"' 'printf "{\"name\":"' \
+    'printf "{\"name\":\"ac-coverage\",\"status\":\"passed\"}{\"name\":\"x\",\"status\":\"passed\"}"'; do
+    use_stub_analyzer <<< "$body"
+    collect
+    [ "$status" -eq 0 ]
+    errored_because "malformed JSON"
+  done
+  no_leftovers
+}
+
+# --- caller errors ---
+
+@test "collector: a caller error exits 1 and leaves an existing result alone" {
+  printf 'untouched\n' > "$RESULT"
+  run "$COLLECTOR" --story-key "$KEY" --output-dir "$OUT"
+  [ "$status" -eq 1 ]
+  [ "$(cat "$RESULT")" = "untouched" ]
+}
+
+@test "collector: a result path that cannot be written exits 1 and says so" {
+  mkdir "$RESULT"
+  collect
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"analysis-results.json"* ]]
+}
