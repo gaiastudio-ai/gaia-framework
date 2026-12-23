@@ -11,8 +11,11 @@
 #      (language names such as `typescript` or `bash` are accepted)
 #   2. resolve-config.sh project.stack field (when available)
 #   3. The stack declared in project-config.yaml (`stacks[].language`,
-#      e.g. typescript -> ts-dev). With several declared stacks the
-#      file-marker result wins when it is one of them, else the first.
+#      e.g. typescript -> ts-dev), when every declared stack maps to the
+#      same persona (ts-dev with an angular.json marker gives angular-dev).
+#      Stacks that map to different personas, or a supported language next
+#      to an unsupported or missing one, give no answer here: the file
+#      markers alone decide, and one note on stderr says so.
 #   4. File-glob heuristics in --project-root:
 #        angular.json                 -> angular-dev
 #        tsconfig.json or package.json -> ts-dev
@@ -49,6 +52,13 @@
 #   0  — success (one persona resolved and loaded)
 #   1  — caller error (missing/unknown flag)
 #   2  — missing resource: unsupported stack OR persona file not found
+#
+# With several different declared stacks and no file marker, exit 2 comes with
+# a stderr line that starts with
+#   load-stack-persona.sh: note: reason=several-stacks-no-marker
+# before the usual "unsupported stack" message. The phase-parallel scheduler
+# reads that prefix to tell this case from every other exit 2, so keep it
+# stable and never print it in another case.
 #
 
 set -euo pipefail
@@ -264,52 +274,72 @@ find_project_config() {
   return 1
 }
 
-# Print every declared stacks[].language value from a project config, one per
-# line, in declaration order. Uses yq when present, otherwise a small awk
-# reader for the block-style `stacks:` list that project setup writes.
+# Print one line per declared stacks[] entry, in declaration order: its
+# language, or `-` when the entry has none. Uses yq when present, otherwise a
+# small awk reader for the block-style `stacks:` list that project setup
+# writes. Only a `language:` key of the entry itself counts, not a nested one.
 declared_stack_languages() {
   local cfg="$1"
   if command -v yq >/dev/null 2>&1; then
-    yq eval '.stacks[]?.language // ""' "$cfg" 2>/dev/null | awk 'NF' && return 0
+    yq eval '.stacks[]? | (.language // "-")' "$cfg" 2>/dev/null \
+      | awk '{ print (NF ? $0 : "-") }' && return 0
   fi
   awk '
-    /^stacks:[[:space:]]*(#.*)?$/ { in_s = 1; next }
-    in_s && /^[^[:space:]#]/ { in_s = 0 }
-    in_s && /^[[:space:]]*(-[[:space:]]+)?language:[[:space:]]*/ {
-      val = $0
-      sub(/^[[:space:]]*(-[[:space:]]+)?language:[[:space:]]*/, "", val)
+    function flush() { if (in_item) print (lang == "" ? "-" : lang); in_item = 0; lang = "" }
+    /^stacks:[[:space:]]*(#.*)?$/ { in_s = 1; item_indent = -1; next }
+    in_s && (/^[^[:space:]#-]/ || /^---/) { flush(); in_s = 0 }
+    !in_s || /^[[:space:]]*(#.*)?$/ { next }
+    {
+      line = $0
+      match(line, /^ */); indent = RLENGTH
+      if (line ~ /^ *-([[:space:]]|$)/ && (item_indent < 0 || indent == item_indent)) {
+        flush(); in_item = 1; item_indent = indent; key_indent = -1
+        # Blank the dash, so that the first key of the entry is read like the rest.
+        sub(/-/, " ", line)
+        if (line ~ /^[[:space:]]*$/) next
+        match(line, /^ */); indent = RLENGTH
+      }
+      if (!in_item) next
+      if (key_indent < 0) key_indent = indent
+      if (indent != key_indent || line !~ /^ *language:([[:space:]]|$)/) next
+      val = line
+      sub(/^ *language:[[:space:]]*/, "", val)
       sub(/[[:space:]]+#.*$/, "", val)
-      gsub(/^["\047]|["\047]$/, "", val)
       sub(/[[:space:]]+$/, "", val)
-      if (length(val) > 0) print val
+      gsub(/^["\047]|["\047]$/, "", val)
+      lang = val
     }
+    END { flush() }
   ' "$cfg" 2>/dev/null
 }
 
 # Resolve the stack declared in project-config.yaml (stacks[].language).
-# One declared persona -> that persona. Several -> the file-marker result
-# when it is one of them (angular-dev counts as a TypeScript match),
-# otherwise the first declared. Prints nothing when nothing usable is declared.
+# Prints a persona only when every declared stack maps to that same one
+# (ts-dev becomes angular-dev when the file markers say so). Otherwise prints
+# nothing and returns:
+#   1 - nothing usable is declared (no config, or no supported language)
+#   3 - several different stacks: two or more personas, or a supported
+#       language next to an entry with an unsupported or missing one
 resolve_declared_stack() {
-  local root="$1" cfg lang canon declared="" first="" detected
+  local root="$1" cfg lang canon persona="" differ=0
   cfg="$(find_project_config "$root")" || return 1
   while IFS= read -r lang; do
     [ -n "$lang" ] || continue
-    canon="$(language_to_canonical "$lang")" || continue
-    [ -n "$first" ] || first="$canon"
-    case " $declared " in *" $canon "*) ;; *) declared="$declared $canon" ;; esac
-  done <<< "$(declared_stack_languages "$cfg")"
-  [ -n "$first" ] || return 1
-  detected="$(detect_stack_from_files "$root" 2>/dev/null || true)"
-  if [ -n "$detected" ]; then
-    case " $declared " in
-      *" $detected "*) echo "$detected"; return 0 ;;
-    esac
-    if [ "$detected" = "angular-dev" ]; then
-      case " $declared " in *" ts-dev "*) echo "angular-dev"; return 0 ;; esac
+    if ! canon="$(language_to_canonical "$lang")"; then
+      differ=1
+    elif [ -z "$persona" ]; then
+      persona="$canon"
+    elif [ "$canon" != "$persona" ]; then
+      differ=1
     fi
+  done <<< "$(declared_stack_languages "$cfg")"
+  [ -n "$persona" ] || return 1
+  [ "$differ" -eq 0 ] || return 3
+  if [ "$persona" = "ts-dev" ] \
+    && [ "$(detect_stack_from_files "$root" 2>/dev/null || true)" = "angular-dev" ]; then
+    persona="angular-dev"
   fi
-  echo "$first"
+  echo "$persona"
 }
 
 # Normalise a story-frontmatter value such as `typescript` or `bash` to its
@@ -320,15 +350,25 @@ if [ -n "$STACK" ]; then
   fi
 fi
 
+DECLARED_RC=0
 if [ -z "$STACK" ]; then
-  # The stack declared in project-config.yaml wins over file markers.
-  STACK="$(resolve_declared_stack "$PROJECT_ROOT" || true)"
+  # The stack declared in project-config.yaml wins over file markers, unless
+  # several different stacks are declared (status 3): then the markers decide.
+  STACK="$(resolve_declared_stack "$PROJECT_ROOT")" || DECLARED_RC=$?
 fi
 
 if [ -z "$STACK" ]; then
   if ! STACK="$(detect_stack_from_files "$PROJECT_ROOT")"; then
+    if [ "$DECLARED_RC" -eq 3 ]; then
+      printf '%s: note: reason=several-stacks-no-marker — several different stacks are declared in the project config and no file marker decides between them; set stack: in the story, or pass --stack\n' \
+        "$SCRIPT_NAME" >&2
+    fi
     printf '%s: unsupported stack: no canonical stack file detected under %s\n' "$SCRIPT_NAME" "$PROJECT_ROOT" >&2
     exit 2
+  fi
+  if [ "$DECLARED_RC" -eq 3 ]; then
+    printf '%s: note: several different stacks are declared in the project config, so the file markers decide: %s\n' \
+      "$SCRIPT_NAME" "$STACK" >&2
   fi
 fi
 

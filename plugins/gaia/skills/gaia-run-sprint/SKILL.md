@@ -85,6 +85,23 @@ its own). So this skill loops, one real turn at a time:
    phase is full or draining; wait for a dispatched agent to finish before
    calling `next` again. `sprint_complete` ends the loop.
 
+   **Exit code 12 is a stop for one story**, not a failed run. The project
+   declares several different stacks, no file marker decides between them, and
+   the story named on stderr (`event=story_stopped story=<key>`) has no
+   `stack:` of its own, so no developer can be chosen. Do not repeat the call
+   unchanged: it stops again. Instead, in this order:
+   1. Start every story this same call printed a `dispatch` line for. Those
+      lines are valid although the exit code is not zero.
+   2. Show the operator the story key and the message, and have them set
+      `stack:` in that story file (for example `stack: python`), or add the
+      missing file marker to the project root.
+   3. Call `next` again. It dispatches the story with that persona.
+
+   Nothing was made for the stopped story, and a worktree it already had is
+   kept. It stays at the head of the queue, so later stories of the phase wait
+   for it. Stories already running are not affected: keep recording their
+   outcomes as usual.
+
 3. **Report what you observed, per completion**:
    ```bash
    GAIA_SESSION_DIR="<session-path>" bash "${CLAUDE_PLUGIN_ROOT}/scripts/phase-parallel-orchestrator.sh" \
@@ -128,8 +145,8 @@ brew install flock
 ```
 
 Without `flock`, the skill reports `reason=flock-unavailable` and proceeds
-sequentially. No sprint is ever refused; concurrency is simply unavailable
-until the locking primitive is present.
+sequentially. A sprint is never refused for this reason; concurrency is simply
+unavailable until the locking primitive is present.
 
 ## Turning concurrency on
 
@@ -185,6 +202,10 @@ intentional — please do not "fix" one to match the other.
 - **A failing story does not stop its siblings.** The rest of the phase keeps
   running, the failure is recorded for the sprint review, and the barrier waits
   for every story to finish — successfully or not — before the next phase.
+- **A story without a clear developer does hold up the queue.** With several
+  different declared stacks, no file marker and no `stack:` in the story, `next`
+  exits 12 and later stories of the phase wait until that is settled (see step 2
+  above). Stories already running continue.
 - **A saturated ceiling is never a story failure.** The story is queued and
   retried when a slot frees.
 - **A stalled story is bounded.** After `story_timeout_minutes` its slot is
