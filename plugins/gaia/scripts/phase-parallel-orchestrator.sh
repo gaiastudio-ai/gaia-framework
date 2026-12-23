@@ -210,11 +210,13 @@ _PPO_SEEN="|"
 # a breadcrumb left by `plan` at a fixed location. The breadcrumb names a
 # writable temp directory whose identity is derived from the sprint yaml and
 # repo paths — stable across the separate bash processes the run-sprint skill
-# spawns (plan, next, record, status), yet collision-free between two concurrent
-# sprints or projects. A missing breadcrumb means plan was never called; the
-# fallback itself is then ${TMPDIR}/gaia-ppo-<PID> so the caller gets a writable
-# path rather than an empty one, and ppo_next's own "no plan" guard reports the
-# real problem.
+# spawns (plan, next, record, status). The breadcrumb is a single fixed file,
+# so a second sprint's plan under the same TMPDIR overwrites the first's; for
+# concurrent sprints, the caller captures plan's session=<path> event and
+# passes GAIA_SESSION_DIR=<path> inline on each later call instead. A missing
+# breadcrumb means plan was never called; the fallback itself is then
+# ${TMPDIR}/gaia-ppo-<PID> so the caller gets a writable path rather than an
+# empty one, and ppo_next's own "no plan" guard reports the real problem.
 _PPO_BREADCRUMB="${TMPDIR:-/tmp}/.gaia-ppo-active"
 
 _ppo_session_fallback() {
@@ -359,7 +361,28 @@ _ppo_lib() {
 
 _ppo_load_worktree_lib()  { _ppo_lib story-worktree.sh; }
 _ppo_load_lock_lib()      { _ppo_lib acquire-lock.sh; }
-_ppo_load_dispatch_lib()  { _ppo_lib dispatch-teammate.sh; }
+_ppo_load_dispatch_lib()  { _ppo_export_session_dir; _ppo_lib dispatch-teammate.sh; }
+
+# _ppo_export_session_dir — export the resolved session directory before the
+# dispatch library is used. The library reads GAIA_SESSION_DIR directly and
+# aborts the whole shell when it is unset, so a caller that relies on the
+# breadcrumb fallback (no GAIA_SESSION_DIR of its own) would otherwise fail on
+# every spawn and every teammate shutdown -- in `next`, in `record`, in a
+# re-queue and in the exit trap alike. Every one of those paths loads the
+# library through _ppo_load_dispatch_lib first, so exporting here covers them
+# all, in the CLI and when this file is sourced. An empty resolution is never
+# exported: the library's own check then reports it.
+_ppo_export_session_dir() {
+  local sd
+  sd="$(_ppo_session_fallback)"
+  if [ -n "$sd" ]; then
+    GAIA_SESSION_DIR="$sd"
+    export GAIA_SESSION_DIR
+  else
+    _ppo_log "event=session_dir_unresolved action=not-exported — the session directory resolved to an empty path"
+  fi
+  return 0
+}
 
 # resolve-story-file.sh sits one level up from lib/ (it is a shared root-level
 # script, not a lib/ helper), so it does not go through _ppo_lib.
@@ -595,6 +618,48 @@ _ppo_read_story_title() {
   ' "$yaml" 2>/dev/null
 }
 
+# _ppo_read_story_status <yaml> <key> — read the status for one story from the
+# sprint yaml. Echoes the status on stdout. Returns 1 only when arguments are
+# empty or the file is unreadable (guard clause). Returns 0 with empty stdout
+# when the key exists but has no status field, or when the key is not found in
+# the file — callers treat empty output as "keep the story" (only an explicit
+# "done" string triggers exclusion).
+_ppo_read_story_status() {
+  local yaml="${1:-}" key="${2:-}"
+  [ -n "$yaml" ] && [ -f "$yaml" ] && [ -n "$key" ] || return 1
+  awk -v target="$key" '
+    /^[[:space:]]*-[[:space:]]*key:[[:space:]]*/ {
+      k = $0
+      sub(/^[[:space:]]*-[[:space:]]*key:[[:space:]]*/, "", k)
+      gsub(/^["'"'"']|["'"'"']$/, "", k)
+      cur = k
+      next
+    }
+    /^[[:space:]]+status:[[:space:]]*/ {
+      if (cur != target) next
+      s = $0
+      sub(/^[[:space:]]+status:[[:space:]]*/, "", s)
+      gsub(/^["'"'"']|["'"'"']$/, "", s)
+      if (s != "") { print s; exit 0 }
+      next
+    }
+  ' "$yaml" 2>/dev/null
+}
+
+# _ppo_is_done_in_yaml <yaml> <key> — return 0 when the story's status in the
+# sprint yaml is literally "done", 1 otherwise. An unreadable file, a missing
+# key, or an absent status field all return 1 (keep the story). This is the
+# shared predicate for the done-story filters in ppo_plan, ppo_plan_sequential,
+# and the defence-in-depth check in ppo_next. It does NOT consult
+# _ppo_is_merged_not_done (which runs sprint-progress-audit.sh per key) —
+# merged-not-done stories have status "review" or "in-progress" in the yaml and
+# pass through this check intentionally.
+_ppo_is_done_in_yaml() {
+  local _st
+  _st="$(_ppo_read_story_status "${1:-}" "${2:-}")" || _st=""
+  [ "$_st" = "done" ]
+}
+
 # The slug length cap — must match _SW_SLUG_MAX in story-worktree.sh (60)
 # so the branch name worktree_branch_state checks is the same one
 # worktree_create builds.
@@ -642,8 +707,18 @@ _ppo_is_bogus_slug_branch() {
   return 0
 }
 
+# _ppo_worktree_is_dirty <worktree> — return 0 when the worktree holds
+# uncommitted or untracked work, or when its status cannot be read at all
+# (an unreadable tree is treated as dirty so it is never removed).
+_ppo_worktree_is_dirty() {
+  local wt="${1:-}" st=""
+  st="$(git -C "$wt" status --porcelain 2>/dev/null)" || return 0
+  [ -n "$st" ]
+}
+
 # _ppo_prune_bogus_slug_worktrees <repo> — remove any worktree whose branch
 # matches the bogus feat/<KEY>-slug pattern left by the pre-fix orchestrator.
+# A worktree holding uncommitted work is kept and reported instead.
 _ppo_prune_bogus_slug_worktrees() {
   local repo="${1:-}"
   [ -n "$repo" ] || return 0
@@ -660,7 +735,9 @@ _ppo_prune_bogus_slug_worktrees() {
         ;;
       "")
         if [ -n "$branch" ] && [ -n "$wt_path" ] && [ -d "$wt_path" ]; then
-          if _ppo_is_bogus_slug_branch "$branch"; then
+          if _ppo_is_bogus_slug_branch "$branch" && _ppo_worktree_is_dirty "$wt_path"; then
+            _ppo_emit "event=worktree_preserved_dirty branch=${branch} path=${wt_path}"
+          elif _ppo_is_bogus_slug_branch "$branch"; then
             git -C "$repo" worktree unlock "$wt_path" 2>/dev/null || true
             git -C "$repo" worktree remove --force "$wt_path" 2>/dev/null || rm -rf "$wt_path" 2>/dev/null || true
           fi
@@ -704,7 +781,12 @@ ppo_plan_sequential() {
     if [ -r "$yaml" ]; then
       awk '/^[[:space:]]*-[[:space:]]*key:[[:space:]]*/ {
         k=$0; sub(/^[[:space:]]*-[[:space:]]*key:[[:space:]]*/,"",k)
-        gsub(/^["'"'"']|["'"'"']$/,"",k); print k }' "$yaml" 2>/dev/null || true
+        gsub(/^["'"'"']|["'"'"']$/,"",k); print k }' "$yaml" 2>/dev/null \
+      | while IFS= read -r _fb_key; do
+          [ -n "$_fb_key" ] || continue
+          _ppo_is_done_in_yaml "$yaml" "$_fb_key" && continue
+          printf '%s\n' "$_fb_key"
+        done || true
     fi
     return 0
   fi
@@ -715,6 +797,7 @@ ppo_plan_sequential() {
   # An empty worklist is a legitimate answer, not a failure.
   printf '%s\n' "$phases" | while IFS='|' read -r k _; do
     [ -n "$k" ] || continue
+    _ppo_is_done_in_yaml "$yaml" "$k" && continue
     printf '%s\n' "$k"
   done
   return 0
@@ -865,6 +948,13 @@ ppo_plan() {
   verdict="$(ppo_preflight --repo "$repo" --yaml "$yaml" --slots "$slots")"
   _ppo_emit "$verdict"
 
+  # Emit the session path so the caller can pass it to later invocations.
+  # _ppo_session_fallback resolves the correct directory in both cases:
+  #   - GAIA_SESSION_DIR set: returns $GAIA_SESSION_DIR (the same dir plan uses).
+  #   - GAIA_SESSION_DIR unset: reads the breadcrumb just written above, which
+  #     contains fallback_dir (also the same dir plan uses).
+  _ppo_emit "session=$(_ppo_session_fallback)"
+
   case "$verdict" in
     mode=parallel*)
       _ppo_engine_put mode "mode=parallel reason=none"
@@ -901,6 +991,23 @@ ppo_plan() {
 
   local phases
   phases="$(ppo_read_phases "$yaml")" || { _ppo_engine_put mode "mode=sequential reason=sprint-unreadable"; return 0; }
+
+  # Post-filter: exclude stories whose status is already done in the sprint
+  # yaml. Merged-not-done stories remain admittable (they are re-queued by
+  # _ppo_apply_mnd_not_done as a bounded resume). See _ppo_is_done_in_yaml
+  # for the predicate contract and why _ppo_is_merged_not_done is not used.
+  local _filtered_phases="" _fk _fp
+  while IFS='|' read -r _fk _fp; do
+    [ -n "$_fk" ] || continue
+    if _ppo_is_done_in_yaml "$yaml" "$_fk"; then
+      _ppo_emit "event=story_skipped story=${_fk} reason=already-done"
+      continue
+    fi
+    _filtered_phases="${_filtered_phases}${_filtered_phases:+$'\n'}${_fk}|${_fp}"
+  done <<EOF
+$phases
+EOF
+  phases="$_filtered_phases"
   _ppo_engine_put phases "$phases"
 
   local first_phase
@@ -1241,6 +1348,17 @@ _ppo_next_locked() {
     # produces an empty or literal-"slug" branch.
     local story_title story_slug yaml_file
     yaml_file="$(_ppo_engine_get yaml)"
+
+    # Defence in depth: re-check the story's status in the sprint yaml in case
+    # it turned done mid-run (e.g. manual transition). ppo_read_phases stays a
+    # pure parser; this check is a last-line guard before admission.
+    if _ppo_is_done_in_yaml "$yaml_file" "$key"; then
+      _ppo_emit "event=story_skipped story=${key} reason=already-done"
+      pending="$rest"; _ppo_engine_put pending "$pending"
+      _ppo_finish_requeued_done "$key" "$p" "$repo"
+      continue
+    fi
+
     story_title="$(_ppo_read_story_title "$yaml_file" "$key")"
     if [ -n "$story_title" ]; then
       story_slug="$(_ppo_slugify "$story_title")"
@@ -1273,13 +1391,40 @@ _ppo_next_locked() {
       esac
     fi
 
-    mkdir -p "$(ppo_slot_scratch_for "$key")" 2>/dev/null || true
+    local scratch
+    scratch="$(ppo_slot_scratch_for "$key")"
+    mkdir -p "$scratch" 2>/dev/null || true
+    # Record whether THIS admission creates the worktree, so an admission
+    # failure removes only what it made. The slot scratch dir outlives a run,
+    # so a marker an earlier run left is dropped first. The checks run before
+    # worktree_create: on re-entry it returns an existing path with exit 0,
+    # which on its own says nothing about who created it. Any doubt (the path
+    # cannot be computed, it exists, git still lists it, or the branch is
+    # checked out somewhere) counts as pre-existing.
+    rm -f "$scratch/created-by-admission" 2>/dev/null || true
+    local planned_wt="" wt_parent="" wt_preexisting=1
+    _ppo_load_worktree_lib 2>/dev/null || true
+    wt_parent="$(worktree_parent_dir "$repo" 2>/dev/null)" || wt_parent=""
+    if [ -n "$wt_parent" ]; then
+      planned_wt="${wt_parent}/${key}"
+      wt_preexisting=0
+      [ -e "$planned_wt" ] && wt_preexisting=1
+      if git -C "$repo" worktree list --porcelain 2>/dev/null | grep -Fxq "worktree ${planned_wt}"; then
+        wt_preexisting=1
+      fi
+      case "$bstate" in
+        checked-out:*) wt_preexisting=1 ;;
+      esac
+    fi
     local wt=""
     wt="$(worktree_create "$repo" "$key" "$story_slug" 2>/dev/null)" || wt=""
     if [ -n "$wt" ]; then
       _PPO_WORKTREES="${_PPO_WORKTREES}${_PPO_WORKTREES:+$'\n'}${wt}"
       _ppo_state_append worktrees "$wt"
-      printf '%s' "$wt" > "$(ppo_slot_scratch_for "$key")/worktree" 2>/dev/null || true
+      printf '%s' "$wt" > "$scratch/worktree" 2>/dev/null || true
+      if [ "$wt_preexisting" -eq 0 ] && [ "$wt" = "$planned_wt" ]; then
+        printf '%s\n' "$wt" > "$scratch/created-by-admission" 2>/dev/null || true
+      fi
     fi
 
     local out="" arc=0
@@ -1327,15 +1472,29 @@ _ppo_next_locked() {
           # parallel admission for the remaining stories.
           _ppo_emit "event=admission_failure story=${key} reason=unclassified-rc-${arc}"
 
-          # Clean up orphaned worktree created before the failed bookkeeping
+          # Clean up orphaned worktree -- only when this admission created it
+          # (its marker, read before the scratch dir is cleared below) and it
+          # holds no uncommitted work. Anything else is left exactly as it was.
           if [ -n "$wt" ] && [ -d "$wt" ]; then
-            _ppo_load_worktree_lib 2>/dev/null || true
-            git -C "$repo" worktree unlock "$wt" 2>/dev/null || true
-            git -C "$repo" worktree remove --force "$wt" 2>/dev/null || rm -rf "$wt" 2>/dev/null || true
-            git -C "$repo" worktree prune 2>/dev/null || true
+            local marked=0
+            [ -f "$scratch/created-by-admission" ] \
+              && [ "$(cat "$scratch/created-by-admission" 2>/dev/null)" = "$wt" ] \
+              && marked=1
+            if [ "$marked" -ne 1 ]; then
+              _ppo_emit "event=worktree_preserved_preexisting story=${key} path=${wt} reason=no-admission-marker"
+            elif _ppo_worktree_is_dirty "$wt"; then
+              _ppo_emit "event=worktree_preserved_dirty story=${key} path=${wt}"
+            else
+              git -C "$repo" worktree unlock "$wt" 2>/dev/null || true
+              git -C "$repo" worktree remove --force "$wt" 2>/dev/null || rm -rf "$wt" 2>/dev/null || true
+              git -C "$repo" worktree prune 2>/dev/null || true
+            fi
           fi
-          # Clean up the slot scratch directory
-          rm -rf "$(ppo_slot_scratch_for "$key")" 2>/dev/null || true
+          # Clean up the slot scratch directory -- only ever a slots/<key>
+          # child of the session dir, never the session dir itself.
+          case "$scratch" in
+            */slots/?*) rm -rf "$scratch" 2>/dev/null || true ;;
+          esac
 
           _ppo_engine_put mode "mode=sequential reason=admission-error — an unclassified admission failure; running sequentially"
           _ppo_emit "mode=sequential reason=admission-error — an unclassified admission failure; running sequentially"
@@ -1352,6 +1511,9 @@ _ppo_next_locked() {
     local persona handle
     persona="$(printf '%s\n' "$out" | sed -n 's/^persona://p')"
     handle="$(printf '%s\n' "$out" | sed -n 's/^handle://p')"
+    # Kept next to the worktree path: a re-queued story loses its running file,
+    # and its clean-up still needs both.
+    printf '%s' "$handle" > "$(ppo_slot_scratch_for "$key")/handle" 2>/dev/null || true
 
     {
       printf 'phase:%s\n' "$p"
@@ -1372,11 +1534,21 @@ _ppo_next_locked() {
     _ppo_engine_put pending "$pending"
   done
 
+  # The admission loop can empty the queue without dispatching anything: every
+  # story it looked at was already done, or had an invalid key. With nothing
+  # running either, this phase is drained, which is not the same as the sprint
+  # being complete. Re-enter: the phase loop above alone decides between starting
+  # the next phase and ending the sprint. Each pass moves to a higher phase, so
+  # the depth is bounded by the number of phases. The engine lock is already
+  # held here, so this calls the locked body and not ppo_next.
+  if [ -z "$pending" ] && [ "${running_count:-0}" -eq 0 ]; then
+    _ppo_next_locked
+    return $?
+  fi
+
   running_count="$(find "$(_ppo_engine_dir)/running" -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ')"
   if [ "${running_count:-0}" -gt 0 ]; then
     _ppo_emit "barrier phase=${p} waiting=${running_count}"
-  elif [ -z "$pending" ]; then
-    _ppo_emit "sprint_complete"
   fi
   return 0
 }
@@ -1590,6 +1762,28 @@ _ppo_apply_mnd_clean() {
   _ppo_mnd_open_clear "$key"
   rm -f "$running_file" 2>/dev/null || true
   _ppo_record "$key" "done" "$p"
+}
+
+# _ppo_finish_requeued_done <key> <phase> <repo> — close out a story that was
+# re-queued as merged-not-done and then turned done before it was dispatched
+# again. Without this its open mark would outlive it, every later admission
+# would count as a backfill before done, and its teammate and worktree would
+# stay behind. A story without an open mark was never dispatched and re-queued,
+# so there is nothing to clean up and nothing is recorded. The running file is
+# already gone at this point; the worktree path and the handle come from the
+# slot scratch files written at dispatch.
+_ppo_finish_requeued_done() {
+  local key="$1" p="$2" repo="$3" scratch wt="" handle=""
+  case "$(_ppo_mnd_open_keys)" in
+    *"|${key}|"*) : ;;
+    *) return 0 ;;
+  esac
+  scratch="$(ppo_slot_scratch_for "$key")"
+  [ -f "$scratch/worktree" ] && wt="$(cat "$scratch/worktree" 2>/dev/null)"
+  [ -f "$scratch/handle" ] && handle="$(cat "$scratch/handle" 2>/dev/null)"
+  _ppo_load_dispatch_lib 2>/dev/null || true
+  _ppo_load_worktree_lib 2>/dev/null || true
+  _ppo_apply_mnd_clean "$key" "$p" "$wt" "$repo" "$handle" "$(_ppo_engine_dir)/running/${key}"
 }
 
 # _ppo_requeue <key> — release this story's admission WITHOUT recording any

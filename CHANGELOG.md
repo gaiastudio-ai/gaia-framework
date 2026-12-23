@@ -9,6 +9,95 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
 
 ## [Unreleased]
 
+### Review gates record verdicts for fix/ branches and merged commits
+
+#### Fixed
+- The review gates found and accepted a story's worktree only on a
+  `feat/<key>-` branch. A story developed on a `fix/` branch, or with the key
+  in lowercase (`fix/e12-s3-…`), could not get a recorded verdict, and a
+  merged story with no worktree could not be reviewed at all. One shared rule
+  now decides whether a branch belongs to a story: `feat/`, `feature/`,
+  `fix/`, `hotfix/` or `bugfix/`, then the key in any letter case, then `-`
+  or the end of the name. `review-order.sh find-worktree`, the new
+  `review-order.sh check-worktree`, every review skill's gate-write block and
+  the code-review setup use it. A branch of another story (a longer or shorter
+  key) or a branch that names no story is still refused, and no row is written.
+
+#### Added
+- `--commit <sha>` for the review skills, for a merged story with no
+  worktree. `review-order.sh commit-checkout` refuses a commit that is not on
+  the integration branch (the first promotion-chain branch), otherwise makes
+  an unchanged, detached checkout of it beside the story worktrees; the gate
+  row is bound to that commit and the checkout is removed once the row is
+  recorded. A checkout the review changed is refused and kept. No `feat/`
+  worktree is made. `/gaia-review-all` reviews a merged commit through that
+  checkout, passed to each reviewer as its worktree.
+
+### Sprint commands without a sprint argument change the sprint's own file
+
+#### Fixed
+- With per-sprint files, `sprint-state.sh` commands run without a sprint
+  argument in a session that is not bound to a sprint wrote only
+  `sprint-status.yaml`, which is a copy of the last activated sprint. They
+  reported success, and the next refresh of the copy lost the change. This hit
+  `set-phase`, story `transition`, `inject`, `reconcile` and
+  `record-escalation-override` (so a recorded override of an escalation stop
+  could vanish). Story commands now write the file of the story's own sprint
+  (its `sprint_id`, which must be an open sprint), also when that sprint is not
+  the last activated one. `reconcile` and `record-escalation-override` write
+  the file of the last activated sprint and name it on stderr. When the sprint
+  cannot be determined or its file is missing, the command exits 1 and changes
+  no file.
+- A session bound to a sprint only through its session id now has its binding
+  read before the target file and its lock are chosen, so the bound sprint's
+  file is written.
+- A story `transition` refused because the sprint file has no row for the story
+  no longer changes the story file first.
+
+#### Changed
+- `set-phase` accepts `--sprint <id>` / `--sprint-id <id>` naming the open
+  sprint that holds the story. A sprint that does not hold the story, a closed
+  sprint, an unknown sprint or an empty value is refused with a message.
+
+### Parallel sprint runs: no early end, and each run keeps its own session
+
+#### Fixed
+- When the last waiting stories of a phase were already done (or had an
+  invalid key), the parallel scheduler reported the sprint as complete although
+  later phases still had work. The same `next` call now closes the phase,
+  starts the next one and dispatches its stories. The sprint is reported
+  complete only when no phase has waiting or running work.
+- A story that was merged but not done, was put back in the queue and then
+  turned done is now closed out like any other done story: its teammate is shut
+  down, its worktree is removed and its outcome is recorded as done. Later
+  stories are no longer reported as started before it was done.
+- The `/gaia-run-sprint` commands for `next`, `record` and `status` now carry a
+  placeholder for the session path that `plan` prints. They used a shell
+  variable that is empty in a new shell, so with two sprints on one machine a
+  command could act on the other sprint.
+
+### Sprint file layout changes no longer lose a parallel write
+
+#### Fixed
+- The move to per-sprint files (when a second sprint starts) and the move back
+  to a single file (when the limit returns to 1) now hold the sprint locks
+  before they copy, replace or remove a sprint file. A command writing the
+  sprint at the same time is no longer silently lost.
+- A command that was waiting for the sprint lock while the layout changed now
+  stops with a message and changes nothing, instead of writing the proxy or a
+  removed file and reporting success. Run it again.
+- When a sprint lock is held past its wait limit, the layout change does not
+  run and the message names the lock and the limit. `init` exits non-zero; a
+  command whose own change was already saved keeps its exit code.
+- Both layout changes copy through a temporary file, so an interrupted change
+  always leaves the sprint complete in at least one file, and a repeated run
+  finishes it. An interrupted move to per-sprint files now keeps the
+  per-sprint file instead of copying the older single file over it.
+- With a limit above 1 but only one sprint so far, `set-goals`, `set-shape`,
+  `set-review-justification` and `transition --sprint` with `--sprint` now
+  use the single sprint file instead of failing on a per-sprint file that
+  does not exist yet.
+
 ### Changed
 - dev-story Step 2a now resolves the story's own sprint file in concurrent
   mode and auto-activates it, instead of reading the compatibility proxy.
@@ -18,6 +107,72 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
 - The sprint-level planned-to-active transition is now serialised under the
   lifecycle lock, preventing a race when two dev-story runs activate the
   same planned sprint concurrently.
+
+### Test Automation: PASSED is tied to the tested commit
+
+#### Added
+- `/gaia-test-automate --check-merged` runs the test files a merged story
+  lists against a pinned checkout, without changing it, and writes evidence
+  and a report that name the full commit.
+- `qa-test-runner.sh` names the commit of its `--code-tree` in the execution
+  evidence (`head_sha`), and has a `--listed-tests-only` option.
+
+#### Changed
+- `review-gate.sh update` refuses a Test Automation PASSED unless the evidence
+  names the commit the row is bound to and reports at least one executed test.
+  It also refuses it when `jq` is not available. Before, evidence from another
+  commit was accepted. FAILED and the other gates are not affected.
+
+#### Fixed
+- `qa-test-runner.sh` records zero tests, instead of one passed test, when a
+  bats run contains no tests.
+- `/gaia-test-automate --check-merged` reports that no test was executed
+  (exit 3), instead of a failed test (exit 2), when a listed file is empty or
+  has only skipped tests and the installed bats exits non-zero for it.
+
+### Review verdicts: each gate judged on its own findings
+
+#### Fixed
+- When several review gates rate the same finding, each gate is now judged on
+  its own rating. Before, a finding one gate rated as blocking also failed
+  every other gate that had rated it as minor. A recorded severity resolution
+  still decides for all gates that rated the finding.
+- `/gaia-test-perf` and `/gaia-test-dast` no longer fail their gate because
+  of another gate's open findings.
+- `verdict-resolver.sh --gate` returns BLOCKED, with the reason, for a
+  register rating that names no gate and for an open blocker that belongs to
+  no known gate. Before, such a finding could be skipped silently.
+
+#### Changed
+- `review-gate.sh update` refuses a PASSED verdict while the story's findings
+  register holds an open blocker for that gate, or when the register cannot
+  be read. The message names the gate and the findings. `carry-forward`
+  applies the same check. FAILED and UNVERIFIED are always accepted, and
+  stories without a findings register are not affected.
+- `verdict-resolver.sh --gate` lists the open blockers of the gate, and those
+  of other gates, on stderr.
+
+### Parallel writes to one sprint
+
+#### Fixed
+- Parallel `sprint-state.sh inject` calls into one sprint no longer fail with
+  a lock timeout: each call waits for its turn for up to 60 seconds, instead
+  of 5. The same wait now applies to every `sprint-state.sh` command that
+  takes the sprint-status lock: transition, reconcile, set-phase, rollover,
+  close, clearing a story's sprint, and recording an escalation override.
+- `sprint-state.sh` set-goals, update-goals, set-shape,
+  set-review-justification and `transition --sprint` now take the
+  sprint-status lock too. Before, one of them running next to an inject could
+  silently undo the other's change, with both reporting success. They wait
+  like the other commands and, at the limit, fail without writing.
+- `transition-story-status.sh` and `set-story-sprint.sh` now wait up to
+  60 seconds for the story-status lock instead of 5, and a second rollover of
+  the same story waits as long for the first. Before, they could give up while
+  the holder was itself still queuing for the sprint. At the limit, the two
+  story scripts exit 6 and name the lock and the limit.
+
+#### Added
+- `GAIA_SPRINT_LOCK_TIMEOUT` sets these waits, from 1 to 600 seconds.
 
 ### QA review: bounded story-scoped test runs
 

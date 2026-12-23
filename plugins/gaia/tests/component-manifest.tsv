@@ -281,6 +281,7 @@ core	gaia-sprint-wiring-orchestration.bats
 core	gaia-test-a11y.bats
 core	gaia-test-dast.bats
 core	git-branch-dedup.bats
+core	git-push-ref-lock.bats
 core	git-workflow-worktree-docs.bats
 core	ground-truth-lifecycle-wiring.bats
 core	ground-truth-staleness-capstone.bats
@@ -325,6 +326,7 @@ core	per-sprint-release.bats
 core	phase-4b-cross-stack.bats
 core	phase-4b-reconciliation.bats
 core	phase-derivation.bats
+core	phase-parallel-orchestrator-admission-cleanup.bats
 core	phase-parallel-orchestrator-next-fix.bats
 core	phase-parallel-orchestrator.bats
 core	pixel-diff-ac1-capture-and-diff.bats
@@ -351,6 +353,8 @@ core	retirement-fixture-traceability.bats
 core	retirement-sweep-clean.bats
 core	retro-finalize-sentinel.bats
 core	review-gate-commit-bound.bats
+core	review-gate-merged-commit.bats
+core	review-gate-resolver-authority.bats
 core	review-packet-builder.bats
 core	review-parity/gaia-atdd/action-skill-contract.bats
 core	review-parity/gaia-code-review/evidence-judgment-parity.bats
@@ -395,6 +399,7 @@ core	sprint-close-resolver.bats
 core	sprint-close-yq-fallback-and-dual-event.bats
 core	sprint-plan-phase-rendering.bats
 core	sprint-progress-snapshot-hook.bats
+core	sprint-review-changed-suites.bats
 core	sprint-review-yolo-fallback.bats
 core	sprint-state-goals-root-isolation.bats
 core	sprint-state-inject.bats
@@ -424,6 +429,7 @@ core	taxonomy-ssot-audit.bats
 core	tdd-reviewer-agent-contract.bats
 core	test-automate-adr-051-preservation.bats
 core	test-automate-approval-pending-hint.bats
+core	test-automate-check-merged.bats
 core	test-automate-phase2.bats
 core	test-hygiene-guard.bats
 core	test-manual-evidence.bats
@@ -929,6 +935,7 @@ skills	preflight-gate.bats
 skills	promotion-chain-guard.bats
 skills	publish-gate-release-commit.bats
 skills	release-strategy.bats
+skills	review-order-branch-rule.bats
 skills	skills/gaia-doctor-stray-snapshots.bats
 skills	sprint-review-track-b-failed-routing.bats
 skills	sprint-review-track-b-findings-pipeline.bats

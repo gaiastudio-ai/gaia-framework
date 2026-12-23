@@ -674,7 +674,7 @@ _reset_reconcile_fixture() {
     flock -n 9 || true
   fi
 
-  run --separate-stderr "$SCRIPT" reconcile --sprint-id sprint-test
+  GAIA_SPRINT_LOCK_TIMEOUT=3 run --separate-stderr "$SCRIPT" reconcile --sprint-id sprint-test
 
   # Cleanup: kill the holder, release flock fd.
   kill "$holder_pid" 2>/dev/null || true
@@ -700,6 +700,197 @@ _reset_reconcile_fixture() {
   # stdout must NOT contain RECONCILE SUMMARY (no masking from stale .result).
   [[ "$output" != *"RECONCILE SUMMARY"* ]] \
     || { echo "FAIL: RECONCILE SUMMARY appeared despite lock failure: $output"; false; }
+}
+
+# --- Reconcile: error capture file, failure message, counter guard -----------
+
+# Helper: write a file of shell functions that the script under test loads
+# through BASH_ENV, so a test can steer one step without editing the script.
+_write_reconcile_hook() {
+  RECON_HOOK="$TEST_TMP/reconcile-hook.sh"
+  cat > "$RECON_HOOK"
+}
+
+# Helper: private TMPDIR for the script, plus a log the hook writes to.
+_private_tmpdir() {
+  PRIVATE_TMP="$TEST_TMP/private-tmp"
+  HOOK_LOG="$TEST_TMP/hook.log"
+  mkdir -p "$PRIVATE_TMP"
+  : > "$HOOK_LOG"
+  export PRIVATE_TMP HOOK_LOG
+}
+
+# Helper: fail when the private TMPDIR still holds anything.
+_assert_private_tmpdir_empty() {
+  local left
+  left="$(ls -A "$PRIVATE_TMP")"
+  [ -z "$left" ] || { echo "left behind in TMPDIR: $left"; false; }
+}
+
+@test "sprint-state.sh: reconcile captures a write error inside TMPDIR, reports it and removes the file" {
+  _seed_reconcile_fixture 1
+  _private_tmpdir
+  # The yaml rewrite asks mktemp for its own temp file. Fail that request with
+  # a marker on stderr, then log which file in TMPDIR received the marker.
+  _write_reconcile_hook <<'HOOK'
+mktemp() {
+  case "$*" in
+    *sprint-status.yaml.tmp.*)
+      echo "forced-write-error" >&2
+      grep -rl "forced-write-error" "$PRIVATE_TMP" >> "$HOOK_LOG" 2>/dev/null
+      return 1 ;;
+  esac
+  command mktemp "$@"
+}
+HOOK
+
+  TMPDIR="$PRIVATE_TMP" BASH_ENV="$RECON_HOOK" \
+    run --separate-stderr "$SCRIPT" reconcile --sprint-id sprint-test
+  [ "$status" -eq 1 ] || { echo "exit=$status output=$output stderr=$stderr"; false; }
+  [[ "$output" == *"RECONCILE: REC1 in-progress -> review [WRITE-FAILED]"* ]]
+  [[ "$stderr" == *"write failed for"*"forced-write-error"* ]] \
+    || { echo "error text not reported: $stderr"; false; }
+  [ -s "$HOOK_LOG" ] || { echo "capture file was not created inside TMPDIR"; false; }
+  _assert_private_tmpdir_empty
+}
+
+@test "sprint-state.sh: reconcile removes the capture file after a successful write" {
+  _seed_reconcile_fixture 2
+  _private_tmpdir
+  _write_reconcile_hook <<'HOOK'
+mktemp() {
+  case "$*" in
+    *sprint-status.yaml.tmp.*) ls -A "$PRIVATE_TMP" >> "$HOOK_LOG" ;;
+  esac
+  command mktemp "$@"
+}
+HOOK
+
+  TMPDIR="$PRIVATE_TMP" BASH_ENV="$RECON_HOOK" \
+    run --separate-stderr "$SCRIPT" reconcile --sprint-id sprint-test
+  [ "$status" -eq 0 ] || { echo "exit=$status output=$output stderr=$stderr"; false; }
+  local expected='RECONCILE: REC1 in-progress -> review [UPDATED]
+RECONCILE: REC2 in-progress -> review [UPDATED]
+RECONCILE SUMMARY: 2 stories checked, 2 divergences CORRECTED'
+  [ "$output" = "$expected" ] || { echo "unexpected output: $output"; false; }
+  [ -s "$HOOK_LOG" ] || { echo "no capture file in TMPDIR during the write"; false; }
+  _assert_private_tmpdir_empty
+}
+
+@test "sprint-state.sh: reconcile removes the capture file when interrupted" {
+  _seed_reconcile_fixture 1
+  _private_tmpdir
+  # Interrupt the locked shell at the moment it would remove the capture file.
+  # The first rm only signals, so the interrupt cleanup must do the removal.
+  _write_reconcile_hook <<'HOOK'
+rm() {
+  case "$*" in
+    *reconcile-werr*)
+      if [ ! -s "$HOOK_LOG" ]; then
+        echo "interrupted; TMPDIR holds: $(ls -A "$PRIVATE_TMP")" >> "$HOOK_LOG"
+        sh -c 'kill -TERM "$PPID"'
+        return 0
+      fi ;;
+  esac
+  command rm "$@"
+}
+HOOK
+
+  TMPDIR="$PRIVATE_TMP" BASH_ENV="$RECON_HOOK" \
+    run --separate-stderr "$SCRIPT" reconcile --sprint-id sprint-test
+  [ "$status" -ne 0 ] || { echo "expected a failure; output=$output"; false; }
+  [[ "$stderr" == *"reconcile failed (rc=143)"* ]] \
+    || { echo "locked run was not interrupted: $stderr"; false; }
+  local log
+  log="$(cat "$HOOK_LOG")"
+  [[ "$log" == *"TMPDIR holds: "*"reconcile-werr"* ]] \
+    || { echo "capture file was not inside TMPDIR: $log"; false; }
+  _assert_private_tmpdir_empty
+}
+
+@test "sprint-state.sh: reconcile still corrects the yaml when TMPDIR does not exist" {
+  _seed_reconcile_fixture 1
+  TMPDIR="$TEST_TMP/no-such-dir" \
+    run --separate-stderr "$SCRIPT" reconcile --sprint-id sprint-test
+  [ "$status" -eq 0 ] || { echo "exit=$status output=$output stderr=$stderr"; false; }
+  [[ "$output" == *"RECONCILE: REC1 in-progress -> review [UPDATED]"* ]]
+  local left
+  left="$(find "$ART" -name '*reconcile-werr*')"
+  [ -z "$left" ] || { echo "left behind: $left"; false; }
+}
+
+# Helper: make the locked run exit with code $1 after its per-story lines, in
+# place of printing the counter line.
+_write_locked_exit_hook() {
+  export FORCED_RC="$1"
+  _write_reconcile_hook <<'HOOK'
+printf() {
+  case "${1:-}" in
+    _RECON_COUNTERS_*) exit "$FORCED_RC" ;;
+  esac
+  builtin printf "$@"
+}
+HOOK
+}
+
+@test "sprint-state.sh: reconcile failure message reaches stderr when stdout is closed" {
+  _seed_reconcile_fixture 1
+  _write_locked_exit_hook 7
+
+  # With stdout open the per-story line is replayed before the message.
+  BASH_ENV="$RECON_HOOK" \
+    run --separate-stderr "$SCRIPT" reconcile --sprint-id sprint-test
+  [ "$status" -eq 1 ]
+  [ "$output" = "RECONCILE: REC1 in-progress -> review [UPDATED]" ] \
+    || { echo "unexpected replay: $output"; false; }
+  [[ "$stderr" == *"reconcile failed (rc=7)"* ]]
+
+  _reset_reconcile_fixture 1
+  local rc=0 err
+  # Start the script with bash, not through its env line: some env programs
+  # reopen a closed stdout on /dev/null, which would hide the failure.
+  BASH_ENV="$RECON_HOOK" bash "$SCRIPT" reconcile --sprint-id sprint-test \
+    >&- 2>"$TEST_TMP/err" || rc=$?
+  err="$(cat "$TEST_TMP/err")"
+  [ "$rc" -ne 0 ] || { echo "expected non-zero exit; stderr=$err"; false; }
+  [[ "$err" == *"reconcile failed (rc=7)"* ]] \
+    || { echo "failure message missing (rc=$rc): $err"; false; }
+}
+
+@test "sprint-state.sh: reconcile failure message reaches stderr when the stdout reader is gone" {
+  _seed_reconcile_fixture 1
+  _write_locked_exit_hook 7
+
+  local rc err
+  # The script starts only after the reader has closed its end of the pipe.
+  {
+    while [ ! -e "$TEST_TMP/reader-gone" ]; do sleep 0.1; done
+    rc=0
+    BASH_ENV="$RECON_HOOK" "$SCRIPT" reconcile --sprint-id sprint-test \
+      2>"$TEST_TMP/err" || rc=$?
+    echo "$rc" > "$TEST_TMP/rc"
+  } | {
+    exec 0<&-
+    : > "$TEST_TMP/reader-gone"
+  }
+  rc="$(cat "$TEST_TMP/rc")"
+  err="$(cat "$TEST_TMP/err")"
+  [ "$rc" -ne 0 ] || { echo "expected non-zero exit; stderr=$err"; false; }
+  [[ "$err" == *"reconcile failed (rc=7)"* ]] \
+    || { echo "failure message missing (rc=$rc): $err"; false; }
+}
+
+@test "sprint-state.sh: reconcile refuses a locked run that exits 0 without its counters" {
+  _seed_reconcile_fixture 1
+  _write_locked_exit_hook 0
+
+  BASH_ENV="$RECON_HOOK" \
+    run --separate-stderr "$SCRIPT" reconcile --sprint-id sprint-test
+  [ "$status" -ne 0 ] || { echo "expected non-zero exit; output=$output"; false; }
+  [[ "$stderr" == *"internal error"*"counter sentinel missing"* ]] \
+    || { echo "internal-error message missing: $stderr"; false; }
+  [[ "$output" != *"RECONCILE SUMMARY"* ]] \
+    || { echo "summary printed without counters: $output"; false; }
 }
 
 # --- Copy drift guard -------------------------------------------------------

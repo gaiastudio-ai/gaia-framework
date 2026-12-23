@@ -415,6 +415,7 @@ fi
 ```
 
 - On a positive verdict (exit 0), stamp the shape via the sanctioned `sprint-state.sh set-shape` boundary writer — NEVER write `sprint_shape:` to `sprint-status.yaml` directly. `set-shape` is the single sanctioned writer for that field.
+- `set-goals` and `set-shape` wait their turn when another command is writing the same sprint. If one exits non-zero and reports a lock timeout, nothing was written: run the same command again. For any other non-zero exit, read stderr before deciding what to do.
 - On the no-stamp default (exit 10), leave the shape unset — the sprint keeps the default (thrust) treatment and the review floor applies normally. The predicate is deliberately conservative: a false negative (not stamping a genuine sweep) is safer than a false positive (suppressing a real multi-outcome sprint's floor).
 - The detector reads only the keys and the goal count, so it works on the first-ever sprint of a fresh project with no history.
 

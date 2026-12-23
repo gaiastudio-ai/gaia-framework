@@ -6,7 +6,7 @@
 # that may be invoked independently (resolve-sprint-stories.sh, etc.).
 #
 # Exports:
-#   migrate_items_to_stories <yaml> [--lock <lockfile>]
+#   migrate_items_to_stories <yaml> [--lock <lockfile>] [--timeout <seconds>]
 #   read_stories_or_items    <yaml>
 
 # Guard against double-sourcing.
@@ -14,16 +14,18 @@
 _GAIA_MIGRATE_ITEMS_LOADED=1
 
 # ---------------------------------------------------------------------------
-# migrate_items_to_stories <yaml_file> [--lock <lockfile>]
+# migrate_items_to_stories <yaml_file> [--lock <lockfile>] [--timeout <seconds>]
 #
 # When the file has a populated `items:` block, merge its entries into
 # `stories:` (stories wins on duplicate key), remove the `items:` block, and
 # write atomically via tmpfile+mv.
 #
-# --lock <lockfile>: acquire the sprint-status lock (fd 9, 5 s timeout)
-#   before writing and release it after. The caller MUST have already sourced
+# --lock <lockfile>: acquire the sprint-status lock (fd 9) before writing and
+#   release it after. The caller MUST have already sourced
 #   acquire-lock.sh (sprint-state.sh does; standalone callers can source it
 #   themselves). Fail closed (non-zero, clear message) if the lock times out.
+#
+# --timeout <seconds>: how long to wait for that lock (default 5).
 #
 # Without --lock: migrate without locking. Use ONLY when the caller already
 #   holds the lock or when the file is guaranteed not to be written concurrently.
@@ -35,10 +37,11 @@ _GAIA_MIGRATE_ITEMS_LOADED=1
 # ---------------------------------------------------------------------------
 migrate_items_to_stories() {
   local yaml="$1"; shift
-  local lockfile=""
+  local lockfile="" lock_wait=5
   while [ $# -gt 0 ]; do
     case "$1" in
       --lock) lockfile="${2:-}"; shift 2 ;;
+      --timeout) lock_wait="${2:-5}"; shift 2 ;;
       *) shift ;;
     esac
   done
@@ -56,7 +59,7 @@ migrate_items_to_stories() {
   # --- Populated items: block found — migrate under lock if requested. ---
   if [ -n "$lockfile" ]; then
     (
-      if ! acquire_lock "$lockfile" 5 9; then
+      if ! acquire_lock "$lockfile" "$lock_wait" 9; then
         printf 'migrate-items-to-stories: error: lock timeout on %s (fail-closed)\n' \
           "$lockfile" >&2
         exit 1

@@ -3,6 +3,16 @@
 All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https:/keepachangelog.com/en/1.1.0).
 
+## [1.230.0] — 2026-12-22
+
+### Fixed
+
+- (sprint-state) Concurrent sprints no longer lose updates: the lock wait is bounded and retries, the sprint-state writers, goal setters and layout migrations all take the sprint lock, and story-status transitions are locked.
+- (git-push) git-push.sh retries a locked remote ref and classifies push failures, so a hook decline is not retried.
+- (review-gate) Review gates record verdicts for fix/ branches and merged commits, a Test Automation PASSED is tied to the tested commit, and an empty test file is reported as no executed test on macOS.
+- (orchestrator) The phase-parallel orchestrator exports its session directory and keeps pre-existing worktrees on admission failure; a sprint run with several stacks and no file marker stops with the dev-story message.
+- (sprint-review) The sprint review runs the changed suites.
+
 ## [1.229.0] — 2026-12-16
 
 ### Fixed

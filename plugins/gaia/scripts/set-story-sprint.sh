@@ -22,7 +22,12 @@
 #   0 — sprint_id set (or already equal — idempotent no-op)
 #   1 — usage / arg error
 #   2 — story file not found / unresolvable
-#   6 — lock contention
+#   6 — lock contention (no story-status lock within the wait limit)
+#
+# Config:
+#   GAIA_SPRINT_LOCK_TIMEOUT — seconds to wait for the story-status lock, a
+#                              whole number from 1 to 600, default 60 (the same
+#                              setting as the sprint-status lock wait)
 
 set -euo pipefail
 LC_ALL=C
@@ -87,6 +92,28 @@ fi
 # Shared lock: serialise against transition-story-status.sh (same lock path).
 MEMORY_PATH="${MEMORY_PATH:-${PROJECT_ROOT:+${PROJECT_ROOT%/}/}.gaia/memory}"
 STORY_STATUS_LOCK="${STORY_STATUS_LOCK:-${MEMORY_PATH}/.story-status.lock}"
+
+# How long to wait for the story-status lock, in seconds. A transition keeps
+# it while its sprint-state.sh reconcile child queues for the sprint-status
+# lock, so this wait must not be shorter than that one.
+# Same setting, range, default and warning as in sprint-state.sh; keep the
+# scripts in step.
+_STORY_LOCK_WAIT=60
+case "${GAIA_SPRINT_LOCK_TIMEOUT:-}" in
+  '') ;;
+  [1-9]|[1-9][0-9]|[1-5][0-9][0-9]|600) _STORY_LOCK_WAIT="$GAIA_SPRINT_LOCK_TIMEOUT" ;;
+  *)
+    printf "%s: warning: ignoring GAIA_SPRINT_LOCK_TIMEOUT='%s' (want a whole number from 1 to 600); using %s\n" \
+      "$SCRIPT_NAME" "$GAIA_SPRINT_LOCK_TIMEOUT" "$_STORY_LOCK_WAIT" >&2
+    ;;
+esac
+
+# Without flock, the lock helper clears the lock of a dead process once it is
+# older than 3 times the wait, and at least 60 seconds. Pin the 60 seconds, so
+# that a longer wait does not also delay recovery after a crash. A live holder
+# is never cleared, whatever its age.
+: "${GAIA_LOCK_REAP_SECONDS:=60}"
+
 # Merged cleanup: lock release + tempfile removal. Idempotent.
 # tmp may be unset if the EXIT trap fires before mktemp — use ${tmp:-}.
 _sss_cleanup() {
@@ -97,8 +124,8 @@ _sss_cleanup() {
 }
 
 mkdir -p "$(dirname "$STORY_STATUS_LOCK")"
-if ! acquire_lock "$STORY_STATUS_LOCK" 5 200; then
-  die "lock contention on '$STORY_STATUS_LOCK' (5s timeout) — retry shortly" 6
+if ! acquire_lock "$STORY_STATUS_LOCK" "$_STORY_LOCK_WAIT" 200; then
+  die "lock contention on '$STORY_STATUS_LOCK' (${_STORY_LOCK_WAIT}s timeout) — retry shortly" 6
 fi
 
 # Install the releasing trap on the very next line after a successful

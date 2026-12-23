@@ -1272,7 +1272,7 @@ YAML
 
   # detect-auto-close triggers the dispatch migration at pre-dispatch.
   # With the lock held, it must exit non-zero with a fail-closed message.
-  run --separate-stderr bash "$SPRINT_STATE" detect-auto-close
+  GAIA_SPRINT_LOCK_TIMEOUT=3 run --separate-stderr bash "$SPRINT_STATE" detect-auto-close
   [ "$status" -ne 0 ]
   local all_out="${output}${stderr}"
   [[ "$all_out" == *"lock timeout"* ]] || [[ "$all_out" == *"fail-closed"* ]] || false

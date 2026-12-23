@@ -196,8 +196,9 @@ if [ "$REGISTER_MODE" -eq 1 ]; then
   elif [ "${_write_failed:-0}" = "1" ]; then
     verdict="BLOCKED"
   else
-    # Resolve verdict from the register.
-    verdict="$("$RESOLVER" --skill gaia-test-dast --register "$REGISTER_PATH" --analysis-results "$ANALYSIS")" \
+    # Resolve verdict from the register, scoped to this gate's own findings.
+    # The resolver takes the register gate name, not the Review Gate row name.
+    verdict="$("$RESOLVER" --skill gaia-test-dast --register "$REGISTER_PATH" --gate "$REGISTER_GATE" --analysis-results "$ANALYSIS")" \
       || die "verdict-resolver.sh failed"
   fi
 else

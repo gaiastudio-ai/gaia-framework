@@ -4032,6 +4032,7 @@ _extract_gate_block() {
   ' "$skill_md" \
     | sed "s/{story_key}/$story_key/g" \
     | sed "s/{worktree}/$(printf '%s' "$worktree_val" | sed 's/[&/\]/\\&/g')/g" \
+    | sed 's/{merged_commit}//g' \
     | sed 's/{PASSED|FAILED}/PASSED/g' \
     | sed 's/{verdict}/PASSED/g' \
     | sed 's/{gate_name}/Code Review/g' \
@@ -4077,6 +4078,10 @@ STUB
   chmod +x "$tmproot/fake-plugin/scripts/review-gate.sh"
   # Symlink resolve-story-file.sh so the gate block's story verification works
   ln -sf "$PLUGIN_ROOT/scripts/resolve-story-file.sh" "$tmproot/fake-plugin/scripts/resolve-story-file.sh"
+  # The gate block checks the worktree with the shared branch rule in the real
+  # review-order.sh, which loads the shared libraries next to it.
+  ln -sf "$PLUGIN_ROOT/scripts/lib" "$tmproot/fake-plugin/scripts/lib"
+  ln -sf "$PLUGIN_ROOT/skills" "$tmproot/fake-plugin/skills"
 }
 
 # Helper: build and run the extracted gate-write snippet.
@@ -5038,7 +5043,7 @@ _gate_invocations() {
 # repository. A writer outside the inventory fails the test, so a new
 # gate-writing skill cannot silently skip --repo.
 @test "inventory: every canonical gate-row write in any SKILL.md passes --sha and --repo" {
-  local in_scope=" gaia-code-review gaia-performance-review gaia-qa-tests gaia-review-security gaia-security-review gaia-test-review gaia-review-perf gaia-run-all-reviews "
+  local in_scope=" gaia-code-review gaia-performance-review gaia-qa-tests gaia-review-security gaia-security-review gaia-test-review gaia-review-perf gaia-run-all-reviews gaia-test-automate "
   # Known writers outside the review-skill gate contract, exempted by their
   # exact call only: story validation writes a row with no SHA, and the
   # trace skill documents its wire-verification helper's FAILED write.
@@ -5271,6 +5276,7 @@ YAML
     "gaia-test-review"
     "gaia-review-perf"
     "gaia-run-all-reviews"
+    "gaia-test-automate"
   )
   for skill in "${gate_skills[@]}"; do
     local skill_md="${PLUGIN_ROOT}/skills/${skill}/SKILL.md"
@@ -5798,6 +5804,7 @@ STUB
   ' "$PLUGIN_ROOT/skills/gaia-test-review/SKILL.md" \
     | sed "s/{story_key}/$_K/g" \
     | sed "s|{worktree}|$tmproot/wt|g" \
+    | sed 's/{merged_commit}//g' \
     | sed "s/{PASSED|FAILED}/$verdict/g")"
   [ -n "$block" ] || { echo "empty gate block"; return 1; }
   {
