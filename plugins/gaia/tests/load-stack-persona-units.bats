@@ -199,6 +199,14 @@ _cfg_with_languages() {
   [ "$(language_to_canonical java-dev)" = "java-dev" ]
 }
 
+@test "language_to_canonical: java-maven, java-gradle, c and cpp" {
+  _load_declared_helpers
+  [ "$(language_to_canonical java-maven)" = "java-dev" ]
+  [ "$(language_to_canonical java-gradle)" = "java-dev" ]
+  [ "$(language_to_canonical c)" = "embedded-dev" ]
+  [ "$(language_to_canonical cpp)" = "embedded-dev" ]
+}
+
 @test "language_to_canonical: unknown language returns non-zero" {
   _load_declared_helpers
   run language_to_canonical cobol
@@ -282,9 +290,10 @@ YAML
   _load_declared_helpers
   local root="$TEST_TMP/proj-only-unsup"
   _cfg_with_languages "$root" rust cobol
-  run resolve_declared_stack "$root"
+  run --separate-stderr resolve_declared_stack "$root"
   [ "$status" -eq 1 ]
   [ -z "$output" ]
+  [[ "$stderr" == *"'rust', 'cobol'"* ]] || { echo "note does not name them: $stderr"; return 1; }
 }
 
 @test "resolve_declared_stack: several declared stacks with one persona give that persona" {

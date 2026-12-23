@@ -270,6 +270,95 @@ EOF
   [ "$(head -1 <<<"$output")" = "feat: wire Add login flow" ]
 }
 
+# _subject <title> [args...] — SUBJECT becomes the subject for a feature story
+# with that title; fails when the script fails.
+_subject() {
+  local title="$1" path
+  shift
+  path="$(_write_story "K3-S7" "feature" "$title")"
+  run "$COMMIT_MSG" "$path" "$@"
+  [ "$status" -eq 0 ] || { echo "exit $status: $output"; return 1; }
+  SUBJECT="$(head -1 <<<"$output")"
+}
+
+# _repeat <text> <count>
+_repeat() {
+  local out="" i
+  for ((i = 0; i < $2; i++)); do out="$out$1"; done
+  printf '%s' "$out"
+}
+
+_bytes() { printf '%s' "$1" | wc -c | tr -d ' '; }
+
+_assert_utf8() {
+  printf '%s' "$1" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 \
+    || { echo "not valid UTF-8: $(printf '%s' "$1" | od -An -tx1)"; return 1; }
+}
+
+@test "commit-msg: an over-long first title word is cut, not dropped after the verb" {
+  local word; word="$(_repeat A 90)"
+  _subject "$word tail"
+  [ "$SUBJECT" = "feat: wire $(_repeat A 61)" ] || { echo "got: $SUBJECT"; return 1; }
+}
+
+@test "commit-msg: an over-long first title word is cut, not dropped after scope and verb" {
+  local word; word="$(_repeat A 90)"
+  _subject "$word tail" --scope config-loader
+  [ "$SUBJECT" = "feat(config-loader): wire $(_repeat A 46)" ] || { echo "got: $SUBJECT"; return 1; }
+}
+
+@test "commit-msg: an over-long first title word without a verb is cut at the limit" {
+  _subject "a$(_repeat B 90) tail"
+  [ "$SUBJECT" = "feat: a$(_repeat B 65)" ] || { echo "got: $SUBJECT"; return 1; }
+}
+
+@test "commit-msg: punctuation before an over-long word does not count as a title word" {
+  _subject "- $(_repeat A 90)"
+  [ "$SUBJECT" = "feat: wire - $(_repeat A 59)" ] || { echo "got: $SUBJECT"; return 1; }
+}
+
+@test "commit-msg: a title of separators only still leaves title text" {
+  _subject "$(_repeat - 90)"
+  [ "$SUBJECT" = "feat: wire $(_repeat - 61)" ] || { echo "got: $SUBJECT"; return 1; }
+}
+
+@test "commit-msg: a cut inside a word never splits a multibyte character" {
+  # Characters of 2, 3 and 4 bytes, at every offset from the limit.
+  local char pad
+  for char in $'\xc3\xa9' $'\xe6\xbc\xa2' $'\xf0\x9f\x98\x80'; do
+    for pad in "" X XX XXX; do
+      _subject "$pad$(_repeat "$char" 60) tail"
+      _assert_utf8 "$SUBJECT"
+      [ "$(_bytes "$SUBJECT")" -le 72 ] || { echo "too long: $SUBJECT"; return 1; }
+      # Only the split character is given up, so at most 3 bytes are unused.
+      [ "$(_bytes "$SUBJECT")" -ge 69 ] || { echo "cut too much: $SUBJECT"; return 1; }
+      [[ "$SUBJECT" == "feat: wire $pad$char"* ]] || { echo "title text lost: $SUBJECT"; return 1; }
+    done
+  done
+}
+
+@test "commit-msg: a whole multibyte character that ends at the limit is kept" {
+  # "feat: wire " is 11 bytes and X is 1, so 30 two-byte characters end at 72.
+  _subject "X$(_repeat $'\xc3\xa9' 40)"
+  [ "$SUBJECT" = "feat: wire X$(_repeat $'\xc3\xa9' 30)" ] || { echo "got: $SUBJECT"; return 1; }
+}
+
+@test "commit-msg: a subject of exactly 72 bytes is unchanged, one byte more is cut" {
+  local title; title="Add $(_repeat b 57)"
+  _subject "$title"
+  [ "$SUBJECT" = "feat: wire $title" ] || { echo "got: $SUBJECT"; return 1; }
+  [ "$(_bytes "$SUBJECT")" -eq 72 ]
+  _subject "${title}b"
+  [ "$SUBJECT" = "feat: wire Add" ] || { echo "got: $SUBJECT"; return 1; }
+}
+
+@test "commit-msg: a scope that leaves no room for the title is refused" {
+  local path; path="$(_write_story "K3-S7" "feature" "Add login flow")"
+  run "$COMMIT_MSG" "$path" --scope "$(_repeat a 70)"
+  [ "$status" -eq 1 ] || { echo "exit $status: $output"; return 1; }
+  [[ "$output" == *"scope leaves no room for the title"* ]] || { echo "$output"; return 1; }
+}
+
 # ---------------------------------------------------------------------------
 # story_key alias tolerance
 # ---------------------------------------------------------------------------
