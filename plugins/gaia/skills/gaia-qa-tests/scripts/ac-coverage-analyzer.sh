@@ -9,10 +9,16 @@
 #   ac-coverage-analyzer.sh --story-file <path> --story-key <key> \
 #     [--test-dir <dir>] [--stack <stack>]
 #
+# A test counts for the story when the story key is in its path or name, or
+# when test-ac-map.json lists it. That file is read only from the story folder
+# (the directory of a --story-file named story.md):
+#   {"entries": [{"ac": "AC1", "file": "<repository-relative path>",
+#                 "test": "<test name>"}]}
+#
 # Exit codes:
 #   0 — success (JSON check on stdout)
 #   1 — missing required argument or unrecoverable error (unknown stack,
-#       any test-discovery failure, including a timeout)
+#       any test-discovery failure, including a timeout, or a broken map)
 
 set -euo pipefail
 LC_ALL=C
@@ -68,6 +74,55 @@ _NDJSON_UNATTR="$_WORKDIR/ndjson-unattr"
 _PATTERNS="$_WORKDIR/patterns"
 _MATCH_OUT="$_WORKDIR/matchout"
 _FIND_ERR="$_WORKDIR/find-stderr"
+_MAP_JSON="$_WORKDIR/map.json"
+_MAP_CHECK="$_WORKDIR/map-check.json"
+_MAP_PAIRS="$_WORKDIR/map-pairs"
+
+# ---------------------------------------------------------------------------
+# Test-to-AC map of the story folder
+#
+# Only a story.md has a folder of its own; a story file with another name lies
+# in a directory shared with other stories, so it has no map. A map that is
+# there but cannot be used fails the analyzer: it must never look like no map.
+# The file name and the problem come first in the message, because the
+# collector shortens it.
+# ---------------------------------------------------------------------------
+
+_map_fail() {
+  printf 'ac-coverage-analyzer.sh: test-ac-map.json in the story folder %s (exit 1)\n' "$1" >&2
+  exit 1
+}
+
+_HAS_MAP=0
+_map_file=""
+case "$STORY_FILE" in
+  story.md)   _map_file="./test-ac-map.json" ;;
+  */story.md) _map_file="${STORY_FILE%/*}/test-ac-map.json" ;;
+esac
+# -L as well: a dangling link is a broken map, not a missing one.
+if [ -n "$_map_file" ] && { [ -e "$_map_file" ] || [ -L "$_map_file" ]; }; then
+  _HAS_MAP=1
+  cat < "$_map_file" > "$_MAP_JSON" 2>/dev/null || _map_fail "cannot be read"
+  jq -s '.' "$_MAP_JSON" > /dev/null 2>&1 || _map_fail "is not valid JSON"
+  _map_problem="$(jq -r -s '
+    if length != 1 or (.[0] | type) != "object" then "must hold one JSON object"
+    elif (.[0].entries | type) != "array" then "has no entries array"
+    else
+      first(
+        .[0].entries | to_entries[] | (.key + 1 | tostring) as $n | .value
+        | if type != "object" then "entry \($n) is not an object"
+          else . as $e | ("ac", "file", "test") as $f
+            | select(($e[$f] | type) != "string" or $e[$f] == "")
+            | "entry \($n) has no \($f)"
+          end
+      ) // ""
+    end' "$_MAP_JSON")" || _map_fail "could not be checked"
+  case "$_map_problem" in
+    "") ;;
+    entry*) _map_fail "is broken: $_map_problem" ;;
+    *) _map_fail "$_map_problem" ;;
+  esac
+fi
 
 # ---------------------------------------------------------------------------
 # Stopwords list (shared between shell and awk)
@@ -610,7 +665,8 @@ _word_count() {
 #   - Write a patterns file: ac_id<TAB>primary_re<TAB>fb_possible<TAB>is_edge<TAB>gw<TAB>ww<TAB>tw
 #
 # Phase 2 (one awk invocation): read patterns, then read ALL test pairs.
-#   - For each pair, check attribution against the story key (bounded regex).
+#   - For each pair, check attribution against the story key (bounded regex)
+#     and the confirmed map entries.
 #   - For attributed pairs, test path and identifier against every AC primary regex.
 #   - For ACs with no primary match, normalize identifiers and do fallback
 #     word-pair matching entirely inside awk (no per-pair subprocesses).
@@ -712,6 +768,45 @@ while IFS="$(printf '\t')" read -r _pid _pre _pfb _pedge _pgw _pww _ptw; do
     >> "$_PATTERNS_FINAL"
 done < "$_PATTERNS"
 
+# Confirm the map against what discovery found. An entry counts only when its
+# file was discovered, its test name was extracted from that file and its AC is
+# one of the story's. The confirmed entries go to a file for the awk pass
+# (ac_id<TAB>file<TAB>identifier); every other entry is a blocking finding.
+: > "$_MAP_PAIRS"
+if [ "$_HAS_MAP" -eq 1 ]; then
+  cut -f1 "$_AC_LIST" | jq -R '.' > "$_WORKDIR/map-acs"
+  cut -f2 "$_test_files" | jq -R '.' > "$_WORKDIR/map-files"
+  jq -n -R \
+    --slurpfile map "$_MAP_JSON" \
+    --slurpfile acs "$_WORKDIR/map-acs" \
+    --slurpfile files "$_WORKDIR/map-files" '
+    def as_set: reduce .[] as $x ({}; .[$x] = true);
+    ($map[0].entries | map({ac, file, test}) | unique) as $entries
+    | ($entries | map(.file + "\t" + .test) | as_set) as $wanted
+    | (reduce inputs as $pair ({}; if $wanted[$pair] then .[$pair] = true else . end)) as $found
+    | ($acs | as_set) as $ac_set
+    | ($files | as_set) as $file_set
+    | $entries | map(
+        . as $e
+        | .pair = ($e.file + "\t" + $e.test)
+        | .problems = [
+            (if $ac_set[$e.ac] then empty else "the story has no such AC" end),
+            (if $file_set[$e.file] | not then "the file is not a discovered test file"
+             elif $found[.pair] | not then "the file has no test with that name"
+             else empty end)
+          ])
+    ' "$_TEST_PAIRS" > "$_MAP_CHECK"
+  jq -r '.[] | select(.problems == []) | .ac + "\t" + .pair' "$_MAP_CHECK" > "$_MAP_PAIRS"
+  jq -c '.[] | select(.problems != [])
+    | {rule: "ac-coverage-map", severity: "critical", blocking: true,
+       message: ("test-ac-map.json entry does not match: AC \(.ac), file \(.file), test \"\(.test)\": "
+         + (.problems | join("; ")))}' "$_MAP_CHECK" > "$_WORKDIR/map-findings"
+  if [ -s "$_WORKDIR/map-findings" ]; then
+    cat "$_WORKDIR/map-findings" >> "$_FINDINGS"
+    _has_blocking_finding=1
+  fi
+fi
+
 # Build the attribution regex for the story key (ERE).
 # A story key is attributed when it is preceded by start or non-alphanumeric
 # and followed by end or a non-digit.
@@ -720,7 +815,7 @@ _attr_re="(^|[^[:alnum:]])${_key_re}([^0-9]|$)"
 
 # Phase 2: single awk pass — attribution check, primary + fallback matching,
 # and unattributed NDJSON emission.  Reads the patterns file first (ARGV[1]),
-# then all test pairs (ARGV[2]).
+# then the confirmed map entries (ARGV[2]), then all test pairs (ARGV[3]).
 : > "$_NDJSON_UNATTR"
 
 awk -F '\t' \
@@ -864,14 +959,25 @@ FILENAME == ARGV[1] {
   next
 }
 
-# Phase 2: read ALL test pairs (second file argument)
+# Confirmed map entries (second file argument): ac_id, then the pair line
+FILENAME == ARGV[2] {
+  _pair = substr($0, length($1) + 2)
+  mapped[_pair] = 1
+  mapped_ac[$1, _pair] = 1
+  next
+}
+
+# Phase 2: read ALL test pairs (third file argument)
 {
   tf = $1
   ident = $2
   if (tf == "") next
 
-  # Attribution check: story key bounded by non-alnum start and non-digit end
-  if (match(tf, attr_re) || match(ident, attr_re)) {
+  # Attribution check: story key bounded by non-alnum start and non-digit end,
+  # or listed in the map. A map entry counts only for the AC it names; the AC
+  # matching below stays reserved for pairs that carry the story key.
+  keyed = (match(tf, attr_re) || match(ident, attr_re))
+  if (keyed || ($0 in mapped)) {
     # Attributed pair — match against AC patterns
     nident_done = 0
     nident = ""
@@ -883,15 +989,20 @@ FILENAME == ARGV[1] {
       # the search continues so an independent occurrence elsewhere in
       # the same name still credits the shorter AC.
       _matched_a = 0
-      if (match_boundary(tf, a)) {
+      if (keyed && match_boundary(tf, a)) {
         _matched_a = 1
       }
-      if (!_matched_a && match_boundary(ident, a)) {
+      if (keyed && !_matched_a && match_boundary(ident, a)) {
         _matched_a = 1
+      }
+      # Not matched by its name: the map may list it, counted once per AC.
+      if (!_matched_a && ((ac_ids[a], $0) in mapped_ac)) {
+        _matched_a = 1
+        delete mapped_ac[ac_ids[a], $0]
       }
       if (_matched_a) {
         prim_count[a]++
-      } else if (ac_fb[a] == "1" && prim_count[a] == 0) {
+      } else if (keyed && ac_fb[a] == "1" && prim_count[a] == 0) {
         # Fallback: only if no primary match yet
         if (!nident_done) {
           nident = norm_ident(ident)
@@ -915,7 +1026,7 @@ END {
     print ac_ids[a] "\t" prim_count[a] "\t" fb_count[a] "\t" ac_edge[a]
   }
 }
-' "$_PATTERNS_FINAL" "$_TEST_PAIRS" > "$_MATCH_OUT"
+' "$_PATTERNS_FINAL" "$_MAP_PAIRS" "$_TEST_PAIRS" > "$_MATCH_OUT"
 
 # Phase 3: read awk output and write results/findings.
 # is_edge is carried in the awk output — no re-read of _AC_LIST needed.

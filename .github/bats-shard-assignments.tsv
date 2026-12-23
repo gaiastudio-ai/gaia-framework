@@ -867,6 +867,7 @@
 1	test-strategy-tool-coverage.bats	3
 5	robot-framework-adapter.bats	3
 5	qa-tests-phase3a-collect.bats	11
+5	qa-tests-test-ac-map.bats	3
 1	sprint-plan-doc-and-gates.bats	16
 4	dev-story-activate-story-sprint.bats	3
 4	test-automate-check-merged.bats	8

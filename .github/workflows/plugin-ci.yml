@@ -1271,6 +1271,10 @@ jobs:
           bats plugins/gaia/tests/qa-tests-phase3a-collect.bats
           echo "::endgroup::"
 
+          echo "::group::qa-tests-test-ac-map.bats"
+          bats plugins/gaia/tests/qa-tests-test-ac-map.bats
+          echo "::endgroup::"
+
           # --- Lock helper reaper overlap regression and race stability ---
           # Must run under native macOS bash 3.2 + BSD tools, with NO skips.
           # The GAIA_CI_MACOS_BASH32 env var is set so tests can assert the
