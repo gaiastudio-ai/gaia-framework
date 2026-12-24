@@ -171,9 +171,32 @@ Exit semantics: exit 0 always writes `analysis-results.json` (even with an error
 
      - An entry counts as a primary match for the AC it names, and for no other AC, when discovery finds the file under `--test-dir` and the test name is in it. List a test once per AC it covers. A test that both the map and the story key attribute to an AC is counted once.
      - An entry whose file is not discovered, whose test name is not in that file, or whose AC is not in the story covers nothing and gives a blocking `ac-coverage-map` finding that names all three fields. Correct or remove stale entries.
+     - An entry may also name a commit in `ref`; see the next item. Without `ref`, only files discovered under `--test-dir` count.
      - A map that cannot be read, is not one valid JSON object, has no `entries` array, or has an entry without one of the fields fails the analyzer: the check is errored, names the map file and the problem, and the resolver returns BLOCKED. A broken map is never treated as an empty one.
      - Without a map only the story key attributes tests. The map is read only from the directory of a story file named `story.md`; a story file with another name (the older layouts without a story folder) has no map, and a `test-ac-map.json` anywhere else is ignored.
      - The map adds attribution only. An AC without Given/When/Then structure stays skipped, and discovery errors still fail the check.
+
+   - **Test files of the integration branch (`ref`).** Use this only for a story that merged before the guard for one of its criteria existed: the guard and its tests are on the integration branch, not in the story's own tree. The map entry then names the commit that holds the test file, as a full 40-character id:
+
+     ```json
+     {"entries": [{"ac": "AC1", "file": "tests/guard.bats", "test": "the guard reports a forbidden word", "ref": "<full commit id>"}]}
+     ```
+
+     The guard's tests say nothing about the story's change, so the entry also needs a recorded guard run over that change. The developer records it before the review (the review fork does not write files):
+
+     ```bash
+     ${CLAUDE_PLUGIN_ROOT}/skills/gaia-qa-tests/scripts/record-guard-run.sh \
+       --story-file {story_file_path} --repo {code_tree} \
+       --ref {full commit id} --test-file tests/guard.bats \
+       --base {commit before the change} --head {reviewed commit} \
+       -- scripts/guard.sh --repo {repo} --base {base} --head {head}
+     ```
+
+     - Type `{repo}`, `{base}` and `{head}` after `--` literally: the script replaces them, and `{base}` and `{head}` are required. It runs the guard as it is at the ref, without changing the work tree, and adds the command, ref, base, head, exit code, output hash and time to `guard-runs.json` next to `story.md`. Exit 0: recorded, the guard passed. Exit 1: recorded, the guard failed. Exit 2: nothing recorded.
+     - The entry counts for the AC it names when all of this holds: the ref is on the first branch of the promotion chain (the branch on `origin` when there is one); the file at that commit matches the stack's test-file patterns and has the named test; and the latest recorded run for that file, ref and reviewed commit has exit code 0, a guard script that exists at the ref, and an accepted base. The base in the latest review packet of the reviewed commit is always accepted. The first parent of the reviewed commit is accepted only when that commit is on the integration branch; otherwise it could leave out earlier commits of the story.
+     - Everything is read with git commands that fetch nothing and change nothing. Each counted entry is listed in `integration_branch_tests[]` of the check with `source: "integration-branch"`, the branch, the ref and the guard run.
+     - **Run the recorded guard again.** The analyzer checks the record, not that the run took place, so the reviewer MUST repeat it for every entry in `integration_branch_tests[]` during Phase 3B and compare. First check that the guard in `guard_run.command` is the one the named test covers. Then run `record-guard-run.sh` with the recorded ref, test file, base, head and command, and with a copy of `story.md` in a new temporary directory as `--story-file`, so that the story folder is not written to. The new run must have exit code 0, and its `exit_code` and `output_sha256` must equal the recorded ones. A wrong guard, a run that cannot be repeated, or another exit code is a Critical finding. When only the hash differs, read the output: it is a Critical finding unless the output shows a harmless cause, such as a path or a time, which the report then states. The report gives both results for each entry.
+     - In every other case the entry covers nothing and gives a blocking `ac-coverage-map` finding with the reason, including a record that is missing or not in the format of the script. It is never counted as an entry without a `ref`. Do not write `guard-runs.json` by hand.
 
 4. **Primary vs edge-case differential weighting.** Primary AC gap → blocking finding. Edge-case AC gap → non-blocking finding (Warning). An edge-case NOT MET AC is ALWAYS Warning (NEVER Critical).
 
