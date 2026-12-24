@@ -456,3 +456,76 @@ _check_unsupported() {
     [ -z "$stderr" ] || { echo "$pair: $stderr"; return 1; }
   done
 }
+
+# ---------------------------------------------------------------------------
+# A config that cannot be read or parsed: file markers, and one note.
+# ---------------------------------------------------------------------------
+
+# _stub_strict_yq — a yq that parses a one-line probe on stdin and rejects every
+# file, so the test does not depend on the yq of the host.
+_stub_strict_yq() {
+  mkdir -p "$TEST_TMP/strict-yq"
+  printf '%s\n' '#!/usr/bin/env bash' 'for last in "$@"; do :; done' \
+    '[ "$last" = "-" ] && { echo 1; exit 0; }' 'exit 1' > "$TEST_TMP/strict-yq/yq"
+  chmod +x "$TEST_TMP/strict-yq/yq"
+}
+
+_persona_strict_yq() {
+  run --separate-stderr env -u GAIA_SHARED_CONFIG PATH="$TEST_TMP/strict-yq:$PATH" "$SCRIPT" --project-root "$PROJ" --agents-dir "$AGENTS_DIR"
+}
+
+# _check_config_note <reason> <runner> — the one note with that reason, without
+# a marker (exit 2 as usual) and with one (the marker decides).
+_check_config_note() {
+  local note="load-stack-persona.sh: note: the project config $1, so only the file markers decide: $PROJ/.gaia/config/project-config.yaml"
+  rm -f "$PROJ/go.mod"
+  "$2"
+  [ "$status" -eq 2 ] || { echo "expected exit 2, got $status: $output"; return 1; }
+  [ "${stderr_lines[0]}" = "$note" ] || { echo "wrong note: $stderr"; return 1; }
+  [ "${stderr_lines[1]}" = "load-stack-persona.sh: unsupported stack: no canonical stack file detected under $PROJ" ] \
+    || { echo "usual message changed: $stderr"; return 1; }
+  [ "${#stderr_lines[@]}" -eq 2 ] || { echo "expected two stderr lines: $stderr"; return 1; }
+  : > "$PROJ/go.mod"
+  "$2"
+  [ "$status" -eq 0 ] || { echo "exit $status: $stderr"; return 1; }
+  [ "${lines[0]}" = "stack='go-dev'" ] || { echo "wrong stack: $output"; return 1; }
+  [ "$stderr" = "$note" ] || { echo "expected only the note: $stderr"; return 1; }
+}
+
+@test "unreadable config: file markers decide and one note says so" {
+  [ "$(id -u)" -ne 0 ] || skip "root can read every file"
+  _multi_project typescript
+  chmod 000 "$PROJ/.gaia/config/project-config.yaml"
+  _check_config_note "cannot be read" _persona
+  _check_config_note "cannot be read" _persona_no_yq
+}
+
+@test "malformed config: file markers decide and one note says so" {
+  _multi_project typescript
+  # The declared stack is still legible, but the file is not valid YAML.
+  printf 'platforms: [\n  : bad\n' >> "$PROJ/.gaia/config/project-config.yaml"
+  _stub_strict_yq
+  _check_config_note "is not valid YAML" _persona_strict_yq
+}
+
+@test "stacks list in a form that needs yq: without yq one note says so" {
+  _multi_project
+  printf 'stacks: [{name: api, language: typescript}]\n' > "$PROJ/.gaia/config/project-config.yaml"
+  _check_config_note "has a stacks list that cannot be read without yq" _persona_no_yq
+  local empty
+  for empty in '[]' '~' 'null' '# none yet'; do
+    printf 'stacks: %s\n' "$empty" > "$PROJ/.gaia/config/project-config.yaml"
+    _persona_no_yq
+    [ "$status" -eq 0 ] || { echo "$empty: exit $status: $stderr"; return 1; }
+    [ -z "$stderr" ] || { echo "$empty: $stderr"; return 1; }
+  done
+}
+
+@test "a config problem is silent when --stack names the stack" {
+  _multi_project
+  printf 'stacks: [\n' > "$PROJ/.gaia/config/project-config.yaml"
+  _persona --stack java-dev
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "stack='java-dev'" ]
+  [ -z "$stderr" ] || { echo "$stderr"; return 1; }
+}

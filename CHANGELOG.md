@@ -9,6 +9,24 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
 
 ## [Unreleased]
 
+### The stack declared in the project config chooses the developer persona
+
+#### Changed
+- The persona lookup now reads `stacks[].language` from `project-config.yaml`
+  (for example `typescript` gives the TypeScript developer). `--stack` and the
+  story's `stack:` field still come first; the file markers are used only when
+  the config gives no single answer. Before, the configured stack was never
+  used, and a project without file markers got exit 2. The developer in
+  `/gaia-dev-story` and the reviewer in the review skills can change for
+  projects whose configured language differs from their file markers.
+- **React Native projects that declare `language: TypeScript` now get the
+  TypeScript developer instead of the mobile developer**, which also changes
+  the tools the mobile review uses. To keep the mobile developer, set
+  `stack: mobile-dev` in the story file, or pass `--stack mobile-dev` to the
+  lookup.
+- When the project config cannot be read or is not valid YAML, the file markers
+  decide, and one line on stderr names the file and the problem.
+
 ### Shortened commit subjects keep a title word; unsupported stack languages are named
 
 #### Changed
