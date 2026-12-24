@@ -366,17 +366,23 @@ Phase 6 is the **persistence layer**. The fork CANNOT write — persistence is p
 
 **Malformed-payload handling.** On any of the above checks failing, the parent persists what it received with an explicit `[INCOMPLETE]` marker prepended to the report, and emits `verdict=BLOCKED` to `review-gate.sh`. Fork output untrustworthy → BLOCKED. The bats fixture covers this case explicitly.
 
-**Parent write — single-source path resolver.** The basename is the locked form `test-review-{story_key}.md` (no slug, no date suffix). Resolve the directory via the shared helper so all six review skills agree:
+**Parent write — single-source path resolver.** The basename is the locked form `test-review-{story_key}.md` (no slug, no date suffix; a `-passN` round suffix from round 2 on). Resolve the directory via the shared helper so all six review skills agree:
 
 ```bash
-REPORT_PATH="$(${CLAUDE_PLUGIN_ROOT}/scripts/resolve-review-report-path.sh --key {story_key} --type test-review)"
+# Number of the review round this report belongs to; exit 1 means that no round
+# is recorded yet (round 1). Any other failure must not reuse an earlier name.
+_round_info="$(${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh round-info --story {story_key})" \
+  || [ $? -eq 1 ] \
+  || { echo "cannot read the review round of {story_key} — refusing to write the report" >&2; exit 1; }
+ROUND="$(awk '$1 == "round_ordinal" { print $2 }' <<<"$_round_info")"
+REPORT_PATH="$(${CLAUDE_PLUGIN_ROOT}/scripts/resolve-review-report-path.sh --key {story_key} --type test-review --round "${ROUND:-1}")"
 ```
 
 Returns the per-story `…/epic-{slug}/{story_key}-{slug}/reviews/test-review-{story_key}.md` (`reviews/` created) when the story is in the new layout, else the legacy flat `.gaia/artifacts/implementation-artifacts/test-review-{story_key}.md`. Never the legacy `docs/implementation-artifacts/` path.
 
-**Per-story test-artifacts mirror.** In addition to the canonical implementation-artifacts review path above, the parent also writes a mirror under `.gaia/artifacts/test-artifacts/epic-{slug}/stories/{key}-{slug}/test-review.md` via `${CLAUDE_PLUGIN_ROOT}/scripts/lib/resolve-test-artifact-per-story.sh test-review {story_key} --write`. This is the mirror-symmetry layout extension (sister to atdd + test-automate-plan + qa-tests). The implementation-artifacts copy remains canonical for `review-gate.sh`; the test-artifacts mirror lets test-focused consumers find all per-story test outputs in ONE place. Execution-evidence under `.gaia/state/review-work/<KEY>/` is NOT migrated here — that runtime-state split is deferred to a follow-up.
+**Per-story test-artifacts mirror.** In addition to the canonical implementation-artifacts review path above, the parent also writes a mirror under `.gaia/artifacts/test-artifacts/epic-{slug}/stories/{key}-{slug}/test-review.md` via `${CLAUDE_PLUGIN_ROOT}/scripts/lib/resolve-test-artifact-per-story.sh test-review {story_key} --write`. This is the mirror-symmetry layout extension (sister to atdd + test-automate-plan + qa-tests). The implementation-artifacts copy remains canonical for `review-gate.sh`; the test-artifacts mirror lets test-focused consumers find all per-story test outputs in ONE place. Execution-evidence under `.gaia/state/review-work/<KEY>/` is NOT migrated here — that runtime-state split is deferred to a follow-up. The mirror always holds the latest round's content and is never round-suffixed; only the canonical report under `reviews/` is.
 
-**Re-run handling.** Parent **overwrites** the existing review file on re-run (latest verdict wins). No append, no version-suffix. The `review-gate.sh` row update is the source of truth for verdict history if needed.
+**Re-run handling.** Reports of earlier rounds are kept. Round 1 has the plain name; round N (N >= 2) is written to `test-review-{story_key}-passN.md`. The block above reads the number from `round_ordinal`: the open round, or the next one when the last round is finished. A re-run within the same round, or a standalone run while no round is recorded, replaces that round's report with the latest content. The Review Gate keeps one row per gate, updated in place to point at the latest round's report. Do not call `record-round-report` here: `/gaia-run-all-reviews` records each gate's report.
 
 **Gate row update.** Parent invokes the individual gate update with the story worktree's HEAD SHA, the absolute report path, and execution-evidence (required for a PASSED verdict on this test-execution gate; a FAILED verdict from a pass that executed no tests is recorded with the report alone).
 

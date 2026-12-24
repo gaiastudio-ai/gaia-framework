@@ -99,6 +99,7 @@
           <tr><td>Merged-story evidence and report</td><td>The project's review state directory, or <code>--out-dir</code></td><td>Named per story and per commit (<code>--check-merged</code> only).</td></tr>
           <tr><td>Review Gate update</td><td>Story file</td><td>Test Automation row set to PASSED (default mode only).</td></tr>
         </tbody></table>
+        <p>Reports of earlier rounds are kept. The first review round writes <code>test-automate-review-&lt;key&gt;.md</code>; round N (2 or higher) writes <code>test-automate-review-&lt;key&gt;-passN.md</code>. The report of <code>--check-merged</code> follows the same rule when <code>--round</code> is given, and names the time of its run, so the same commit can be checked again in a later round. The plan file and the evidence file have one name and hold the latest run.</p>
         <p>Findings are recorded in a shared per-story findings register. The verdict rule uses the register: a gate is failed only when an unresolved blocker that this gate raised or rated exists. Open blockers of other gates are reported but do not fail it. A PASSED verdict is refused while the gate has an unresolved blocker of its own. The shared rubric defines severity levels, the blocker definition, and the verdict rule.</p>
       </section>
 

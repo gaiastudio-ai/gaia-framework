@@ -329,9 +329,21 @@ Phase 6 is the **persistence layer**. The fork CANNOT write — persistence is p
 
 **Malformed-payload handling.** On any of the above checks failing, the parent persists what it received with an explicit `[INCOMPLETE]` marker prepended to the report, and emits `verdict=BLOCKED` to `review-gate.sh`. Fork output untrustworthy → BLOCKED. The bats fixture covers this case explicitly.
 
-**Parent write to locked path.** The parent context writes the rendered report to `.gaia/artifacts/implementation-artifacts/performance-review-{story_key}.md` per the naming convention. The path is **locked**: `performance-review-{story_key}.md` — no slug, no date suffix.
+**Parent write — single-source path resolver.** The basename is the locked form `performance-review-{story_key}.md` (no slug, no date suffix; a `-passN` round suffix from round 2 on). Resolve the path via the shared helper:
 
-**Re-run handling.** Parent **overwrites** the existing review file on re-run (latest verdict wins). No append, no version-suffix. The `review-gate.sh` row update is the source of truth for verdict history if needed.
+```bash
+# Number of the review round this report belongs to; exit 1 means that no round
+# is recorded yet (round 1). Any other failure must not reuse an earlier name.
+_round_info="$(${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh round-info --story {story_key})" \
+  || [ $? -eq 1 ] \
+  || { echo "cannot read the review round of {story_key} — refusing to write the report" >&2; exit 1; }
+ROUND="$(awk '$1 == "round_ordinal" { print $2 }' <<<"$_round_info")"
+REPORT_PATH="$(${CLAUDE_PLUGIN_ROOT}/scripts/resolve-review-report-path.sh --key {story_key} --type performance-review --round "${ROUND:-1}")"
+```
+
+This is the per-story `reviews/` home (created) for a story in the per-story layout, else the legacy flat `.gaia/artifacts/implementation-artifacts/performance-review-{story_key}.md`. The parent context writes the rendered report to `$REPORT_PATH`.
+
+**Re-run handling.** Reports of earlier rounds are kept. Round 1 has the plain name; round N (N >= 2) is written to `performance-review-{story_key}-passN.md`. The block above reads the number from `round_ordinal`: the open round, or the next one when the last round is finished. A re-run within the same round, or a standalone run while no round is recorded, replaces that round's report with the latest content. The Review Gate keeps one row per gate, updated in place to point at the latest round's report. Do not call `record-round-report` here: `/gaia-run-all-reviews` records each gate's report.
 
 **Gate row update.** Parent invokes the individual gate update with the story worktree's HEAD SHA and the absolute report path. When `--worktree <path>` was passed by the orchestrator, `STORY_WORKTREE_PATH` is set to that value. When running standalone (no `--worktree`), resolve the worktree deterministically: (1) the dev-story checkpoint `worktree_path` for this story key, (2) the `git worktree list --porcelain` entry on a branch of the story, (3) refuse with a clear message. A branch belongs to the story when it is `feat/`, `feature/`, `fix/`, `hotfix/` or `bugfix/`, then the story key in any letter case, then `-` or the end of the name; `review-order.sh check-worktree` applies that one rule to every worktree, given or found, so a branch of another story (a longer or shorter key) or a branch that names no story is refused. A merged story with no worktree passes `--commit <sha>` instead of `--worktree`: `review-order.sh commit-checkout` refuses a commit that is not on the integration branch (the first promotion-chain branch), otherwise prints an unchanged, detached checkout of that commit, the row is bound to that commit, and the checkout is removed after the row is recorded. A checkout that the review changed is refused and kept. If `STORY_WORKTREE_PATH` is unset, empty, or does not resolve to a valid commit after resolution, the gate write MUST fail explicitly — never fall back silently to the current working directory or `PROJECT_PATH`.
 

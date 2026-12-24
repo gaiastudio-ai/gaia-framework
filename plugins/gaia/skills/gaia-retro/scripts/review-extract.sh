@@ -10,6 +10,7 @@
 #   * Glob {code-review,security-review,qa-tests,performance-review}-*.md under impl-dir.
 #   * Filter to artifacts whose YAML frontmatter sprint_id matches the input.
 #   * Extract "**Verdict:** <VALUE>" lines. Missing / truncated → "UNKNOWN".
+#   * Keep the latest review round per gate and story (highest -pass<N>).
 #   * Print a markdown block listing each artifact + its verdict + a parse note
 #     when applicable. When no artifacts match, print an explicit "no review
 #     artifacts for sprint <id>" line.
@@ -242,6 +243,29 @@ if [ "${#matched[@]}" -eq 0 ]; then
   emit_block "_no review artifacts for sprint ${SPRINT_ID}_ (empty findings)"
   exit 0
 fi
+
+# Keep one report per gate and story: the latest review round's, which is the
+# highest -pass<N>, else the plain name (round 1). Any other name is kept as is.
+_latest=()
+while IFS= read -r art; do
+  _latest+=("$art")
+done < <(printf '%s\n' "${matched[@]}" | awk '
+  {
+    line[NR] = $0
+    name = $0; sub(/^.*\//, "", name)
+    if (name !~ /-E[0-9]+-S[0-9]+(-pass[0-9]+)?\.md$/) { keep[NR] = 1; next }
+    n = 2; group = name; sub(/\.md$/, "", group)
+    if (match(group, /-pass[0-9]+$/)) {
+      n = 2 * substr(group, RSTART + 5) + 1
+      group = substr(group, 1, RSTART - 1)
+    }
+    if (!(group in best) || n >= best[group]) { best[group] = n; at[group] = NR }
+  }
+  END {
+    for (g in at) keep[at[g]] = 1
+    for (i = 1; i <= NR; i++) if (i in keep) print line[i]
+  }')
+matched=("${_latest[@]}")
 
 emit_block "| artifact | verdict | note |"
 printf '|---|---|---|\n'

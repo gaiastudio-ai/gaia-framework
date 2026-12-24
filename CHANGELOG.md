@@ -9,6 +9,27 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
 
 ## [Unreleased]
 
+### Review reports of earlier rounds are kept
+
+#### Changed
+- From the second review round on, each per-story review report gets a round
+  suffix, for example `code-review-<key>-pass2.md`, instead of replacing the
+  report of the round before. The first round keeps the plain name. A re-run
+  within one round still replaces that round's report.
+- `resolve-review-report-path.sh` accepts `--round <N>`, and
+  `register-write.sh round-info` prints `round_ordinal`, the number of the
+  round a report written now belongs to.
+- The review summary links the latest round's report of each gate, and the
+  retrospective counts each gate once per story.
+- **The mobile review report is now named `mobile-review-<key>.md`** (before:
+  `<key>-mobile-review.md`).
+
+#### Fixed
+- Checking the same merged commit again in a later review round wrote a report
+  identical to the first one, so the round could not record it ("report already
+  recorded on another round"). The `--check-merged` report now names its run,
+  and takes `--run-id` and `--round`. Reusing an old report is still refused.
+
 ### The stack declared in the project config chooses the developer persona
 
 #### Changed
