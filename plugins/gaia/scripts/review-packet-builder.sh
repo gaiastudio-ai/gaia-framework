@@ -25,6 +25,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/lib/gaia-paths.sh"
 # shellcheck source=lib/escape-boundary-markers.sh
 . "$SCRIPT_DIR/lib/escape-boundary-markers.sh"
+# shellcheck source=lib/diff-base.sh
+. "$SCRIPT_DIR/lib/diff-base.sh"
 
 _rpb_log()  { printf 'review-packet-builder: %s\n' "$*" >&2; }
 _rpb_die()  { local rc="$1"; shift; _rpb_log "$@"; exit "$rc"; }
@@ -158,7 +160,9 @@ _rpb_resolve_base_sha() {
   fi
 
   # First round (or no earlier round that is not abandoned): base =
-  # merge-base with first promotion-chain branch.
+  # merge-base with first promotion-chain branch. When the head is already
+  # on that branch (a merged commit), the merge base is the head itself and
+  # the head's first parent is used instead; a root commit has no base.
   local head_sha
   head_sha="$(printf '%s' "$rounds_json" | jq -r --argjson idx "$this_idx" '.[$idx].commit_sha')" || return 1
 
@@ -179,7 +183,12 @@ _rpb_resolve_base_sha() {
   local mb
   mb="$(git -C "$repo" merge-base "$head_sha" "origin/$base_branch" 2>/dev/null)" || \
   mb="$(git -C "$repo" merge-base "$head_sha" "$base_branch" 2>/dev/null)" || return 1
-  printf '%s\n' "$mb"
+  local base_out
+  base_out="$(diff_base_first_parent_when_merged "$repo" "$mb" "$head_sha")" || {
+    _rpb_log "WARNING: $base_out"
+    return 1
+  }
+  printf '%s\n' "$base_out"
 }
 
 # _rpb_resolve_head_sha — get the head SHA for a run_id from the register.
