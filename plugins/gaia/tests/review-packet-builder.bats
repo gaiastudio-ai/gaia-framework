@@ -220,7 +220,7 @@ _run_builder() {
   chmod +x "$run_dir/review-packet-builder.sh"
 
   # Link libraries
-  for lib in escape-boundary-markers.sh gaia-paths.sh docker-runner.sh; do
+  for lib in escape-boundary-markers.sh gaia-paths.sh docker-runner.sh diff-base.sh; do
     [ -f "$SCRIPTS_DIR/lib/$lib" ] && cp "$SCRIPTS_DIR/lib/$lib" "$run_dir/lib/$lib"
   done
 
@@ -327,7 +327,7 @@ YAML
   mkdir -p "$run_dir/../skills/gaia-dev-story/scripts"
   cp "$SCRIPT" "$run_dir/review-packet-builder.sh"
   chmod +x "$run_dir/review-packet-builder.sh"
-  for lib in escape-boundary-markers.sh gaia-paths.sh docker-runner.sh; do
+  for lib in escape-boundary-markers.sh gaia-paths.sh docker-runner.sh diff-base.sh; do
     [ -f "$SCRIPTS_DIR/lib/$lib" ] && cp "$SCRIPTS_DIR/lib/$lib" "$run_dir/lib/$lib"
   done
   cp "$STUBS/resolve-story-file.sh" "$run_dir/resolve-story-file.sh"
@@ -977,7 +977,7 @@ STUB
   mkdir -p "$run_dir/../skills/gaia-dev-story/scripts"
   cp "$SCRIPT" "$run_dir/review-packet-builder.sh"
   chmod +x "$run_dir/review-packet-builder.sh"
-  for lib in escape-boundary-markers.sh gaia-paths.sh docker-runner.sh; do
+  for lib in escape-boundary-markers.sh gaia-paths.sh docker-runner.sh diff-base.sh; do
     [ -f "$SCRIPTS_DIR/lib/$lib" ] && cp "$SCRIPTS_DIR/lib/$lib" "$run_dir/lib/$lib"
   done
   cp "$STUBS/resolve-story-file.sh" "$run_dir/resolve-story-file.sh"
@@ -1222,7 +1222,7 @@ JSON
   mkdir -p "$run_dir/lib" "$run_dir/../skills/gaia-dev-story/scripts"
   cp "$SCRIPT" "$run_dir/review-packet-builder.sh"
   chmod +x "$run_dir/review-packet-builder.sh"
-  for lib in escape-boundary-markers.sh gaia-paths.sh docker-runner.sh; do
+  for lib in escape-boundary-markers.sh gaia-paths.sh docker-runner.sh diff-base.sh; do
     [ -f "$SCRIPTS_DIR/lib/$lib" ] && cp "$SCRIPTS_DIR/lib/$lib" "$run_dir/lib/$lib"
   done
   cp "$SCRIPTS_DIR/resolve-story-file.sh" "$run_dir/resolve-story-file.sh"
@@ -1267,7 +1267,7 @@ JSON
   mkdir -p "$run_dir/lib" "$run_dir/../skills/gaia-dev-story/scripts"
   cp "$SCRIPT" "$run_dir/review-packet-builder.sh"
   chmod +x "$run_dir/review-packet-builder.sh"
-  for lib in escape-boundary-markers.sh gaia-paths.sh docker-runner.sh; do
+  for lib in escape-boundary-markers.sh gaia-paths.sh docker-runner.sh diff-base.sh; do
     [ -f "$SCRIPTS_DIR/lib/$lib" ] && cp "$SCRIPTS_DIR/lib/$lib" "$run_dir/lib/$lib"
   done
   cp "$SCRIPTS_DIR/resolve-story-file.sh" "$run_dir/resolve-story-file.sh"
@@ -1319,7 +1319,7 @@ JSON
   mkdir -p "$run_dir/lib" "$run_dir/../skills/gaia-dev-story/scripts"
   cp "$SCRIPT" "$run_dir/review-packet-builder.sh"
   chmod +x "$run_dir/review-packet-builder.sh"
-  for lib in escape-boundary-markers.sh gaia-paths.sh docker-runner.sh; do
+  for lib in escape-boundary-markers.sh gaia-paths.sh docker-runner.sh diff-base.sh; do
     [ -f "$SCRIPTS_DIR/lib/$lib" ] && cp "$SCRIPTS_DIR/lib/$lib" "$run_dir/lib/$lib"
   done
   cp "$SCRIPTS_DIR/resolve-story-file.sh" "$run_dir/resolve-story-file.sh"
@@ -1427,7 +1427,7 @@ JSON
   mkdir -p "$run_dir/lib" "$run_dir/../skills/gaia-dev-story/scripts"
   cp "$SCRIPT" "$run_dir/review-packet-builder.sh"
   chmod +x "$run_dir/review-packet-builder.sh"
-  for lib in escape-boundary-markers.sh gaia-paths.sh docker-runner.sh; do
+  for lib in escape-boundary-markers.sh gaia-paths.sh docker-runner.sh diff-base.sh; do
     [ -f "$SCRIPTS_DIR/lib/$lib" ] && cp "$SCRIPTS_DIR/lib/$lib" "$run_dir/lib/$lib"
   done
   cp "$SCRIPTS_DIR/resolve-story-file.sh" "$run_dir/resolve-story-file.sh"
@@ -1918,4 +1918,177 @@ YAML
   _prev_section "$packet" | grep -q '6102'
   ! _prev_section "$packet" | grep -q '7201'
   ! _prev_section "$packet" | grep -q '7202'
+}
+
+# ── Diff base for a head that is already on the integration branch ───
+
+# _record_lint_diff: replace the lint stub with one that records the
+# --diff range it was given in $LINT_DIFF_FILE.
+_record_lint_diff() {
+  export LINT_DIFF_FILE="$TEST_TMP/lint-diff.txt"
+  cat > "$LINT_STUB/lint-pack.sh" <<'STUB'
+#!/usr/bin/env bash
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --diff) printf '%s\n' "$2" > "$LINT_DIFF_FILE"; shift 2 ;;
+    --report) printf '{"findings":[]}\n' > "$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+exit 0
+STUB
+  chmod +x "$LINT_STUB/lint-pack.sh"
+}
+
+_diff_section() {
+  sed -n '/^## Diff/,/^## Files/p' "$1"
+}
+
+# _register_head <sha>: a single first round at <sha>.
+_register_head() {
+  cat > "$REGISTER_FILE" <<YAML
+rounds:
+  - run_id: "run-1"
+    commit_sha: "$1"
+    status: "in-progress"
+YAML
+}
+
+@test "a squash-merged head on the integration branch diffs against its first parent" {
+  # The story's commit is now the integration branch tip, checked out detached.
+  git -C "$REPO" branch -f staging "$HEAD_SHA"
+  git -C "$REPO" checkout -q --detach "$HEAD_SHA"
+  _record_lint_diff
+
+  _run_builder
+  [ "$status" -eq 0 ]
+
+  local packet="$STORY_FOLDER/review-packet-1.md"
+  [ -f "$packet" ]
+  grep -q "^base_sha: $BASE_SHA\$" "$packet"
+  grep -q "^head_sha: $HEAD_SHA\$" "$packet"
+  _files_section "$packet" | grep -q 'alpha.txt'
+  _files_section "$packet" | grep -q 'beta.txt'
+  _files_section "$packet" | grep -q 'gamma.txt'
+  _diff_section "$packet" | grep -q '^+a$'
+  [ "$(cat "$LINT_DIFF_FILE")" = "$BASE_SHA...$HEAD_SHA" ]
+}
+
+@test "a merge-commit head on the integration branch diffs against its first parent" {
+  local feature integ_sha merge_sha
+  feature="$(git -C "$REPO" symbolic-ref --short HEAD)"
+  git -C "$REPO" checkout -q staging
+  printf 'd\n' > "$REPO/delta.txt"
+  git -C "$REPO" add delta.txt
+  git -C "$REPO" commit -q -m "integration work"
+  integ_sha="$(git -C "$REPO" rev-parse HEAD)"
+  git -C "$REPO" merge -q --no-ff -m "merge story" "$feature"
+  merge_sha="$(git -C "$REPO" rev-parse HEAD)"
+  git -C "$REPO" checkout -q --detach "$merge_sha"
+  _register_head "$merge_sha"
+  _record_lint_diff
+
+  _run_builder
+  [ "$status" -eq 0 ]
+
+  local packet="$STORY_FOLDER/review-packet-1.md"
+  grep -q "^base_sha: $integ_sha\$" "$packet"
+  grep -q "^head_sha: $merge_sha\$" "$packet"
+  _files_section "$packet" | grep -q 'alpha.txt'
+  _files_section "$packet" | grep -q 'gamma.txt'
+  # The integration side of the merge is not part of the story's change.
+  ! _files_section "$packet" | grep -q 'delta.txt'
+  [ "$(cat "$LINT_DIFF_FILE")" = "$integ_sha...$merge_sha" ]
+}
+
+@test "an unmerged story head still diffs against the merge base with the integration branch" {
+  # The integration branch moves on after the story branched off it.
+  local feature
+  feature="$(git -C "$REPO" symbolic-ref --short HEAD)"
+  git -C "$REPO" checkout -q staging
+  printf 'd\n' > "$REPO/delta.txt"
+  git -C "$REPO" add delta.txt
+  git -C "$REPO" commit -q -m "integration work"
+  git -C "$REPO" checkout -q "$feature"
+  _record_lint_diff
+
+  _run_builder
+  [ "$status" -eq 0 ]
+
+  local packet="$STORY_FOLDER/review-packet-1.md"
+  grep -q "^base_sha: $BASE_SHA\$" "$packet"
+  _files_section "$packet" | grep -q 'alpha.txt'
+  ! _files_section "$packet" | grep -q 'delta.txt'
+  [ "$(cat "$LINT_DIFF_FILE")" = "$BASE_SHA...$HEAD_SHA" ]
+}
+
+@test "a later round on a merged head still diffs against the earlier round commit" {
+  printf 'e\n' > "$REPO/epsilon.txt"
+  git -C "$REPO" add epsilon.txt
+  git -C "$REPO" commit -q -m "follow-up"
+  local next_sha
+  next_sha="$(git -C "$REPO" rev-parse HEAD)"
+  git -C "$REPO" branch -f staging "$next_sha"
+  git -C "$REPO" checkout -q --detach "$next_sha"
+  cat > "$REGISTER_FILE" <<YAML
+rounds:
+  - run_id: "run-1"
+    commit_sha: "$BASE_SHA"
+    status: "complete"
+  - run_id: "run-2"
+    commit_sha: "$next_sha"
+    status: "in-progress"
+YAML
+  _copy_evidence_for run-2
+
+  _run_builder --run-id run-2
+  [ "$status" -eq 0 ]
+
+  # The earlier round's commit wins over the first parent of the head.
+  local packet="$STORY_FOLDER/review-packet-2.md"
+  grep -q "^base_sha: $BASE_SHA\$" "$packet"
+  _files_section "$packet" | grep -q 'alpha.txt'
+  _files_section "$packet" | grep -q 'epsilon.txt'
+}
+
+@test "a root commit on the integration branch has no diff base and warns" {
+  # The head is the repository's first commit and the integration tip.
+  _register_head "$BASE_SHA"
+
+  _run_builder
+  [ "$status" -eq 6 ]
+  [[ "$output" == *"WARNING: no resolvable diff base"* ]]
+  [ ! -f "$STORY_FOLDER/review-packet-1.md" ]
+}
+
+@test "diff_base_first_parent_when_merged keeps the merge base of an unmerged head" {
+  . "$SCRIPTS_DIR/lib/diff-base.sh"
+  run diff_base_first_parent_when_merged "$REPO" "$BASE_SHA" "$HEAD_SHA"
+  [ "$status" -eq 0 ]
+  [ "$output" = "$BASE_SHA" ]
+}
+
+@test "diff_base_first_parent_when_merged gives the first parent when the merge base is the head" {
+  . "$SCRIPTS_DIR/lib/diff-base.sh"
+  run diff_base_first_parent_when_merged "$REPO" "$HEAD_SHA" "$HEAD_SHA"
+  [ "$status" -eq 0 ]
+  [ "$output" = "$BASE_SHA" ]
+  # An abbreviated or symbolic head names the same commit.
+  run diff_base_first_parent_when_merged "$REPO" "$HEAD_SHA" HEAD
+  [ "$status" -eq 0 ]
+  [ "$output" = "$BASE_SHA" ]
+}
+
+@test "diff_base_first_parent_when_merged refuses a root commit with no parent" {
+  . "$SCRIPTS_DIR/lib/diff-base.sh"
+  run diff_base_first_parent_when_merged "$REPO" "$BASE_SHA" "$BASE_SHA"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"no parent"* ]]
+}
+
+@test "diff_base_first_parent_when_merged refuses a commit it cannot read" {
+  . "$SCRIPTS_DIR/lib/diff-base.sh"
+  run diff_base_first_parent_when_merged "$REPO" "$BASE_SHA" 0000000000000000000000000000000000000001
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"cannot read"* ]]
 }

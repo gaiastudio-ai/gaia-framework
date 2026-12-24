@@ -284,7 +284,21 @@ elif [ -d "$REPO_PATH" ]; then
           ;;
         *)
           # Diff from the merge base to HEAD: the story's changed files.
+          # When HEAD is already on the integration branch (a merged
+          # commit), the merge base is HEAD itself: diff against HEAD's
+          # first parent instead, the same base the review packet uses.
           _base="$(git -C "$REPO_PATH" merge-base HEAD "$_base_id" 2>/dev/null)" || _base=""
+          if [ -n "$_base" ]; then
+            _parent_rc=0
+            _parent_out="$(diff_base_first_parent_when_merged "$REPO_PATH" "$_base" HEAD)" || _parent_rc=$?
+            if [ "$_parent_rc" -eq 0 ]; then
+              _base="$_parent_out"
+            else
+              _base=""
+              _resolved="$_parent_out"
+              _resolve_rc="$_parent_rc"
+            fi
+          fi
           ;;
       esac
     fi

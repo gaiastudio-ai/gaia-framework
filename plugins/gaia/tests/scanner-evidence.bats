@@ -1375,3 +1375,70 @@ STUB
   jq -e '.skipped_rules | length > 0' "$manifest_path"
   jq -e '.skipped_rules[] | select(. == "broken-rule")' "$manifest_path"
 }
+
+# --- Diff base for a head that is already on the integration branch ---
+
+@test "scanner evidence: a squash-merged head on the integration branch scans its own change" {
+  # The story commit becomes origin/main; the review runs on that commit.
+  git -C "$REPO_DIR" push -q origin HEAD:main 2>/dev/null
+  git -C "$REPO_DIR" fetch -q origin
+  git -C "$REPO_DIR" checkout -q --detach origin/main
+  _capture_adapter
+
+  PATH="$WORK_TMP/fakebin:$PATH" \
+    run --separate-stderr "$SCANNER_EVIDENCE" --story E999-S1 --run-id squash1 --repo "$REPO_DIR"
+  [ "$status" -eq 0 ]
+  jq -e '.complete == true' "$output"
+  [ "$(cat "$WORK_TMP/received-files.txt")" = "src/app.py" ]
+}
+
+@test "scanner evidence: a merge-commit head on the integration branch scans only the merged change" {
+  git -C "$REPO_DIR" checkout -q -b integ origin/main
+  printf 'other\n' > "$REPO_DIR/other.txt"
+  git -C "$REPO_DIR" add other.txt
+  git -C "$REPO_DIR" -c user.email=a@b -c user.name=a commit -qm "integration work"
+  git -C "$REPO_DIR" -c user.email=a@b -c user.name=a merge -q --no-ff -m "merge story" feat-test
+  git -C "$REPO_DIR" push -q origin HEAD:main 2>/dev/null
+  git -C "$REPO_DIR" fetch -q origin
+  git -C "$REPO_DIR" checkout -q --detach origin/main
+  _capture_adapter
+
+  PATH="$WORK_TMP/fakebin:$PATH" \
+    run --separate-stderr "$SCANNER_EVIDENCE" --story E999-S1 --run-id merge1 --repo "$REPO_DIR"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$WORK_TMP/received-files.txt")" = "src/app.py" ]
+}
+
+@test "scanner evidence: an unmerged story branch still diffs against the merge base" {
+  # origin/main moves on after the story branched off it.
+  git -C "$REPO_DIR" checkout -q -b integ origin/main
+  printf 'other\n' > "$REPO_DIR/other.txt"
+  git -C "$REPO_DIR" add other.txt
+  git -C "$REPO_DIR" -c user.email=a@b -c user.name=a commit -qm "integration work"
+  git -C "$REPO_DIR" push -q origin HEAD:main 2>/dev/null
+  git -C "$REPO_DIR" fetch -q origin
+  git -C "$REPO_DIR" checkout -q feat-test
+  _capture_adapter
+
+  PATH="$WORK_TMP/fakebin:$PATH" \
+    run --separate-stderr "$SCANNER_EVIDENCE" --story E999-S1 --run-id unmerged1 --repo "$REPO_DIR"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$WORK_TMP/received-files.txt")" = "src/app.py" ]
+}
+
+@test "scanner evidence: a root commit on the integration branch stays incomplete" {
+  local solo="$WORK_TMP/solo"
+  _solo_repo "$solo" story-line
+  git init --bare -q "$WORK_TMP/root.git"
+  git -C "$solo" remote add origin "$WORK_TMP/root.git"
+  git -C "$solo" push -q origin HEAD:main 2>/dev/null
+  git -C "$solo" fetch -q origin
+  git -C "$solo" checkout -q --detach origin/main
+
+  PATH="$WORK_TMP/fakebin:$PATH" \
+    run --separate-stderr "$SCANNER_EVIDENCE" --story E999-S1 --run-id root1 --repo "$solo"
+  [ "$status" -eq 2 ]
+  jq -e '.complete == false' "$output"
+  [[ "$stderr" == *"cannot resolve diff base"* ]]
+  [[ "$stderr" == *"no parent"* ]]
+}
