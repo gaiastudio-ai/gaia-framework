@@ -705,6 +705,7 @@ scripts-core	test-env-allowlist.bats
 scripts-core	test-manual-agent.bats
 scripts-core	test-policy-schema.bats
 scripts-core	test-policy-trigger-scope.bats
+scripts-core	test-review-evidence-contract.bats
 scripts-core	test-review-gate-plan-id.bats
 scripts-core	test-val-integration.bats
 scripts-core	tick-story-checkbox.bats

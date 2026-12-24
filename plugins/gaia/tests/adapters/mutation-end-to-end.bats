@@ -462,6 +462,12 @@ test_execution: {}'
   printf '%s\n' "$output"
   [ "$status" -eq 0 ]
   grep -q '| QA Tests | PASSED |' "$STORY_DIR/story.md"
+  # A passed Test Review uses the Test Automation evidence of the same
+  # commit: record Test Automation first, with evidence naming HEAD.
+  printf '{"head_sha":"%s","suites":[{"name":"unit","required":true,"exit_code":0,"pass_count":3,"fail_count":0,"timeout":false}],"skipped":false}\n' "$(_head)" > "$_gate_ev"
+  run bash -c "cd '$PROJ' && '$SCRIPTS/review-gate.sh' update --story $_FK --gate 'Test Automation' --verdict PASSED --report '$_gate_report' --execution-evidence '$_gate_ev'" # lint-pack:allow leaked-identifiers — fixture story key in test
+  printf '%s\n' "$output"
+  [ "$status" -eq 0 ]
   run bash -c "cd '$PROJ' && '$SCRIPTS/review-gate.sh' update --story $_FK --gate 'Test Review' --verdict PASSED --report '$_gate_report' --execution-evidence '$_gate_ev'" # lint-pack:allow leaked-identifiers — fixture story key in test
   [ "$status" -eq 0 ]
   grep -q '| Test Review | PASSED |' "$STORY_DIR/story.md"

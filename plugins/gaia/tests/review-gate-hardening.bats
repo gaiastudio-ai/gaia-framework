@@ -423,7 +423,7 @@ _extract_code_review_link() {
 
   run bash "$SCRIPT" update \
     --story "$STORY_KEY" \
-    --gate "Test Review" \
+    --gate "QA Tests" \
     --verdict PASSED \
     --report "$report" \
     --execution-evidence "$ev_file"
