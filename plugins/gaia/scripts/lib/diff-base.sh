@@ -133,3 +133,38 @@ diff_base_explicit() {
   printf '%s\tref %s\n' "$oid" "$ref"
   return 0
 }
+
+#   diff_base_first_parent_when_merged <repo> <merge-base> <head>
+#
+#   Turns the merge base of a review head with the integration branch into
+#   the diff base for that head. When the head is not on the integration
+#   branch the merge base is returned unchanged. When it is (the merge base
+#   is the head itself, as for a squash-merged or merge commit), the head's
+#   first parent is returned instead: for a squash merge and for a merge
+#   commit alike that is the integration branch just before the change, so
+#   the diff is the merged change rather than empty.
+#
+#   On success (exit 0) prints the full commit id of the base.
+#   On failure prints one line with the reason and exits 2: a commit that
+#   cannot be read, or a head that is a root commit with no parent.
+diff_base_first_parent_when_merged() {
+  local repo="$1" mb="$2" head="$3" mb_id head_id parent
+  mb_id="$(git -C "$repo" rev-parse --verify --quiet "$mb^{commit}" 2>/dev/null)" || {
+    printf 'cannot read the merge base %s\n' "$mb"
+    return 2
+  }
+  head_id="$(git -C "$repo" rev-parse --verify --quiet "$head^{commit}" 2>/dev/null)" || {
+    printf 'cannot read the head %s\n' "$head"
+    return 2
+  }
+  if [ "$mb_id" != "$head_id" ]; then
+    printf '%s\n' "$mb_id"
+    return 0
+  fi
+  parent="$(git -C "$repo" rev-parse --verify --quiet "$head_id^1^{commit}" 2>/dev/null)" || {
+    printf 'the head %s is on the integration branch and is a root commit with no parent to diff against\n' "$head_id"
+    return 2
+  }
+  printf '%s\n' "$parent"
+  return 0
+}
