@@ -83,9 +83,9 @@ _row() { grep -F "| $1 |" "$STORY"; }
 
 @test "PASSED is accepted when only another gate has an open blocker" {
   _add_blocker code-review "a"
-  _update "Test Review" PASSED
+  _update "QA Tests" PASSED
   [ "$status" -eq 0 ]
-  grep -q '| PASSED |' <<<"$(_row "Test Review")"
+  grep -q '| PASSED |' <<<"$(_row "QA Tests")"
 }
 
 @test "PASSED is accepted once the gate's blocker is resolved" {

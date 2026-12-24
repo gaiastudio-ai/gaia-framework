@@ -129,17 +129,17 @@ PROJECT_ROOT="${PROJECT_ROOT:?PROJECT_ROOT must be set to the project root}" ${C
   --execution-evidence "$EXECUTION_EVIDENCE_PATH"
 ```
 
-**Commit rule for a Test Automation PASSED.** `review-gate.sh` records it only when the evidence's `head_sha` is the full commit the row is bound to and a required suite executed at least one test. Evidence for another commit, evidence naming no commit, and any evidence on a host without `jq` are refused, and the row is left unchanged. FAILED and the other gates keep their own rules. Approving a plan is not a PASSED: it only approves the plan. `--report-missing-reason` records UNVERIFIED, never PASSED. The only bypass is `REVIEW_GATE_PROOF_OF_EXECUTION=off`, which turns off every proof check and exists for test fixtures.
+**Commit rule for a Test Automation PASSED.** `review-gate.sh` records it only when the evidence's `head_sha` is the full commit the row is bound to and a required suite executed at least one test. Evidence for another commit, evidence naming no commit, and any evidence on a host without `jq` are refused, and the row is left unchanged. FAILED and the other gates keep their own rules. This evidence also backs the Test Review row: a PASSED Test Review uses the Test Automation evidence of the same commit, so record this row first and pass the same file to the Test Review gate write. Approving a plan is not a PASSED: it only approves the plan. `--report-missing-reason` records UNVERIFIED, never PASSED. The only bypass is `REVIEW_GATE_PROOF_OF_EXECUTION=off`, which turns off every proof check and exists for test fixtures.
 
 ## Action Skill — Trigger Model
 
-`/gaia-test-automate` is an **action skill**, not a review skill. It is **excluded from the default `/gaia-run-all-reviews` sequence** and is only triggered by:
+`/gaia-test-automate` is an **action skill**, not a review skill. Its action flows (the Approval Gate and execution phase of the default flow, `--scaffold`, `--add-scenario`, `--mutation`) are **excluded from the `/gaia-run-all-reviews` sequence** and are only triggered by:
 
 1. **Explicit user invocation** — `/gaia-test-automate {story_key}` from the developer.
 2. **`/gaia-review-qa` gap findings** — when the QA review surfaces uncovered ACs in `qa-test-cases-{story_key}.json`, the orchestrator MAY invoke `/gaia-test-automate` to fill the gap.
 3. **`/gaia-review-test` failure findings** — when the Test Review fails on missing automation coverage for a P0 AC, the orchestrator MAY invoke `/gaia-test-automate` to land the missing automation.
 
-`/gaia-run-all-reviews` MUST NOT include `/gaia-test-automate` in its default canonical sequence (Code Review, QA Tests, Security Review, Test Review, Performance Review). The five review skills are evidence-collecting; `/gaia-test-automate` is action-taking and would otherwise mutate the codebase mid-review.
+`/gaia-run-all-reviews` runs this skill as its Test Automation slot only through a review-only entry point: `--check-merged` for a merged-commit checkout, or the read-only review (Review Phases 1–7, no Approval Gate, no execution phase) for a story worktree. It never runs an action flow, which would mutate the codebase mid-review.
 
 ### Two-phase action-skill nature
 

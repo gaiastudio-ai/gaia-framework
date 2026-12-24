@@ -83,6 +83,8 @@ This warning is shown once per session.
         <p>Heavy reviewers: QA Tests, Test Automation. Light reviewers: Code Review, Security Review, Test Review, Performance Review.</p>
         <p>When the limit is reached, a new heavy reviewer waits with bounded retry and jitter (default 600 seconds, overridable via <code>GAIA_REVIEW_SEMAPHORE_WAIT_SECS</code>). If the wait expires, the reviewer proceeds with a logged warning (fail open). Slots held by dead processes are reclaimed automatically.</p>
         <p>On upgrade the default of 4 takes effect immediately without any config change.</p>
+        <h3>Test Automation and Test Review evidence</h3>
+        <p>The Test Automation slot runs <code>/gaia-test-automate</code> only through a review-only entry point, never its test-generating flows. For a merged commit it runs the merged-commit check (<code>--check-merged --commit &lt;sha&gt; --code-tree &lt;dir&gt;</code>), whose evidence can back a PASSED row. For a story worktree it runs the read-only review, which runs no tests: it can record FAILED, and otherwise the row stays UNVERIFIED. Test Review runs no tests either. Its PASSED uses the Test Automation evidence of the same commit, so the Test Automation row must be PASSED at the same full commit first.</p>
       </section>
       <section id="example"><h2>Example session</h2><pre><code>> /gaia-review-all E3-S7
 

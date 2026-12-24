@@ -452,6 +452,12 @@ Flags:
                      in "head_sha", the full commit the row is bound to and
                      reports at least one executed test in a required suite;
                      it needs jq, and is refused when jq is not available.
+                     PASSED on "Test Review" uses the
+                     Test Automation evidence of the same commit: it is
+                     refused unless the story's Test Automation row is
+                     PASSED and bound to the same full commit, and the
+                     evidence passes the same two checks (head_sha is that
+                     commit, a test executed).
   --report-missing-reason <reason>
                      Explicit escape hatch when no report exists (e.g. FAILED
                      verdict with no salvageable report). Suppresses the
@@ -460,8 +466,8 @@ Flags:
 
   Proof-of-execution can be disabled via REVIEW_GATE_PROOF_OF_EXECUTION=off
   for bats fixtures that exercise verdict mechanics without dispatching real
-  review skills. This also turns off the Test Automation commit check; nothing
-  else does.
+  review skills. This also turns off the Test Automation and Test Review commit
+  checks; nothing else does.
 
 Canonical gate names (case-sensitive):
   "Code Review" | "QA Tests" | "Security Review"
@@ -1344,6 +1350,30 @@ _assert_evidence_names_commit() {
     || die "proof-of-execution: refusing PASSED verdict for '$gate' — the execution evidence is for commit $ev_sha, but the row would be bound to commit $row_sha. Re-capture the evidence at $row_sha."
 }
 
+# A PASSED Test Review uses the Test Automation evidence of the same commit.
+# Test Review is an analysis gate and runs no test itself, so its evidence is
+# the evidence the Test Automation row was recorded with. Refuse the PASSED
+# unless that row is PASSED and bound to the commit this row is about to carry,
+# the evidence names that commit, and it ran at least one test.
+# Usage: _assert_test_review_uses_test_automation_evidence <story file> <evidence file> <row commit>
+_assert_test_review_uses_test_automation_evidence() {
+  local story_file="$1" evidence="$2" row_sha="$3" ta_status ta_sha ta_line
+  local full='^[0-9a-fA-F]{40}$'
+  [[ "$row_sha" =~ $full ]] \
+    || die "proof-of-execution: refusing PASSED verdict for 'Test Review' — there is no full commit to bind it to (got '$row_sha'). Pass --sha <commit> with --repo <story repository>."
+  ta_line="$(parse_review_gate_table "$story_file" 2>/dev/null \
+    | awk -F'\t' '$1 == "Test Automation" { print $2 "\t" $4; exit }')" || ta_line=""
+  ta_status="${ta_line%%$'\t'*}"
+  ta_sha="${ta_line#*$'\t'}"
+  [ -n "$ta_line" ] || ta_status="missing"
+  [ "$ta_status" = "PASSED" ] \
+    || die "proof-of-execution: refusing PASSED verdict for 'Test Review' — it uses the Test Automation evidence of the same commit, and the Test Automation row is ${ta_status}. Record a PASSED Test Automation row at $row_sha first."
+  [ "$(printf '%s' "$ta_sha" | tr 'A-F' 'a-f')" = "$(printf '%s' "$row_sha" | tr 'A-F' 'a-f')" ] \
+    || die "proof-of-execution: refusing PASSED verdict for 'Test Review' — it uses the Test Automation evidence of the same commit, but the Test Automation row is bound to commit ${ta_sha}, and this row would be bound to commit $row_sha. Review both gates at the same commit."
+  _assert_evidence_names_commit "Test Review" "$evidence" "$row_sha"
+  _assert_evidence_ran_tests "Test Review" "$evidence"
+}
+
 # ---------- Argument parsing ----------
 
 main() {
@@ -1617,9 +1647,10 @@ main() {
                 if [ -n "$execution_evidence" ] && [ ! -f "$execution_evidence" ]; then
                   die "proof-of-execution: --execution-evidence '$execution_evidence' does not exist on disk — refusing $verdict verdict for gate '$gate_name'"
                 fi
-                # A Test Automation PASSED rests on what the evidence says, so
-                # it fails closed when the evidence cannot be read.
-                if [ "$verdict" = "PASSED" ] && [ "$gate_name" = "Test Automation" ] \
+                # A Test Automation or Test Review PASSED rests on what the
+                # evidence says, so it fails closed when it cannot be read.
+                if [ "$verdict" = "PASSED" ] \
+                   && { [ "$gate_name" = "Test Automation" ] || [ "$gate_name" = "Test Review" ]; } \
                    && ! command -v jq >/dev/null 2>&1; then
                   die "proof-of-execution: refusing PASSED verdict for '$gate_name' — jq is not on PATH, so the execution evidence cannot be checked. Install jq and retry."
                 fi
@@ -1786,6 +1817,12 @@ main() {
       if [ "$verdict" = "PASSED" ] && [ "$gate_name" = "Test Automation" ] && [ -z "$plan_id" ] \
          && [ "${REVIEW_GATE_PROOF_OF_EXECUTION:-on}" != "off" ]; then
         _assert_evidence_names_commit "$gate_name" "$execution_evidence" "$resolved_sha"
+      fi
+      # A Test Review PASSED uses the Test Automation evidence of the same
+      # commit: same placement, same off-switch.
+      if [ "$verdict" = "PASSED" ] && [ "$gate_name" = "Test Review" ] && [ -z "$plan_id" ] \
+         && [ "${REVIEW_GATE_PROOF_OF_EXECUTION:-on}" != "off" ]; then
+        _assert_test_review_uses_test_automation_evidence "$STORY_FILE" "$execution_evidence" "$resolved_sha"
       fi
 
       # Non-descendant SHA advisory warning. Never changes the exit code
