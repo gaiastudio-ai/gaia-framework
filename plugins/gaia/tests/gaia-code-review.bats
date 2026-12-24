@@ -359,12 +359,15 @@ EOF
 }
 
 # ----------------------------------------------------------------------
-# AC-EC8 — re-run-different-verdict overwrites
+# Re-run with a different verdict keeps the earlier round's report
 # ----------------------------------------------------------------------
 
-@test "SKILL.md prescribes overwrite-not-append for review file persistence" {
-  # The output phase MUST say latest verdict overwrites; no version-suffix.
-  grep -iE '(overwrite|latest verdict wins|replace)' "$SKILL_FILE" >/dev/null
+@test "SKILL.md keeps the reports of earlier review rounds" {
+  local rule
+  rule="$(grep -F '**Re-run handling.**' "$SKILL_FILE")"
+  grep -qF 'Reports of earlier rounds are kept' <<<"$rule"
+  grep -qF 'code-review-{story_key}-passN.md' <<<"$rule"
+  if grep -qi 'overwrites' <<<"$rule"; then false; fi
 }
 
 # ----------------------------------------------------------------------

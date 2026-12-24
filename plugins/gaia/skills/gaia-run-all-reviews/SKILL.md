@@ -113,7 +113,7 @@ This loads the story file, walks all six reviewers in canonical order, writes on
   - **Light:** Code Review, Security Review, Test Review, Performance Review (analysis-only, no subprocess execution).
   This skill routes reviews through the Skill tool and only documents the classification. The slot acquisition happens inside the heavy scripts themselves.
 - **Action-skill exclusion.** `/gaia-test-automate` is an **action skill** whose default flow generates tests. The "Test Automation" judgment in slot #4 above is a review and MUST NOT run any action part of it: not the Approval Gate or execution phase of the default flow, and not `--scaffold`, `--add-scenario` or `--mutation`. Generation would mutate the codebase mid-review. Slot 4 runs `gaia:gaia-test-automate` only in a review-only entry point:
-  - **merged commit** (the code tree is a merged-commit checkout): the merged-commit check, `--check-merged --commit <sha> --code-tree {code_tree}`, where `<sha>` is the HEAD of the code tree. It runs the tests the File List names against the clean checkout and writes evidence and a report outside it; its evidence can back a PASSED row.
+  - **merged commit** (the code tree is a merged-commit checkout): the merged-commit check, `--check-merged --commit <sha> --code-tree {code_tree} --run-id {run_id} --round {round_ordinal}`, where `<sha>` is the HEAD of the code tree. It runs the tests the File List names against the clean checkout and writes evidence and a report outside it; its evidence can back a PASSED row.
   - **story worktree**: the read-only review (Review Phases 1–7) with `--worktree {code_tree}`. It analyses and plans in a read-only fork, never enters the Approval Gate or the execution phase, and runs no tests. It can record FAILED with its report alone; it has no execution evidence, so it cannot record PASSED, and the row stays UNVERIFIED until the merged-commit check runs.
 
   The action flows of `/gaia-test-automate` are **triggered on demand** by:
@@ -177,7 +177,7 @@ The script emits a single line of JSON: `{"skip":[...],"run":[...]}`. If `--forc
 
 3. **Call `record-round`**, passing each selected gate from the `run` slice as `--gate <register-gate-name>=<reason>`, and each skip-list gate as either `--carry <gate>=<from-run-id>:<rationale>` when `round-info` reports a non-`none` `last_completed_run`, or promoted to the `run` slice: `--gate <gate>="no carryable evidence"` when `round-info` reports `none` — add the gate to the Step 2.3 `run` slice and remove it from the Step 2.4 SKIPPED lines.
 
-4. **Obtain the new round's commit SHA** by calling `round-info --run-id {new-run-id}` after `record-round` and parsing the `commit_sha` line.
+4. **Obtain the new round's commit SHA** by calling `round-info --run-id {new-run-id}` after `record-round` and parsing the `commit_sha` line. Its `round_ordinal` line is `{round_ordinal}`, the number of this round, in every later step.
 
 5. **When the previous SHA differs from the new round's SHA**, call `impact-assessment --story {key} --run-id {new} --from-run {old} --repo {tree}`.
 
@@ -277,7 +277,7 @@ For each short_name in run:
        security-review → gaia:gaia-review-security
        test-automate   → gaia:gaia-test-automate
                          (review-only entry point: for a merged-commit checkout,
-                          args "{story_key} --check-merged --commit <sha> --code-tree {code_tree}";
+                          args "{story_key} --check-merged --commit <sha> --code-tree {code_tree} --run-id {run_id} --round {round_ordinal}";
                           for a story worktree, the read-only review (Review Phases 1–7)
                           with the args above; see the action-skill exclusion)
        test-review     → gaia:gaia-review-test
@@ -285,7 +285,10 @@ For each short_name in run:
 
   2. After the skill returns, derive the expected report path from the
      CANONICAL_REPORT_RELPATHS table (the same table review-summary-gen.sh
-     uses). Assert `[ -f "$report_path" ]` — if the report file is absent,
+     uses) with the round applied: `resolve-review-report-path.sh --key
+     {story_key} --type <type> --round {round_ordinal}`, the same path the
+     skill wrote. The merged-commit check prints its report path instead
+     (`report:` line); use that one. Assert `[ -f "$report_path" ]` — if the report file is absent,
      HALT with an explicit message naming the gate, the expected path, and
      directing the operator to re-dispatch the review skill. Do NOT write
      a PASSED verdict for a gate with no on-disk report.
@@ -352,10 +355,10 @@ For each short_name in run:
      **Value sources:**
      - `--started-at`: record `$(perl -MTime::HiRes=time -e 'printf "%d", time*1000')` immediately before dispatching the gate skill; the writer computes `ended-at` at write time.
      - `--token-estimate`: reuse the estimate from `throughput-telemetry.sh` when available; null otherwise.
-     - `--telemetry-round`: the 1-based ordinal of this review round (incremented each invocation of `/gaia-run-all-reviews`).
+     - `--telemetry-round`: the 1-based number of this review round, from the `round_ordinal` line of `round-info`.
      - `--telemetry-run-id`: the run ID minted at the start of Step 2.
 
-  4b. Call `register-write.sh record-round-report --story {key} --run-id {run_id} --gate {register_gate_name} --report {report_path} --verdict {verdict}` to record the gate's report path, hash and verdict in the round. The `{verdict}` is the same value the review step just recorded for this gate (the value given to `review-gate.sh update --verdict`).
+  4b. Call `register-write.sh record-round-report --story {key} --run-id {run_id} --gate {register_gate_name} --report {report_path} --verdict {verdict}` to record the gate's report path, hash and verdict in the round. `{report_path}` is the path from step 2, with this round's suffix. This is the only caller; the review skills do not record their report themselves. The `{verdict}` is the same value the review step just recorded for this gate (the value given to `review-gate.sh update --verdict`).
 
   5. If the skill dispatch itself fails (skill not installed, subagent
      errors before returning), record a FAILED verdict with
@@ -449,6 +452,13 @@ Each row names the canonical short-name, the skill to dispatch, the canonical ga
 | `test-automate`   | `gaia:gaia-test-automate`      | `Test Automation`     | `.gaia/artifacts/implementation-artifacts/test-automate-review-{key}.md`      | **Yes** for PASSED (the merged-commit check's evidence) |
 | `test-review`     | `gaia:gaia-test-review`        | `Test Review`         | `.gaia/artifacts/implementation-artifacts/test-review-{key}.md`               | **Yes** for PASSED (the Test Automation evidence of the same commit) |
 | `review-perf`     | `gaia:gaia-review-perf`        | `Performance Review`  | `.gaia/artifacts/implementation-artifacts/performance-review-{key}.md`        | No                  |
+
+> **Latest-round rule.** The table gives the round 1 names. Reports of earlier
+> rounds are kept: round N (N >= 2) of a gate is `<type>-{key}-passN.md` next to
+> it. A reader that needs one report per gate takes the highest `-passN`, and
+> the plain name only when there is none. `review-summary-gen.sh` and the
+> retro's review extraction do this. Security reports named by date already
+> keep earlier ones with a same-day number.
 
 > **Type-first naming reconciliation.** These paths were
 > corrected to the type-prefix-FIRST convention (`<type>-{key}.md` under

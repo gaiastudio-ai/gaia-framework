@@ -17,6 +17,7 @@
 #   record-round   Record a new review round with gates, commit SHA and req version
 #   record-round-report  Record a gate's report path, hash and verdict for a round
 #   round-info     Read-only: print round status, SHA, versions, per-gate evidence
+#                  and round_ordinal, the round number a report written now gets
 #   complete-round Complete a round after all gates pass
 #   assert-round-complete  Guard: exit 0 if latest round complete or legacy
 #   abandon-round  Close a stopped or obsolete round with a recorded reason
@@ -2029,9 +2030,9 @@ _rw_cmd_record_round_report() {
     _rw_abort_and_die 1 "record-round-report: gate $gate not found in round $run_id"
 
   # Cross-round reuse guard: refuse when the report SHA-256 matches evidence
-  # already recorded on a selected gate of ANY other round.  Path reuse is
-  # normal (review skills overwrite the same canonical path each round), so
-  # only identical content is blocked.  A carry with an applicability
+  # already recorded on a selected gate of ANY other round.  The content is
+  # compared, not the path: a copy under a later round's name is still the old
+  # report, and older projects reused one path for every round.  A carry with an applicability
   # rationale is the sanctioned path for cross-round reuse.
   local _dup_count
   _dup_count="$(yq '[.rounds[] | select(.run_id != strenv(_RW_RUN_ID)).selected_gates[] | select(.report_sha256 == strenv(_RW_RHASH) and .report_sha256 != "" and .report_sha256 != null)] | length' "$tmp")" || _rw_abort_and_die 2 "record-round-report: failed to check cross-round reuse"
@@ -2103,6 +2104,24 @@ _rw_cmd_round_info() {
     exit 1
   fi
 
+  # The number of the round a report written now belongs to: the open round's
+  # own number, else the next one, so a finished round keeps its reports.
+  # Abandoned rounds count, because their reports are kept too. With --run-id it
+  # is the number of that round.
+  local round_ordinal
+  if [ -n "$run_id" ]; then
+    export _RW_RUN_ID="$run_id"
+    round_ordinal="$(yq '[.rounds[].run_id] | to_entries | map(select(.value == strenv(_RW_RUN_ID)) | .key + 1) | .[0] // 0' "$reg_path" 2>/dev/null)" || _rw_die 2 "round-info: failed to read the round number"
+    unset _RW_RUN_ID
+  else
+    local _last_status
+    _last_status="$(yq '.rounds[-1].status' "$reg_path" 2>/dev/null)" || _rw_die 2 "round-info: failed to read the last round's status"
+    _rw_require_integer "$rounds_len" "number of rounds"
+    round_ordinal="$rounds_len"
+    [ "$_last_status" = "open" ] || round_ordinal=$((rounds_len + 1))
+  fi
+  _rw_require_integer "$round_ordinal" "round number"
+
   # Find the target round.
   local target_round_json
   if [ -n "$run_id" ]; then
@@ -2115,6 +2134,7 @@ _rw_cmd_round_info() {
     local _latest_idx
     _latest_idx="$(yq '[.rounds[] | .status] | to_entries | map(select(.value != "abandoned") | .key) | max // -1' "$reg_path" 2>/dev/null)" || _rw_die 2 "round-info: failed to locate latest round"
     if [ -z "$_latest_idx" ] || [ "$_latest_idx" = "-1" ] || [ "$_latest_idx" = "null" ]; then
+      printf 'round_ordinal %s\n' "$round_ordinal"
       local _g
       for _g in $_RW_CANONICAL_GATES; do
         printf 'last_completed_run %s none\n' "$_g"
@@ -2141,6 +2161,7 @@ _rw_cmd_round_info() {
 
   printf 'run_id %s\n' "$r_run_id"
   printf 'status %s\n' "$r_status"
+  printf 'round_ordinal %s\n' "$round_ordinal"
   printf 'commit_sha %s\n' "$r_sha"
   printf 'accepted_version %s\n' "$r_accepted"
   printf 'current_version %s\n' "$current_ver"
