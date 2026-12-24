@@ -342,6 +342,7 @@ core	post-ci-smoke.bats
 core	product-brief-post-complete-gate.bats
 core	product-brief-pre-start-gate.bats
 core	promotion-trigger.bats
+core	qa-tests-map-integration-ref.bats
 core	qa-tests-phase3a-collect.bats
 core	qa-tests-test-ac-map.bats
 core	quality-gates.bats

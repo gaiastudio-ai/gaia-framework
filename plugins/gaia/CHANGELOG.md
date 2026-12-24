@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https:/keepachangelog.com/en/1.1.0).
 
+## [Unreleased]
+
+### Added
+
+- (qa-tests) A test-to-AC map entry can name a test file at a commit of the integration branch, so a story that merged before the guard for one of its criteria existed can be reviewed again. The entry counts only with a recorded guard run over the story's own change that passed; the new record-guard-run.sh writes that record
+
 ## [1.228.0] — 2026-11-18
 
 ### Added
