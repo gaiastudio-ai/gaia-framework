@@ -14,13 +14,16 @@
 #   4. The stack declared in project-config.yaml (`stacks[].language`,
 #      e.g. typescript -> ts-dev), when every declared stack maps to the
 #      same persona (ts-dev with an angular.json marker gives angular-dev).
-#      Two cases give no answer here, so the file markers alone decide:
+#      Three cases give no answer here, so the file markers alone decide:
 #        - Several different stacks: they map to different personas, or a
 #          supported language stands next to an unsupported or missing one.
 #          One note on stderr says so.
 #        - No declared stack has a language with a persona (an unsupported
 #          one such as rust, or no `language` at all). One note on stderr
 #          names each such language or says that it is missing.
+#        - The config cannot be read or is not valid YAML. One note on stderr
+#          names the file and the problem. Without yq, only an unreadable file
+#          and a `stacks:` value on the same line are noticed.
 #   5. File markers in --project-root:
 #        angular.json                 -> angular-dev
 #        tsconfig.json or package.json -> ts-dev
@@ -318,17 +321,42 @@ declared_stack_languages() {
   ' "$cfg" 2>/dev/null
 }
 
+# Print why the config cannot be used, or nothing when it looks usable. A yq
+# that cannot even read a one-line probe is treated as absent, so an unsuitable
+# yq never makes a good config look bad.
+config_problem() {
+  local cfg="$1" rest
+  if [ ! -r "$cfg" ]; then
+    echo "cannot be read"
+  elif [ "$(printf 'a: 1\n' | yq eval '.a' - 2>/dev/null || true)" = "1" ]; then
+    yq eval '.' "$cfg" >/dev/null 2>&1 || echo "is not valid YAML"
+  else
+    rest="$(sed -n 's/^stacks:[[:space:]]\{1,\}//p' "$cfg" 2>/dev/null | sed -n '1s/[[:space:]]*$//p')"
+    case "$rest" in
+      ''|'#'*|'[]'|'[] #'*|'~'|'~ #'*|null|'null #'*) ;;
+      *) echo "has a stacks list that cannot be read without yq" ;;
+    esac
+  fi
+}
+
 # Resolve the stack declared in project-config.yaml (stacks[].language).
 # Prints a persona only when every declared stack maps to that same one
 # (ts-dev becomes angular-dev when the file markers say so). Otherwise prints
 # nothing and returns:
-#   1 - nothing usable is declared: no config or no stacks, or no declared
-#       stack has a language with a persona (then one note on stderr says why)
+#   1 - nothing usable is declared: no config or no stacks, a config that
+#       cannot be read or parsed, or no declared stack has a language with a
+#       persona (in the last two cases one note on stderr says why)
 #   3 - several different stacks: two or more personas, or a supported
 #       language next to an entry with an unsupported or missing one
 resolve_declared_stack() {
-  local root="$1" cfg lang canon persona="" differ=0 reason unusable=""
+  local root="$1" cfg lang canon persona="" differ=0 reason unusable="" problem
   cfg="$(find_project_config "$root")" || return 1
+  problem="$(config_problem "$cfg")"
+  if [ -n "$problem" ]; then
+    printf '%s: note: the project config %s, so only the file markers decide: %s\n' \
+      "${SCRIPT_NAME:-load-stack-persona.sh}" "$problem" "$cfg" >&2
+    return 1
+  fi
   while IFS= read -r lang; do
     [ -n "$lang" ] || continue
     if ! canon="$(language_to_canonical "$lang")"; then

@@ -171,6 +171,7 @@ _load_declared_helpers() {
     /^language_to_canonical\(\) \{/,/^\}/ { print; next }
     /^find_project_config\(\) \{/,/^\}/ { print; next }
     /^declared_stack_languages\(\) \{/,/^\}/ { print; next }
+    /^config_problem\(\) \{/,/^\}/ { print; next }
     /^resolve_declared_stack\(\) \{/,/^\}/ { print; next }
   ' "$SCRIPT" > "$tmp"
   # shellcheck disable=SC1090
@@ -302,6 +303,21 @@ YAML
   _cfg_with_languages "$root" typescript javascript
   : > "$root/go.mod"
   [ "$(resolve_declared_stack "$root")" = "ts-dev" ]
+}
+
+@test "config_problem: silent for a good config, names the problem otherwise" {
+  _load_declared_helpers
+  declare -F config_problem >/dev/null || { echo "config_problem is not defined"; return 1; }
+  local root="$TEST_TMP/proj-problem" cfg
+  _cfg_with_languages "$root" typescript
+  cfg="$root/.gaia/config/project-config.yaml"
+  [ -z "$(config_problem "$cfg")" ]
+  # A yq that fails on everything is unusable; it does not make the file bad.
+  yq() { return 1; }
+  [ -z "$(config_problem "$cfg")" ]
+  # A yq that works but rejects this file does.
+  yq() { local last; for last in "$@"; do :; done; [ "$last" = "-" ] && echo 1; }
+  [ "$(config_problem "$cfg")" = "is not valid YAML" ]
 }
 
 @test "resolve_declared_stack: no config returns non-zero" {
