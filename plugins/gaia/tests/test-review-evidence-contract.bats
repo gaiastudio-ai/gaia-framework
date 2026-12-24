@@ -262,7 +262,7 @@ _require() {
   [ "$status" -ne 0 ]
   run grep -q 'MUST NOT include `/gaia-test-automate` in its default canonical sequence' "$TA_SKILL"
   [ "$status" -ne 0 ]
-  grep -q 'Slot 4 dispatches `gaia:gaia-test-automate` only in a review-only entry point' "$RAR_SKILL"
+  grep -q 'Slot 4 runs `gaia:gaia-test-automate` only in a review-only entry point' "$RAR_SKILL"
 }
 
 # ---------- Documentation pages follow the skills ----------
