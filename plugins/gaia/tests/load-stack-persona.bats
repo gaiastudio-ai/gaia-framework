@@ -189,6 +189,21 @@ YAML
   [[ "$output" == *"stack='python-dev'"* ]]
 }
 
+@test "--stack wins over one declared stack" {
+  _declared_project typescript
+  run env -u PROJECT_ROOT -u CLAUDE_PROJECT_ROOT -u GAIA_SHARED_CONFIG "$SCRIPT" --stack go-dev --project-root "$TEST_TMP/proj" --agents-dir "$AGENTS_DIR"
+  [ "$status" -eq 0 ] || { echo "exit $status: $output"; return 1; }
+  [ "${lines[0]}" = "stack='go-dev'" ] || { echo "wrong stack: $output"; return 1; }
+}
+
+@test "--stack wins over the story stack and one declared stack" {
+  _declared_project typescript
+  printf -- '---\nkey: demo-story\nstack: python-dev\n---\n' > "$TEST_TMP/proj/.gaia/artifacts/story.md"
+  run env -u PROJECT_ROOT -u CLAUDE_PROJECT_ROOT -u GAIA_SHARED_CONFIG "$SCRIPT" --stack go-dev --story-file "$TEST_TMP/proj/.gaia/artifacts/story.md" --agents-dir "$AGENTS_DIR"
+  [ "$status" -eq 0 ] || { echo "exit $status: $output"; return 1; }
+  [ "${lines[0]}" = "stack='go-dev'" ] || { echo "wrong stack: $output"; return 1; }
+}
+
 @test "unknown declared language falls back to file markers" {
   _declared_project cobol
   : > "$TEST_TMP/proj/go.mod"
