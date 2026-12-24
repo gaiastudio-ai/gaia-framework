@@ -232,6 +232,34 @@ state_of() {
   refused "(base)"
 }
 
+@test "ref entry: the first parent is a base only for a commit on the integration branch" {
+  guard_entry
+  # A squash-merged story: its first parent is the branch before the story.
+  record
+  analyze
+  covered
+  # A story of two commits that is not merged: the first parent of the last
+  # commit leaves the first commit out, so that run proves nothing.
+  g checkout -q -b topic "$START_SHA"
+  printf 'three\n' > "$REPO/src/b.txt"
+  first="$(commit_all first)"
+  printf 'four\n' >> "$REPO/src/b.txt"
+  last="$(commit_all last)"
+  git -C "$TREE" checkout -q --detach "$last"
+  record --base "$first" --head "$last"
+  analyze
+  refused "(base)"
+  # The same commits merged with a merge commit: its first parent is the
+  # branch before the story, and the run covers both commits.
+  g checkout -q trunk
+  g merge -q --no-ff -m merge topic
+  merged="$(g rev-parse HEAD)"
+  git -C "$TREE" checkout -q --detach "$merged"
+  record --base "$GUARD_SHA" --head "$merged"
+  analyze
+  covered
+}
+
 @test "ref entry: the same test found in the tree and named at a commit counts once" {
   jq -n --arg r "$START_SHA" '{entries: [
     {ac: "AC1", file: "tests/login.bats", test: "login works"},
@@ -302,12 +330,11 @@ STACKS
 }
 
 @test "record: a failing guard keeps its exit code and the entry is refused" {
-  g checkout -q --detach "$START_SHA"
   printf 'forbidden\n' >> "$REPO/src/a.txt"
   bad="$(commit_all bad)"
   git -C "$TREE" checkout -q --detach "$bad"
   guard_entry
-  run record --head "$bad"
+  run record --base "$GUARD_SHA" --head "$bad"
   [ "$status" -eq 1 ]
   jq -e '.runs[0].exit_code == 1' "$RECORD"
   analyze
@@ -535,5 +562,7 @@ CASES
     grep -q 'merged before' "$file"
     grep -Eq '"ref"' "$file"
   done
+  # The record is not proof by itself: the reviewer runs the guard again.
+  grep -q 'Run the recorded guard again' "$skill"
   grep -q 'guard run' "$BATS_TEST_DIRNAME/../CHANGELOG.md"
 }

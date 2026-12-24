@@ -905,7 +905,12 @@ _prepare_refs() {
     _ref_blocked="the integration branch $_ref_branch does not exist in the repository"
     return 0
   fi
-  _ref_parent="$(_git_ro rev-parse --verify --quiet "$_ref_head^1^{commit}")" || _ref_parent=""
+  # The first parent is the branch before the story only for a commit that is on
+  # the integration branch. For any other commit it may leave out earlier
+  # commits of the story, so only the base of the review round is accepted.
+  if _git_ro merge-base --is-ancestor "$_ref_head" "$_ref_tip"; then
+    _ref_parent="$(_git_ro rev-parse --verify --quiet "$_ref_head^1^{commit}")" || _ref_parent=""
+  fi
   _ref_round_base="$(_round_base "$_ref_head")"
 }
 
@@ -958,7 +963,7 @@ _ref_problem() {
       elif $by_head == [] then {problem: "the recorded guard run is not over the commit under review \($head) (head)"}
       else $by_head[-1]
         | if .base == .head or (.base != $parent and .base != $round)
-            then {problem: "the base of the recorded guard run is neither the first parent of the commit under review nor the base of its review round (base)"}
+            then {problem: "the base of the recorded guard run is neither the first parent of a commit under review that is on the integration branch nor the base of its review round (base)"}
           elif .exit_code != 0
             then {problem: "the recorded guard run failed with exit code \(.exit_code) (exit_code)"}
           else {run: .} end
