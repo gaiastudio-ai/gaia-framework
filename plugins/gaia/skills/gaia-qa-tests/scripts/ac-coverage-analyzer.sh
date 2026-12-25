@@ -17,6 +17,11 @@
 # An entry may also have a "ref": a full commit of the integration branch. Its
 # file is then read at that commit, not in --test-dir, and it counts only with
 # a matching run in guard-runs.json, written by record-guard-run.sh.
+# An entry may instead name recorded evidence, {"ac": "AC1", "evidence": "ev-1"},
+# an entry of ac-evidence.json in the story folder, written by
+# record-ac-evidence.sh: a reproduction record or a CI job run. It counts only
+# when the record holds, is bound to the reviewed commit, and the criterion's
+# text names that kind of check.
 #
 # Exit codes:
 #   0 — success (JSON check on stdout)
@@ -119,6 +124,13 @@ if [ -n "$_map_file" ] && { [ -e "$_map_file" ] || [ -L "$_map_file" ]; }; then
       first(
         .[0].entries | to_entries[] | (.key + 1 | tostring) as $n | .value
         | if type != "object" then "entry \($n) is not an object"
+          elif has("evidence") then . as $e
+            | if any(("file", "test", "ref"); . as $f | $e | has($f))
+                then "entry \($n) names evidence and a file, test or ref"
+              else ("ac", "evidence") as $f
+                | select(($e[$f] | type) != "string" or $e[$f] == "")
+                | "entry \($n) has no \($f)"
+              end
           else . as $e | ("ac", "file", "test") as $f
             | select(($e[$f] | type) != "string" or $e[$f] == "")
             | "entry \($n) has no \($f)"
@@ -789,7 +801,7 @@ if [ "$_HAS_MAP" -eq 1 ]; then
     --slurpfile acs "$_WORKDIR/map-acs" \
     --slurpfile files "$_WORKDIR/map-files" '
     def as_set: reduce .[] as $x ({}; .[$x] = true);
-    ($map[0].entries | map(select(has("ref") | not) | {ac, file, test}) | unique) as $entries
+    ($map[0].entries | map(select((has("ref") or has("evidence")) | not) | {ac, file, test}) | unique) as $entries
     | ($entries | map(.file + "\t" + .test) | as_set) as $wanted
     | (reduce inputs as $pair ({}; if $wanted[$pair] then .[$pair] = true else . end)) as $found
     | ($acs | as_set) as $ac_set
@@ -1029,6 +1041,142 @@ if [ "$_ref_count" -gt 0 ]; then
   fi
 fi
 
+# ---------------------------------------------------------------------------
+# Map entries that name recorded evidence
+#
+# Some criteria are checked by a record, not by a test: a reproduction recorded
+# before the change, or a CI job that ran the story's tests. A map entry may
+# name an entry of ac-evidence.json in the story folder, which only
+# record-ac-evidence.sh writes. It counts for its AC when the record is in the
+# script's format (a hand-written file is never counted), names the same AC,
+# still holds (a reproduction file keeps its recorded sha256; a CI run is bound
+# to the commit under review through its merged pull request), and the
+# criterion's own text names that kind of check. Any other entry covers nothing
+# and gives a blocking finding.
+# ---------------------------------------------------------------------------
+
+_EV_ENTRIES="$_WORKDIR/ev-entries.json"
+_EV_COVERED="$_WORKDIR/ev-covered.json"
+_EV_COUNTS="$_WORKDIR/ev-counts"
+
+# _evidence_kind_named <kind> <criterion text> — the text names the kind of
+# check: a reproduction record, or a CI or macOS job run.
+_evidence_kind_named() {
+  jq -n -e --arg kind "$1" --arg text "$2" '
+    ($text | ascii_downcase) as $low
+    | if $kind == "reproduction" then ($low | test("reproduc")) and ($low | test("record"))
+      elif $kind == "ci-run" then
+        (($text | test("(^|[^A-Za-z])CI([^A-Za-z]|$)")) or ($low | test("macos")))
+        and ($low | test("(^|[^a-z])(job|run)"))
+      else false end' > /dev/null 2>&1
+}
+
+# _evidence_problem <evidence id> <AC id> — print why the entry cannot count, or
+# nothing. A counted entry is left in $_WORKDIR/ev-entry.json.
+_evidence_problem() {
+  local id="$1" ac="$2" records="${STORY_FILE%/*}/ac-evidence.json" kind text root file now head
+  local recorder="$_SCRIPT_DIR/record-ac-evidence.sh"
+  if [ ! -e "$records" ] && [ ! -L "$records" ]; then
+    printf 'ac-evidence.json is missing: record the evidence with record-ac-evidence.sh'
+    return 0
+  fi
+  if ! "$recorder" --check-format "$records" > "$_WORKDIR/ev-format" 2>/dev/null; then
+    printf '%s' "$(head -n 1 "$_WORKDIR/ev-format")"
+    [ -s "$_WORKDIR/ev-format" ] || printf 'the format of ac-evidence.json could not be checked'
+    return 0
+  fi
+  jq -c --arg id "$id" 'first(.entries[] | select(.id == $id)) // empty' "$records" \
+    > "$_WORKDIR/ev-entry.json" 2>/dev/null || : > "$_WORKDIR/ev-entry.json"
+  if [ ! -s "$_WORKDIR/ev-entry.json" ]; then
+    printf 'ac-evidence.json has no entry %s' "$id"
+    return 0
+  fi
+  if [ "$(jq -r '.ac' "$_WORKDIR/ev-entry.json")" != "$ac" ]; then
+    printf 'the evidence entry %s was recorded for %s, not for %s' "$id" "$(jq -r '.ac' "$_WORKDIR/ev-entry.json")" "$ac"
+    return 0
+  fi
+  kind="$(jq -r '.kind' "$_WORKDIR/ev-entry.json")"
+  text="$(awk -F '\t' -v id="$ac" '$1 == id { print $4; exit }' "$_AC_LIST")"
+  if ! _evidence_kind_named "$kind" "$text"; then
+    case "$kind" in
+      reproduction) printf 'the criterion text does not name a reproduction record as its check' ;;
+      *) printf 'the criterion text does not name a CI or macOS job run as its check' ;;
+    esac
+    return 0
+  fi
+  if [ "$kind" = "reproduction" ]; then
+    root="$("$recorder" --project-root-of "${STORY_FILE%/*}" 2>/dev/null)" || root=""
+    if [ -z "$root" ]; then
+      printf 'no project above the story folder holds a .gaia directory'
+      return 0
+    fi
+    file="$(jq -r '.file' "$_WORKDIR/ev-entry.json")"
+    now=""
+    if [ -f "$root/$file" ] && [ ! -L "$root/$file" ]; then
+      now="$("$recorder" --sha256-of "$root/$file" 2>/dev/null)" || now=""
+    fi
+    if [ -z "$now" ]; then
+      printf 'the reproduction file %s cannot be read' "$file"
+    elif [ "$now" != "$(jq -r '.sha256' "$_WORKDIR/ev-entry.json")" ]; then
+      printf 'the reproduction file %s no longer has the recorded sha256' "$file"
+    fi
+    return 0
+  fi
+  # A CI run of a pull request ran on its head commit; the merged commit is
+  # bound to it by the pull request's merge commit.
+  if [ -z "$_repo_top" ]; then
+    printf 'the reviewed tree is not in a git repository'
+    return 0
+  fi
+  head="$(GIT_NO_LAZY_FETCH=1 GIT_OPTIONAL_LOCKS=0 git -C "$_repo_top" rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null)" || {
+    printf 'the commit under review cannot be read'
+    return 0
+  }
+  if [ "$(jq -r '.pr_merge_commit_sha' "$_WORKDIR/ev-entry.json")" != "$head" ]; then
+    printf 'the merge commit %s of pull request %s is not the commit under review %s: a CI run counts only in a review of the merged commit' \
+      "$(jq -r '.pr_merge_commit_sha' "$_WORKDIR/ev-entry.json")" "$(jq -r '.pull_request' "$_WORKDIR/ev-entry.json")" "$head"
+  fi
+}
+
+printf '[]\n' > "$_EV_COVERED"
+: > "$_EV_COUNTS"
+_ev_count=0
+if [ "$_HAS_MAP" -eq 1 ]; then
+  jq '[.entries[] | select(has("evidence")) | {ac, evidence}] | unique' "$_MAP_JSON" > "$_EV_ENTRIES"
+  _ev_count="$(jq 'length' "$_EV_ENTRIES")"
+fi
+if [ "$_ev_count" -gt 0 ]; then
+  : > "$_WORKDIR/ev-checked"
+  _i=0
+  while [ "$_i" -lt "$_ev_count" ]; do
+    _ev_ac="$(jq -r --argjson i "$_i" '.[$i].ac' "$_EV_ENTRIES")"
+    _ev_id="$(jq -r --argjson i "$_i" '.[$i].evidence' "$_EV_ENTRIES")"
+    : > "$_WORKDIR/ev-entry.json"
+    if jq -e -n --arg ac "$_ev_ac" --slurpfile acs "$_WORKDIR/map-acs" '$acs | any(. == $ac)' > /dev/null; then
+      _problem="$(_evidence_problem "$_ev_id" "$_ev_ac")"
+    else
+      _problem="the story has no such AC"
+    fi
+    [ -s "$_WORKDIR/ev-entry.json" ] || printf 'null\n' > "$_WORKDIR/ev-entry.json"
+    jq -c -n --arg ac "$_ev_ac" --arg id "$_ev_id" --arg p "$_problem" \
+      --slurpfile rec "$_WORKDIR/ev-entry.json" \
+      '{ac: $ac, evidence: $id, problem: $p, record: $rec[0]}' >> "$_WORKDIR/ev-checked"
+    _i=$((_i + 1))
+  done
+  jq -s '[.[] | select(.problem == "")
+    | {ac, source: "evidence", evidence: .evidence, kind: .record.kind}
+      + (.record | del(.id, .ac, .kind, .digest))]' "$_WORKDIR/ev-checked" > "$_EV_COVERED"
+  jq -r '.[] | .ac' "$_EV_COVERED" > "$_EV_COUNTS"
+  jq -c 'select(.problem != "")
+    | {rule: "ac-coverage-map", severity: "critical", blocking: true,
+       message: ("test-ac-map.json entry does not match: AC \(.ac), evidence \(.evidence): " + .problem)}' \
+    "$_WORKDIR/ev-checked" > "$_WORKDIR/ev-findings"
+  if [ -s "$_WORKDIR/ev-findings" ]; then
+    cat "$_WORKDIR/ev-findings" >> "$_FINDINGS"
+    _has_blocking_finding=1
+  fi
+fi
+
 # Build the attribution regex for the story key (ERE).
 # A story key is attributed when it is preceded by start or non-alphanumeric
 # and followed by end or a non-digit.
@@ -1262,6 +1410,14 @@ END {
 }
 ' "$_PATTERNS_FINAL" "$_MAP_PAIRS" "$_REF_PAIRS" "$_TEST_PAIRS" > "$_MATCH_OUT"
 
+# Each counted evidence entry is one more primary match of its AC.
+if [ -s "$_EV_COUNTS" ]; then
+  awk -F '\t' -v OFS='\t' '
+    FILENAME == ARGV[1] { ev[$1]++; next }
+    { $2 += ev[$1]; print }' "$_EV_COUNTS" "$_MATCH_OUT" > "$_MATCH_OUT.ev"
+  mv -f "$_MATCH_OUT.ev" "$_MATCH_OUT"
+fi
+
 # Phase 3: read awk output and write results/findings.
 # is_edge is carried in the awk output — no re-read of _AC_LIST needed.
 while IFS="$(printf '\t')" read -r _mid _mpc _mfc _mis_edge; do
@@ -1384,6 +1540,7 @@ printf '%s' "$_unattr_arr" > "$_tmp_unattr_arr"
 jq -n \
   --arg status "$_status" \
   --slurpfile from_branch "$_REF_COVERED" \
+  --slurpfile evidence "$_EV_COVERED" \
   --slurpfile findings "$_tmp_find_arr" \
   --slurpfile ac_results "$_tmp_ac_arr" \
   --slurpfile unattributed "$_tmp_unattr_arr" \
@@ -1391,7 +1548,10 @@ jq -n \
     name: "ac-coverage",
     status: $status,
     findings: ($findings[0] | sort_by(.rule, .severity)),
-    ac_results: ($ac_results[0] | sort_by(.ac_id)),
+    ac_results: ($ac_results[0] | sort_by(.ac_id)
+      | map(.ac_id as $id
+        | ([$evidence[0][] | select(.ac == $id) | del(.ac)]) as $ev
+        | if $ev == [] then . else .evidence = $ev end)),
     unattributed_tests: ($unattributed[0] | sort_by(.file, .identifier))
   }
   | if $from_branch[0] == [] then . else .integration_branch_tests = $from_branch[0] end'

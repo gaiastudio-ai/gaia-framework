@@ -3,6 +3,7 @@ core	E74-S10-test-mobile-e2e.bats
 core	E78-S6-plugin-versioning-rubric.bats
 core	E79-S4-csp-readers.bats
 core	a11y-three-phase-reorganization.bats
+core	ac-coverage-evidence.bats
 core	action-items-canonical-path.bats
 core	action-items-write-lock.bats
 core	action-items-write-retro-interop.bats

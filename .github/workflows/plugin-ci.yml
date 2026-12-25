@@ -1295,6 +1295,10 @@ jobs:
           bats plugins/gaia/tests/qa-tests-map-integration-ref.bats
           echo "::endgroup::"
 
+          echo "::group::ac-coverage-evidence.bats"
+          bats plugins/gaia/tests/ac-coverage-evidence.bats
+          echo "::endgroup::"
+
           echo "::group::no-leaked-ids-in-changed-files.bats"
           bats plugins/gaia/tests/no-leaked-ids-in-changed-files.bats
           echo "::endgroup::"
