@@ -171,8 +171,8 @@ Exit semantics: exit 0 always writes `analysis-results.json` (even with an error
 
      - An entry counts as a primary match for the AC it names, and for no other AC, when discovery finds the file under `--test-dir` and the test name is in it. List a test once per AC it covers. A test that both the map and the story key attribute to an AC is counted once.
      - An entry whose file is not discovered, whose test name is not in that file, or whose AC is not in the story covers nothing and gives a blocking `ac-coverage-map` finding that names all three fields. Correct or remove stale entries.
-     - An entry may also name a commit in `ref`; see the next item. Without `ref`, only files discovered under `--test-dir` count.
-     - A map that cannot be read, is not one valid JSON object, has no `entries` array, or has an entry without one of the fields fails the analyzer: the check is errored, names the map file and the problem, and the resolver returns BLOCKED. A broken map is never treated as an empty one.
+     - An entry may also name a commit in `ref`, or name recorded evidence instead of a file and test; see the next two items. Without `ref` or `evidence`, only files discovered under `--test-dir` count.
+     - A map that cannot be read, is not one valid JSON object, has no `entries` array, has an entry without one of the fields, or has an evidence entry without a non-empty `evidence` or with a `file`, `test` or `ref` fails the analyzer: the check is errored, names the map file and the problem, and the resolver returns BLOCKED. A broken map is never treated as an empty one.
      - Without a map only the story key attributes tests. The map is read only from the directory of a story file named `story.md`; a story file with another name (the older layouts without a story folder) has no map, and a `test-ac-map.json` anywhere else is ignored.
      - The map adds attribution only. An AC without Given/When/Then structure stays skipped, and discovery errors still fail the check.
 
@@ -198,9 +198,33 @@ Exit semantics: exit 0 always writes `analysis-results.json` (even with an error
      - **Run the recorded guard again.** The analyzer checks the record, not that the run took place, so the reviewer MUST repeat it for every entry in `integration_branch_tests[]` during Phase 3B and compare. First check that the guard in `guard_run.command` is the one the named test covers. Then run `record-guard-run.sh` with the recorded ref, test file, base, head and command, and with a copy of `story.md` in a new temporary directory as `--story-file`, so that the story folder is not written to. The new run must have exit code 0, and its `exit_code` and `output_sha256` must equal the recorded ones. A wrong guard, a run that cannot be repeated, or another exit code is a Critical finding. When only the hash differs, read the output: it is a Critical finding unless the output shows a harmless cause, such as a path or a time, which the report then states. The report gives both results for each entry.
      - In every other case the entry covers nothing and gives a blocking `ac-coverage-map` finding with the reason, including a record that is missing or not in the format of the script. It is never counted as an entry without a `ref`. Do not write `guard-runs.json` by hand.
 
+   - **Recorded evidence (`evidence`).** Some criteria are checked by a record, not by a test: a reproduction recorded before the change, or a CI or macOS job that ran the story's tests. Such a map entry names an entry of `ac-evidence.json` in the story folder instead of a file and test:
+
+     ```json
+     {"entries": [{"ac": "AC1", "evidence": "ev-1"}]}
+     ```
+
+     `ac-evidence.json` is written only by `record-ac-evidence.sh`, never by hand. The developer records the evidence before the review, and the script prints the id of the new entry:
+
+     ```bash
+     # A reproduction: a file under the project, the command that produced it and its exit code.
+     ${CLAUDE_PLUGIN_ROOT}/skills/gaia-qa-tests/scripts/record-ac-evidence.sh \
+       --story-file {story_file_path} --ac AC1 --kind reproduction \
+       --file {file under the project} --command "{command}" --exit-code {n}
+     # A CI run: read from the platform with the gh CLI (github only).
+     ${CLAUDE_PLUGIN_ROOT}/skills/gaia-qa-tests/scripts/record-ac-evidence.sh \
+       --story-file {story_file_path} --ac AC5 --kind ci-run --platform github \
+       --pull-request {n} --run-id {run id} --attempt {n} --job "{job name}" [--repository {owner/name}]
+     ```
+
+     - The project is the nearest directory above the story folder that holds a `.gaia` directory. A reproduction records the file's path relative to it and its sha256. A CI run records the run's conclusion and head commit, the job's conclusion, and the pull request's merged state, final head commit and `merge_commit_sha`, as read from the platform. The script refuses and writes nothing when the file is missing, outside the project or a link; when the run, its jobs or the pull request cannot be read; when the run's conclusion is not success; when the named job is not in the run or its conclusion is not success (a skipped or cancelled job is refused); when the pull request is not merged; or when the run's head commit is not the pull request's final head commit. A project with no CI platform that the script can read has no CI-run evidence.
+     - The entry counts as a primary match for the AC it names when `ac-evidence.json` is in the script's format (each entry carries a digest of its values, so a hand-written or hand-edited entry is refused), the evidence entry exists and was recorded for that AC, and the criterion's own text names that kind of check: a reproduction record, or a CI or macOS job run. A reproduction file must still have the recorded sha256. A CI run must be bound to the commit under review: its head commit is the pull request's final head commit, and the pull request's `merge_commit_sha` is the reviewed commit. CI runs on the pull request, so a run never ran on the merged commit itself; a CI-run entry therefore counts only in a review of the merged commit (`--commit`), never in a review of a worktree before the merge.
+     - Each counted entry is listed in `ac_results[]` under its AC, in `evidence[]`, with `source: "evidence"`, its id, its kind and the recorded values. In every other case the entry covers nothing and gives a blocking `ac-coverage-map` finding with the reason. A criterion with no test and no accepted evidence stays NOT MET.
+     - **Read the evidence again.** The analyzer reads the record, not the platform, so during Phase 3B the reviewer MUST run `record-ac-evidence.sh --verify --story-file {story_file_path}` for the entries listed in `ac_results[].evidence[]` (`--entry {id}` limits it to one entry). It hashes each reproduction file again, and reads each CI run, its job and its pull request again from the platform. Each entry prints its recorded and current values and `match`, `MISMATCH` or `CANNOT BE READ`; exit 1 when any entry does not match. A mismatch, or a run or pull request that cannot be read, is a Critical finding. The report gives both results for each entry.
+
 4. **Primary vs edge-case differential weighting.** Primary AC gap → blocking finding. Edge-case AC gap → non-blocking finding (Warning). An edge-case NOT MET AC is ALWAYS Warning (NEVER Critical).
 
-5. **Per-AC coverage reporting.** Each AC in `ac_results[]` carries `{ac_id, matched, test_count, status}`. Status values: MET (primary match or map entry), PARTIALLY MET (fallback match only), NOT MET (neither), skipped (malformed AC with `skip_reason`). `test_count` = number of distinct (file, identifier) pairs matching the rule that set the status. MET and PARTIALLY MET are syntactic: they show that a named test exists for the AC, not that its assertions verify the criterion. Assertion strength is judged by the Phase 3B review and by execution evidence.
+5. **Per-AC coverage reporting.** Each AC in `ac_results[]` carries `{ac_id, matched, test_count, status}`, and `evidence[]` when recorded evidence counted for it. Status values: MET (primary match or map entry), PARTIALLY MET (fallback match only), NOT MET (neither), skipped (malformed AC with `skip_reason`). `test_count` = number of distinct (file, identifier) pairs matching the rule that set the status, plus the counted evidence entries. MET and PARTIALLY MET are syntactic: they show that a named test exists for the AC, not that its assertions verify the criterion. Assertion strength is judged by the Phase 3B review and by execution evidence.
 
 **Status taxonomy.** The `ac-coverage` check produces exactly one of:
 - `status: passed` — no NOT MET condition; non-blocking findings (PARTIALLY MET, ac-quality) may be present. The resolver gives APPROVE for a passed check.
@@ -290,6 +314,8 @@ Phase 3B is the **judgment layer**. The fork subagent reads `analysis-results.js
 - `model: claude-opus-4-7` (recorded in the report header; the fork inherits the parent model)
 - `temperature: 0` (recorded convention)
 - Inputs forwarded into the fork: persona payload (from Phase 1), `analysis-results.json` content, story file path, severity rubric (this section), AC text (primary + edge-case).
+
+**Recorded evidence and guard runs.** Before judging coverage, the fork reads again every entry the analyzer counted from a record: each `ac_results[].evidence[]` entry with `record-ac-evidence.sh --verify` and each `integration_branch_tests[]` entry with `record-guard-run.sh`, as Phase 3A describes. A mismatch, or a record that cannot be read again, is a Critical finding, and the report lists the recorded and the current result for each entry.
 
 **Output contract.** Fork returns a structured findings JSON with shape `{ "findings": [{"category", "severity", "file", "line", "message", "ac_ref?", "fr_ref?"}, ...] }`. The fork ALSO returns the rendered report payload as its conversational output — the parent will validate the structure in Phase 6 before persisting.
 
