@@ -9,6 +9,10 @@ The format is based on [Keep a Changelog](https:/keepachangelog.com/en/1.1.0).
 
 - (qa-tests) A test-to-AC map entry can name a test file at a commit of the integration branch, so a story that merged before the guard for one of its criteria existed can be reviewed again. The entry counts only with a recorded guard run over the story's own change that passed; the new record-guard-run.sh writes that record
 
+### Fixed
+
+- (qa-tests, test-automate) Tests that pass in a direct bats run no longer fail under the QA and Test Automation runner. The runner loads the shared paths helper for its own lookups, and the helper's "loaded" marker and resolved directories reached the spawned suite, so scripts under test skipped their own path resolution and used the caller's project instead of their fixture's. The runner now clears that state from the suite's environment, as it already does for the project-root variables
+
 ## [1.228.0] — 2026-11-18
 
 ### Added
