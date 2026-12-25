@@ -139,9 +139,15 @@ evidence_map() {
   write_map '{"entries": [{"ac": "AC1", "evidence": "ev-1"}, {"ac": "AC2", "evidence": "ev-2"}]}'
 }
 
+# The analyzer's JSON is on stdout only. Its stderr carries notes, such as the
+# one printed where no timeout command exists (stock macOS), and must stay out
+# of the JSON that the checks below read.
 analyze() {
-  run "$ANALYZER" --story-file "$STORY" --story-key "$KEY" --test-dir "$REPO" --stack bash-dev
-  printf '%s\n' "$output" > "$CHECK"
+  status=0
+  "$ANALYZER" --story-file "$STORY" --story-key "$KEY" --test-dir "$REPO" --stack bash-dev \
+    > "$CHECK" 2> "$CHECK.err" || status=$?
+  output=$(cat "$CHECK")
+  diag=$(cat "$CHECK.err")
 }
 
 ac_status() { jq -r --arg id "$1" '.ac_results[] | select(.ac_id == $id) | .status' "$CHECK"; }
@@ -338,11 +344,11 @@ verdict() {
   write_map '{"entries": [{"ac": "AC1", "evidence": "ev-1", "file": "tests/login.bats", "test": "x"}]}'
   analyze
   [ "$status" -eq 1 ]
-  [[ "$output" == *"names evidence and a file, test or ref"* ]] || false
+  [[ "$diag" == *"names evidence and a file, test or ref"* ]] || false
   write_map '{"entries": [{"ac": "AC1", "evidence": ""}]}'
   analyze
   [ "$status" -eq 1 ]
-  [[ "$output" == *"entry 1 has no evidence"* ]] || false
+  [[ "$diag" == *"entry 1 has no evidence"* ]] || false
 }
 
 @test "analyzer: without a test or accepted evidence a criterion stays not met as before (AC5)" {
