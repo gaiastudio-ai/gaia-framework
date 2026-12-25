@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https:/keepachangelog.com/en/1.1.0).
 ### Added
 
 - (qa-tests) A test-to-AC map entry can name a test file at a commit of the integration branch, so a story that merged before the guard for one of its criteria existed can be reviewed again. The entry counts only with a recorded guard run over the story's own change that passed; the new record-guard-run.sh writes that record
+- (qa-tests) A test-to-AC map entry can name recorded evidence instead of a test, for a criterion checked by a reproduction record or a CI job run. The new record-ac-evidence.sh writes ac-evidence.json next to story.md: a reproduction file with its sha256, command and exit code, or a CI run read from GitHub with its conclusion, the named job's conclusion and the merged pull request's head and merge commits. It refuses a failed, skipped or cancelled job, an unmerged pull request, or a run that did not run on the pull request's final head commit. The entry counts only when the record is in the script's format, still holds, is bound to the reviewed commit and the criterion names that kind of check; the reviewer reads every counted entry again with record-ac-evidence.sh --verify
 
 ## [1.228.0] — 2026-11-18
 
