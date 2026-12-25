@@ -3,16 +3,37 @@
 All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https:/keepachangelog.com/en/1.1.0).
 
-## [Unreleased]
-
-### Added
-
-- (qa-tests) A test-to-AC map entry can name a test file at a commit of the integration branch, so a story that merged before the guard for one of its criteria existed can be reviewed again. The entry counts only with a recorded guard run over the story's own change that passed; the new record-guard-run.sh writes that record
-- (qa-tests) A test-to-AC map entry can name recorded evidence instead of a test, for a criterion checked by a reproduction record or a CI job run. The new record-ac-evidence.sh writes ac-evidence.json next to story.md: a reproduction file with its sha256, command and exit code, or a CI run read from GitHub with its conclusion, the named job's conclusion and the merged pull request's head and merge commits. It refuses a failed, skipped or cancelled job, an unmerged pull request, or a run that did not run on the pull request's final head commit. The entry counts only when the record is in the script's format, still holds, is bound to the reviewed commit and the criterion names that kind of check; the reviewer reads every counted entry again with record-ac-evidence.sh --verify
+## [1.231.0] — 2026-12-26
 
 ### Fixed
 
-- (qa-tests, test-automate) Tests that pass in a direct bats run no longer fail under the QA and Test Automation runner. The runner loads the shared paths helper for its own lookups, and the helper's "loaded" marker and resolved directories reached the spawned suite, so scripts under test skipped their own path resolution and used the caller's project instead of their fixture's. The runner now clears that state from the suite's environment, as it already does for the project-root variables
+- (review) A review of a merged commit now diffs the commit against its first parent, so the review packet and scanner evidence are no longer empty.
+- (review-gate) A passed Test Review uses the Test Automation evidence of the same commit, and the gate checks the head commit. Review reports of earlier rounds are kept, round-suffixed, instead of being overwritten.
+- (qa-tests) The QA coverage analyzer can read a test-to-criterion map from the story folder, can name a test file from the integration branch, and counts a criterion verified by recorded evidence bound to a merged commit. The collector no longer crashes on large test trees and fails closed.
+- (qa-runner) The QA and Test Automation runner no longer leaks the paths helper state into the spawned suite, so listed tests give the same result as a direct run.
+- (dev-story) Commit titles keep a title word when cut, the cut is UTF-8 safe, and an unsupported or missing stack language is named on stderr.
+- (guard) A new guard test fails when a change publishes internal story keys or requirement ids in scripts, pages or changelog entries.
+
+## [1.230.0] — 2026-12-22
+
+### Fixed
+
+- (sprint-state) Concurrent sprints no longer lose updates: the lock wait is bounded and retries, the sprint-state writers, goal setters and layout migrations all take the sprint lock, and story-status transitions are locked.
+- (git-push) git-push.sh retries a locked remote ref and classifies push failures, so a hook decline is not retried.
+- (review-gate) Review gates record verdicts for fix/ branches and merged commits, a Test Automation PASSED is tied to the tested commit, and an empty test file is reported as no executed test on macOS.
+- (orchestrator) The phase-parallel orchestrator exports its session directory and keeps pre-existing worktrees on admission failure; a sprint run with several stacks and no file marker stops with the dev-story message.
+- (sprint-review) The sprint review runs the changed suites.
+
+## [1.229.0] — 2026-12-16
+
+### Fixed
+
+- (dev-story) Activating the story sprint in concurrent mode now works, and finalize no longer fails when there is no remote; commit titles are cut on a word, not mid-word (#2652, #2657).
+- (dev-story) dod-check.sh --help and unknown flags stop before any check runs; the PR-merge Definition of Done item is not applicable when there is no remote or promotion chain; the declared stack in project-config.yaml is honoured (#2655, #2657).
+- (code-review) The File List check ignores status annotations after file names (#2654).
+- (review) Scanner results are registered only for the lines a story changed; review verdicts are scoped per gate with the resolver authoritative (#2651, #2658).
+- (review-test) The test review is invoked from the main turn only, with one reviewer (#2653).
+- (test-automate) A pending test plan now says how to approve it, and stays UNVERIFIED until then (#2658).
 
 ## [1.228.0] — 2026-11-18
 
