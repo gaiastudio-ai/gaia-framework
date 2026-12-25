@@ -877,4 +877,5 @@
 1	test-review-evidence-contract.bats	3
 1	qa-tests-map-integration-ref.bats	5
 5	review-report-rounds.bats	10
+1	qa-runner-direct-parity.bats	4
 1	ac-coverage-evidence.bats	10

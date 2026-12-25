@@ -1307,6 +1307,10 @@ jobs:
           bats plugins/gaia/tests/test-review-evidence-contract.bats
           echo "::endgroup::"
 
+          echo "::group::qa-runner-direct-parity.bats"
+          bats plugins/gaia/tests/qa-runner-direct-parity.bats
+          echo "::endgroup::"
+
           # --- Lock helper reaper overlap regression and race stability ---
           # Must run under native macOS bash 3.2 + BSD tools, with NO skips.
           # The GAIA_CI_MACOS_BASH32 env var is set so tests can assert the
