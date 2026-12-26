@@ -1,5 +1,5 @@
 #!/usr/bin/env bats
-# load-stack-persona-units.bats — unit coverage for load-stack-persona.sh helpers (NFR-052)
+# load-stack-persona-units.bats — unit coverage for load-stack-persona.sh helpers
 #
 # Public-function direct unit tests for load-stack-persona.sh:
 #   - canonical_to_filename
@@ -16,6 +16,11 @@ bats_require_minimum_version 1.5.0
 setup() {
   common_setup
   SCRIPT="$SCRIPTS_DIR/load-stack-persona.sh"
+  # Without the script every test here fails; none may skip or pass by accident.
+  if [ ! -f "$SCRIPT" ] || [ ! -x "$SCRIPT" ]; then
+    echo "script under test missing or not executable: $SCRIPT" >&2
+    return 1
+  fi
 }
 teardown() { common_teardown; }
 
@@ -29,6 +34,11 @@ _load_helpers() {
   # shellcheck disable=SC1090
   source "$tmp"
   rm -f "$tmp"
+}
+
+@test "load-stack-persona.sh helpers: the script under test exists and is executable" {
+  [ -f "$SCRIPT" ]
+  [ -x "$SCRIPT" ]
 }
 
 # ---------------------------------------------------------------------------
