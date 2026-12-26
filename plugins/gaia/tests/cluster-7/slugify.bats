@@ -1,10 +1,10 @@
 #!/usr/bin/env bats
-# slugify.bats — E63-S1 / Work Item 6.3
+# slugify.bats — slugify.sh contract tests
 #
 # Verifies the byte-deterministic contract of
 # gaia-public/plugins/gaia/skills/gaia-create-story/scripts/slugify.sh.
-# This script is the dependency root for E63-S3 (generate-frontmatter.sh),
-# E63-S4 (validate-canonical-filename.sh), and E63-S9 (scaffold-story.sh) —
+# This script is the dependency root for generate-frontmatter.sh,
+# validate-canonical-filename.sh, and scaffold-story.sh —
 # any change here must be coordinated with their fixtures.
 #
 # Test scenarios trace back to the story Test Scenarios table:
@@ -117,15 +117,9 @@ teardown() { common_teardown; }
 }
 
 @test "AC5: script is executable (mode 0755)" {
+  # git records only the execute bit; the checkout umask decides the other
+  # mode bits, so only the execute permission is asserted here.
   [ -x "$SCRIPT" ]
-  # Portable mode read: stat on macOS uses -f, on GNU coreutils uses -c.
-  local mode
-  if mode="$(stat -f '%Lp' "$SCRIPT" 2>/dev/null)"; then
-    :
-  else
-    mode="$(stat -c '%a' "$SCRIPT")"
-  fi
-  [ "$mode" = "755" ]
 }
 
 @test "AC5: script begins with #!/usr/bin/env bash" {
@@ -145,16 +139,16 @@ teardown() { common_teardown; }
 }
 
 # ---------------------------------------------------------------------------
-# E63-S12 — canonical Usage block for --help / -h (replaces header-dump)
+# canonical Usage block for --help / -h (replaces header-dump)
 # ---------------------------------------------------------------------------
 
-@test "E63-S12 AC1: --help stdout contains literal 'Usage:'" {
+@test "--help stdout contains literal 'Usage:'" {
   run "$SCRIPT" --help
   [ "$status" -eq 0 ]
   grep -q '^Usage:' <<<"$output"
 }
 
-@test "E63-S12 AC1: --help stdout enumerates --title and --help flags" {
+@test "--help stdout enumerates --title and --help flags" {
   run "$SCRIPT" --help
   [ "$status" -eq 0 ]
   # Test scenario #3: at least 2 matches across --title and --help
@@ -163,21 +157,21 @@ teardown() { common_teardown; }
   [ "$match_count" -ge 2 ]
 }
 
-@test "E63-S12 AC2: -h emits same block as --help (byte-for-byte)" {
+@test "-h emits same block as --help (byte-for-byte)" {
   local short_out long_out
   short_out="$("$SCRIPT" -h)"
   long_out="$("$SCRIPT" --help)"
   [ "$short_out" = "$long_out" ]
 }
 
-@test "E63-S12 AC3: --help enumerates exit code 0" {
+@test "--help enumerates exit code 0" {
   run "$SCRIPT" --help
   [ "$status" -eq 0 ]
   # Help must mention exit code 0 (success).
   echo "$output" | grep -E -q 'exit.*0|0.*success|Exit.*0'
 }
 
-@test "E63-S12 AC4: --help merged stderr contains literal 'Usage' (defect-surface guard)" {
+@test "--help merged stderr contains literal 'Usage' (defect-surface guard)" {
   # Mirrors gaia-public/plugins/gaia/tests/cluster-7/create-story-e2e.bats AC2
   # defect-surface check: \`script --help 2>&1 | grep -i 'usage'\`. Once this
   # passes, slugify.sh is no longer enumerated in that test's stderr defect list.

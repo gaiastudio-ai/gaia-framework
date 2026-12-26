@@ -1,5 +1,5 @@
 #!/usr/bin/env bats
-# scaffold-story.bats — E63-S9 / Work Item 6.4
+# scaffold-story.bats — scaffold-story.sh contract tests
 #
 # Verifies the deterministic contract of
 # gaia-public/plugins/gaia/skills/gaia-create-story/scripts/scaffold-story.sh.
@@ -12,7 +12,7 @@
 #   #5  Missing template                  (AC4)
 #   #6  Malformed frontmatter YAML        (AC4)
 #   #7  Missing parent directory          (AC4)
-#   #8  Status override attempt           (AC1, ADR-074 C3)
+#   #8  Status override attempt           (AC1, status override discipline)
 #   #9  Frontmatter via stdin             (AC1)
 #   #11 Scope guard — no out-of-scope writes
 #   header invariants                    (shebang, set -euo pipefail, LC_ALL=C, mode 0755)
@@ -181,7 +181,7 @@ Test Scenarios"
 }
 
 # ---------------------------------------------------------------------------
-# Status override discipline (ADR-074 C3, Scenario 8)
+# Status override discipline (Scenario 8)
 # ---------------------------------------------------------------------------
 
 @test "Status override: caller-supplied status: in-progress is overridden to backlog" {
@@ -243,14 +243,9 @@ author: "gaia-create-story"
 }
 
 @test "Header: script is executable (mode 0755)" {
+  # git records only the execute bit; the checkout umask decides the other
+  # mode bits, so only the execute permission is asserted here.
   [ -x "$SCRIPT" ]
-  local mode
-  if mode="$(stat -f '%Lp' "$SCRIPT" 2>/dev/null)"; then
-    :
-  else
-    mode="$(stat -c '%a' "$SCRIPT")"
-  fi
-  [ "$mode" = "755" ]
 }
 
 @test "Header: script begins with #!/usr/bin/env bash" {
