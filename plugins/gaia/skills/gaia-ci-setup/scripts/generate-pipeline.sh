@@ -594,13 +594,942 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# Docs-only helpers
+# ---------------------------------------------------------------------------
+
+# _check_yq — verify mikefarah yq v4 is available. Exit 1 if not.
+_check_yq() {
+  command -v yq >/dev/null 2>&1 || \
+    _die "yq (mikefarah/yq v4) is required for --docs-only" 1
+  local _ver
+  _ver="$(yq --version 2>&1 || true)"
+  # Reject kislyuk (Python) yq
+  case "$_ver" in *kislyuk*|*pip*) _die "yq (mikefarah/yq v4) is required for --docs-only; found Python yq" 1 ;; esac
+  local _major
+  _major="$(printf '%s\n' "$_ver" | sed -n 's/.*[^0-9]\([0-9][0-9]*\)\.[0-9].*/\1/p' | head -1)"
+  [ -n "$_major" ] || _die "yq (mikefarah/yq v4) is required for --docs-only; could not parse version from: $_ver" 1
+  [ "$_major" -ge 4 ] 2>/dev/null || _die "yq (mikefarah/yq v4) is required for --docs-only; found major version $_major" 1
+}
+
+# _check_jq — verify jq is available.  Exit 1 if not.
+_check_jq() {
+  command -v jq >/dev/null 2>&1 || \
+    _die "jq is required for --docs-only" 1
+}
+
+# ---------------------------------------------------------------------------
+# jq program that builds the data model and renders ci-setup.md.
+# Input: { workflows: [{file,rel,data,error?}...],
+#           required_checks: [{branch,state,names}...],
+#           promo_chain: [...], wf_list: "..." }
+# Output: the full markdown document as a string.
+# ---------------------------------------------------------------------------
+# shellcheck disable=SC2016
+read -r -d '' _JQ_DOCS_ONLY <<'JQEOF' || true
+def esc: gsub("[|]";"\\|") | gsub("\r";" ") | gsub("\n";" ") | gsub("[`]";"\\`");
+
+def has_expr: test("\\$\\{\\{");
+
+def is_pure_expr:
+  gsub("\\$\\{\\{[^}]*\\}\\}";"") | gsub("\\s";"") | length == 0;
+
+def has_nonmatrix_expr:
+  gsub("\\$\\{\\{\\s*matrix\\.[^}]*\\}\\}";"") | test("\\$\\{\\{");
+
+def env_name:
+  if type == "string" then .
+  elif type == "object" then (.name // "unknown" | tostring)
+  else "unknown"
+  end;
+
+def trigger_desc:
+  if . == null then "unknown"
+  elif type == "string" then .
+  elif type == "array" then map(tostring) | join(", ")
+  elif type == "object" then
+    [to_entries[] |
+     .key as $e | .value as $c |
+     if $c == null or $c == true then $e
+     elif ($c | type) == "object" then
+       ([$e] +
+        (if $c.branches then ["[" + ($c.branches | map(tostring) | join(", ")) + "]"]
+         else [] end) +
+        (if $c.tags then ["tags: " + ($c.tags | map(tostring) | join(", "))]
+         else [] end) +
+        (if ($c | has("paths")) or ($c | has("paths-ignore")) then ["(path-filtered)"]
+         else [] end)
+       ) | join(" ")
+     else $e end
+    ] | join("; ")
+  else "unknown" end;
+
+def word_match(w):
+  [splits("[^a-zA-Z0-9]+") | select(length > 0)] | map(ascii_downcase) | any(. == w or . == (w + "s"));
+
+# Static matrix cross product (dimensions only, no include/exclude).
+def cross_product:
+  . as $m |
+  [keys[] | select(. != "include" and . != "exclude")] as $dims |
+  if ($dims | length) == 0 then [{}]
+  else
+    reduce $dims[] as $d ([{}];
+      . as $cur |
+      [$m[$d] | if type == "array" then .[] else . end | tostring] as $vs |
+      [$cur[] as $c | $vs[] as $v | $c + {($d): $v}]
+    )
+  end;
+
+# Substitute matrix variables in a template string.
+def subst_matrix($combo):
+  reduce ($combo | to_entries[]) as $e (.;
+    gsub("\\$\\{\\{\\s*matrix\\." + $e.key + "\\s*\\}\\}"; $e.value)
+  );
+
+# Build a regex from a name template for matching required check names.
+# Check whether a candidate check name matches a template.
+# Template: a name containing ${{ }} expressions.  Literal parts must
+# appear in order inside the candidate.
+# template_match — verify ALL literal parts appear in order,
+# each expression matching at least one character.
+def template_match($candidate):
+  gsub("\\$\\{\\{[^}]*\\}\\}"; "\u0001") | split("\u0001") |
+  . as $parts |
+  if ($parts | length) <= 1 then $candidate == ($parts | join(""))
+  else
+    # Walk through parts left-to-right, consuming the candidate.
+    # Each expression placeholder must consume >= 1 character.
+    ($parts | length) as $n |
+    reduce range($n) as $i ({ok: true, pos: 0};
+      if .ok | not then .
+      elif $i == 0 then
+        # First part: candidate must start with it.
+        if ($candidate | startswith($parts[0])) then
+          .pos = ($parts[0] | length)
+        else .ok = false end
+      elif $i == ($n - 1) then
+        # Last part: remaining candidate must end with it,
+        # and the expression before it consumed >= 1 char.
+        ($candidate | length) as $clen |
+        ($parts[$i] | length) as $plen |
+        if ($clen - .pos) >= ($plen + 1) and
+           ($candidate[($clen - $plen):] == $parts[$i]) then
+          .pos = $clen
+        else .ok = false end
+      else
+        # Middle part: find it in the remaining candidate after consuming >= 1 char.
+        (.pos + 1) as $search_from |
+        ($candidate[$search_from:] | index($parts[$i])) as $found |
+        if $found == null then .ok = false
+        else .pos = ($search_from + $found + ($parts[$i] | length))
+        end
+      end
+    ) | .ok
+  end;
+
+# Extract secret names from expression contexts only.
+def extract_secrets:
+  [.. | strings | [scan("\\$\\{\\{([^}]*)\\}\\}")] | .[] | .[0]] as $exprs |
+  [.. | objects | select(has("if")) | .["if"] |
+   select(type == "string")] as $ifs |
+  [($exprs + $ifs)[] |
+   ([scan("(?<![a-zA-Z0-9_])secrets\\.([A-Za-z_][A-Za-z0-9_]*)") | .[0]] +
+    [scan("(?<![a-zA-Z0-9_])secrets\\[\\s*['\"]([^'\"]+)['\"]\\s*\\]") | .[0]]) | .[]
+  ] | unique;
+
+# ---- Process a single workflow into a model ---------------------------------
+def process_workflow:
+  if .error then
+    { file, rel, name: .file,
+      triggers: "unknown (parse error)",
+      jobs: [], secrets: [], error: .error }
+  elif .data == null or (.data | type) != "object" or (.data | has("jobs") | not) then
+    { file, rel,
+      name: (if .data and (.data | type) == "object" then (.data.name // .file | tostring)
+             else .file end),
+      triggers: "unknown",
+      jobs: [], secrets: [], error: "not a workflow" }
+  else
+    .data as $d | .file as $file | .rel as $rel |
+    ($d.name // $file | tostring) as $wf_name |
+    ($d.on | trigger_desc) as $triggers |
+
+    [($d.jobs // {}) | to_entries[] |
+     .key as $jid | .value as $j |
+     ($j.name // $jid | tostring) as $jname |
+     ($j."runs-on" // "unknown" | tostring) as $runner |
+     ($j."timeout-minutes" // "unknown" | tostring) as $timeout |
+     ($j.environment | env_name) as $env |
+     ($j.uses // null) as $uses |
+     ($j.secrets // null) as $scfg |
+     ($j.strategy.matrix // null) as $matrix |
+
+     if $uses != null then
+       { id: $jid, name: $jname, runner: $runner, timeout: $timeout,
+         environment: $env, type: "reusable",
+         caller_job_name: $jname,
+         check_names: [], secrets_inherit: ($scfg == "inherit") }
+     elif $matrix != null then
+       if ($matrix | type) != "object" or ($matrix | tostring | has_expr) then
+         # Dynamic matrix
+         { id: $jid, name: $jname, runner: $runner, timeout: $timeout,
+           environment: $env,
+           type: (if ($jname | is_pure_expr) then "pure-expression"
+                  elif ($jname | has_expr) then "template"
+                  else "dynamic-plain" end),
+           check_names: [], secrets_inherit: ($scfg == "inherit") }
+       elif ($matrix | has("include")) or ($matrix | has("exclude")) then
+         # include/exclude present
+         { id: $jid, name: $jname, runner: $runner, timeout: $timeout,
+           environment: $env,
+           type: (if ($jname | is_pure_expr) then "pure-expression"
+                  elif ($jname | has_expr) then "template"
+                  else "dynamic-plain" end),
+           check_names: [], secrets_inherit: ($scfg == "inherit") }
+       elif ($matrix | to_entries | map(select(.key != "include" and .key != "exclude")) |
+             any(.value | type == "array" and any(type == "object" or type == "array"))) then
+         # Dimension values contain objects or lists -> dynamic.
+         { id: $jid, name: $jname, runner: $runner, timeout: $timeout,
+           environment: $env,
+           type: (if ($jname | is_pure_expr) then "pure-expression"
+                  elif ($jname | has_expr) then "template"
+                  else "dynamic-plain" end),
+           check_names: [], secrets_inherit: ($scfg == "inherit") }
+       else
+         # Static matrix
+         ($matrix | cross_product) as $combos |
+         { id: $jid, name: $jname, runner: $runner, timeout: $timeout,
+           environment: $env, type: "static-matrix",
+           check_names: [$combos[] | . as $combo |
+             if ($jname | has_expr) then
+               if ($jname | has_nonmatrix_expr) then
+                 { name: ($jname | subst_matrix($combo)),
+                   type: "template",
+                   runner: ($runner | subst_matrix($combo)),
+                   timeout: $timeout }
+               else
+                 { name: ($jname | subst_matrix($combo)),
+                   type: "exact",
+                   runner: ($runner | subst_matrix($combo)),
+                   timeout: $timeout }
+               end
+             else
+               { name: ($jname + " (" + ([$combo | to_entries[] | .value] | join(", ")) + ")"),
+                 type: "exact",
+                 runner: ($runner | subst_matrix($combo)),
+                 timeout: $timeout }
+             end
+           ],
+           secrets_inherit: ($scfg == "inherit") }
+       end
+     else
+       # No matrix
+       if ($jname | has_expr) then
+         { id: $jid, name: $jname, runner: $runner, timeout: $timeout,
+           environment: $env,
+           type: (if ($jname | is_pure_expr) then "pure-expression"
+                  else "template" end),
+           check_names: [], secrets_inherit: ($scfg == "inherit") }
+       else
+         { id: $jid, name: $jname, runner: $runner, timeout: $timeout,
+           environment: $env, type: "exact",
+           check_names: [{ name: $jname, type: "exact",
+                           runner: $runner, timeout: $timeout }],
+           secrets_inherit: ($scfg == "inherit") }
+       end
+     end
+    ] as $jobs |
+    ($d | extract_secrets) as $secrets |
+    { file: $file, rel: $rel, name: $wf_name,
+      triggers: $triggers,
+      jobs: $jobs, secrets: $secrets }
+  end;
+
+# ---- Two-pass required-check classification ---------------------------------
+
+# Collect all exact check names from all workflows (pass 1).
+def all_exact_names($wfs):
+  [$wfs[] | .jobs[] |
+   if .type == "static-matrix" then .check_names[] | select(.type == "exact") | .name
+   elif .type == "exact" then .check_names[] | .name
+   else empty end];
+
+# Classify a single check name against required checks.
+# consumed: array of names already matched by exact jobs.
+# Classify a job against required checks.  Returns {status, matched_names}.
+# matched_names: names consumed by this job (for the unmatched-checks filter).
+def classify($name; $type; $rcs; $consumed; $caller_job_name):
+  if ($rcs | length) == 0 then {status: "unknown", matched_names: []}
+  else
+    reduce $rcs[] as $rc (
+      { result: [], unknown_branches: [], matched: [] };
+
+      if $rc.state == "none" then
+        .result += ["non-blocking (" + $rc.branch + ")"]
+      elif $rc.state == "unknown" then
+        .unknown_branches += [$rc.branch]
+      else
+        if $type == "exact" then
+          if ($rc.names | any(. == $name)) then
+            .result += ["blocking (" + $rc.branch + ")"] |
+            .matched += [$name]
+          else
+            .result += ["non-blocking (" + $rc.branch + ")"]
+          end
+        elif $type == "reusable" then
+          ($rc.names | map(select(startswith($caller_job_name + " / ")))) as $rm |
+          if ($rm | length) > 0 then
+            .result += ["blocking (" + $rc.branch + ", name-pattern match)"] |
+            .matched += $rm
+          else
+            .result += ["non-blocking (" + $rc.branch + ")"]
+          end
+        elif $type == "pure-expression" then
+          if ($rc.names | all(. as $n | $consumed | any(. == $n))) then
+            .result += ["non-blocking (" + $rc.branch + ")"]
+          else
+            .unknown_branches += [$rc.branch]
+          end
+        elif $type == "template" then
+          ($rc.names - $consumed) as $remaining |
+          ($remaining | map(. as $check | select($name | template_match($check)))) as $tm |
+          if ($tm | length) > 0 then
+            .result += ["blocking (" + $rc.branch + ", name-pattern match: " + $tm[0] + ")"] |
+            .matched += $tm
+          else
+            .result += ["non-blocking (" + $rc.branch + ")"]
+          end
+        elif $type == "dynamic-plain" then
+          # Match required names with prefix "name (" and suffix ")".
+          ($rc.names - $consumed) as $remaining |
+          ($remaining | map(. as $check |
+            select(($check | startswith($name + " (")) and
+                   ($check | endswith(")"))))) as $dm |
+          if ($dm | length) > 0 then
+            .result += ["blocking (" + $rc.branch + ", name-pattern match: " + $dm[0] + ")"] |
+            .matched += $dm
+          else
+            .result += ["non-blocking (" + $rc.branch + ")"]
+          end
+        else
+          .unknown_branches += [$rc.branch]
+        end
+      end
+    ) |
+    # Name unknown branches specifically.
+    (.unknown_branches | unique) as $ub |
+    ([.result[] | select(startswith("blocking"))] | length > 0) as $has_blocking |
+    ([.result[] | select(startswith("non-blocking"))] | length > 0) as $has_nonblocking |
+    (if ($ub | length) > 0 then
+       [$ub[] | "unknown (" + . + ")"] | join(", ")
+     else "" end) as $unk_str |
+
+    (if $has_blocking then
+       ([.result[] | select(startswith("blocking"))] | join(", ")) as $blk |
+       (if ($ub | length) > 0 then $blk + ", " + $unk_str
+        elif $has_nonblocking then .result | join(", ")
+        else $blk end)
+     elif ($ub | length) > 0 then
+       if $has_nonblocking then
+         (.result + [$ub[] | "unknown (" + . + ")"]) | join(", ")
+       else
+         if ($ub | length) == ($rcs | length) then "unknown"
+         else $unk_str end
+       end
+     elif $has_nonblocking then
+       if (.result | all(startswith("non-blocking"))) then "non-blocking"
+       else .result | join(", ") end
+     else "unknown" end) as $status |
+    {status: $status, matched_names: (.matched | unique)}
+  end;
+
+# ---- Build rows + collect matched names for a workflow section ---------------
+# Returns {rows: "...", matched: [...]}.
+def job_data($wf; $rcs; $consumed):
+  reduce ($wf.jobs[]) as $job ({rows: [], matched: []};
+    if $job.type == "static-matrix" then
+      reduce ($job.check_names[]) as $cn (.;
+        classify($cn.name; $cn.type; $rcs; $consumed; "") as $c |
+        .rows += ["| " + ($cn.name | esc) + " | " + ($job.id | esc) + " | " +
+                  ($c.status | esc) + " | " + ($cn.runner | esc) + " | " +
+                  ($cn.timeout | esc) + " |"] |
+        .matched += $c.matched_names
+      )
+    elif $job.type == "reusable" then
+      classify($job.name; "reusable"; $rcs; $consumed; $job.caller_job_name) as $c |
+      .rows += ["| " + ($job.name | esc) + " (inner names unknown) | " + ($job.id | esc) +
+                " | " + ($c.status | esc) + " | " + ($job.runner | esc) + " | " +
+                ($job.timeout | esc) + " |"] |
+      .matched += $c.matched_names
+    elif $job.type == "exact" then
+      $job.check_names[0] as $cn |
+      classify($cn.name; "exact"; $rcs; $consumed; "") as $c |
+      .rows += ["| " + ($cn.name | esc) + " | " + ($job.id | esc) + " | " +
+                ($c.status | esc) + " | " + ($cn.runner | esc) + " | " +
+                ($cn.timeout | esc) + " |"] |
+      .matched += $c.matched_names
+    elif $job.type == "dynamic-plain" then
+      classify($job.name; "dynamic-plain"; $rcs; $consumed; "") as $c |
+      .rows += ["| " + ($job.name | esc) + " (check names unknown until run) | " +
+                ($job.id | esc) + " | " + ($c.status | esc) + " | " +
+                ($job.runner | esc) + " | " + ($job.timeout | esc) + " |"] |
+      .matched += $c.matched_names
+    else
+      classify($job.name; $job.type; $rcs; $consumed; "") as $c |
+      (if $job.type == "template" or $job.type == "pure-expression" then
+         " (check names unknown until run)" else "" end) as $suffix |
+      .rows += ["| " + ($job.name | esc) + $suffix + " | " + ($job.id | esc) +
+                " | " + ($c.status | esc) + " | " + ($job.runner | esc) + " | " +
+                ($job.timeout | esc) + " |"] |
+      .matched += $c.matched_names
+    end
+  ) | {rows: (.rows | join("\n")), matched: (.matched | unique)};
+
+# ---- Stage-kind matching (whole words on name and id) -----------------------
+def stage_jobs($wfs; $word):
+  [$wfs[] | .jobs[] | . as $j |
+   if $j.type == "static-matrix" then
+     if ($j.id | word_match($word)) or ($j.name | word_match($word)) then
+       $j.check_names[] | .name
+     else empty end
+   else
+     if ($j.id | word_match($word)) or ($j.name | word_match($word)) then
+       $j.name
+     else empty end
+   end
+  ] | unique | if length == 0 then ["unknown"] else . end |
+  map(esc) | join(", ");
+
+# Unmatched required checks — a name is unmatched only if no job
+# of any type (exact, template, reusable, dynamic-plain) matches it.
+def unmatched_checks($rcs; $all_matched):
+  [$rcs[] | select(.state == "known") |
+   .branch as $br | .names[] |
+   select(. as $n | $all_matched | any(. == $n) | not) |
+   "| " + (. | esc) + " | " + $br + " | no matching job |"
+  ];
+
+# ---- Promotion chain -------------------------------------------------------
+def promo_section($pc):
+  if ($pc | length) == 0 then
+    "Promotion chain: unknown.\n- staging: unknown\n- production: unknown\n- rollback: unknown"
+  else
+    "Promotion chain:\n\n| ID | Branch |\n|----|--------|\n" +
+    ([$pc[] |
+      "| " + ((.id // .name // "unknown") | tostring | esc) +
+      " | " + ((.branch // "unknown") | tostring | esc) + " |"
+     ] | join("\n")) + "\n\n" +
+    # Whole-word match on id or name for staging/production.
+    ([$pc[] | select(
+       ((.id // "") | tostring | test("^(staging|stage)$"; "i")) or
+       ((.name // "") | tostring | test("^(staging|stage)$"; "i"))
+     )] | if length > 0 then
+       "- staging: " + (.[0].branch // "unknown" | tostring) else
+       "- staging: unknown" end) + "\n" +
+    ([$pc[] | select(
+       ((.id // "") | tostring | test("^(production|prod)$"; "i")) or
+       ((.name // "") | tostring | test("^(production|prod)$"; "i"))
+     )] | if length > 0 then
+       "- production: " + (.[0].branch // "unknown" | tostring) else
+       "- production: unknown" end) + "\n" +
+    "- rollback: unknown"
+  end;
+
+# ==== MAIN PIPELINE ==========================================================
+.required_checks as $rcs |
+.promo_chain as $pc |
+.wf_list as $wl |
+
+[.workflows[] | process_workflow] as $wfs |
+all_exact_names($wfs) as $exact_names |
+
+# Pass 1: find consumed names (exact matches against required checks).
+[($rcs[] | select(.state == "known") | .names[]) as $n |
+ select($exact_names | any(. == $n)) | $n] | unique as $consumed |
+
+# Pipeline summary table.
+([$wfs[] |
+  "| " + (.name | esc) + " | " + (.rel | esc) + " | " + (.triggers | esc) +
+  " | " + (.jobs | length | tostring) + " |"
+ ] | join("\n")) as $pipeline_summary |
+
+# Per-workflow sections + collect all matched names.
+(reduce ($wfs[]) as $wf ({sections: [], all_matched: $consumed};
+  if $wf.error then
+    .sections += ["\n### " + ($wf.name | esc) + " (" + ($wf.rel | esc) +
+                  ")\n\nunknown (" + $wf.error + ")\n"]
+  else
+    job_data($wf; $rcs; $consumed) as $jd |
+    .sections += ["\n### " + ($wf.name | esc) + " (" + ($wf.rel | esc) +
+                  ")\n\n| Check Name | Job ID | Status | Runner | Timeout |\n" +
+                  "|------------|--------|--------|--------|--------|\n" +
+                  $jd.rows + "\n"] |
+    .all_matched += $jd.matched
+  end
+)) as $wf_result |
+($wf_result.sections | join("\n")) as $wf_sections |
+($wf_result.all_matched | unique) as $all_matched |
+
+# Unmatched required checks (D: uses all_matched, not just exact).
+unmatched_checks($rcs; $all_matched) as $unmatched |
+(if ($unmatched | length) > 0 then
+  "\n### Required checks with no matching job\n\n" +
+  "| Required Check | Branch | Status |\n" +
+  "|----------------|--------|--------|\n" +
+  ($unmatched | join("\n")) + "\n"
+ else "" end) as $unmatched_section |
+
+# Quality gates.
+stage_jobs($wfs; "build") as $build_jobs |
+stage_jobs($wfs; "lint") as $lint_jobs |
+stage_jobs($wfs; "test") as $test_jobs |
+stage_jobs($wfs; "coverage") as $cov_jobs |
+
+# Secrets.
+([$wfs[] | . as $wf |
+  (.secrets[] | "| " + (. | esc) + " | " + ($wf.rel | esc) + " |"),
+  (if (.jobs | any(.secrets_inherit)) then
+     "| (unknown) | " + ($wf.rel | esc) + " (inherited) |"
+   else empty end)
+ ] | unique | join("\n")) as $secrets_rows |
+
+# Deployment jobs.
+([$wfs[] | . as $wf | .jobs[] |
+  select(.environment != null and .environment != "unknown" and .environment != "null") |
+  "| " + (.name | esc) + " | " + (.environment | esc) + " | " + ($wf.rel | esc) + " |"
+ ] | join("\n")) as $deploy_rows |
+
+# Required-checks summary.
+(if ($rcs | length) > 0 then
+  "Required checks supplied for " + ($rcs | length | tostring) + " branch(es): " +
+  ([$rcs[] |
+    .branch + " (" +
+    (if .state == "known" then
+       (.names | length | tostring) + " required check" +
+       (if (.names | length) != 1 then "s" else "" end)
+     elif .state == "none" then "none required"
+     else "unknown" end) +
+    ")"
+  ] | join(", ")) + "."
+ else "" end) as $rc_summary |
+
+# Assemble the document.
+"# CI Setup -- documentation-only audit\n\n" +
+"## CI Platform\n\n" +
+"GitHub Actions (documentation-only: read from existing workflows, not generated).\n\n" +
+"## Pipeline\n\n" +
+"| Workflow | File | Triggers | Jobs |\n" +
+"|----------|------|----------|------|\n" +
+$pipeline_summary + "\n" +
+$wf_sections + "\n" +
+$unmatched_section + "\n" +
+(if ($rc_summary | length) > 0 then $rc_summary + "\n\n" else "" end) +
+"## Quality Gates\n\n" +
+"Stage-kind coverage (jobs whose name or id contain the keyword as a whole word, singular or plural):\n\n" +
+"| Stage | Matching Jobs | Threshold |\n" +
+"|-------|---------------|----------|\n" +
+"| build | " + $build_jobs + " | unknown |\n" +
+"| lint | " + $lint_jobs + " | unknown |\n" +
+"| test | " + $test_jobs + " | unknown |\n" +
+"| coverage | " + $cov_jobs + " | unknown |\n\n" +
+"## Secrets Management\n\n" +
+"| Secret | Source |\n" +
+"|--------|--------|\n" +
+(if ($secrets_rows | length) > 0 then $secrets_rows + "\n" else "" end) +
+"\nEnvironment separation: unknown.\n\n" +
+"## Deployment Strategy\n\n" +
+(if ($deploy_rows | length) > 0 then
+  "Jobs with environment declarations:\n\n" +
+  "| Job | Environment | Workflow |\n" +
+  "|-----|-------------|----------|\n" +
+  $deploy_rows + "\n\n"
+ else "" end) +
+promo_section($pc) + "\n\n" +
+"## Monitoring and Notifications\n\n" +
+"Monitoring: unknown.\nFailure alerts: unknown.\nStatus badge: unknown.\n\n" +
+"## Pipeline Config\n\n" +
+"Documentation-only mode -- no pipeline files were generated or modified.\n" +
+"Workflow files read: " + $wl + ".\n"
+JQEOF
+
+# ---------------------------------------------------------------------------
+# _build_rc_json — build required-checks JSON array from parsed CLI args.
+# Reads _RC_ENTRIES (array of branch=source strings) and _STDIN_CHECKS.
+# Output: JSON array on stdout.
+# ---------------------------------------------------------------------------
+_build_rc_json() {
+  local _json="[]"
+
+  # _rc_add BRANCH STATE [NAMES_TEXT] — append one entry to _json.
+  # NAMES_TEXT: newline-separated names (omit for empty).
+  _rc_add() {
+    local _b="$1" _s="$2" _nt="${3:-}"
+    if [ -z "$_nt" ]; then
+      _json="$(printf '%s' "$_json" | jq --arg b "$_b" --arg s "$_s" \
+        '. += [{"branch":$b,"state":$s,"names":[]}]')"
+    else
+      _json="$(printf '%s' "$_nt" | jq -R -s --arg b "$_b" \
+        'split("\n") | map(select(length>0)) |
+         [{"branch":$b,"state":"known","names":.}]' |
+        jq -s --argjson cur "$_json" '$cur + .[0]')"
+    fi
+  }
+
+  # Process --required-checks entries from the indexed array.
+  local _i=0
+  while [ "$_i" -lt "${_RC_ENTRY_COUNT:-0}" ]; do
+    local _entry="${_RC_ENTRIES[$_i]}"
+    _i=$((_i + 1))
+    local _branch="${_entry%%=*}"
+    local _source="${_entry#*=}"
+
+    if [ "$_source" = "none" ]; then
+      _rc_add "$_branch" "none"
+    elif [ "$_source" = "unknown" ]; then
+      _rc_add "$_branch" "unknown"
+    elif [ "$_source" = "-" ]; then
+      local _stdin_names
+      _stdin_names="$(cat | tr -d '\r' | grep -v '^[[:space:]]*$' || true)"
+      if [ -z "$_stdin_names" ]; then
+        _warn "required-checks stdin for branch '$_branch' is empty"
+        _rc_add "$_branch" "unknown"
+      else
+        _rc_add "$_branch" "known" "$_stdin_names"
+      fi
+    elif [ ! -f "$_source" ] || [ ! -r "$_source" ]; then
+      _warn "required-checks source for branch '$_branch' is missing or unreadable: $_source"
+      _rc_add "$_branch" "unknown"
+    else
+      local _content
+      _content="$(tr -d '\r' < "$_source" | grep -v '^[[:space:]]*$' || true)"
+      if [ -z "$_content" ]; then
+        _warn "required-checks source for branch '$_branch' is empty: $_source"
+        _rc_add "$_branch" "unknown"
+      else
+        _rc_add "$_branch" "known" "$_content"
+      fi
+    fi
+  done
+
+  # Process --required-checks-stdin: group lines by branch.
+  if [ "${_STDIN_CHECKS:-0}" -eq 1 ]; then
+    local _stdin_raw
+    _stdin_raw="$(tr -d '\r' || true)"
+    if [ -z "$(printf '%s' "$_stdin_raw" | grep -v '^[[:space:]]*$' || true)" ]; then
+      _warn "required-checks-stdin: no usable input lines"
+    else
+      # Parse stdin into JSON, handling bad lines and empty names.
+      local _stdin_json
+      _stdin_json="$(printf '%s' "$_stdin_raw" | jq -R -s '
+        split("\n") | map(select(length > 0 and (test("^\\s*$") | not))) |
+        # Partition: lines with TAB vs without
+        (map(select(contains("\t")))) as $tab_lines |
+        (map(select(contains("\t") | not)) |
+         map(select(length > 0))
+        ) as $bad_lines |
+        # Among TAB lines: separate valid (non-empty name) from empty-name
+        ($tab_lines |
+         map(split("\t") | {branch: .[0], name: (.[1:] | join("\t"))}) |
+         map(select(.branch != ""))
+        ) as $parsed |
+        ($parsed | map(select(.name == "")) | [.[].branch] | unique) as $empty_name_branches |
+        ($parsed | map(select(.name != "")) |
+         # Order-preserving grouping (group_by sorts alphabetically).
+         reduce .[] as $item ({order: [], map: {}};
+           if .map[$item.branch] then
+             .map[$item.branch].names += [$item.name]
+           else
+             .order += [$item.branch] |
+             .map[$item.branch] = {branch: $item.branch, names: [$item.name]}
+           end
+         ) | [.order[] as $b | .map[$b]]
+        ) as $grouped |
+        # Branches with any empty-name line become unknown; branches
+        # that appear ONLY with empty names still need an entry.
+        # Collect all branch names in input order from $parsed.
+        ($parsed | reduce .[] as $p ([];
+          if any(. == $p.branch) then . else . + [$p.branch] end
+        )) as $all_branches |
+        ([$all_branches[] as $b |
+          ($grouped | map(select(.branch == $b)) | first // null) as $g |
+          if ($b | IN($empty_name_branches[])) then
+            {branch: $b, state: "unknown", names: []}
+          elif $g then
+            {branch: $b, state: "known", names: $g.names}
+          else
+            {branch: $b, state: "unknown", names: []}
+          end
+        ]) as $entries |
+        {entries: $entries, bad_lines: $bad_lines,
+         empty_name_branches: $empty_name_branches}
+      ')"
+
+      # Lines without TAB: refuse the entire input.
+      local _bl
+      _bl="$(printf '%s' "$_stdin_json" | jq -r '.bad_lines[]' 2>/dev/null || true)"
+      if [ -n "$_bl" ]; then
+        _die "required-checks-stdin: every non-blank line must be <branch><TAB><name>" 2
+      fi
+
+      # Empty-name branches: warn
+      local _enb
+      _enb="$(printf '%s' "$_stdin_json" | jq -r '.empty_name_branches[]' 2>/dev/null || true)"
+      if [ -n "$_enb" ]; then
+        _warn "required-checks-stdin: empty check name makes branch unknown: $(printf '%s' "$_enb" | tr '\n' ' ')"
+      fi
+
+      # Check for branch overlap with --required-checks.
+      local _stdin_branches
+      _stdin_branches="$(printf '%s' "$_stdin_json" | jq -r '.entries[].branch' 2>/dev/null || true)"
+      if [ -n "$_stdin_branches" ]; then
+        local _si=0
+        while [ "$_si" -lt "$_RC_ENTRY_COUNT" ]; do
+          local _rc_entry="${_RC_ENTRIES[$_si]}"
+          local _rc_br="${_rc_entry%%=*}"
+          if printf '%s\n' "$_stdin_branches" | grep -qxF "$_rc_br"; then
+            _die "--required-checks and --required-checks-stdin both specify branch '$_rc_br'" 2
+          fi
+          _si=$((_si + 1))
+        done
+      fi
+
+      _json="$(printf '%s' "$_stdin_json" | jq --argjson cur "$_json" \
+        '$cur + .entries')"
+    fi
+  fi
+
+  printf '%s' "$_json"
+}
+
+# ---------------------------------------------------------------------------
+# _docs_only_generate — the docs-only code path using yq + jq.
+# ---------------------------------------------------------------------------
+_docs_only_generate() {
+  _check_yq
+  _check_jq
+
+  # Provider check
+  if [ -n "${PROVIDER:-}" ] && [ "${PROVIDER:-}" != "github-actions" ]; then
+    _die "--docs-only supports only github-actions (got: $PROVIDER)" 1
+  fi
+
+  # Build required-checks JSON BEFORE any filesystem operations so that
+  # validation failures (bad stdin, branch overlap) leave nothing behind.
+  local _rc_json
+  _rc_json="$(_build_rc_json)"
+
+  local _repo_root="${REPO_ROOT:-$PROJECT_ROOT}"
+  local _wf_dir="$_repo_root/.github/workflows"
+  if [ ! -d "$_wf_dir" ]; then
+    _die "no .github/workflows directory found at $_repo_root" 1
+  fi
+
+  # Collect workflow files into an array before creating any directories.
+  local _wf_files=""
+  local _pf
+  for _pf in "$_wf_dir"/*.yml "$_wf_dir"/*.yaml; do
+    [ -f "$_pf" ] || continue
+    _wf_files="${_wf_files:+${_wf_files}
+}${_pf}"
+  done
+  if [ -z "$_wf_files" ]; then
+    _die "no workflow files found in $_wf_dir" 1
+  fi
+
+  # Artifact path and temp files (created only after all pre-checks).
+  local _art_dir="$PROJECT_ROOT/.gaia/artifacts/test-artifacts"
+  mkdir -p "$_art_dir"
+  local _art="$_art_dir/ci-setup.md"
+  _DOCS_TMP=""
+  _DOCS_JSONL=""
+  _DOCS_JSONL="$(mktemp)"
+  _DOCS_TMP="$(mktemp "$_art_dir/ci-setup.md.XXXXXX")"
+  trap 'rm -f "${_DOCS_TMP:-}" "${_DOCS_JSONL:-}" 2>/dev/null' EXIT
+  trap 'rm -f "${_DOCS_TMP:-}" "${_DOCS_JSONL:-}" 2>/dev/null; trap - INT;  kill -INT  $$' INT
+  trap 'rm -f "${_DOCS_TMP:-}" "${_DOCS_JSONL:-}" 2>/dev/null; trap - TERM; kill -TERM $$' TERM
+  trap 'rm -f "${_DOCS_TMP:-}" "${_DOCS_JSONL:-}" 2>/dev/null; trap - HUP;  kill -HUP  $$' HUP
+
+  # Convert each workflow to JSON (single walk).
+  local _wf_list="" _f
+  while IFS= read -r _f; do
+    local _wf_base _wf_rel
+    _wf_base="$(basename "$_f")"
+    _wf_rel=".github/workflows/$_wf_base"
+    _wf_list="${_wf_list:+${_wf_list}, }${_wf_rel}"
+    local _d
+    if _d="$(yq -o=json '.' "$_f" 2>/dev/null)"; then
+      printf '%s' "$_d" | jq -c --arg f "$_wf_base" --arg r "$_wf_rel" \
+        '{file:$f,rel:$r,data:.}' >> "$_DOCS_JSONL"
+    else
+      jq -c -n --arg f "$_wf_base" --arg r "$_wf_rel" \
+        '{file:$f,rel:$r,data:null,error:"parse error"}' >> "$_DOCS_JSONL"
+    fi
+  done <<EOF
+$_wf_files
+EOF
+
+  # Build promotion-chain JSON from config
+  local _pc_json="[]"
+  if [ -n "${CONFIG:-}" ] && [ -f "${CONFIG:-}" ]; then
+    _pc_json="$(yq -o=json '.ci_cd.promotion_chain // []' "$CONFIG" 2>/dev/null || echo '[]')"
+    if [ "$_pc_json" = "null" ]; then _pc_json="[]"; fi
+  fi
+
+  # Run the jq program
+  jq -s --argjson rc "$_rc_json" --argjson pc "$_pc_json" --arg wl "$_wf_list" \
+    '{workflows:.,required_checks:$rc,promo_chain:$pc,wf_list:$wl}' \
+    "$_DOCS_JSONL" | jq -r "$_JQ_DOCS_ONLY" > "$_DOCS_TMP"
+
+  # Fix permissions to follow umask (mktemp creates 0600).
+  # Compute umask-based mode: 666 minus umask.
+  local _um
+  _um="$(umask)"
+  local _mode
+  _mode="$(printf '%04o' "$((0666 & ~0$_um))")"
+  chmod "$_mode" "$_DOCS_TMP"
+
+  mv "$_DOCS_TMP" "$_art"
+  rm -f "$_DOCS_JSONL" 2>/dev/null
+  trap - EXIT INT TERM HUP
+  _log "wrote $_art (documentation-only)"
+}
+
+# ---------------------------------------------------------------------------
+# _parse_docs_only_args — parser for the --docs-only code path.
+# ---------------------------------------------------------------------------
+_parse_docs_only_args() {
+  PROVIDER=""
+  STACK=""
+  PROJECT_ROOT=""
+  CONFIG=""
+  REPO_ROOT=""
+  DOCS_ONLY=0
+  _REGENERATE=0
+  _PROJECT_SLICE=0
+  _RC_ENTRIES=()
+  _RC_ENTRY_COUNT=0
+  _STDIN_CHECKS=0
+  _STDIN_SOURCE=0
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --provider)
+        [ $# -ge 2 ] || _die "--provider requires a value" 2
+        PROVIDER="$2"; shift 2 ;;
+      --stack)
+        [ $# -ge 2 ] || _die "--stack requires a value" 2
+        STACK="$2"; shift 2 ;;
+      --project-root)
+        [ $# -ge 2 ] || _die "--project-root requires a value" 2
+        PROJECT_ROOT="$2"; shift 2 ;;
+      --config)
+        [ $# -ge 2 ] || _die "--config requires a value" 2
+        CONFIG="$2"; shift 2 ;;
+      --repo-root)
+        [ $# -ge 2 ] || _die "--repo-root requires a value" 2
+        REPO_ROOT="$2"; shift 2 ;;
+      --docs-only)    DOCS_ONLY=1; shift ;;
+      --regenerate)   _REGENERATE=1; shift ;;
+      --project-slice) _PROJECT_SLICE=1
+        if [ $# -ge 2 ]; then shift 2; else shift; fi ;;
+      --required-checks)
+        [ $# -ge 2 ] || _die "--required-checks requires a value" 2
+        local _rcval="$2"
+        # Validate format: must contain =
+        case "$_rcval" in
+          *=*) : ;;
+          *) _die "--required-checks value must be <branch>=<source> (got: $_rcval)" 2 ;;
+        esac
+        local _rcbranch="${_rcval%%=*}"
+        [ -n "$_rcbranch" ] || _die "--required-checks: branch name is empty" 2
+        # Store in indexed array (bash 3.2 safe, no eval).
+        _RC_ENTRIES[_RC_ENTRY_COUNT]="$_rcval"
+        _RC_ENTRY_COUNT=$((_RC_ENTRY_COUNT + 1))
+        case "$_rcval" in *=-) _STDIN_SOURCE=$((_STDIN_SOURCE + 1)) ;; esac
+        shift 2 ;;
+      --required-checks-stdin)
+        _STDIN_CHECKS=1; shift ;;
+      -h|--help)
+        cat <<EOF
+$SCRIPT_NAME — deterministic CI workflow generator
+
+Usage:
+  $0 --docs-only --project-root <dir> [--repo-root <dir>]
+        [--required-checks <branch>=<file|none|->]
+        [--required-checks-stdin]
+
+  $0 --provider <ci> --stack <stack> --project-root <dir>
+  $0 --provider <ci> --config <config> --project-root <dir>
+
+--docs-only: write only ci-setup.md from existing workflows.
+EOF
+        exit 0 ;;
+      *) _die "unknown flag: $1" ;;
+    esac
+  done
+
+  # Conflict checks before anything is read or written.
+  if [ "$DOCS_ONLY" -eq 1 ] && [ "$_REGENERATE" -eq 1 ]; then
+    _die "--docs-only and --regenerate are mutually exclusive" 2
+  fi
+  if [ "$DOCS_ONLY" -eq 1 ] && [ "$_PROJECT_SLICE" -eq 1 ]; then
+    _die "--docs-only and --project-slice are mutually exclusive" 2
+  fi
+  if [ "$_STDIN_CHECKS" -eq 1 ] && [ "$_STDIN_SOURCE" -gt 0 ]; then
+    _die "stdin can be read once; use --required-checks-stdin for multi-branch piping or --required-checks <branch>=- for a single branch, not both" 2
+  fi
+  if [ "$_STDIN_SOURCE" -gt 1 ]; then
+    _die "stdin can be read once; only one --required-checks <branch>=- is allowed" 2
+  fi
+
+  # Duplicate-branch check: same branch given twice is refused.
+  local _seen_branches="" _i=0
+  while [ "$_i" -lt "$_RC_ENTRY_COUNT" ]; do
+    local _e="${_RC_ENTRIES[$_i]}"
+    local _br="${_e%%=*}"
+    case " $_seen_branches " in
+      *" $_br "*) _die "--required-checks: branch '$_br' given more than once" 2 ;;
+    esac
+    _seen_branches="$_seen_branches $_br"
+    _i=$((_i + 1))
+  done
+}
+
+# ---------------------------------------------------------------------------
+# _has_docs_only_flag — pre-scan argv for --docs-only without consuming args.
+# Skips value tokens after known argument-taking flags.  Guarded against
+# a flag at the end of argv without a value (never shift past $#).
+# ---------------------------------------------------------------------------
+_has_docs_only_flag() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --provider|--stack|--project-root|--config|--repo-root|--required-checks)
+        if [ $# -ge 2 ]; then shift 2; else shift; fi ;;
+      --docs-only) return 0 ;;
+      *) shift ;;
+    esac
+  done
+  return 1
+}
+
+# ---------------------------------------------------------------------------
 # main — entry point
 # ---------------------------------------------------------------------------
 main() {
-  _parse_args "$@"
+  # Pre-scan argv for --docs-only to select the parser.
+  if _has_docs_only_flag "$@"; then
+    _parse_docs_only_args "$@"
+  else
+    _parse_args "$@"
+  fi
 
   [ -n "$PROJECT_ROOT" ] || _die "--project-root required"
   [ -d "$PROJECT_ROOT" ] || _die "project root does not exist: $PROJECT_ROOT"
+
+  # Docs-only path
+  if [ "${DOCS_ONLY:-0}" -eq 1 ]; then
+    _docs_only_generate
+    exit 0
+  fi
 
   # Determine if this is a multi-stack project
   local stack_count=0
