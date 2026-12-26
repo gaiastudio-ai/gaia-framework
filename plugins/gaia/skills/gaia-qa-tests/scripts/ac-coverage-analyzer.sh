@@ -26,7 +26,8 @@
 # Exit codes:
 #   0 — success (JSON check on stdout)
 #   1 — missing required argument or unrecoverable error (unknown stack,
-#       any test-discovery failure, including a timeout, or a broken map)
+#       any test-discovery failure, including a timeout, an incomplete list
+#       of test names, or a broken map)
 
 set -euo pipefail
 LC_ALL=C
@@ -76,6 +77,7 @@ trap 'rm -rf "$_WORKDIR"' EXIT
 
 _AC_LIST="$_WORKDIR/aclist"
 _TEST_PAIRS="$_WORKDIR/testpairs"
+_PAIRS_RAW="$_WORKDIR/test-pairs-raw"
 _FINDINGS="$_WORKDIR/findings"
 _AC_RESULTS="$_WORKDIR/acresults"
 _NDJSON_AC="$_WORKDIR/ndjson-ac"
@@ -576,14 +578,39 @@ if [ "$_STACK_DEFAULTED" = "1" ] && [ "$_test_file_count" -eq 0 ]; then
   printf 'ac-coverage-analyzer.sh: --stack defaulted to ts-dev and found 0 test files; pass --stack explicitly\n' >&2
 fi
 
+_pairs_fail() {
+  printf 'ac-coverage-analyzer.sh: building the list of test names failed: %s (exit 1)\n' "$1" >&2
+  exit 1
+}
+
 # Build pairs: file<TAB>identifier (one per line), sorted for determinism
+#
+# The loop writes to a file, never into a pipe. Each test file starts a child
+# process, and when one ends while a shell builtin waits on a full pipe, bash
+# 3.2 on macOS fails that write with "Interrupted system call", which stopped
+# the analyzer at random. As a safeguard, the files read, the lines written
+# and the lines sorted are counted, so a short list can never pass as complete.
+_pairs_files=0
+_pairs_written=0
 while IFS="$(printf '\t')" read -r tf ns; do
+  _pairs_files=$((_pairs_files + 1))
   [ -n "$tf" ] || continue
   while IFS= read -r ident; do
     [ -n "$ident" ] || continue
-    printf '%s\t%s\n' "$ns" "$ident"
-  done < <(_extract_identifiers "$tf" "$STACK")
-done < "$_test_files" | sort > "$_TEST_PAIRS"
+    printf '%s\t%s\n' "$ns" "$ident" || _pairs_fail "cannot write the unsorted list"
+    _pairs_written=$((_pairs_written + 1))
+  done < <(_extract_identifiers "$tf" "$STACK") || _pairs_fail "cannot read the test names of $ns"
+done < "$_test_files" > "$_PAIRS_RAW" || _pairs_fail "cannot read the test files or cannot write the unsorted list"
+[ "$_pairs_files" -eq "$_test_file_count" ] \
+  || _pairs_fail "$_pairs_files of $_test_file_count test files read"
+
+sort "$_PAIRS_RAW" > "$_TEST_PAIRS" || _pairs_fail "cannot sort the list"
+_pairs_raw_count="$(wc -l < "$_PAIRS_RAW")" || _pairs_fail "cannot count the unsorted list"
+_pairs_sorted_count="$(wc -l < "$_TEST_PAIRS")" || _pairs_fail "cannot count the sorted list"
+[ "$_pairs_raw_count" -eq "$_pairs_written" ] \
+  || _pairs_fail "$((_pairs_written)) lines written, $((_pairs_raw_count)) in the unsorted list"
+[ "$_pairs_sorted_count" -eq "$_pairs_raw_count" ] \
+  || _pairs_fail "$((_pairs_raw_count)) lines written, $((_pairs_sorted_count)) after the sort"
 
 # ---------------------------------------------------------------------------
 # Fallback helper: extract content words from a phrase
