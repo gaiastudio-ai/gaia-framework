@@ -540,6 +540,7 @@ scripts-core	check-fork-stripped.bats
 scripts-core	check-monolith-shard-sync.bats
 scripts-core	check-orchestration-class.bats
 scripts-core	check-story-layout-sync.bats
+scripts-core	check-tests-need-script.bats
 scripts-core	ci-config-slice.bats
 scripts-core	cluster-1/platforms-device-targets.bats
 scripts-core	cluster-1/project-kind.bats

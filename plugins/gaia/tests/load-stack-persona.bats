@@ -1,6 +1,5 @@
 #!/usr/bin/env bats
-# load-stack-persona.bats — unit tests for plugins/gaia/scripts/load-stack-persona.sh (E65-S1)
-# Covers TC-DEJ-PERSONA-01..07, EC-4, EC-5.
+# load-stack-persona.bats — unit tests for plugins/gaia/scripts/load-stack-persona.sh
 
 load 'test_helper.bash'
 
@@ -9,10 +8,20 @@ bats_require_minimum_version 1.5.0
 setup() {
   common_setup
   SCRIPT="$SCRIPTS_DIR/load-stack-persona.sh"
+  # Without the script every test here fails; none may skip or pass by accident.
+  if [ ! -f "$SCRIPT" ] || [ ! -x "$SCRIPT" ]; then
+    echo "script under test missing or not executable: $SCRIPT" >&2
+    return 1
+  fi
   AGENTS_DIR="$(cd "$BATS_TEST_DIRNAME/../agents" && pwd)"
   export AGENTS_DIR
 }
 teardown() { common_teardown; }
+
+@test "load-stack-persona.sh: the script under test exists and is executable" {
+  [ -f "$SCRIPT" ]
+  [ -x "$SCRIPT" ]
+}
 
 # Each test creates a project root with the canonical stack file under TEST_TMP.
 
