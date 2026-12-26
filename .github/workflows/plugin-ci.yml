@@ -1311,6 +1311,46 @@ jobs:
           bats plugins/gaia/tests/qa-runner-direct-parity.bats
           echo "::endgroup::"
 
+          echo "::group::cluster-7/generate-frontmatter.bats"
+          bats plugins/gaia/tests/cluster-7/generate-frontmatter.bats
+          echo "::endgroup::"
+
+          echo "::group::cluster-7/next-story-id.bats"
+          bats plugins/gaia/tests/cluster-7/next-story-id.bats
+          echo "::endgroup::"
+
+          echo "::group::cluster-7/scaffold-story.bats"
+          bats plugins/gaia/tests/cluster-7/scaffold-story.bats
+          echo "::endgroup::"
+
+          echo "::group::cluster-7/slugify.bats"
+          bats plugins/gaia/tests/cluster-7/slugify.bats
+          echo "::endgroup::"
+
+          echo "::group::cluster-7/validate-ac-format.bats"
+          bats plugins/gaia/tests/cluster-7/validate-ac-format.bats
+          echo "::endgroup::"
+
+          echo "::group::cluster-7/validate-canonical-filename.bats"
+          bats plugins/gaia/tests/cluster-7/validate-canonical-filename.bats
+          echo "::endgroup::"
+
+          echo "::group::cluster-7/validate-frontmatter.bats"
+          bats plugins/gaia/tests/cluster-7/validate-frontmatter.bats
+          echo "::endgroup::"
+
+          echo "::group::cluster-1/resolve-config-batch-cache.bats"
+          bats plugins/gaia/tests/cluster-1/resolve-config-batch-cache.bats
+          echo "::endgroup::"
+
+          echo "::group::review-packet-builder.bats"
+          bats plugins/gaia/tests/review-packet-builder.bats
+          echo "::endgroup::"
+
+          echo "::group::e28-s126-dead-reference-scan.bats"
+          bats plugins/gaia/test/scripts/e28-s126-dead-reference-scan.bats
+          echo "::endgroup::"
+
           # --- Lock helper reaper overlap regression and race stability ---
           # Must run under native macOS bash 3.2 + BSD tools, with NO skips.
           # The GAIA_CI_MACOS_BASH32 env var is set so tests can assert the

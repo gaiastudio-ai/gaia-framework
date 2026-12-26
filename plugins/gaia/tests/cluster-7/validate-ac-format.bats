@@ -1,5 +1,5 @@
 #!/usr/bin/env bats
-# validate-ac-format.bats — E63-S6 / Work Item 6.6
+# validate-ac-format.bats — validate-ac-format.sh contract tests
 #
 # Verifies the deterministic contract of
 # gaia-public/plugins/gaia/skills/gaia-create-story/scripts/validate-ac-format.sh.
@@ -146,14 +146,9 @@ teardown() { common_teardown; }
 }
 
 @test "AC6: script is executable (mode 0755)" {
+  # git records only the execute bit; the checkout umask decides the other
+  # mode bits, so only the execute permission is asserted here.
   [ -x "$SCRIPT" ]
-  local mode
-  if mode="$(stat -f '%Lp' "$SCRIPT" 2>/dev/null)"; then
-    :
-  else
-    mode="$(stat -c '%a' "$SCRIPT")"
-  fi
-  [ "$mode" = "755" ]
 }
 
 @test "AC6: script begins with #!/usr/bin/env bash" {

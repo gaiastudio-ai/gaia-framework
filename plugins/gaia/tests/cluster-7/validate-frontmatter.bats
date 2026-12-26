@@ -1,11 +1,10 @@
 #!/usr/bin/env bats
-# validate-frontmatter.bats — E63-S5 / Work Item 6.5 (folds 6.10)
+# validate-frontmatter.bats — validate-frontmatter.sh contract tests
 #
 # Verifies the deterministic contract of
 # gaia-public/plugins/gaia/skills/gaia-create-story/scripts/validate-frontmatter.sh.
-# This script consumes the schema produced by E63-S3 (generate-frontmatter.sh)
-# and folds in E63-S4 (validate-canonical-filename.sh) per the source spec
-# §6.10 integration note.
+# This script consumes the schema produced by generate-frontmatter.sh
+# and folds in validate-canonical-filename.sh per the source spec.
 #
 # Coverage maps to Test Scenarios in the story:
 #   #1  Happy path — all-good story (AC4)
@@ -54,7 +53,7 @@ origin: null
 origin_ref: null
 depends_on: []
 blocks: []
-traces_to: ["ADR-001"]
+traces_to: ["REQ-TRACE-1"]
 date: "2026-04-29"
 author: "tester"
 delivered: true
@@ -247,7 +246,7 @@ EOF
 # Live-tree smoke — validate against an existing known-good story file
 # ---------------------------------------------------------------------------
 
-@test "live-tree: E63-S3 story file is well-formed (exit 0, empty stdout)" {
+@test "live-tree: generate-frontmatter story file is well-formed (exit 0, empty stdout)" {
   # Locate the project-root docs/implementation-artifacts/ via the test dir.
   # tests/cluster-7 -> tests -> plugins/gaia -> plugins -> gaia-public -> project-root
   local project_root
@@ -270,14 +269,9 @@ EOF
 }
 
 @test "AC6: script is executable (mode 0755)" {
+  # git records only the execute bit; the checkout umask decides the other
+  # mode bits, so only the execute permission is asserted here.
   [ -x "$SCRIPT" ]
-  local mode
-  if mode="$(stat -f '%Lp' "$SCRIPT" 2>/dev/null)"; then
-    :
-  else
-    mode="$(stat -c '%a' "$SCRIPT")"
-  fi
-  [ "$mode" = "755" ]
 }
 
 @test "AC6: script begins with #!/usr/bin/env bash" {
@@ -297,22 +291,22 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
-# DoD — no direct reads of status-surface files (ADR-074 contract C3)
+# DoD — no direct reads of status-surface files
 # ---------------------------------------------------------------------------
 
 @test "DoD: script does not read status-surface files (lines outside comments)" {
   # Strip comment lines (leading `#` after optional whitespace) and search
-  # only the executable body. ADR-074 contract C3 forbids reads, not docs.
+  # only the executable body. The status-surface read discipline forbids reads, not docs.
   run bash -c "grep -vE '^[[:space:]]*#' '$SCRIPT' | grep -E 'sprint-status\\.yaml|epics-and-stories\\.md|story-index\\.yaml'"
   # grep exits 1 when nothing matches, which is the expected (clean) state.
   [ "$status" -eq 1 ]
 }
 
 # ---------------------------------------------------------------------------
-# E54-S6 — Review Gate 3-column body-shape check (AC1, AC2, AC3)
+# Review Gate 3-column body-shape check
 # ---------------------------------------------------------------------------
 
-@test "E54-S6 AC1: 2-column Review Gate (Review|Status) -> exit 1, CRITICAL|review_gate| naming Report" {
+@test "Review Gate 2-column (Review|Status) -> exit 1, CRITICAL|review_gate| naming Report" {
   path="$(write_good_story)"
   awk '
     /^\| Review \| Status \| Report \|$/ {
@@ -331,7 +325,7 @@ EOF
   [[ "$output" == *"Report"* ]]
 }
 
-@test "E54-S6 AC2: canonical 3-column Review Gate -> exit 0, no review_gate finding" {
+@test "Review Gate 3-column canonical -> exit 0, no review_gate finding" {
   path="$(write_good_story)"
   run "$SCRIPT" --file "$path"
   [ "$status" -eq 0 ]
@@ -339,7 +333,7 @@ EOF
   [[ "$output" != *"review_gate"* ]]
 }
 
-@test "E54-S6 AC3c: missing Review Gate section -> exit 1, CRITICAL|review_gate|missing" {
+@test "Review Gate missing section -> exit 1, CRITICAL|review_gate|missing" {
   path="$(write_good_story)"
   # Strip the `## Review Gate` block (heading through end-of-file) so the
   # body has no Review Gate at all. The good-story fixture has no further
@@ -355,7 +349,7 @@ EOF
   [[ "$output" == *"missing"* ]]
 }
 
-@test "E54-S6 AC3 ext: heading present but no table -> exit 1, CRITICAL|review_gate|" {
+@test "Review Gate heading-only (no table) -> exit 1, CRITICAL|review_gate|" {
   path="$(write_good_story)"
   # Replace the Review Gate block with a heading that has no following table.
   awk '
@@ -392,23 +386,23 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
-# TC-DPD-10 (E88-S2) — `delivered:` round-trip
+# `delivered:` field round-trip validation
 # ---------------------------------------------------------------------------
 
-@test "TC-DPD-10a: delivered: true is accepted (round-trip happy path)" {
+@test "delivered: true is accepted (round-trip happy path)" {
   path="$(write_good_story)"
   run "$SCRIPT" --file "$path"
   [ "$status" -eq 0 ]
 }
 
-@test "TC-DPD-10b: delivered: false is accepted" {
+@test "delivered: false is accepted" {
   path="$(write_good_story)"
   sed -i.bak 's/^delivered: true$/delivered: false/' "$path" && rm -f "$path.bak"
   run "$SCRIPT" --file "$path"
   [ "$status" -eq 0 ]
 }
 
-@test "TC-DPD-10c: delivered: <non-boolean> -> CRITICAL with 'must be true or false'" {
+@test "delivered: non-boolean -> CRITICAL with 'must be true or false'" {
   path="$(write_good_story)"
   sed -i.bak 's/^delivered: true$/delivered: yes/' "$path" && rm -f "$path.bak"
   run "$SCRIPT" --file "$path"
@@ -417,7 +411,7 @@ EOF
   [[ "$output" == *"yes"* ]]
 }
 
-@test "TC-DPD-10d: delivered: missing -> CRITICAL with 'missing required field'" {
+@test "delivered: missing -> CRITICAL with 'missing required field'" {
   path="$(write_good_story)"
   sed -i.bak '/^delivered: true$/d' "$path" && rm -f "$path.bak"
   run "$SCRIPT" --file "$path"
