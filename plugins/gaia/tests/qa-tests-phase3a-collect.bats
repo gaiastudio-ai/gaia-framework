@@ -145,9 +145,9 @@ no_leftovers() {
 
 # --- the analyzer's list of test names ---
 #
-# The analyzer writes one line per test to a file and then sorts that file. A
-# lost line would drop a test from the result, so every failure of that step
-# must stop the analyzer: exit 1, a message that names the step, no JSON.
+# The analyzer writes one line per test to a file and then sorts that file.
+# Every failure of that step must stop the analyzer: exit 1, a message that
+# names the step, no JSON. An incomplete list must never pass as complete.
 
 ANALYZER_STEP="building the list of test names failed"
 
@@ -286,7 +286,7 @@ STUB
   [[ "$step" == *"_extract_identifiers"* ]] || return 1
   [[ "$step" == *"printf '%s\\t%s\\n'"* ]] || return 1
   [[ "$step" == *'"$_TEST_PAIRS"'* ]] || return 1
-  # An interrupted write to a pipe loses data under macOS bash 3.2.
+  # A write to a full pipe can fail when interrupted under macOS bash 3.2.
   [[ "$step" != *"|"* ]] || return 1
   [[ "$step" != *">("* ]] || return 1
 }

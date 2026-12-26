@@ -13,7 +13,7 @@ The format is based on [Keep a Changelog](https:/keepachangelog.com/en/1.1.0).
 ### Fixed
 
 - (qa-tests, test-automate) Tests that pass in a direct bats run no longer fail under the QA and Test Automation runner. The runner loads the shared paths helper for its own lookups, and the helper's "loaded" marker and resolved directories reached the spawned suite, so scripts under test skipped their own path resolution and used the caller's project instead of their fixture's. The runner now clears that state from the suite's environment, as it already does for the project-root variables
-- (qa-tests, brownfield) The acceptance-criteria coverage analyzer no longer loses test names at random on a large test tree under macOS bash 3.2, which failed the QA check or, in some runs, gave a result with tests missing. It now writes the list of test names to a file before sorting it, and stops with a clear message when that list cannot be written, sorted or fully read. The brownfield per-stack file lists are built the same way, and an incomplete list is removed instead of being left for the scanners
+- (qa-tests, brownfield) The acceptance-criteria coverage analyzer no longer stops at random with "Interrupted system call" on a large test tree under macOS bash 3.2, which left an errored check that blocked the QA review. It now writes the list of test names to a file before sorting it, and stops with a clear message when that list cannot be written, sorted or fully read. The brownfield per-stack file lists are built the same way, and an incomplete list is removed instead of being left for the scanners
 
 ## [1.228.0] — 2026-11-18
 

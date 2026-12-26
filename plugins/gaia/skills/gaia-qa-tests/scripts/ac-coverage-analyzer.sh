@@ -587,9 +587,9 @@ _pairs_fail() {
 #
 # The loop writes to a file, never into a pipe. Each test file starts a child
 # process, and when one ends while a shell builtin waits on a full pipe, bash
-# 3.2 on macOS gives up that write and the lines are lost. A lost line is a
-# test missing from the result, and set -e does not always notice, so the
-# files read, the lines written and the lines sorted are counted as well.
+# 3.2 on macOS fails that write with "Interrupted system call", which stopped
+# the analyzer at random. As a safeguard, the files read, the lines written
+# and the lines sorted are counted, so a short list can never pass as complete.
 _pairs_files=0
 _pairs_written=0
 while IFS="$(printf '\t')" read -r tf ns; do

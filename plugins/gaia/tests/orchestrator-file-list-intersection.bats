@@ -227,7 +227,7 @@ STUB
     | sed -e 's/^[[:space:]]*#.*//' -e 's/||//g')"
   [[ "$step" == *'"$rel_root"'* ]] || return 1
   [[ "$step" == *'"$out_file"'* ]] || return 1
-  # An interrupted write to a pipe loses data under macOS bash 3.2.
+  # A write to a full pipe can fail when interrupted under macOS bash 3.2.
   [[ "$step" != *"|"* ]] || return 1
   [[ "$step" != *">("* ]] || return 1
 }

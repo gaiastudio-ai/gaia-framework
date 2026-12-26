@@ -173,8 +173,8 @@ while [ "$i" -lt "$stack_count" ]; do
   # Within the loop we just emit every match; dedup happens once at the sink.
   #
   # The loop writes to a file, never into a pipe: when the `find` that feeds it
-  # ends while a shell builtin waits on a full pipe, bash 3.2 on macOS gives up
-  # that write and the lines are lost.
+  # ends while a shell builtin waits on a full pipe, bash 3.2 on macOS fails
+  # that write with "Interrupted system call".
   if [ -d "$base" ]; then
     written=0
     while IFS= read -r abs; do
