@@ -11,12 +11,21 @@
 #     --plan PATH \
 #     --ledger PATH \
 #     --test-env PATH \
-#     --project-root PATH
+#     --project-root PATH \
+#     --report PATH --commit SHA --repo PATH [--scaffold]
+#
+# --report, --commit and --repo are required for the Review Gate row write
+# and are also needed earlier when a listed test file already exists on disk.
+# They are checked at the row write so the slot acquire still works without them.
 #
 # Exit codes:
 #   0 — all steps completed successfully
 #   1 — HALT (plan_id_mismatch | plan_tamper_detected | plan_drift |
-#       target_path_out_of_scope | missing file | clobber prevention)
+#       target_path_out_of_scope | missing file | clobber prevention |
+#       existing file not in commit or differs from it |
+#       missing --report/--commit/--repo | unresolvable commit |
+#       HEAD mismatch | test-file provenance refusal |
+#       review-gate.sh refusal)
 #
 # HALT taxonomy (four surfaces):
 #   plan_id_mismatch      — ledger plan_id differs from on-disk plan_id
@@ -63,6 +72,9 @@ LEDGER_PATH=""
 TEST_ENV_PATH=""
 PROJECT_ROOT="${PROJECT_ROOT:-${CLAUDE_PROJECT_ROOT:-}}"
 SCAFFOLD_MODE=0
+REPORT_PATH=""
+COMMIT_SHA=""
+REPO_PATH=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -72,6 +84,9 @@ while [[ $# -gt 0 ]]; do
     --test-env)     TEST_ENV_PATH="$2"; shift 2 ;;
     --project-root) PROJECT_ROOT="$2"; shift 2 ;;
     --scaffold)     SCAFFOLD_MODE=1;   shift 1 ;;
+    --report)       REPORT_PATH="$2";  shift 2 ;;
+    --commit)       COMMIT_SHA="$2";   shift 2 ;;
+    --repo)         REPO_PATH="$2";    shift 2 ;;
     *)              die "unknown argument: $1" ;;
   esac
 done
@@ -96,6 +111,36 @@ sha256_of() {
     sha256sum "$1" | awk '{print $1}'
   fi
 }
+
+# ---------- File-in-commit check ----------
+
+# _p2_file_in_commit FILE COMMIT REPO
+# Returns 0 when FILE is tracked in COMMIT with the same content, 1 otherwise.
+# Compares via git blob ids so line-ending filters are respected.
+# A file outside REPO is always "not in the commit".
+_p2_file_in_commit() {
+  local file="$1" commit="$2" repo="$3"
+  [ -n "$repo" ] && [ -n "$commit" ] || return 1
+  # Physical paths (resolve symlinks; /var is a link on macOS).
+  # Use --show-toplevel so --repo can be a subdirectory of the checkout.
+  local toplevel_raw toplevel file_dir file_phys rel
+  toplevel_raw="$(git -C "$repo" rev-parse --show-toplevel 2>/dev/null)" || return 1
+  [ -n "$toplevel_raw" ] || return 1
+  toplevel="$(cd "$toplevel_raw" 2>/dev/null && pwd -P)" || return 1
+  file_dir="$(cd "$(dirname "$file")" 2>/dev/null && pwd -P)" || return 1
+  file_phys="${file_dir}/$(basename "$file")"
+  case "$file_phys" in
+    "${toplevel}/"*) rel="${file_phys#"${toplevel}"/}" ;;
+    *) return 1 ;;  # file is outside the repo
+  esac
+  local commit_blob disk_blob
+  commit_blob="$(git -C "$toplevel" rev-parse "${commit}:${rel}" 2>/dev/null)" || return 1
+  disk_blob="$(git -C "$toplevel" hash-object --path="$rel" "$file_phys" 2>/dev/null)" || return 1
+  [ "$commit_blob" = "$disk_blob" ]
+}
+
+# Newline-separated list of files phase 2 wrote in this run.
+_P2_WRITTEN_FILES=""
 
 # ---------- YAML frontmatter parser (awk-based, no yq dependency) ----------
 # Extracts the YAML block between the first two --- delimiters.
@@ -441,17 +486,55 @@ extract_plan_field() {
   '
 }
 
+# ---------- Pre-check all listed files before writing any ----------
+# _p2_list_has LIST ITEM — whole-line match in a newline-separated list.
+_p2_list_has() {
+  case "$1" in
+    "$2"$'\n'*|*$'\n'"$2"$'\n'*|*$'\n'"$2") return 0 ;;
+  esac
+  return 1
+}
+
+# Decide for every file: keep (in commit, same content), generate (new), or stop.
+_P2_KEEP_FILES=""   # files to keep and run (already on disk and in commit)
+_P2_TOTAL_FILES=0   # total files to run (kept + to generate)
+
+if [ -n "$TEST_PATHS" ]; then
+  while IFS= read -r test_path; do
+    [ -z "$test_path" ] && continue
+    # Refuse any path with a .. segment (path traversal).
+    # A filename that merely contains two dots (a..b.bats) is allowed.
+    # Wrap in slashes so leading and trailing .. are caught too.
+    case "/$test_path/" in
+      *"/../"*) die "listed test path '$test_path' contains a '..' segment — refusing" ;;
+    esac
+    if [ -e "$test_path" ] || [ -L "$test_path" ]; then
+      # Existing file (or dangling link): keep it only if it is in the commit with the same content.
+      if _p2_file_in_commit "$test_path" "$COMMIT_SHA" "$REPO_PATH"; then
+        _P2_KEEP_FILES="${_P2_KEEP_FILES}${test_path}"$'\n'
+      else
+        if [ -n "$COMMIT_SHA" ] && [ -n "$REPO_PATH" ]; then
+          die "target test file already exists at '$test_path' and is not in --commit $COMMIT_SHA of --repo '$REPO_PATH' with the same content — commit the file or remove it, then re-run Phase 2."
+        else
+          die "target test file already exists at '$test_path' and --commit/--repo are not set, so it cannot be verified — commit the file or remove it, and pass --commit and --repo."
+        fi
+      fi
+    fi
+    _P2_TOTAL_FILES=$((_P2_TOTAL_FILES + 1))
+  done <<< "$TEST_PATHS"
+fi
+
+# ---------- Write generated files ----------
+_P2_KEPT_COUNT=0  # kept files (not written, in commit)
 if [ -n "$TEST_PATHS" ]; then
   while IFS= read -r test_path; do
     [ -z "$test_path" ] && continue
 
-    # Check for pre-existing file (AC-EC10: prevent clobbering)
-    if [ -f "$test_path" ]; then
-      if grep -q '# Generated by phase2-execute.sh' "$test_path" 2>/dev/null; then
-        log "overwriting prior Phase 2 output at $test_path"
-      else
-        die "target test file already exists at '$test_path' — refusing to clobber user work. Remove or rename the file, then re-run Phase 2."
-      fi
+    # Skip files that are kept (already in the commit) — whole-line match.
+    if _p2_list_has "$_P2_KEEP_FILES" "$test_path"; then
+      info "keeping committed test file: $test_path"
+      _P2_KEPT_COUNT=$((_P2_KEPT_COUNT + 1))
+      continue
     fi
 
     mkdir -p "$(dirname "$test_path")"
@@ -484,10 +567,9 @@ if [ -n "$TEST_PATHS" ]; then
                 printf '  skip "scaffold — implementation pending"\n'
               else
                 # Default mode: emit a real-looking assertion harness that
-                # fails loudly until a developer fills it in. The literal
-                # string `_e67_s2_pending_real_assertion_` is grep-friendly
-                # and the placeholder detector treats `assert false` as a
-                # real failing assertion (NOT a placeholder skip).
+                # fails loudly until a developer fills it in. The
+                # placeholder detector treats `assert false` as a real
+                # failing assertion (NOT a placeholder skip).
                 printf '  run echo "%s"\n' "$case_name"
                 printf '  [ "$status" -eq 0 ]\n'
                 printf '  [[ "$output" == "%s" ]]\n' "$case_name"
@@ -599,11 +681,12 @@ if [ -n "$TEST_PATHS" ]; then
     esac
 
     TESTS_WRITTEN=$((TESTS_WRITTEN + 1))
+    _P2_WRITTEN_FILES="${_P2_WRITTEN_FILES}${test_path}"$'\n'
     info "wrote test file: $test_path"
   done <<< "$TEST_PATHS"
 fi
 
-info "Step 3: $TESTS_WRITTEN test file(s) written"
+info "Step 3: $TESTS_WRITTEN test file(s) written, $_P2_KEPT_COUNT kept (${_P2_TOTAL_FILES} total to run)"
 
 # =========================================================================
 # STEP 3b — Placeholder-test-detector gate
@@ -626,8 +709,8 @@ PLACEHOLDER_FOUND=0
 
 if [ "$SCAFFOLD_MODE" -eq 1 ]; then
   info "Step 3b: --scaffold mode — placeholder-test-detector.sh skipped (intentional placeholder content)"
-elif [ "$TESTS_WRITTEN" -eq 0 ]; then
-  info "Step 3b: no test files written — placeholder-test-detector.sh skipped"
+elif [ "$_P2_TOTAL_FILES" -eq 0 ]; then
+  info "Step 3b: no test files — placeholder-test-detector.sh skipped"
 elif [ ! -x "$PLACEHOLDER_DETECTOR" ]; then
   log "WARN: placeholder-test-detector.sh not found at $PLACEHOLDER_DETECTOR — gate skipped (graceful degrade)"
 else
@@ -700,10 +783,17 @@ BRIDGE_STATUS="success"
 TESTS_RUN=0
 TESTS_PASSED=0
 TESTS_FAILED=0
+TESTS_SKIPPED=0
 EXECUTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u +%FT%TZ)"
-TEST_RESULTS_JSON="[]"
 
-if [ "$TESTS_WRITTEN" -eq 0 ]; then
+# Per-file suite entries and per-test entries: JSON fragments.
+SUITES_JSON=""
+TEST_ENTRIES=""
+
+# _jq_str VALUE — safely JSON-encode a string via jq --arg.
+_jq_str() { jq -n --arg v "$1" '$v'; }
+
+if [ "$_P2_TOTAL_FILES" -eq 0 ]; then
   # No test files to execute — produce empty evidence
   info "no test files to execute — producing empty evidence file"
   cat > "$EVIDENCE_PATH" <<EVIDENCE
@@ -715,6 +805,7 @@ if [ "$TESTS_WRITTEN" -eq 0 ]; then
   "executed_at":"$EXECUTED_AT",
   "duration_seconds":0,
   "summary":{"total":0,"passed":0,"failed":0,"skipped":0},
+  "suites":[],
   "tests":[],
   "tests_run":0,
   "test_count":0,
@@ -725,10 +816,6 @@ EVIDENCE
 else
   # Attempt to execute test files via bats or appropriate runner
   START_TIME="$(date +%s)"
-
-  # Collect all test results
-  ALL_TEST_NAMES=""
-  ALL_TEST_STATUSES=""
 
   while IFS= read -r test_path; do
     [ -z "$test_path" ] && continue
@@ -742,27 +829,54 @@ else
           bats_exit=0
           bats_output="$(bats --tap "$test_path" 2>&1)" || bats_exit=$?
 
-          # Parse TAP output for test names and results
+          # Per-file counters for the suites entry.
+          _suite_pass=0
+          _suite_fail=0
+          _suite_skip=0
+
+          # Parse TAP output for test names and results.
+          # Each entry is built directly via _jq_str to handle names
+          # with quotes, backslashes, and tabs.
           while IFS= read -r line; do
             case "$line" in
               "ok "*)
                 name="${line#ok }"
                 name="${name#[0-9]* }"
-                ALL_TEST_NAMES="${ALL_TEST_NAMES}${name}"$'\n'
-                ALL_TEST_STATUSES="${ALL_TEST_STATUSES}PASSED"$'\n'
-                TESTS_PASSED=$((TESTS_PASSED + 1))
-                TESTS_RUN=$((TESTS_RUN + 1))
+                _safe_name="$(_jq_str "$name")"
+                # Detect skip directive (bash 3.2 compatible case match).
+                case "$name" in
+                  *"# skip"*|*"# SKIP"*|*"# Skip"*)
+                    TESTS_SKIPPED=$((TESTS_SKIPPED + 1))
+                    _suite_skip=$((_suite_skip + 1))
+                    [ -n "$TEST_ENTRIES" ] && TEST_ENTRIES="${TEST_ENTRIES},"
+                    TEST_ENTRIES="${TEST_ENTRIES}{\"name\":${_safe_name},\"status\":\"SKIPPED\",\"duration_ms\":0}"
+                    ;;
+                  *)
+                    TESTS_PASSED=$((TESTS_PASSED + 1))
+                    TESTS_RUN=$((TESTS_RUN + 1))
+                    _suite_pass=$((_suite_pass + 1))
+                    [ -n "$TEST_ENTRIES" ] && TEST_ENTRIES="${TEST_ENTRIES},"
+                    TEST_ENTRIES="${TEST_ENTRIES}{\"name\":${_safe_name},\"status\":\"PASSED\",\"duration_ms\":0}"
+                    ;;
+                esac
                 ;;
               "not ok "*)
                 name="${line#not ok }"
                 name="${name#[0-9]* }"
-                ALL_TEST_NAMES="${ALL_TEST_NAMES}${name}"$'\n'
-                ALL_TEST_STATUSES="${ALL_TEST_STATUSES}FAILED"$'\n'
+                _safe_name="$(_jq_str "$name")"
                 TESTS_FAILED=$((TESTS_FAILED + 1))
                 TESTS_RUN=$((TESTS_RUN + 1))
+                _suite_fail=$((_suite_fail + 1))
+                [ -n "$TEST_ENTRIES" ] && TEST_ENTRIES="${TEST_ENTRIES},"
+                TEST_ENTRIES="${TEST_ENTRIES}{\"name\":${_safe_name},\"status\":\"FAILED\",\"duration_ms\":0}"
                 ;;
             esac
           done <<< "$bats_output"
+
+          # Build suites entry for this file (JSON-safe name via jq).
+          _suite_name="$(_jq_str "$(basename "$test_path")")"
+          [ -n "$SUITES_JSON" ] && SUITES_JSON="${SUITES_JSON},"
+          SUITES_JSON="${SUITES_JSON}{\"name\":${_suite_name},\"required\":true,\"exit_code\":${bats_exit},\"pass_count\":${_suite_pass},\"fail_count\":${_suite_fail},\"skip_count\":${_suite_skip}}"
         else
           BRIDGE_STATUS="bridge_unavailable"
           log "WARN: bats not found on PATH — bridge unavailable"
@@ -778,21 +892,6 @@ else
   END_TIME="$(date +%s)"
   DURATION=$((END_TIME - START_TIME))
 
-  # Build the tests JSON array (bash 3.2 compatible — no mapfile)
-  TEST_ENTRIES=""
-  if [ -n "$ALL_TEST_NAMES" ]; then
-    while IFS=$'\t' read -r tname tstatus; do
-      [ -z "$tname" ] && continue
-      [ -n "$TEST_ENTRIES" ] && TEST_ENTRIES="${TEST_ENTRIES},"
-      # Escape double quotes in test name
-      tname="${tname//\"/\\\"}"
-      TEST_ENTRIES="${TEST_ENTRIES}
-    {\"name\": \"$tname\", \"status\": \"$tstatus\", \"duration_ms\": 0}"
-    done < <(paste <(printf '%s\n' "$ALL_TEST_NAMES") <(printf '%s\n' "$ALL_TEST_STATUSES"))
-  fi
-
-  TOTAL=$((TESTS_PASSED + TESTS_FAILED))
-
   cat > "$EVIDENCE_PATH" <<EVIDENCE
 {
   "schema_version": "1.0.0",
@@ -801,20 +900,19 @@ else
   "mode": "phase2",
   "executed_at": "$EXECUTED_AT",
   "executed": true,
-  "tests_run": $TOTAL,
-  "test_count": $TOTAL,
+  "tests_run": $TESTS_RUN,
+  "test_count": $((TESTS_RUN + TESTS_SKIPPED)),
   "duration_seconds": $DURATION,
   "bridge_status": "$BRIDGE_STATUS",
   "summary": {
-    "total": $TOTAL,
+    "total": $((TESTS_RUN + TESTS_SKIPPED)),
     "passed": $TESTS_PASSED,
     "failed": $TESTS_FAILED,
-    "skipped": 0
+    "skipped": $TESTS_SKIPPED
   },
-  "tests": [$TEST_ENTRIES
-  ],
-  "cases": [$TEST_ENTRIES
-  ],
+  "suites": [${SUITES_JSON}],
+  "tests": [${TEST_ENTRIES}],
+  "cases": [${TEST_ENTRIES}],
   "truncated": false,
   "PASSED": true
 }
@@ -833,7 +931,7 @@ info "Step 4: evidence file written to $EVIDENCE_PATH (bridge_status=$BRIDGE_STA
 BLOCKING_FAILURE=""
 _p2_exec_green=0
 if [ "$BRIDGE_STATUS" = "success" ] && [ "$TESTS_FAILED" -eq 0 ] \
-   && { [ "$TESTS_RUN" -gt 0 ] || [ "$TESTS_WRITTEN" -eq 0 ]; }; then
+   && { [ "$TESTS_RUN" -gt 0 ] || [ "$_P2_TOTAL_FILES" -eq 0 ]; }; then
   _p2_exec_green=1
 fi
 if [ "$_p2_exec_green" -eq 1 ] && [ "$SCAFFOLD_MODE" -eq 0 ] && [ "$PLACEHOLDER_FOUND" -eq 0 ]; then
@@ -925,59 +1023,123 @@ TEMP_PLAN=""
 
 info "Step 5: plan file updated (phase=executed)"
 
-# 5.2 — Update story Review Gate
-# Look for a story artifact at the canonical path under PROJECT_ROOT
-# Canonical-first lookup, legacy fallback.
-STORY_ARTIFACT=""
-if [ -d "$PROJECT_ROOT/.gaia/artifacts/implementation-artifacts" ]; then
-  STORY_GLOB="$PROJECT_ROOT/.gaia/artifacts/implementation-artifacts/${STORY_KEY}-*.md"
+# 5.2 — Update story Review Gate through review-gate.sh
+
+# Check required arguments for the row write.
+[ -n "$REPORT_PATH" ]  || die "missing required --report for the Review Gate row write"
+[ -n "$COMMIT_SHA" ]   || die "missing required --commit for the Review Gate row write"
+[ -n "$REPO_PATH" ]    || die "missing required --repo for the Review Gate row write"
+
+# Resolve commit to full 40-hex.
+FULL_SHA="$(git -C "$REPO_PATH" rev-parse --verify "${COMMIT_SHA}^{commit}" 2>/dev/null)" \
+  || die "cannot resolve --commit '$COMMIT_SHA' in --repo '$REPO_PATH'"
+
+# HEAD equality check (review-gate.sh does not make this check).
+_p2_head="$(git -C "$REPO_PATH" rev-parse HEAD 2>/dev/null)" || _p2_head=""
+if [ "$_p2_head" != "$FULL_SHA" ]; then
+  die "HEAD $_p2_head does not match --commit $FULL_SHA"
+fi
+
+# Inject head_sha into the evidence now that the commit is validated.
+_p2_ev_sha_tmp="$EVIDENCE_PATH.tmp.$$"
+if jq --arg h "$FULL_SHA" '. + {head_sha: $h}' "$EVIDENCE_PATH" > "$_p2_ev_sha_tmp" 2>/dev/null; then
+  mv "$_p2_ev_sha_tmp" "$EVIDENCE_PATH"
 else
-  STORY_GLOB="$PROJECT_ROOT/docs/implementation-artifacts/${STORY_KEY}-*.md"
+  rm -f "$_p2_ev_sha_tmp"
+  die "failed to inject head_sha into evidence at $EVIDENCE_PATH"
 fi
-for f in $STORY_GLOB; do
-  [ -f "$f" ] && STORY_ARTIFACT="$f" && break
-done
 
-if [ -n "$STORY_ARTIFACT" ]; then
-  # Determine verdict based on test results
+# Determine verdict.
+RG_VERDICT="UNVERIFIED"
+if [ "$BRIDGE_STATUS" = "success" ] && [ "$TESTS_FAILED" -eq 0 ]; then
+  # Ask for PASSED — review-gate.sh refuses when evidence is insufficient.
+  RG_VERDICT="PASSED"
+elif [ "$BRIDGE_STATUS" = "success" ] && [ "$TESTS_FAILED" -gt 0 ]; then
+  RG_VERDICT="FAILED"
+fi
+
+# A mutation runner error keeps the local verdict from PASSED.
+if [ "$RG_VERDICT" = "PASSED" ] && [ -n "$BLOCKING_FAILURE" ]; then
+  RG_VERDICT="FAILED"
+fi
+
+# Placeholder-detector hit overrides any local PASSED — the
+# Review Gate Test Automation row MUST NOT flip to PASSED when the
+# detector flagged generated tests. Verdict is FAILED in that case.
+if [ "$PLACEHOLDER_FOUND" -eq 1 ]; then
+  RG_VERDICT="FAILED"
+fi
+
+# Scaffold mode NEVER flips Review Gate to PASSED — scaffold output is
+# intentional placeholder content; the row stays UNVERIFIED so downstream
+# review skills surface that automation work is incomplete.
+if [ "$SCAFFOLD_MODE" -eq 1 ]; then
   RG_VERDICT="UNVERIFIED"
-  if [ "$BRIDGE_STATUS" = "success" ] && [ "$TESTS_FAILED" -eq 0 ] && [ "$TESTS_RUN" -gt 0 ]; then
-    RG_VERDICT="PASSED"
-  elif [ "$BRIDGE_STATUS" = "success" ] && [ "$TESTS_FAILED" -gt 0 ]; then
-    RG_VERDICT="FAILED"
-  fi
-  # For zero-test plans that complete normally, set PASSED
-  if [ "$TESTS_WRITTEN" -eq 0 ] && [ "$BRIDGE_STATUS" = "success" ]; then
-    RG_VERDICT="PASSED"
-  fi
+fi
 
-  # A mutation runner error keeps the local verdict from PASSED.
-  if [ "$RG_VERDICT" = "PASSED" ] && [ -n "$BLOCKING_FAILURE" ]; then
-    RG_VERDICT="FAILED"
-  fi
-
-  # Placeholder-detector hit overrides any local PASSED — the
-  # Review Gate Test Automation row MUST NOT flip to PASSED when the
-  # detector flagged generated tests. Verdict is FAILED in that case.
-  if [ "$PLACEHOLDER_FOUND" -eq 1 ]; then
-    RG_VERDICT="FAILED"
-  fi
-
-  # Scaffold mode NEVER flips Review Gate to PASSED — scaffold output is
-  # intentional placeholder content; the row stays UNVERIFIED so downstream
-  # review skills surface that automation work is incomplete.
-  if [ "$SCAFFOLD_MODE" -eq 1 ]; then
-    RG_VERDICT="UNVERIFIED"
-  fi
-
-  # Update the Review Gate table inline (sed-based for portability)
-  # Match the "Test Automation" row and replace its status
-  if grep -q '| Test Automation |' "$STORY_ARTIFACT" 2>/dev/null; then
-    sed -i.bak "s/| Test Automation | [A-Z]* |/| Test Automation | $RG_VERDICT |/" "$STORY_ARTIFACT"
-    rm -f "${STORY_ARTIFACT}.bak"
-    info "Step 5: story Review Gate 'Test Automation' set to $RG_VERDICT"
+# Test-file provenance re-check for PASSED verdicts.
+# Every listed test file must be in the commit with the same content, must
+# not have been written by this run, and must not carry the generator line.
+# A single bad file is enough to refuse.
+if [ "$RG_VERDICT" = "PASSED" ] && [ -n "$TEST_PATHS" ]; then
+  _p2_prov_bad=""
+  while IFS= read -r _pf; do
+    [ -z "$_pf" ] && continue
+    _pf_reason=""
+    # Written in this run? (whole-line match)
+    if _p2_list_has "$_P2_WRITTEN_FILES" "$_pf"; then
+      _pf_reason="written by this run"
+    fi
+    # File must exist on disk after execution.
+    if [ -z "$_pf_reason" ] && { [ ! -e "$_pf" ] && [ ! -L "$_pf" ]; }; then
+      _pf_reason="does not exist after execution"
+    fi
+    # Has the generator line? (matches # and // variants)
+    # Match the generator line only as a comment (# or //), not inside strings.
+    if [ -z "$_pf_reason" ] && grep -qE '^[[:space:]]*(#|//)[[:space:]]*Generated by phase2-execute\.sh' "$_pf" 2>/dev/null; then
+      _pf_reason="carries the generator line"
+    fi
+    # Still in the commit with the same content after execution?
+    if [ -z "$_pf_reason" ]; then
+      if _p2_file_in_commit "$_pf" "$FULL_SHA" "$REPO_PATH"; then
+        : # ok
+      else
+        _pf_reason="differs from the commit after execution"
+      fi
+    fi
+    if [ -n "$_pf_reason" ]; then
+      log "provenance refusal: '$_pf' — $_pf_reason"
+      _p2_prov_bad="${_p2_prov_bad}${_pf}"$'\n'
+    fi
+  done <<< "$TEST_PATHS"
+  if [ -n "$_p2_prov_bad" ]; then
+    die "PASSED verdict refused: test file(s) cannot back the row"
   fi
 fi
+
+# Export paths so review-gate.sh finds the story in either layout.
+export PROJECT_ROOT
+export PROJECT_PATH="$PROJECT_ROOT"
+
+REVIEW_GATE="$PLUGIN_ROOT/scripts/review-gate.sh"
+_rg_out=""
+_rg_rc=0
+_rg_out="$("$REVIEW_GATE" update \
+  --story "$STORY_KEY" \
+  --gate "Test Automation" \
+  --verdict "$RG_VERDICT" \
+  --report "$REPORT_PATH" \
+  --execution-evidence "$EVIDENCE_PATH" \
+  --sha "$FULL_SHA" \
+  --repo "$REPO_PATH" 2>&1)" || _rg_rc=$?
+
+if [ "$_rg_rc" -ne 0 ]; then
+  printf '%s\n' "$_rg_out" >&2
+  log "Review Gate row was not written (review-gate.sh refused)"
+  exit "$_rg_rc"
+fi
+info "Step 5: story Review Gate 'Test Automation' set to $RG_VERDICT"
+[ -n "$_rg_out" ] && printf '%s\n' "$_rg_out"
 
 info "Phase 2 execution complete (story=$STORY_KEY, plan_id=$PLAN_ID, tests_written=$TESTS_WRITTEN, bridge=$BRIDGE_STATUS)"
 exit 0

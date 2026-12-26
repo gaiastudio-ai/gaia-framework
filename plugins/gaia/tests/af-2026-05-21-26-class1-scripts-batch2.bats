@@ -1,7 +1,6 @@
 #!/usr/bin/env bats
-# AF-21-26: second batch of Class-1 script-side canonical-first migrations.
-# Covers 6 additional executable bare-legacy hits found in the AF-21-25 final
-# audit that weren't in scope of AF-21-25.
+# Second batch of Class-1 script-side canonical-first migration checks.
+# Covers additional executable bare-legacy hits found in the final audit.
 
 load 'test_helper.bash'
 
@@ -16,8 +15,13 @@ teardown() { common_teardown; }
   grep -qF '.gaia/artifacts/test-artifacts/test-results' "$PLUGIN_ROOT/skills/gaia-test-automate/scripts/phase2-execute.sh"
 }
 
-@test "phase2-execute.sh STORY_GLOB canonical-first" {
-  grep -qF '.gaia/artifacts/implementation-artifacts/${STORY_KEY}-*.md' "$PLUGIN_ROOT/skills/gaia-test-automate/scripts/phase2-execute.sh"
+@test "phase2-execute.sh has no flat-file story glob" {
+  local script="$PLUGIN_ROOT/skills/gaia-test-automate/scripts/phase2-execute.sh"
+  [ -f "$script" ]
+  run grep -qF 'STORY_GLOB' "$script"
+  [ "$status" -eq 1 ]
+  run grep -qF 'implementation-artifacts/${STORY_KEY}-' "$script"
+  [ "$status" -eq 1 ]
 }
 
 @test "infer-parent-epic.sh EPICS_FILE canonical-first" {
