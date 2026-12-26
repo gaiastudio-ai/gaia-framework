@@ -143,6 +143,154 @@ no_leftovers() {
   no_leftovers
 }
 
+# --- the analyzer's list of test names ---
+#
+# The analyzer writes one line per test to a file and then sorts that file.
+# Every failure of that step must stop the analyzer: exit 1, a message that
+# names the step, no JSON. An incomplete list must never pass as complete.
+
+ANALYZER_STEP="building the list of test names failed"
+
+# Three test files with one marked test name each; the first covers AC1.
+three_test_files() {
+  local n
+  printf '@%s "AC1 login shows the dashboard zz-marker" { true; }\n' "test" > "$TEST_TMP/tests/$KEY.bats"
+  for n in 1 2; do
+    printf '@%s "another case %s zz-marker" { true; }\n' "test" "$n" > "$TEST_TMP/tests/other-$n.bats"
+  done
+}
+
+# Run the analyzer with the stubs first on PATH, stdout and stderr apart.
+analyze() {
+  ANALYZE_RC=0
+  PATH="$STUBS:$PATH" "$COLLECT_DIR/ac-coverage-analyzer.sh" --story-file "$STORY" \
+    --story-key "$KEY" --test-dir "$TEST_TMP/tests" --stack bash-dev \
+    > "$TEST_TMP/stdout" 2> "$TEST_TMP/stderr" || ANALYZE_RC=$?
+}
+
+# The analyzer stopped in that step, for the reason in $1.
+analyzer_stopped_because() {
+  cat "$TEST_TMP/stderr"
+  [ "$ANALYZE_RC" -eq 1 ]
+  [ ! -s "$TEST_TMP/stdout" ]
+  grep -qF "$ANALYZER_STEP" "$TEST_TMP/stderr"
+  grep -qF "$1" "$TEST_TMP/stderr"
+}
+
+# A sort that misbehaves, by the body on stdin, only for the list of test
+# names; "$input" is a copy of what it was asked to sort.
+stub_sort_of_names() {
+  REAL_SORT="$(command -v sort)"
+  export REAL_SORT
+  { cat <<'STUB'
+input="$(mktemp "$TEST_TMP/sort-XXXXXX")"
+cat "$@" > "$input"
+grep -q zz-marker "$input" || exec "$REAL_SORT" "$input"
+STUB
+    cat; } | stub_command sort
+}
+
+@test "analyzer: a list of test names that cannot be created stops it" {
+  three_test_files
+  # A directory in the place of the unsorted list.
+  REAL_MKTEMP="$(command -v mktemp)"
+  export REAL_MKTEMP
+  stub_command mktemp <<'STUB'
+d="$("$REAL_MKTEMP" "$@")" || exit 1
+mkdir "$d/test-pairs-raw"
+printf '%s\n' "$d"
+STUB
+  analyze
+  analyzer_stopped_because "cannot write"
+}
+
+@test "analyzer: a write that fails half-way through the list of test names stops it" {
+  # 400 names of about 100 bytes against a file size limit of a few blocks. The
+  # shell ignores the signal, so the write itself fails, as it does on a full
+  # disk.
+  awk -v out="$TEST_TMP/tests/$KEY.bats" 'BEGIN {
+    for (t = 1; t <= 400; t++)
+      printf "@%s \"case %03d keeps every one of the listed records in the final result of the run\" { true; }\n", "test", t > out
+  }'
+  ANALYZE_RC=0
+  bash -c 'trap "" XFSZ; ulimit -f 8; exec "$@"' _ \
+    "$COLLECT_DIR/ac-coverage-analyzer.sh" --story-file "$STORY" --story-key "$KEY" \
+    --test-dir "$TEST_TMP/tests" --stack bash-dev \
+    > "$TEST_TMP/stdout" 2> "$TEST_TMP/stderr" || ANALYZE_RC=$?
+  analyzer_stopped_because "cannot write"
+}
+
+@test "analyzer: a failing sort of the test names stops it" {
+  three_test_files
+  stub_sort_of_names <<'STUB'
+"$REAL_SORT" "$input"
+echo "sort: no space left" >&2
+exit 2
+STUB
+  analyze
+  analyzer_stopped_because "cannot sort"
+}
+
+@test "analyzer: a sort that loses a test name but reports success stops it" {
+  three_test_files
+  stub_sort_of_names <<'STUB'
+"$REAL_SORT" "$input" | sed 1d
+STUB
+  analyze
+  analyzer_stopped_because "3 lines written, 2 after the sort"
+}
+
+@test "analyzer: a line missing from the unsorted list stops it" {
+  three_test_files
+  stub_sort_of_names <<'STUB'
+sed 1d "$input" > "$1"
+"$REAL_SORT" "$1"
+STUB
+  analyze
+  analyzer_stopped_because "3 lines written, 2 in the unsorted list"
+}
+
+@test "analyzer: test files that are not all read stop it" {
+  three_test_files
+  # Cut the list of test files short while the first of them is being read.
+  REAL_GREP="$(command -v grep)"
+  export REAL_GREP
+  stub_command grep <<'STUB'
+for a in "$@"; do
+  case "$a" in "$TEST_TMP"/tests/*|/*/tests/*.bats) for l in "$TMPDIR"/ac-cov-*/testfiles; do : > "$l"; done ;; esac
+done
+exec "$REAL_GREP" "$@"
+STUB
+  analyze
+  analyzer_stopped_because "1 of 3 test files read"
+}
+
+@test "collector: an analyzer that cannot sort the test names gives an errored check" {
+  three_test_files
+  stub_sort_of_names <<'STUB'
+exit 2
+STUB
+  collect_with_stubs
+  [ "$status" -eq 0 ]
+  errored_because "$ANALYZER_STEP"
+  no_leftovers
+}
+
+@test "analyzer: nothing in the test-name step writes into a pipe" {
+  local script="$COLLECT_DIR/ac-coverage-analyzer.sh" step
+  [ -f "$script" ]
+  # The code between the two section headings, without comments and "||".
+  step="$(awk '/^# Build pairs:/ { on = 1 } on && /^# -----/ { exit } on' "$script" \
+    | sed -e 's/^[[:space:]]*#.*//' -e 's/||//g')"
+  # The heading still marks the step: the loop and its write are in it.
+  [[ "$step" == *"_extract_identifiers"* ]] || return 1
+  [[ "$step" == *"printf '%s\\t%s\\n'"* ]] || return 1
+  [[ "$step" == *'"$_TEST_PAIRS"'* ]] || return 1
+  # A write to a full pipe can fail when interrupted under macOS bash 3.2.
+  [[ "$step" != *"|"* ]] || return 1
+  [[ "$step" != *">("* ]] || return 1
+}
+
 # --- failure paths ---
 
 @test "collector: jq failing half-way through the envelope gives an errored check" {

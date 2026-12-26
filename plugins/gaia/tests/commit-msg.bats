@@ -10,6 +10,16 @@ load 'test_helper.bash'
 setup() {
   common_setup
   COMMIT_MSG="$(cd "$BATS_TEST_DIRNAME/../skills/gaia-dev-story/scripts" && pwd)/commit-msg.sh"
+  # Without the script every test here fails; none may skip or pass by accident.
+  if [ ! -f "$COMMIT_MSG" ] || [ ! -x "$COMMIT_MSG" ]; then
+    echo "script under test missing or not executable: $COMMIT_MSG" >&2
+    return 1
+  fi
+  # Made-up story keys, put together here so that this file holds no key itself.
+  local epic=00
+  KEY="E${epic}-S1"
+  KEY_LOWER="e${epic}-s1"
+  KEY_LOWER_E="e${epic}-S1"
   cd "$TEST_TMP" || return 1
   mkdir -p docs/implementation-artifacts
   export PROJECT_PATH="$TEST_TMP"
@@ -48,6 +58,11 @@ depends_on: []
 - [x] Task 1
 EOF
   echo "docs/implementation-artifacts/${key}-test.md"
+}
+
+@test "commit-msg: the script under test exists and is executable" {
+  [ -f "$COMMIT_MSG" ]
+  [ -x "$COMMIT_MSG" ]
 }
 
 # ---------------------------------------------------------------------------
@@ -113,7 +128,7 @@ EOF
 # ---------------------------------------------------------------------------
 
 @test "commit-msg: valid scope produces scoped subject" {
-  path="$(_write_story "E88-S1" "bug" "Handle empty list")"
+  path="$(_write_story "$KEY" "bug" "Handle empty list")"
   run "$COMMIT_MSG" "$path" --scope sprint-state
   [ "$status" -eq 0 ]
   local subject
@@ -122,7 +137,7 @@ EOF
 }
 
 @test "commit-msg: no scope produces scopeless subject" {
-  path="$(_write_story "E88-S1" "bug" "Handle empty list")"
+  path="$(_write_story "$KEY" "bug" "Handle empty list")"
   run "$COMMIT_MSG" "$path"
   [ "$status" -eq 0 ]
   local subject
@@ -131,7 +146,7 @@ EOF
 }
 
 @test "commit-msg: invalid scope uppercase refused" {
-  path="$(_write_story "E88-S1" "bug" "Handle empty list")"
+  path="$(_write_story "$KEY" "bug" "Handle empty list")"
   run --separate-stderr "$COMMIT_MSG" "$path" --scope "Sprint State"
   [ "$status" -eq 1 ]
   [ -z "$output" ]
@@ -139,7 +154,7 @@ EOF
 }
 
 @test "commit-msg: digit-leading scope accepted (3d-viewer)" {
-  path="$(_write_story "E88-S1" "bug" "Handle empty list")"
+  path="$(_write_story "$KEY" "bug" "Handle empty list")"
   run "$COMMIT_MSG" "$path" --scope 3d-viewer
   [ "$status" -eq 0 ]
   local subject
@@ -148,35 +163,35 @@ EOF
 }
 
 @test "commit-msg: story-key-shaped scope refused (ab1-s1)" {
-  path="$(_write_story "E88-S1" "bug" "Handle empty list")"
+  path="$(_write_story "$KEY" "bug" "Handle empty list")"
   run --separate-stderr "$COMMIT_MSG" "$path" --scope ab1-s1
   [ "$status" -eq 1 ]
   [ -z "$output" ]
 }
 
 @test "commit-msg: story-key-shaped scope refused (ex12-s3)" {
-  path="$(_write_story "E88-S1" "bug" "Handle empty list")"
+  path="$(_write_story "$KEY" "bug" "Handle empty list")"
   run --separate-stderr "$COMMIT_MSG" "$path" --scope ex12-s3
   [ "$status" -eq 1 ]
   [ -z "$output" ]
 }
 
 @test "commit-msg: scope without value refused" {
-  path="$(_write_story "E88-S1" "bug" "Handle empty list")"
+  path="$(_write_story "$KEY" "bug" "Handle empty list")"
   run --separate-stderr "$COMMIT_MSG" "$path" --scope
   [ "$status" -eq 1 ]
   [ -z "$output" ]
 }
 
 @test "commit-msg: empty-string scope refused" {
-  path="$(_write_story "E88-S1" "bug" "Handle empty list")"
+  path="$(_write_story "$KEY" "bug" "Handle empty list")"
   run --separate-stderr "$COMMIT_MSG" "$path" --scope ""
   [ "$status" -eq 1 ]
   [ -z "$output" ]
 }
 
 @test "commit-msg: uppercase-only scope refused (SprintState)" {
-  path="$(_write_story "E88-S1" "bug" "Handle empty list")"
+  path="$(_write_story "$KEY" "bug" "Handle empty list")"
   run --separate-stderr "$COMMIT_MSG" "$path" --scope SprintState
   [ "$status" -eq 1 ]
   [ -z "$output" ]
@@ -184,7 +199,7 @@ EOF
 }
 
 @test "commit-msg: unknown extra arg refused" {
-  path="$(_write_story "E88-S1" "bug" "Handle empty list")"
+  path="$(_write_story "$KEY" "bug" "Handle empty list")"
   run --separate-stderr "$COMMIT_MSG" "$path" --scope sprint-state --bogus
   [ "$status" -eq 1 ]
   [ -z "$output" ]
@@ -195,7 +210,7 @@ EOF
 # ---------------------------------------------------------------------------
 
 @test "commit-msg: body line has Story: reference with blank separator" {
-  path="$(_write_story "E88-S1" "feature" "Add login")"
+  path="$(_write_story "$KEY" "feature" "Add login")"
   run "$COMMIT_MSG" "$path"
   [ "$status" -eq 0 ]
   # Output: line 1 = subject, line 2 = blank, line 3 = Story: KEY
@@ -204,7 +219,7 @@ EOF
   [ -z "$blank_line" ]
   local story_line
   story_line="$(sed -n '3p' <<<"$output")"
-  [ "$story_line" = "Story: E88-S1" ]
+  [ "$story_line" = "Story: ${KEY}" ]
 }
 
 @test "commit-msg: 72-char cap does not cut body line" {
@@ -364,10 +379,10 @@ _assert_utf8() {
 # ---------------------------------------------------------------------------
 
 @test "commit-msg: resolves story_key alias to body line" {
-  cat > "docs/implementation-artifacts/E0-S103-alias.md" <<'EOF'
+  cat > "docs/implementation-artifacts/${KEY}-alias.md" <<EOF
 ---
 template: 'story'
-story_key: E0-S103
+story_key: ${KEY}
 epic_key: E0
 title: "Alias story"
 type: feature
@@ -380,11 +395,11 @@ status: in-progress
 ## Tasks / Subtasks
 - [x] T1
 EOF
-  run "$COMMIT_MSG" docs/implementation-artifacts/E0-S103-alias.md
+  run "$COMMIT_MSG" "docs/implementation-artifacts/${KEY}-alias.md"
   [ "$status" -eq 0 ]
   local story_line
   story_line="$(sed -n '3p' <<<"$output")"
-  [ "$story_line" = "Story: E0-S103" ]
+  [ "$story_line" = "Story: ${KEY}" ]
 }
 
 # ---------------------------------------------------------------------------
@@ -392,7 +407,7 @@ EOF
 # ---------------------------------------------------------------------------
 
 @test "commit-msg: key in title prefix stripped from subject" {
-  path="$(_write_story "E88-S1" "bug" "E88-S1: fix the thing")"
+  path="$(_write_story "$KEY" "bug" "${KEY}: fix the thing")"
   run "$COMMIT_MSG" "$path"
   [ "$status" -eq 0 ]
   local subject; subject="$(sed -n '1p' <<<"$output")"
@@ -400,7 +415,7 @@ EOF
 }
 
 @test "commit-msg: key in parens stripped from subject" {
-  path="$(_write_story "E88-S1" "feature" "Fix (E88-S1) thing")"
+  path="$(_write_story "$KEY" "feature" "Fix (${KEY}) thing")"
   run "$COMMIT_MSG" "$path"
   [ "$status" -eq 0 ]
   local subject; subject="$(sed -n '1p' <<<"$output")"
@@ -408,7 +423,7 @@ EOF
 }
 
 @test "commit-msg: key in parens with colon stripped without double space" {
-  path="$(_write_story "E88-S1" "feature" "Fix (E88-S1): thing")"
+  path="$(_write_story "$KEY" "feature" "Fix (${KEY}): thing")"
   run "$COMMIT_MSG" "$path"
   [ "$status" -eq 0 ]
   local subject; subject="$(sed -n '1p' <<<"$output")"
@@ -416,7 +431,7 @@ EOF
 }
 
 @test "commit-msg: key followed by comma stripped" {
-  path="$(_write_story "E88-S1" "bug" "Fix E88-S1, thing")"
+  path="$(_write_story "$KEY" "bug" "Fix ${KEY}, thing")"
   run "$COMMIT_MSG" "$path"
   [ "$status" -eq 0 ]
   local subject; subject="$(sed -n '1p' <<<"$output")"
@@ -425,7 +440,7 @@ EOF
 }
 
 @test "commit-msg: key followed by dot stripped" {
-  path="$(_write_story "E88-S1" "bug" "Fix E88-S1. thing")"
+  path="$(_write_story "$KEY" "bug" "Fix ${KEY}. thing")"
   run "$COMMIT_MSG" "$path"
   [ "$status" -eq 0 ]
   local subject; subject="$(sed -n '1p' <<<"$output")"
@@ -434,7 +449,7 @@ EOF
 }
 
 @test "commit-msg: colon-glued key at end stripped cleanly" {
-  path="$(_write_story "E88-S1" "bug" "Fix:E88-S1")"
+  path="$(_write_story "$KEY" "bug" "Fix:${KEY}")"
   run "$COMMIT_MSG" "$path"
   [ "$status" -eq 0 ]
   local subject; subject="$(sed -n '1p' <<<"$output")"
@@ -444,8 +459,8 @@ EOF
 }
 
 @test "commit-msg: paren pair consumed only when key fills it" {
-  # "Fix (E88-S1 thing)" — key does NOT fill the parens → leave parens.
-  path="$(_write_story "E88-S1" "feature" "Fix (E88-S1 thing)")"
+  # "Fix (<key> thing)" — key does NOT fill the parens → leave parens.
+  path="$(_write_story "$KEY" "feature" "Fix (${KEY} thing)")"
   run "$COMMIT_MSG" "$path"
   [ "$status" -eq 0 ]
   local subject; subject="$(sed -n '1p' <<<"$output")"
@@ -454,9 +469,9 @@ EOF
 }
 
 @test "commit-msg: left-colon glued to word does not eat the word" {
-  # "a:E88-S1" — the colon is between 'a' and the key.  Only the key and
+  # "a:<key>" — the colon is between 'a' and the key.  Only the key and
   # its colon separator are stripped; the 'a' survives.
-  path="$(_write_story "E88-S1" "bug" "a:E88-S1 thing")"
+  path="$(_write_story "$KEY" "bug" "a:${KEY} thing")"
   run "$COMMIT_MSG" "$path"
   [ "$status" -eq 0 ]
   local subject; subject="$(sed -n '1p' <<<"$output")"
@@ -465,7 +480,7 @@ EOF
 }
 
 @test "commit-msg: lowercase own key stripped from subject" {
-  path="$(_write_story "E88-S1" "bug" "e88-s1: fix the thing")"
+  path="$(_write_story "$KEY" "bug" "${KEY_LOWER}: fix the thing")"
   run "$COMMIT_MSG" "$path"
   [ "$status" -eq 0 ]
   local subject; subject="$(sed -n '1p' <<<"$output")"
@@ -473,7 +488,7 @@ EOF
 }
 
 @test "commit-msg: mixed-case own key stripped from subject" {
-  path="$(_write_story "E88-S1" "bug" "e88-S1 regression")"
+  path="$(_write_story "$KEY" "bug" "${KEY_LOWER_E} regression")"
   run "$COMMIT_MSG" "$path"
   [ "$status" -eq 0 ]
   local subject; subject="$(sed -n '1p' <<<"$output")"
@@ -481,7 +496,7 @@ EOF
 }
 
 @test "commit-msg: different story key in title left alone" {
-  path="$(_write_story "E88-S1" "bug" "Follow-up to K1-S2 work")"
+  path="$(_write_story "$KEY" "bug" "Follow-up to K1-S2 work")"
   run "$COMMIT_MSG" "$path"
   [ "$status" -eq 0 ]
   local subject; subject="$(sed -n '1p' <<<"$output")"
@@ -511,41 +526,41 @@ EOF
 }
 
 @test "commit-msg: title that is only the key exits non-zero" {
-  path="$(_write_story "E88-S1" "feature" "E88-S1")"
+  path="$(_write_story "$KEY" "feature" "${KEY}")"
   run "$COMMIT_MSG" "$path"
   [ "$status" -ne 0 ]
 }
 
 # Over-strip guard: a longer key must not be stripped.
-# Key is E88-S1; title contains E88-S10 — must be left alone.
+# Key is <key>; title contains <key>0 — must be left alone.
 @test "commit-msg: longer key in title not stripped (over-strip guard)" {
-  path="$(_write_story "E88-S1" "feature" "Fix E88-S10 thing")"
+  path="$(_write_story "$KEY" "feature" "Fix ${KEY}0 thing")"
   run "$COMMIT_MSG" "$path"
   [ "$status" -eq 0 ]
   local subject; subject="$(sed -n '1p' <<<"$output")"
-  [ "$subject" = "feat: wire Fix E88-S10 thing" ]
+  [ "$subject" = "feat: wire Fix ${KEY}0 thing" ]
 }
 
-# Over-strip guard at START: E88-S10 at position 0 with key E88-S1.
+# Over-strip guard at START: <key>0 at position 0 with key <key>.
 @test "commit-msg: longer key at start of title not stripped (over-strip guard)" {
-  path="$(_write_story "E88-S1" "feature" "E88-S10 thing")"
+  path="$(_write_story "$KEY" "feature" "${KEY}0 thing")"
   run "$COMMIT_MSG" "$path"
   [ "$status" -eq 0 ]
   local subject; subject="$(sed -n '1p' <<<"$output")"
-  [ "$subject" = "feat: wire E88-S10 thing" ]
+  [ "$subject" = "feat: wire ${KEY}0 thing" ]
 }
 
-# Glued-key guard: XE88-S1 has an alphanumeric left neighbour — must not strip.
+# Glued-key guard: X<key> has an alphanumeric left neighbour — must not strip.
 @test "commit-msg: glued key (left-boundary) not stripped (over-strip guard)" {
-  path="$(_write_story "E88-S1" "feature" "XE88-S1 thing")"
+  path="$(_write_story "$KEY" "feature" "X${KEY} thing")"
   run "$COMMIT_MSG" "$path"
   [ "$status" -eq 0 ]
   local subject; subject="$(sed -n '1p' <<<"$output")"
-  [ "$subject" = "feat: wire XE88-S1 thing" ]
+  [ "$subject" = "feat: wire X${KEY} thing" ]
 }
 
 @test "commit-msg: key in brackets stripped from subject" {
-  path="$(_write_story "E88-S1" "bug" "[E88-S1] regression fix")"
+  path="$(_write_story "$KEY" "bug" "[${KEY}] regression fix")"
   run "$COMMIT_MSG" "$path"
   [ "$status" -eq 0 ]
   local subject; subject="$(sed -n '1p' <<<"$output")"
