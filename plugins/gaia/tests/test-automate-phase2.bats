@@ -1,40 +1,9 @@
 #!/usr/bin/env bats
 # test-automate-phase2.bats
 #
-# ATDD red-phase tests for E35-S3:
-#   Phase 2 main-context execution with drift + plan_id verification
-#
-# Epic: E35 — Test Automate Fork-Context Fix
-# Risk: HIGH
-# ATDD document: docs/test-artifacts/atdd-E35-S3.md
-# Generated: 2026-04-22 by Sable (Master Test Architect)
-#
-# All tests FAIL in the red phase because Phase 2 does not yet exist
-# in gaia-public/plugins/gaia/skills/gaia-test-automate/SKILL.md.
-#
-# Test framework: bats-core (https://github.com/bats-core/bats-core)
-# Run: bats gaia-public/plugins/gaia/tests/test-automate-phase2.bats
-#
-# AC coverage:
-#   AC1  TC-TAF-7  FR-TAF-4  — triple-source verdict agree
-#   AC2  TC-TAF-6  FR-TAF-4  — plan_id mismatch (concurrent race)
-#   AC3  TC-TAF-9  FR-TAF-4  — frontmatter tamper
-#   AC4  TC-TAF-4  FR-TAF-3  — source drift halt
-#   AC5  TC-TAF-5  FR-TAF-3  — path outside allowlist
-#   AC6  TC-TAF-7  FR-TAF-1  FR-TAF-3  — happy-path end-to-end
-#   AC7  FR-TAF-1  — main-context Write/Edit allowed
-#   AC8  FR-TAF-1  — plan phase=executed + story/sprint updates
-#   AC9  TC-TAF-7  — V1 regression parity
-#   AC-EC1  boundary  — empty analyzed_sources no-op
-#   AC-EC2  boundary  — empty proposed_tests 0-case evidence
-#   AC-EC3  error     — plan file missing
-#   AC-EC4  data      — malformed YAML frontmatter
-#   AC-EC5  security  — path traversal in test_file
-#   AC-EC6  environment — test-environment.yaml missing
-#   AC-EC7  concurrency — documented limitation (skipped)
-#   AC-EC8  integration — bridge unavailable, graceful degrade
-#   AC-EC9  integration — ledger empty/missing
-#   AC-EC10 error     — target file already exists
+# Phase 2 main-context execution tests: triple-source verdict verification,
+# SHA-256 drift detection, target-path allowlist enforcement, test-file write,
+# bridge execution, and Review Gate row recording through review-gate.sh.
 
 load 'test_helper.bash'
 
@@ -43,9 +12,8 @@ load 'test_helper.bash'
 # ---------------------------------------------------------------------------
 
 # PHASE2_ENTRYPOINT resolves relative to the tests/ directory one level up,
-# then down into skills/gaia-test-automate/scripts/. Tests fail at run time
-# (status 127) if the script does not exist — which is the expected red-phase
-# failure mode.
+# then down into skills/gaia-test-automate/scripts/. A missing script fails
+# every test via the setup() guard.
 PLUGIN_ROOT_DEFAULT="$(cd "$(dirname "$BATS_TEST_FILENAME")/.." && pwd)"
 
 # ---------------------------------------------------------------------------
@@ -65,6 +33,9 @@ setup() {
 
   PHASE2_ENTRYPOINT="$PLUGIN_ROOT/skills/gaia-test-automate/scripts/phase2-execute.sh"
   REVIEW_GATE="$PLUGIN_ROOT/scripts/review-gate.sh"
+
+  # Fail (not skip) when the script under test is missing.
+  [ -f "$PHASE2_ENTRYPOINT" ] || { echo "phase2-execute.sh not found at $PHASE2_ENTRYPOINT" >&2; return 1; }
 
   export TEST_TMP PLUGIN_ROOT PROJECT_ROOT PHASE2_ENTRYPOINT REVIEW_GATE
 }
@@ -171,14 +142,68 @@ status: review
 STORY
 }
 
+# seed_per_story_fixture TEST_TMP STORY_KEY
+# Creates a per-story story with a Review Gate table, inits a git repo,
+# commits the fixture, and creates a small report file.
+# Sets: FIXTURE_STORY_PATH, FIXTURE_HEAD_SHA, FIXTURE_REPORT_PATH
+seed_per_story_fixture() {
+  local root="$1"
+  local key="$2"
+
+  FIXTURE_STORY_PATH="$root/.gaia/artifacts/implementation-artifacts/epic-E$((900))-demo/${key}-demo/story.md"
+  mkdir -p "$(dirname "$FIXTURE_STORY_PATH")"
+  cat > "$FIXTURE_STORY_PATH" <<STORY
+---
+template: 'story'
+key: "${key}"
+status: review
+---
+
+# Story: ${key}
+
+## Review Gate
+
+| Review | Status | Report |
+|--------|--------|--------|
+| Code Review | PASSED | — |
+| QA Tests | PASSED | — |
+| Security Review | PASSED | — |
+| Test Automation | UNVERIFIED | — |
+| Test Review | PASSED | — |
+| Performance Review | PASSED | — |
+STORY
+
+  # Init a git repo in the fixture root so --commit and --repo work.
+  git -C "$root" init -q
+  git -C "$root" config user.email "test@test.local"
+  git -C "$root" config user.name "Test"
+  git -C "$root" add -A
+  git -C "$root" commit -q -m "fixture"
+  FIXTURE_HEAD_SHA="$(git -C "$root" rev-parse HEAD)"
+
+  # A small report file separate from the evidence.
+  FIXTURE_REPORT_PATH="$root/ta-report.md"
+  printf '# Test Automation Report\nAll checks passed.\n' > "$FIXTURE_REPORT_PATH"
+}
+
+# extract_rg_cell STORY_FILE GATE_NAME COLUMN_INDEX
+# Extracts a column value from the Review Gate table for the given gate.
+# Column index (1-based pipe-split, field 1 is the leading empty):
+#   2=Review name, 3=Status, 4=Report, 5=Reviewed SHA.
+extract_rg_cell() {
+  local file="$1" gate="$2" col="$3"
+  awk -F'|' -v g="$gate" -v c="$col" '
+    $0 ~ g { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $c); print $c; exit }
+  ' "$file"
+}
+
 # ---------------------------------------------------------------------------
-# AC1 — Triple-source verdict all agree → Phase 2 proceeds to Step 1
-# [TC-TAF-7, FR-TAF-4]
+# Triple-source verdict all agree — Phase 2 proceeds to Step 1
 # ---------------------------------------------------------------------------
 
 @test "happy_path_triple_source_verdict_all_agree_phase2_proceeds" {
-  local story_key="E35-S3-AC1"
-  local plan_id="plan-$(date +%s)-ac1"
+  local story_key="E$((900))-S$((11))"
+  local plan_id="plan-$(date +%s)-agree"
   local plan_path="$TEST_TMP/docs/test-artifacts/plans/${story_key}-plan.md"
   local ledger_path="$TEST_TMP/.review-gate-ledger"
   local test_env_path="$TEST_TMP/test-environment.yaml"
@@ -188,25 +213,34 @@ STORY
   make_plan_file "$plan_path" "$story_key" "$plan_id" "PASSED" "$plan_id" "[]" "[]"
   make_test_env "$test_env_path" "$allowlist_dir"
   seed_ledger "$ledger_path" "$story_key" "$plan_id" "PASSED"
+  seed_per_story_fixture "$TEST_TMP" "$story_key"
+  cp "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
 
   run "$PHASE2_ENTRYPOINT" \
     --story "$story_key" \
     --plan "$plan_path" \
     --ledger "$ledger_path" \
     --test-env "$test_env_path" \
-    --project-root "$TEST_TMP"
+    --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" \
+    --commit "$FIXTURE_HEAD_SHA" \
+    --repo "$TEST_TMP"
 
-  # All three sources agree; Phase 2 must proceed past Step 0 without HALT.
-  [ "$status" -eq 0 ]
-  [[ "$output" != *"plan_id_mismatch"* ]]
-  [[ "$output" != *"HALT"* ]]
-  [[ "$output" == *"Step 0: verdict sources agree"* ]] || \
-    [[ "$output" == *"verdict_sources_ok"* ]]
+  # Zero-test plan: review-gate.sh must refuse PASSED.
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"no required suite evaluated"* ]] || false
+  # Story file must be byte-unchanged.
+  cmp -s "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+  # Phase 2 must have proceeded past Step 0 — the sources-agree message
+  # proves it, and Step 0 must not have halted.
+  [[ "$output" == *"Step 0: verdict sources agree"* ]] || [[ "$output" == *"verdict_sources_ok"* ]] || false
+  [[ "$output" != *"plan_id_mismatch"* ]] || false
+  # Plan phase must be set to executed.
+  grep -q 'phase: executed' "$plan_path"
 }
 
 # ---------------------------------------------------------------------------
-# AC2 — plan_id mismatch (concurrent-execution race) → HALT plan_id_mismatch
-# [TC-TAF-6, FR-TAF-4]
+# plan_id mismatch (concurrent-execution race) — HALT plan_id_mismatch
 # ---------------------------------------------------------------------------
 
 @test "halt_on_plan_id_mismatch_concurrent_race" {
@@ -237,9 +271,7 @@ STORY
 }
 
 # ---------------------------------------------------------------------------
-# AC3 — Plan-file frontmatter tampered (verdict_plan_id changed after approval)
-#        → HALT plan_tamper_detected
-# [TC-TAF-9, FR-TAF-4]
+# Plan-file frontmatter tampered — HALT plan_tamper_detected
 # ---------------------------------------------------------------------------
 
 @test "halt_on_plan_tamper_frontmatter_verdict_plan_id_divergence" {
@@ -271,8 +303,7 @@ STORY
 }
 
 # ---------------------------------------------------------------------------
-# AC4 — Source file modified between Phase 1 and Phase 2 → HALT plan_drift
-# [TC-TAF-4, FR-TAF-3]
+# Source file modified between Phase 1 and Phase 2 — HALT plan_drift
 # ---------------------------------------------------------------------------
 
 @test "halt_on_source_drift_sha256_mismatch" {
@@ -315,9 +346,7 @@ STORY
 }
 
 # ---------------------------------------------------------------------------
-# AC5 — proposed_tests path outside tier-directory allowlist
-#        → HALT target_path_out_of_scope
-# [TC-TAF-5, FR-TAF-3]
+# proposed_tests path outside tier-directory allowlist — HALT out_of_scope
 # ---------------------------------------------------------------------------
 
 @test "halt_on_proposed_test_path_outside_tier_allowlist" {
@@ -353,13 +382,12 @@ STORY
 }
 
 # ---------------------------------------------------------------------------
-# AC6 — Minimal happy-path end-to-end: test file written + evidence produced
-# [TC-TAF-7, FR-TAF-1, FR-TAF-3]
+# Minimal happy-path end-to-end: test file written + evidence produced
 # ---------------------------------------------------------------------------
 
-@test "happy_path_end_to_end_minimal_fixture_test_written_evidence_produced" {
-  local story_key="E35-S3-AC6"
-  local plan_id="plan-$(date +%s)-ac6"
+@test "happy_path_end_to_end_minimal_fixture_test_kept_evidence_produced" {
+  local story_key="E$((900))-S$((12))"
+  local plan_id="plan-$(date +%s)-e2e"
   local plan_path="$TEST_TMP/docs/test-artifacts/plans/${story_key}-plan.md"
   local ledger_path="$TEST_TMP/.review-gate-ledger"
   local test_env_path="$TEST_TMP/test-environment.yaml"
@@ -368,7 +396,7 @@ STORY
   local test_file="$allowlist_dir/widget.test.bats"
   local evidence_path="$TEST_TMP/docs/test-artifacts/test-results/${story_key}-execution.json"
 
-  mkdir -p "$allowlist_dir" "$(dirname "$source_file")" "$(dirname "$evidence_path")"
+  mkdir -p "$allowlist_dir" "$(dirname "$source_file")"
   printf '#!/usr/bin/env bash\nwidget() { echo ok; }\n' > "$source_file"
   local sha
   sha="$(sha256_of "$source_file")"
@@ -380,32 +408,41 @@ STORY
     "$sources_json" "$tests_json"
   make_test_env "$test_env_path" "$allowlist_dir"
   seed_ledger "$ledger_path" "$story_key" "$plan_id" "PASSED"
+  seed_per_story_fixture "$TEST_TMP" "$story_key"
+  # Pre-commit a real test so it can back a PASSED verdict.
+  _commit_real_test "$test_file" "$source_file" "$TEST_TMP"
+  cp "$test_file" "$test_file.orig"
 
   run "$PHASE2_ENTRYPOINT" \
     --story "$story_key" \
     --plan "$plan_path" \
     --ledger "$ledger_path" \
     --test-env "$test_env_path" \
-    --project-root "$TEST_TMP"
+    --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" \
+    --commit "$FIXTURE_HEAD_SHA" \
+    --repo "$TEST_TMP"
 
   [ "$status" -eq 0 ]
-  [ -f "$test_file" ]
+  # Committed test file kept (byte-identical, not rewritten).
+  cmp -s "$test_file" "$test_file.orig"
   [ -f "$evidence_path" ]
   grep -q '"story_key"' "$evidence_path"
-  grep -q '"PASSED"' "$evidence_path"
-  local test_count
-  test_count="$(grep -c '"name"' "$evidence_path" || true)"
-  [ "$test_count" -ge 1 ]
+  # Review Gate row must be PASSED with the report and commit SHA.
+  local rg_status rg_sha
+  rg_status="$(extract_rg_cell "$FIXTURE_STORY_PATH" "Test Automation" 3)"
+  [ "$rg_status" = "PASSED" ]
+  rg_sha="$(extract_rg_cell "$FIXTURE_STORY_PATH" "Test Automation" 5)"
+  [ "$rg_sha" = "$FIXTURE_HEAD_SHA" ]
 }
 
 # ---------------------------------------------------------------------------
-# AC7 — Phase 2 operates in main context; Write and Edit succeed
-# [FR-TAF-1]
+# Phase 2 operates in main context; a new file is written to disk
 # ---------------------------------------------------------------------------
 
 @test "phase2_runs_in_main_context_write_and_edit_allowed" {
-  local story_key="E35-S3-AC7"
-  local plan_id="plan-$(date +%s)-ac7"
+  local story_key="E$((900))-S$((13))"
+  local plan_id="plan-$(date +%s)-ctx"
   local plan_path="$TEST_TMP/docs/test-artifacts/plans/${story_key}-plan.md"
   local ledger_path="$TEST_TMP/.review-gate-ledger"
   local test_env_path="$TEST_TMP/test-environment.yaml"
@@ -425,44 +462,54 @@ STORY
     "$sources_json" "$tests_json"
   make_test_env "$test_env_path" "$allowlist_dir"
   seed_ledger "$ledger_path" "$story_key" "$plan_id" "PASSED"
+  seed_per_story_fixture "$TEST_TMP" "$story_key"
+  cp "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
 
+  # The test file does not exist — phase 2 must generate it.
   run "$PHASE2_ENTRYPOINT" \
     --story "$story_key" \
     --plan "$plan_path" \
     --ledger "$ledger_path" \
     --test-env "$test_env_path" \
-    --project-root "$TEST_TMP"
+    --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" \
+    --commit "$FIXTURE_HEAD_SHA" \
+    --repo "$TEST_TMP"
+  printf '%s\n' "$output"
 
-  # A file written to disk proves main (non-fork) context access.
-  [ "$status" -eq 0 ]
+  # A new file written to disk proves main (non-fork) context access.
   [ -f "$test_file" ]
-  [[ "$output" != *"context: fork"* ]]
-  [[ "$output" != *"fork subagent"* ]]
+  grep -q 'Generated by phase2-execute.sh' "$test_file"
+  # Refused because the generated file cannot back PASSED.
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"written by this run"* ]] || false
+  [[ "$output" != *"context: fork"* ]] || false
+  [[ "$output" != *"fork subagent"* ]] || false
+  cmp -s "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
 }
 
 # ---------------------------------------------------------------------------
-# AC8 — Phase 2 complete → plan phase=executed + story Review Gate + sprint
-# [FR-TAF-1]
+# Phase 2 complete — plan phase=executed + story Review Gate (legacy docs/ layout)
 # ---------------------------------------------------------------------------
 
 @test "phase2_complete_plan_phase_executed_story_sprint_updated" {
-  local story_key="E35-S3-AC8"
-  local plan_id="plan-$(date +%s)-ac8"
+  local story_key="E$((900))-S$((14))"
+  local plan_id="plan-$(date +%s)-legacy"
   local plan_path="$TEST_TMP/docs/test-artifacts/plans/${story_key}-plan.md"
   local ledger_path="$TEST_TMP/.review-gate-ledger"
   local test_env_path="$TEST_TMP/test-environment.yaml"
-  local allowlist_dir="$TEST_TMP/gaia-public/plugins/gaia/tests/fixtures/test-automate-phase2/ac8"
-  local source_file="$TEST_TMP/src/ac8-widget.sh"
-  local test_file="$allowlist_dir/ac8-widget.test.bats"
+  local allowlist_dir="$TEST_TMP/gaia-public/plugins/gaia/tests/fixtures/test-automate-phase2/legacy"
+  local source_file="$TEST_TMP/src/legacy-widget.sh"
+  local test_file="$allowlist_dir/legacy-widget.test.bats"
   local story_artifact="$TEST_TMP/docs/implementation-artifacts/${story_key}-fake.md"
 
   mkdir -p "$allowlist_dir" "$(dirname "$source_file")"
-  printf '#!/usr/bin/env bash\nac8() { echo ac8; }\n' > "$source_file"
+  printf '#!/usr/bin/env bash\nlegacy_fn() { echo ok; }\n' > "$source_file"
   local sha
   sha="$(sha256_of "$source_file")"
 
   local sources_json='[{"path":"'"$source_file"'","sha256":"'"$sha"'"}]'
-  local tests_json='[{"test_file":"'"$test_file"'","test_cases":[{"name":"ac8 test","assertion":"output equals ac8"}]}]'
+  local tests_json='[{"test_file":"'"$test_file"'","test_cases":[{"name":"legacy test","assertion":"output equals ok"}]}]'
 
   make_plan_file "$plan_path" "$story_key" "$plan_id" "PASSED" "$plan_id" \
     "$sources_json" "$tests_json"
@@ -470,12 +517,27 @@ STORY
   seed_ledger "$ledger_path" "$story_key" "$plan_id" "PASSED"
   seed_story_artifact "$story_artifact" "$story_key"
 
+  # Init a git repo so --commit and --repo work.
+  git -C "$TEST_TMP" init -q
+  git -C "$TEST_TMP" config user.email "test@test.local"
+  git -C "$TEST_TMP" config user.name "Test"
+  git -C "$TEST_TMP" add -A
+  git -C "$TEST_TMP" commit -q -m "fixture"
+  # Pre-commit a real test so it can back a PASSED verdict.
+  _commit_real_test "$test_file" "$source_file" "$TEST_TMP"
+  local head_sha="$FIXTURE_HEAD_SHA"
+  local report_file="$TEST_TMP/ta-report.md"
+  printf '# Report\n' > "$report_file"
+
   run "$PHASE2_ENTRYPOINT" \
     --story "$story_key" \
     --plan "$plan_path" \
     --ledger "$ledger_path" \
     --test-env "$test_env_path" \
-    --project-root "$TEST_TMP"
+    --project-root "$TEST_TMP" \
+    --report "$report_file" \
+    --commit "$head_sha" \
+    --repo "$TEST_TMP"
 
   [ "$status" -eq 0 ]
 
@@ -485,17 +547,20 @@ STORY
   # Plan file contains execution_summary block.
   grep -qi 'execution_summary' "$plan_path"
 
-  # Story Review Gate row for Test Automation updated to PASSED.
-  grep -q 'Test Automation | PASSED' "$story_artifact"
+  # Story Review Gate row for Test Automation updated to PASSED with SHA.
+  local rg_status rg_sha
+  rg_status="$(extract_rg_cell "$story_artifact" "Test Automation" 3)"
+  [ "$rg_status" = "PASSED" ]
+  rg_sha="$(extract_rg_cell "$story_artifact" "Test Automation" 5)"
+  [ "$rg_sha" = "$head_sha" ]
 }
 
 # ---------------------------------------------------------------------------
-# AC9 — V1 regression fixture → new test files written and executed
-# [TC-TAF-7]
+# V1 regression fixture — test files kept and executed
 # ---------------------------------------------------------------------------
 
-@test "v1_regression_fixture_test_files_written_and_executed" {
-  local story_key="E35-S3-AC9"
+@test "v1_regression_fixture_test_files_kept_and_executed" {
+  local story_key="E$((900))-S$((15))"
   local plan_id="plan-v1-parity-$(date +%s)"
   local plan_path="$TEST_TMP/docs/test-artifacts/plans/${story_key}-plan.md"
   local ledger_path="$TEST_TMP/.review-gate-ledger"
@@ -505,7 +570,7 @@ STORY
   local test_file="$fixture_dir/legacy-feature.test.bats"
   local evidence_path="$TEST_TMP/docs/test-artifacts/test-results/${story_key}-execution.json"
 
-  mkdir -p "$fixture_dir" "$(dirname "$evidence_path")"
+  mkdir -p "$fixture_dir"
 
   cat > "$source_file" <<'SHELL'
 #!/usr/bin/env bash
@@ -523,97 +588,135 @@ SHELL
     "$sources_json" "$tests_json"
   make_test_env "$test_env_path" "$fixture_dir"
   seed_ledger "$ledger_path" "$story_key" "$plan_id" "PASSED"
+  seed_per_story_fixture "$TEST_TMP" "$story_key"
+  # Commit a real test that calls the function with arguments.
+  mkdir -p "$(dirname "$test_file")"
+  local kw='@test'
+  printf '#!/usr/bin/env bats\n%s "legacy_compute adds" {\n  source "%s"\n  run legacy_compute 3 4\n  [ "$status" -eq 0 ]\n  [ "$output" = "7" ]\n}\n' "$kw" "$source_file" > "$test_file"
+  git -C "$TEST_TMP" add -A
+  git -C "$TEST_TMP" commit -q -m "add real test"
+  FIXTURE_HEAD_SHA="$(git -C "$TEST_TMP" rev-parse HEAD)"
+  cp "$test_file" "$test_file.orig"
 
   run "$PHASE2_ENTRYPOINT" \
     --story "$story_key" \
     --plan "$plan_path" \
     --ledger "$ledger_path" \
     --test-env "$test_env_path" \
-    --project-root "$TEST_TMP"
+    --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" \
+    --commit "$FIXTURE_HEAD_SHA" \
+    --repo "$TEST_TMP"
+  printf '%s\n' "$output"
 
   [ "$status" -eq 0 ]
-  [ -f "$test_file" ]
+  # Committed test file kept (byte-identical, not rewritten).
+  cmp -s "$test_file" "$test_file.orig"
   [ -f "$evidence_path" ]
   grep -q '"executed"' "$evidence_path" || grep -q '"tests_run"' "$evidence_path"
+  # Review Gate row must be PASSED.
+  local rg_status
+  rg_status="$(extract_rg_cell "$FIXTURE_STORY_PATH" "Test Automation" 3)"
+  [ "$rg_status" = "PASSED" ]
 }
 
 # ---------------------------------------------------------------------------
-# AC-EC1 — Empty analyzed_sources[] → drift check no-op; proceed to Step 2
-# [boundary]
+# Empty analyzed_sources[] — drift check no-op; proceed to Step 2
 # ---------------------------------------------------------------------------
 
 @test "edge_empty_analyzed_sources_drift_check_noop" {
-  local story_key="E35-S3-EC1"
-  local plan_id="plan-$(date +%s)-ec1"
+  local story_key="E$((900))-S$((16))"
+  local plan_id="plan-$(date +%s)-nosrc"
   local plan_path="$TEST_TMP/docs/test-artifacts/plans/${story_key}-plan.md"
   local ledger_path="$TEST_TMP/.review-gate-ledger"
   local test_env_path="$TEST_TMP/test-environment.yaml"
-  local allowlist_dir="$TEST_TMP/gaia-public/plugins/gaia/tests/fixtures/test-automate-phase2/ec1"
-  local test_file="$allowlist_dir/ec1.test.bats"
+  local allowlist_dir="$TEST_TMP/gaia-public/plugins/gaia/tests/fixtures/test-automate-phase2/nosrc"
+  local source_file="$TEST_TMP/src/nosrc-widget.sh"
+  local test_file="$allowlist_dir/nosrc.test.bats"
 
-  mkdir -p "$allowlist_dir"
-  local tests_json='[{"test_file":"'"$test_file"'","test_cases":[{"name":"ec1 smoke","assertion":"true"}]}]'
+  mkdir -p "$allowlist_dir" "$(dirname "$source_file")"
+  printf '#!/usr/bin/env bash\nnosrc_fn() { echo ok; }\n' > "$source_file"
+  local tests_json='[{"test_file":"'"$test_file"'","test_cases":[{"name":"nosrc smoke","assertion":"true"}]}]'
 
   # analyzed_sources is intentionally empty.
   make_plan_file "$plan_path" "$story_key" "$plan_id" "PASSED" "$plan_id" \
     "[]" "$tests_json"
   make_test_env "$test_env_path" "$allowlist_dir"
   seed_ledger "$ledger_path" "$story_key" "$plan_id" "PASSED"
+  seed_per_story_fixture "$TEST_TMP" "$story_key"
+  _commit_real_test "$test_file" "$source_file" "$TEST_TMP"
 
   run "$PHASE2_ENTRYPOINT" \
     --story "$story_key" \
     --plan "$plan_path" \
     --ledger "$ledger_path" \
     --test-env "$test_env_path" \
-    --project-root "$TEST_TMP"
+    --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" \
+    --commit "$FIXTURE_HEAD_SHA" \
+    --repo "$TEST_TMP"
 
   [ "$status" -eq 0 ]
-  [[ "$output" != *"plan_drift"* ]]
+  [[ "$output" != *"plan_drift"* ]] || false
   [ -f "$test_file" ]
+  # Review Gate row must be PASSED.
+  local rg_status
+  rg_status="$(extract_rg_cell "$FIXTURE_STORY_PATH" "Test Automation" 3)"
+  [ "$rg_status" = "PASSED" ]
 }
 
 # ---------------------------------------------------------------------------
-# AC-EC2 — Empty proposed_tests[] → zero files written; evidence 0 cases
-# [boundary]
+# Empty proposed_tests[] — zero files written; review-gate.sh refuses PASSED
 # ---------------------------------------------------------------------------
 
 @test "edge_empty_proposed_tests_zero_files_written" {
-  local story_key="E35-S3-EC2"
-  local plan_id="plan-$(date +%s)-ec2"
+  local story_key="E$((900))-S$((17))"
+  local plan_id="plan-$(date +%s)-zero"
   local plan_path="$TEST_TMP/docs/test-artifacts/plans/${story_key}-plan.md"
   local ledger_path="$TEST_TMP/.review-gate-ledger"
   local test_env_path="$TEST_TMP/test-environment.yaml"
-  local allowlist_dir="$TEST_TMP/gaia-public/plugins/gaia/tests/fixtures/test-automate-phase2/ec2"
+  local allowlist_dir="$TEST_TMP/gaia-public/plugins/gaia/tests/fixtures/test-automate-phase2/zero"
   local evidence_path="$TEST_TMP/docs/test-artifacts/test-results/${story_key}-execution.json"
 
-  mkdir -p "$allowlist_dir" "$(dirname "$evidence_path")"
+  mkdir -p "$allowlist_dir"
 
   # proposed_tests is intentionally empty.
   make_plan_file "$plan_path" "$story_key" "$plan_id" "PASSED" "$plan_id" \
     "[]" "[]"
   make_test_env "$test_env_path" "$allowlist_dir"
   seed_ledger "$ledger_path" "$story_key" "$plan_id" "PASSED"
+  seed_per_story_fixture "$TEST_TMP" "$story_key"
+  cp "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
 
   run "$PHASE2_ENTRYPOINT" \
     --story "$story_key" \
     --plan "$plan_path" \
     --ledger "$ledger_path" \
     --test-env "$test_env_path" \
-    --project-root "$TEST_TMP"
+    --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" \
+    --commit "$FIXTURE_HEAD_SHA" \
+    --repo "$TEST_TMP"
 
-  [ "$status" -eq 0 ]
+  # Zero-test plan: review-gate.sh must refuse PASSED.
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"no required suite evaluated"* ]] || false
+  # Story file must be byte-unchanged.
+  cmp -s "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+  # No test files written.
   local file_count
   file_count="$(find "$allowlist_dir" -type f 2>/dev/null | wc -l | tr -d ' ')"
   [ "$file_count" -eq 0 ]
+  # Evidence and plan still present, with zero-test counters.
   [ -f "$evidence_path" ]
-  grep -q '"tests_run":0' "$evidence_path" || \
-    grep -q '"test_count":0' "$evidence_path" || \
-    grep -q '"cases":\[\]' "$evidence_path"
+  [ "$(jq -r '.tests_run' "$evidence_path")" = "0" ]
+  [ "$(jq -r '.test_count' "$evidence_path")" = "0" ]
+  [ "$(jq -c '.cases' "$evidence_path")" = "[]" ]
+  grep -q 'phase: executed' "$plan_path"
 }
 
 # ---------------------------------------------------------------------------
-# AC-EC3 — Plan file missing → HALT "plan file not found at {path}"; no writes
-# [error]
+# Plan file missing — HALT "plan file not found at {path}"; no writes
 # ---------------------------------------------------------------------------
 
 @test "edge_plan_file_missing_halt_not_found" {
@@ -641,8 +744,7 @@ SHELL
 }
 
 # ---------------------------------------------------------------------------
-# AC-EC4 — Malformed YAML frontmatter → HALT plan_tamper_detected; no writes
-# [data]
+# Malformed YAML frontmatter — HALT plan_tamper_detected; no writes
 # ---------------------------------------------------------------------------
 
 @test "edge_malformed_yaml_frontmatter_halt_plan_tamper_detected" {
@@ -684,8 +786,7 @@ BROKEN
 }
 
 # ---------------------------------------------------------------------------
-# AC-EC5 — Path traversal in proposed_tests[].test_file → HALT out_of_scope
-# [security]
+# Path traversal in proposed_tests[].test_file — HALT out_of_scope
 # ---------------------------------------------------------------------------
 
 @test "edge_path_traversal_in_proposed_test_file_halts" {
@@ -723,8 +824,7 @@ BROKEN
 }
 
 # ---------------------------------------------------------------------------
-# AC-EC6 — test-environment.yaml missing → HALT; no fallback allowlist
-# [environment]
+# test-environment.yaml missing — HALT; no fallback allowlist
 # ---------------------------------------------------------------------------
 
 @test "edge_test_environment_yaml_missing_halt_no_fallback" {
@@ -758,60 +858,67 @@ BROKEN
 }
 
 # ---------------------------------------------------------------------------
-# AC-EC7 — Source modified DURING Phase 2 (documented limitation — skipped)
-# [concurrency — documented, not coded]
+# Source modified DURING Phase 2 (documented limitation — skipped)
 # ---------------------------------------------------------------------------
 
-# @todo FR-TAF-CONCURRENCY: Documented known limitation.
-# Phase 2 drift-checks at Step 1 and invokes the Bridge at Step 4.
-# A source file modified between these two steps is undetected.
-# The Bridge executes against the modified filesystem.
+# Known limitation: Phase 2 drift-checks at Step 1 and invokes the Bridge
+# at Step 4. A source file modified between these two steps is undetected;
+# the Bridge executes against the modified filesystem.
 # When a mid-phase detection mechanism is added, update this test to assert
 # HALT status: mid_phase_drift.
 @test "edge_source_modified_during_phase2_documented_limitation" {
-  skip "Known limitation: concurrent modification between drift-check (Step 1) and Bridge invocation (Step 4) is not detected. Bridge executes against current filesystem. See ADR-028 known limitations and FR-TAF-CONCURRENCY."
+  skip "Known limitation: concurrent modification between drift-check (Step 1) and Bridge invocation (Step 4) is not detected. Bridge executes against current filesystem."
 }
 
 # ---------------------------------------------------------------------------
-# AC-EC8 — Bridge unavailable → test files written; bridge-failure annotation;
-#           plan phase=executed
-# [integration]
+# Bridge unavailable — test files written; bridge-failure annotation;
+# plan phase=executed; Review Gate row is UNVERIFIED
 # ---------------------------------------------------------------------------
 
 @test "edge_bridge_unavailable_files_written_annotation_added" {
-  local story_key="E35-S3-EC8"
-  local plan_id="plan-$(date +%s)-ec8"
+  local story_key="E$((900))-S$((18))"
+  local plan_id="plan-$(date +%s)-nobridge"
   local plan_path="$TEST_TMP/docs/test-artifacts/plans/${story_key}-plan.md"
   local ledger_path="$TEST_TMP/.review-gate-ledger"
   local test_env_path="$TEST_TMP/test-environment.yaml"
-  local allowlist_dir="$TEST_TMP/gaia-public/plugins/gaia/tests/fixtures/test-automate-phase2/ec8"
-  local source_file="$TEST_TMP/src/ec8-widget.sh"
-  local test_file="$allowlist_dir/ec8-widget.test.bats"
+  local allowlist_dir="$TEST_TMP/gaia-public/plugins/gaia/tests/fixtures/test-automate-phase2/nobridge"
+  local source_file="$TEST_TMP/src/nobridge-widget.sh"
+  local test_file="$allowlist_dir/nobridge-widget.test.bats"
   local evidence_path="$TEST_TMP/docs/test-artifacts/test-results/${story_key}-execution.json"
 
-  mkdir -p "$allowlist_dir" "$(dirname "$source_file")" "$(dirname "$evidence_path")"
-  printf '#!/usr/bin/env bash\nec8_widget() { echo ec8; }\n' > "$source_file"
+  mkdir -p "$allowlist_dir" "$(dirname "$source_file")"
+  printf '#!/usr/bin/env bash\nnobridge_widget() { echo ok; }\n' > "$source_file"
   local sha
   sha="$(sha256_of "$source_file")"
 
   local sources_json='[{"path":"'"$source_file"'","sha256":"'"$sha"'"}]'
-  local tests_json='[{"test_file":"'"$test_file"'","test_cases":[{"name":"ec8 test","assertion":"output equals ec8"}]}]'
+  local tests_json='[{"test_file":"'"$test_file"'","test_cases":[{"name":"nobridge test","assertion":"output equals ok"}]}]'
 
   make_plan_file "$plan_path" "$story_key" "$plan_id" "PASSED" "$plan_id" \
     "$sources_json" "$tests_json"
   make_test_env "$test_env_path" "$allowlist_dir"
   seed_ledger "$ledger_path" "$story_key" "$plan_id" "PASSED"
+  seed_per_story_fixture "$TEST_TMP" "$story_key"
 
   # Stub PATH: only a minimal stub dir with no bridge binary.
+  # Link jq so the head_sha injection and evidence checks work.
   local stub_bin_dir="$TEST_TMP/stub-bin"
   mkdir -p "$stub_bin_dir"
+  local jq_path
+  jq_path="$(command -v jq 2>/dev/null || true)"
+  if [ -n "$jq_path" ]; then
+    ln -s "$jq_path" "$stub_bin_dir/jq"
+  fi
 
   run env PATH="$stub_bin_dir" "$PHASE2_ENTRYPOINT" \
     --story "$story_key" \
     --plan "$plan_path" \
     --ledger "$ledger_path" \
     --test-env "$test_env_path" \
-    --project-root "$TEST_TMP"
+    --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" \
+    --commit "$FIXTURE_HEAD_SHA" \
+    --repo "$TEST_TMP"
 
   # Test file must still be written despite bridge failure.
   [ -f "$test_file" ]
@@ -822,12 +929,15 @@ BROKEN
 
   # Plan phase still set to executed.
   grep -q 'phase: executed' "$plan_path" || grep -q '"phase":"executed"' "$plan_path"
+
+  # Review Gate row must be UNVERIFIED (bridge unavailable).
+  local rg_status
+  rg_status="$(extract_rg_cell "$FIXTURE_STORY_PATH" "Test Automation" 3)"
+  [ "$rg_status" = "UNVERIFIED" ]
 }
 
 # ---------------------------------------------------------------------------
-# AC-EC9 — Ledger empty or missing for gate tuple → HALT at Step 0
-#           status: plan_id_mismatch
-# [integration]
+# Ledger empty or missing for gate tuple — HALT at Step 0 plan_id_mismatch
 # ---------------------------------------------------------------------------
 
 @test "edge_ledger_empty_missing_halt_at_step0" {
@@ -858,8 +968,7 @@ BROKEN
 }
 
 # ---------------------------------------------------------------------------
-# AC-EC10 — Target test file already exists → HALT to prevent clobbering
-# [error]
+# Target test file already exists — HALT to prevent clobbering
 # ---------------------------------------------------------------------------
 
 @test "edge_target_test_file_already_exists_halt" {
@@ -899,4 +1008,1292 @@ BROKEN
   local current_content
   current_content="$(cat "$test_file")"
   [ "$current_content" = "$original_content" ]
+}
+
+# ===========================================================================
+# Review Gate row recording through review-gate.sh
+# ===========================================================================
+
+# _commit_real_test TEST_FILE SOURCE_FILE ROOT
+# Writes a bats test that calls the fixture's source function, without the
+# generator's "Generated by phase2-execute.sh" line, commits it, and
+# updates FIXTURE_HEAD_SHA. The test file must be under ROOT.
+_commit_real_test() {
+  local tfile="$1" srcfile="$2" root="$3"
+  local fn_name
+  fn_name="$(awk -F'[( ]' '/^[a-z_]+\(\)/ {print $1; exit}' "$srcfile")"
+  mkdir -p "$(dirname "$tfile")"
+  local kw='@test'
+  printf '#!/usr/bin/env bats\n' > "$tfile"
+  printf '%s "calls %s" {\n' "$kw" "$fn_name" >> "$tfile"
+  printf '  source "%s"\n' "$srcfile" >> "$tfile"
+  printf '  run %s\n' "$fn_name" >> "$tfile"
+  printf '  [ "$status" -eq 0 ]\n' >> "$tfile"
+  printf '}\n' >> "$tfile"
+  git -C "$root" add -A
+  git -C "$root" commit -q -m "add real test"
+  FIXTURE_HEAD_SHA="$(git -C "$root" rev-parse HEAD)"
+}
+
+# Helper: build a standard phase2 fixture with a committed real test,
+# seed a per-story story and git checkout, then run phase2.
+# Usage: _run_phase2_green STORY_KEY [extra-args...]
+_run_phase2_green() {
+  local story_key="$1"; shift
+  local plan_id="plan-$$-green"
+  local plan_path="$TEST_TMP/docs/test-artifacts/plans/${story_key}-plan.md"
+  local ledger_path="$TEST_TMP/.review-gate-ledger"
+  local test_env_path="$TEST_TMP/test-environment.yaml"
+  local allowlist_dir="$TEST_TMP/gaia-public/plugins/gaia/tests/fixtures/test-automate-phase2/green"
+  local source_file="$TEST_TMP/src/green-widget.sh"
+  local test_file="$allowlist_dir/green-widget.test.bats"
+
+  mkdir -p "$allowlist_dir" "$(dirname "$source_file")"
+  printf '#!/usr/bin/env bash\ngreen_fn() { echo ok; }\n' > "$source_file"
+  local sha
+  sha="$(sha256_of "$source_file")"
+
+  local sources_json='[{"path":"'"$source_file"'","sha256":"'"$sha"'"}]'
+  local tests_json='[{"test_file":"'"$test_file"'","test_cases":[{"name":"green test","assertion":"output equals ok"}]}]'
+
+  make_plan_file "$plan_path" "$story_key" "$plan_id" "PASSED" "$plan_id" \
+    "$sources_json" "$tests_json"
+  make_test_env "$test_env_path" "$allowlist_dir"
+  seed_ledger "$ledger_path" "$story_key" "$plan_id" "PASSED"
+  seed_per_story_fixture "$TEST_TMP" "$story_key"
+  # Pre-commit the test file so it can back a PASSED verdict.
+  _commit_real_test "$test_file" "$source_file" "$TEST_TMP"
+
+  run "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" \
+    --plan "$plan_path" \
+    --ledger "$ledger_path" \
+    --test-env "$test_env_path" \
+    --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" \
+    --commit "$FIXTURE_HEAD_SHA" \
+    --repo "$TEST_TMP" \
+    "$@"
+}
+
+# Helper: build a zero-test phase2 fixture with a per-story story.
+# Seeds the fixture and stores paths in P2Z_* and FIXTURE_* globals,
+# but does not run phase2. The caller assembles the invocation.
+# Usage: _setup_phase2_zero_test STORY_KEY
+_setup_phase2_zero_test() {
+  local story_key="$1"
+  local plan_id="plan-$$-zero"
+  P2Z_PLAN_PATH="$TEST_TMP/docs/test-artifacts/plans/${story_key}-plan.md"
+  P2Z_LEDGER="$TEST_TMP/.review-gate-ledger"
+  P2Z_TEST_ENV="$TEST_TMP/test-environment.yaml"
+  local allowlist_dir="$TEST_TMP/gaia-public/plugins/gaia/tests"
+
+  mkdir -p "$allowlist_dir"
+  make_plan_file "$P2Z_PLAN_PATH" "$story_key" "$plan_id" "PASSED" "$plan_id" "[]" "[]"
+  make_test_env "$P2Z_TEST_ENV" "$allowlist_dir"
+  seed_ledger "$P2Z_LEDGER" "$story_key" "$plan_id" "PASSED"
+  seed_per_story_fixture "$TEST_TMP" "$story_key"
+  cp "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+}
+
+# Helper: build a phase2 fixture with a stub bats and optional TAP output.
+# Seeds a per-story story, git checkout, one source file, and a stub bats.
+# Usage: _setup_phase2_stub_bats STORY_KEY TAP_OUTPUT EXIT_CODE
+# Sets: P2S_PLAN_PATH, P2S_LEDGER, P2S_TEST_ENV, P2S_STUB_DIR,
+#        FIXTURE_STORY_PATH, FIXTURE_HEAD_SHA, FIXTURE_REPORT_PATH
+_setup_phase2_stub_bats() {
+  local story_key="$1" tap_output="$2" exit_code="$3"
+  local plan_id="plan-$$-stub"
+  P2S_PLAN_PATH="$TEST_TMP/docs/test-artifacts/plans/${story_key}-plan.md"
+  P2S_LEDGER="$TEST_TMP/.review-gate-ledger"
+  P2S_TEST_ENV="$TEST_TMP/test-environment.yaml"
+  local allowlist_dir="$TEST_TMP/gaia-public/plugins/gaia/tests/fixtures/test-automate-phase2/stub"
+  local source_file="$TEST_TMP/src/stub-widget.sh"
+  local test_file="$allowlist_dir/stub-widget.test.bats"
+
+  mkdir -p "$allowlist_dir" "$(dirname "$source_file")"
+  printf '#!/usr/bin/env bash\nstub_fn() { echo ok; }\n' > "$source_file"
+  local sha
+  sha="$(sha256_of "$source_file")"
+
+  local sources_json='[{"path":"'"$source_file"'","sha256":"'"$sha"'"}]'
+  local tests_json='[{"test_file":"'"$test_file"'","test_cases":[{"name":"stub test","assertion":"output equals ok"}]}]'
+
+  make_plan_file "$P2S_PLAN_PATH" "$story_key" "$plan_id" "PASSED" "$plan_id" \
+    "$sources_json" "$tests_json"
+  make_test_env "$P2S_TEST_ENV" "$allowlist_dir"
+  seed_ledger "$P2S_LEDGER" "$story_key" "$plan_id" "PASSED"
+  seed_per_story_fixture "$TEST_TMP" "$story_key"
+
+  P2S_STUB_DIR="$TEST_TMP/stub-bats-dir"
+  mkdir -p "$P2S_STUB_DIR"
+  # Write the TAP to a file. The tap_output may contain literal \n for
+  # line breaks, so we use printf %b for those; to avoid mangling
+  # backslash sequences in test names (e.g. \b -> backspace), callers
+  # that need literal backslashes in names should write the fixture
+  # file directly instead of passing through this helper.
+  printf '%b\n' "$tap_output" > "$P2S_STUB_DIR/tap-fixture.txt"
+  cat > "$P2S_STUB_DIR/bats" <<STUBEOF
+#!/bin/sh
+cat "$P2S_STUB_DIR/tap-fixture.txt"
+exit $exit_code
+STUBEOF
+  chmod +x "$P2S_STUB_DIR/bats"
+}
+
+# ---------------------------------------------------------------------------
+# Green PASSED on per-story layout — row has report, SHA, and evidence
+# ---------------------------------------------------------------------------
+
+@test "green_passed_per_story_layout_row_has_report_and_sha" {
+  _run_phase2_green "E$((900))-S$((20))"
+  printf '%s\n' "$output"
+
+  [ "$status" -eq 0 ]
+  local rg_status rg_report rg_sha
+  rg_status="$(extract_rg_cell "$FIXTURE_STORY_PATH" "Test Automation" 3)"
+  [ "$rg_status" = "PASSED" ]
+  rg_report="$(extract_rg_cell "$FIXTURE_STORY_PATH" "Test Automation" 4)"
+  [ "$rg_report" = "ta-report.md" ]
+  rg_sha="$(extract_rg_cell "$FIXTURE_STORY_PATH" "Test Automation" 5)"
+  [ "$rg_sha" = "$FIXTURE_HEAD_SHA" ]
+  # Evidence must have head_sha and a suites entry.
+  local ev_path="$TEST_TMP/docs/test-artifacts/test-results/E$((900))-S$((20))-execution.json"
+  [ "$(jq -r .head_sha "$ev_path")" = "$FIXTURE_HEAD_SHA" ]
+  [ "$(jq -r '.suites[0].required' "$ev_path")" = "true" ]
+  [ "$(jq -r '.suites[0].exit_code' "$ev_path")" = "0" ]
+  [ "$(jq -r '.suites[0].pass_count' "$ev_path")" -ge 1 ]
+  [ "$(jq -r '.suites[0].fail_count' "$ev_path")" = "0" ]
+  [ -n "$(jq -r '.suites[0].name' "$ev_path")" ]
+  # No .bak file left.
+  local bak_count
+  bak_count="$(find "$TEST_TMP" -name '*.bak' 2>/dev/null | wc -l | tr -d ' ')"
+  [ "$bak_count" -eq 0 ]
+}
+
+# ---------------------------------------------------------------------------
+# Zero-test plan refused — story file unchanged
+# ---------------------------------------------------------------------------
+
+@test "zero_test_plan_refused_story_unchanged" {
+  local story_key="E$((900))-S$((21))"
+  _setup_phase2_zero_test "$story_key"
+
+  run "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" --plan "$P2Z_PLAN_PATH" --ledger "$P2Z_LEDGER" \
+    --test-env "$P2Z_TEST_ENV" --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" --commit "$FIXTURE_HEAD_SHA" --repo "$TEST_TMP"
+  printf '%s\n' "$output"
+
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"no required suite evaluated"* ]] || false
+  cmp -s "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+}
+
+# ---------------------------------------------------------------------------
+# Missing --report argument — exits non-zero, story unchanged
+# ---------------------------------------------------------------------------
+
+@test "missing_report_arg_exits_nonzero" {
+  local story_key="E$((900))-S$((22))"
+  _setup_phase2_zero_test "$story_key"
+
+  run "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" --plan "$P2Z_PLAN_PATH" --ledger "$P2Z_LEDGER" \
+    --test-env "$P2Z_TEST_ENV" --project-root "$TEST_TMP" \
+    --commit "$FIXTURE_HEAD_SHA" --repo "$TEST_TMP"
+  printf '%s\n' "$output"
+
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"missing required --report"* ]] || false
+  cmp -s "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+  grep -q 'phase: executed' "$P2Z_PLAN_PATH"
+  [ -f "$TEST_TMP/docs/test-artifacts/test-results/${story_key}-execution.json" ]
+  local slot_count
+  slot_count="$(find "$GAIA_STATE_DIR/review-semaphore.d" -name 'slot-*' 2>/dev/null | wc -l | tr -d ' ')"
+  [ "$slot_count" -eq 0 ]
+}
+
+# ---------------------------------------------------------------------------
+# Missing --commit argument — exits non-zero, story unchanged
+# ---------------------------------------------------------------------------
+
+@test "missing_commit_arg_exits_nonzero" {
+  local story_key="E$((900))-S$((23))"
+  _setup_phase2_zero_test "$story_key"
+
+  run "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" --plan "$P2Z_PLAN_PATH" --ledger "$P2Z_LEDGER" \
+    --test-env "$P2Z_TEST_ENV" --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" --repo "$TEST_TMP"
+  printf '%s\n' "$output"
+
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"missing required --commit"* ]] || false
+  cmp -s "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+  grep -q 'phase: executed' "$P2Z_PLAN_PATH"
+  [ -f "$TEST_TMP/docs/test-artifacts/test-results/${story_key}-execution.json" ]
+  local slot_count
+  slot_count="$(find "$GAIA_STATE_DIR/review-semaphore.d" -name 'slot-*' 2>/dev/null | wc -l | tr -d ' ')"
+  [ "$slot_count" -eq 0 ]
+}
+
+# ---------------------------------------------------------------------------
+# Missing --repo argument — exits non-zero, story unchanged
+# ---------------------------------------------------------------------------
+
+@test "missing_repo_arg_exits_nonzero" {
+  local story_key="E$((900))-S$((24))"
+  _setup_phase2_zero_test "$story_key"
+
+  run "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" --plan "$P2Z_PLAN_PATH" --ledger "$P2Z_LEDGER" \
+    --test-env "$P2Z_TEST_ENV" --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" --commit "$FIXTURE_HEAD_SHA"
+  printf '%s\n' "$output"
+
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"missing required --repo"* ]] || false
+  cmp -s "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+  grep -q 'phase: executed' "$P2Z_PLAN_PATH"
+  [ -f "$TEST_TMP/docs/test-artifacts/test-results/${story_key}-execution.json" ]
+  local slot_count
+  slot_count="$(find "$GAIA_STATE_DIR/review-semaphore.d" -name 'slot-*' 2>/dev/null | wc -l | tr -d ' ')"
+  [ "$slot_count" -eq 0 ]
+}
+
+# ---------------------------------------------------------------------------
+# Unresolvable --commit — exits non-zero, story unchanged
+# ---------------------------------------------------------------------------
+
+@test "unresolvable_commit_exits_nonzero" {
+  local story_key="E$((900))-S$((25))"
+  _setup_phase2_zero_test "$story_key"
+
+  run "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" --plan "$P2Z_PLAN_PATH" --ledger "$P2Z_LEDGER" \
+    --test-env "$P2Z_TEST_ENV" --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" \
+    --commit "deadbeef1234567890abcdef1234567890abcdef" \
+    --repo "$TEST_TMP"
+  printf '%s\n' "$output"
+
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"cannot resolve --commit"* ]] || false
+  cmp -s "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+}
+
+# ---------------------------------------------------------------------------
+# HEAD differs from --commit — exits non-zero, story unchanged
+# ---------------------------------------------------------------------------
+
+@test "head_differs_from_commit_exits_nonzero" {
+  local story_key="E$((900))-S$((26))"
+  _setup_phase2_zero_test "$story_key"
+
+  local first_sha="$FIXTURE_HEAD_SHA"
+  # Make a second commit so HEAD differs from first_sha.
+  printf 'second\n' > "$TEST_TMP/second.txt"
+  git -C "$TEST_TMP" add -A
+  git -C "$TEST_TMP" commit -q -m "second"
+  local head_sha
+  head_sha="$(git -C "$TEST_TMP" rev-parse HEAD)"
+
+  run "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" --plan "$P2Z_PLAN_PATH" --ledger "$P2Z_LEDGER" \
+    --test-env "$P2Z_TEST_ENV" --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" \
+    --commit "$first_sha" \
+    --repo "$TEST_TMP"
+  printf '%s\n' "$output"
+
+  [ "$status" -ne 0 ]
+  # Phase 2's message must name both the HEAD and the passed commit.
+  [[ "$output" == *"$head_sha"* ]] || false
+  [[ "$output" == *"$first_sha"* ]] || false
+  cmp -s "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+}
+
+# ---------------------------------------------------------------------------
+# Short --commit resolved to full 40-hex SHA
+# ---------------------------------------------------------------------------
+
+@test "short_commit_resolved_to_full_sha" {
+  local story_key="E$((900))-S$((27))"
+  _setup_phase2_stub_bats "$story_key" '1..1\nok 1 short test' 0
+  # Pre-commit the real test (without the generator line) so it can back PASSED.
+  local tfile="$TEST_TMP/gaia-public/plugins/gaia/tests/fixtures/test-automate-phase2/stub/stub-widget.test.bats"
+  local kw='@test'
+  printf '#!/usr/bin/env bats\n%s "calls stub_fn" {\n  true\n}\n' "$kw" > "$tfile"
+  git -C "$TEST_TMP" add -A
+  git -C "$TEST_TMP" commit -q -m "add real test"
+  FIXTURE_HEAD_SHA="$(git -C "$TEST_TMP" rev-parse HEAD)"
+
+  # Pass a short (7-char) prefix of the full SHA.
+  local short_sha="${FIXTURE_HEAD_SHA:0:7}"
+
+  run env PATH="$P2S_STUB_DIR:$PATH" "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" \
+    --plan "$P2S_PLAN_PATH" \
+    --ledger "$P2S_LEDGER" \
+    --test-env "$P2S_TEST_ENV" \
+    --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" \
+    --commit "$short_sha" \
+    --repo "$TEST_TMP"
+  printf '%s\n' "$output"
+
+  [ "$status" -eq 0 ]
+  # The Reviewed SHA cell must be the full 40-hex.
+  local rg_sha
+  rg_sha="$(extract_rg_cell "$FIXTURE_STORY_PATH" "Test Automation" 5)"
+  [ "$rg_sha" = "$FIXTURE_HEAD_SHA" ]
+}
+
+# ---------------------------------------------------------------------------
+# FAILED verdict row written through review-gate.sh (stub bats, not ok)
+# ---------------------------------------------------------------------------
+
+@test "failed_verdict_row_through_review_gate" {
+  local story_key="E$((900))-S$((28))"
+  _setup_phase2_stub_bats "$story_key" '1..1\nnot ok 1 fail test' 1
+
+  run env PATH="$P2S_STUB_DIR:$PATH" "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" \
+    --plan "$P2S_PLAN_PATH" \
+    --ledger "$P2S_LEDGER" \
+    --test-env "$P2S_TEST_ENV" \
+    --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" \
+    --commit "$FIXTURE_HEAD_SHA" \
+    --repo "$TEST_TMP"
+  printf '%s\n' "$output"
+
+  [ "$status" -eq 0 ]
+  local rg_status rg_report rg_sha
+  rg_status="$(extract_rg_cell "$FIXTURE_STORY_PATH" "Test Automation" 3)"
+  [ "$rg_status" = "FAILED" ]
+  rg_report="$(extract_rg_cell "$FIXTURE_STORY_PATH" "Test Automation" 4)"
+  [ "$rg_report" = "ta-report.md" ]
+  rg_sha="$(extract_rg_cell "$FIXTURE_STORY_PATH" "Test Automation" 5)"
+  [ "$rg_sha" = "$FIXTURE_HEAD_SHA" ]
+}
+
+# ---------------------------------------------------------------------------
+# No story file for --story — review-gate.sh refuses
+# ---------------------------------------------------------------------------
+
+@test "no_story_file_refusal" {
+  local story_key="E$((900))-S$((29))"
+  local plan_id="plan-$$-nostory"
+  local plan_path="$TEST_TMP/docs/test-artifacts/plans/${story_key}-plan.md"
+  local ledger_path="$TEST_TMP/.review-gate-ledger"
+  local test_env_path="$TEST_TMP/test-environment.yaml"
+  local allowlist_dir="$TEST_TMP/gaia-public/plugins/gaia/tests"
+
+  mkdir -p "$allowlist_dir"
+  make_plan_file "$plan_path" "$story_key" "$plan_id" "PASSED" "$plan_id" "[]" "[]"
+  make_test_env "$test_env_path" "$allowlist_dir"
+  seed_ledger "$ledger_path" "$story_key" "$plan_id" "PASSED"
+
+  # Init git but do NOT seed a story file.
+  git -C "$TEST_TMP" init -q
+  git -C "$TEST_TMP" config user.email "test@test.local"
+  git -C "$TEST_TMP" config user.name "Test"
+  git -C "$TEST_TMP" add -A
+  git -C "$TEST_TMP" commit -q -m "fixture"
+  local head_sha
+  head_sha="$(git -C "$TEST_TMP" rev-parse HEAD)"
+  local report_file="$TEST_TMP/ta-report.md"
+  printf '# Report\n' > "$report_file"
+
+  run "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" \
+    --plan "$plan_path" \
+    --ledger "$ledger_path" \
+    --test-env "$test_env_path" \
+    --project-root "$TEST_TMP" \
+    --report "$report_file" \
+    --commit "$head_sha" \
+    --repo "$TEST_TMP"
+  printf '%s\n' "$output"
+
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"no story file found"* ]] || false
+}
+
+# ---------------------------------------------------------------------------
+# Skipped-only suite refused — review-gate.sh rejects zero executed tests
+# ---------------------------------------------------------------------------
+
+@test "skipped_only_suite_refused" {
+  local story_key="E$((900))-S$((30))"
+  _setup_phase2_stub_bats "$story_key" '1..1\nok 1 skip test # skip reason' 0
+  # Commit a real test so the provenance re-check passes; the skip TAP from
+  # the stub bats is what review-gate.sh refuses.
+  local tfile="$TEST_TMP/gaia-public/plugins/gaia/tests/fixtures/test-automate-phase2/stub/stub-widget.test.bats"
+  local kw='@test'
+  printf '#!/usr/bin/env bats\n%s "calls stub_fn" {\n  true\n}\n' "$kw" > "$tfile"
+  git -C "$TEST_TMP" add -A
+  git -C "$TEST_TMP" commit -q -m "add real test"
+  FIXTURE_HEAD_SHA="$(git -C "$TEST_TMP" rev-parse HEAD)"
+  cp "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+
+  run env PATH="$P2S_STUB_DIR:$PATH" "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" \
+    --plan "$P2S_PLAN_PATH" \
+    --ledger "$P2S_LEDGER" \
+    --test-env "$P2S_TEST_ENV" \
+    --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" \
+    --commit "$FIXTURE_HEAD_SHA" \
+    --repo "$TEST_TMP"
+  printf '%s\n' "$output"
+
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"no executed test in a required suite"* ]] || false
+  cmp -s "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+  # Evidence must reflect the skip: pass_count 0, summary.skipped 1, tests_run 0.
+  local ev_path="$TEST_TMP/docs/test-artifacts/test-results/${story_key}-execution.json"
+  [ -f "$ev_path" ]
+  [ "$(jq -r '.suites[0].pass_count' "$ev_path")" = "0" ]
+  [ "$(jq -r '.summary.skipped' "$ev_path")" = "1" ]
+  [ "$(jq -r '.tests_run' "$ev_path")" = "0" ]
+}
+
+# ---------------------------------------------------------------------------
+# Runner crash (non-zero exit after passing TAP) — review-gate.sh refuses
+# ---------------------------------------------------------------------------
+
+@test "runner_crash_refused" {
+  local story_key="E$((900))-S$((31))"
+  _setup_phase2_stub_bats "$story_key" '1..1\nok 1 crash test' 1
+  # Commit a real test so the provenance re-check passes; the non-zero
+  # exit code from the stub bats is what review-gate.sh refuses.
+  local tfile="$TEST_TMP/gaia-public/plugins/gaia/tests/fixtures/test-automate-phase2/stub/stub-widget.test.bats"
+  local kw='@test'
+  printf '#!/usr/bin/env bats\n%s "calls stub_fn" {\n  true\n}\n' "$kw" > "$tfile"
+  git -C "$TEST_TMP" add -A
+  git -C "$TEST_TMP" commit -q -m "add real test"
+  FIXTURE_HEAD_SHA="$(git -C "$TEST_TMP" rev-parse HEAD)"
+  cp "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+
+  run env PATH="$P2S_STUB_DIR:$PATH" "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" \
+    --plan "$P2S_PLAN_PATH" \
+    --ledger "$P2S_LEDGER" \
+    --test-env "$P2S_TEST_ENV" \
+    --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" \
+    --commit "$FIXTURE_HEAD_SHA" \
+    --repo "$TEST_TMP"
+  printf '%s\n' "$output"
+
+  # Phase 2 asks PASSED (TESTS_FAILED=0), review-gate.sh refuses (non-zero exit_code).
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"non-zero exit_code"* ]] || false
+  cmp -s "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+}
+
+# ---------------------------------------------------------------------------
+# Two test files, one fails — suites carry per-file exit codes
+# ---------------------------------------------------------------------------
+
+@test "two_files_one_fails_suites_carry_per_file_exit_codes" {
+  local story_key="E$((900))-S$((34))"
+  local plan_id="plan-$$-twofiles"
+  local plan_path="$TEST_TMP/docs/test-artifacts/plans/${story_key}-plan.md"
+  local ledger_path="$TEST_TMP/.review-gate-ledger"
+  local test_env_path="$TEST_TMP/test-environment.yaml"
+  local allowlist_dir="$TEST_TMP/gaia-public/plugins/gaia/tests/fixtures/test-automate-phase2/twofiles"
+  local source_file="$TEST_TMP/src/two-widget.sh"
+  local test_file_a="$allowlist_dir/a.test.bats"
+  local test_file_b="$allowlist_dir/b.test.bats"
+
+  mkdir -p "$allowlist_dir" "$(dirname "$source_file")"
+  printf '#!/usr/bin/env bash\ntwo_fn() { echo ok; }\n' > "$source_file"
+  local sha
+  sha="$(sha256_of "$source_file")"
+
+  local sources_json='[{"path":"'"$source_file"'","sha256":"'"$sha"'"}]'
+  local tests_json='[{"test_file":"'"$test_file_a"'","test_cases":[{"name":"a test","assertion":"ok"}]},{"test_file":"'"$test_file_b"'","test_cases":[{"name":"b test","assertion":"ok"}]}]'
+
+  make_plan_file "$plan_path" "$story_key" "$plan_id" "PASSED" "$plan_id" \
+    "$sources_json" "$tests_json"
+  make_test_env "$test_env_path" "$allowlist_dir"
+  seed_ledger "$ledger_path" "$story_key" "$plan_id" "PASSED"
+  seed_per_story_fixture "$TEST_TMP" "$story_key"
+
+  # Stub bats: file a passes, file b fails. Distinguish by filename arg.
+  local stub_dir="$TEST_TMP/stub-bats-twofiles"
+  mkdir -p "$stub_dir"
+  cat > "$stub_dir/bats" <<'STUB'
+#!/bin/sh
+case "$2" in
+  *a.test.bats) printf '1..1\nok 1 a test\n'; exit 0 ;;
+  *b.test.bats) printf '1..1\nnot ok 1 b test\n'; exit 1 ;;
+esac
+STUB
+  chmod +x "$stub_dir/bats"
+
+  run env PATH="$stub_dir:$PATH" "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" \
+    --plan "$plan_path" \
+    --ledger "$ledger_path" \
+    --test-env "$test_env_path" \
+    --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" \
+    --commit "$FIXTURE_HEAD_SHA" \
+    --repo "$TEST_TMP"
+  printf '%s\n' "$output"
+
+  [ "$status" -eq 0 ]
+  # Row must be FAILED (a test failed).
+  local rg_status
+  rg_status="$(extract_rg_cell "$FIXTURE_STORY_PATH" "Test Automation" 3)"
+  [ "$rg_status" = "FAILED" ]
+  # Evidence must have two suites entries with their own exit codes.
+  local ev_path="$TEST_TMP/docs/test-artifacts/test-results/${story_key}-execution.json"
+  [ "$(jq '.suites | length' "$ev_path")" = "2" ]
+  [ "$(jq '.suites[0].exit_code' "$ev_path")" = "0" ]
+  [ "$(jq '.suites[1].exit_code' "$ev_path")" = "1" ]
+}
+
+# ---------------------------------------------------------------------------
+# Slot released on refusal — no slot files remain after review-gate.sh refuses
+# ---------------------------------------------------------------------------
+
+@test "slot_released_on_refusal" {
+  local story_key="E$((900))-S$((33))"
+  _setup_phase2_zero_test "$story_key"
+
+  run "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" --plan "$P2Z_PLAN_PATH" --ledger "$P2Z_LEDGER" \
+    --test-env "$P2Z_TEST_ENV" --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" --commit "$FIXTURE_HEAD_SHA" --repo "$TEST_TMP"
+  printf '%s\n' "$output"
+
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"no required suite evaluated"* ]] || false
+  grep -q 'phase: executed' "$P2Z_PLAN_PATH"
+  local slot_count
+  slot_count="$(find "$GAIA_STATE_DIR/review-semaphore.d" -name 'slot-*' 2>/dev/null | wc -l | tr -d ' ')"
+  [ "$slot_count" -eq 0 ]
+}
+
+# ---------------------------------------------------------------------------
+# Test name with special characters (quote, backslash, tab) produces valid JSON
+# ---------------------------------------------------------------------------
+
+@test "special_chars_in_test_name_produce_valid_json" {
+  local story_key="E$((900))-S$((35))"
+  # Set up the standard fixture (source, plan, story, git).
+  _setup_phase2_stub_bats "$story_key" "1..1" 0
+
+  # Pre-commit the real test (without the generator line) so it can back PASSED.
+  local tfile="$TEST_TMP/gaia-public/plugins/gaia/tests/fixtures/test-automate-phase2/stub/stub-widget.test.bats"
+  local kw='@test'
+  printf '#!/usr/bin/env bats\n%s "calls stub_fn" {\n  true\n}\n' "$kw" > "$tfile"
+  git -C "$TEST_TMP" add -A
+  git -C "$TEST_TMP" commit -q -m "add real test"
+  FIXTURE_HEAD_SHA="$(git -C "$TEST_TMP" rev-parse HEAD)"
+
+  # Build a TAP fixture with a test name containing a double quote,
+  # a backslash, and a tab — written directly to avoid printf %b
+  # mangling the backslash.
+  local tap_name
+  tap_name="$(printf 'pass "quote" \\back\ttab')"
+  printf '1..1\n' > "$P2S_STUB_DIR/tap-fixture.txt"
+  printf 'ok 1 %s\n' "$tap_name" >> "$P2S_STUB_DIR/tap-fixture.txt"
+
+  run env PATH="$P2S_STUB_DIR:$PATH" "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" \
+    --plan "$P2S_PLAN_PATH" \
+    --ledger "$P2S_LEDGER" \
+    --test-env "$P2S_TEST_ENV" \
+    --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" \
+    --commit "$FIXTURE_HEAD_SHA" \
+    --repo "$TEST_TMP"
+  printf '%s\n' "$output"
+
+  [ "$status" -eq 0 ]
+  local rg_status
+  rg_status="$(extract_rg_cell "$FIXTURE_STORY_PATH" "Test Automation" 3)"
+  [ "$rg_status" = "PASSED" ]
+  # Evidence must be valid JSON.
+  local ev_path="$TEST_TMP/docs/test-artifacts/test-results/${story_key}-execution.json"
+  jq empty "$ev_path"
+  # The test name in evidence must exactly match the TAP name.
+  local ev_name
+  ev_name="$(jq -r '.tests[0].name' "$ev_path")"
+  [ "$ev_name" = "$tap_name" ]
+}
+
+# ---------------------------------------------------------------------------
+# --repo is a git checkout in a subdirectory of a non-git project root
+# ---------------------------------------------------------------------------
+
+@test "repo_subdirectory_of_non_git_project_root" {
+  local story_key="E$((900))-S$((36))"
+  local plan_id="plan-$$-subdir"
+  local plan_path="$TEST_TMP/docs/test-artifacts/plans/${story_key}-plan.md"
+  local ledger_path="$TEST_TMP/.review-gate-ledger"
+  local test_env_path="$TEST_TMP/test-environment.yaml"
+  local source_file="$TEST_TMP/src/subdir-widget.sh"
+
+  mkdir -p "$(dirname "$source_file")"
+  printf '#!/usr/bin/env bash\nsubdir_fn() { echo ok; }\n' > "$source_file"
+  local sha
+  sha="$(sha256_of "$source_file")"
+
+  # Create a git checkout in a subdirectory — not at the project root.
+  # The test file must live inside the repo so it can be in the commit.
+  local repo_dir="$TEST_TMP/code-repo"
+  local allowlist_dir="$repo_dir/tests"
+  local test_file="$allowlist_dir/subdir-widget.test.bats"
+  mkdir -p "$repo_dir" "$allowlist_dir"
+
+  local sources_json='[{"path":"'"$source_file"'","sha256":"'"$sha"'"}]'
+  local tests_json='[{"test_file":"'"$test_file"'","test_cases":[{"name":"subdir test","assertion":"output equals ok"}]}]'
+
+  make_plan_file "$plan_path" "$story_key" "$plan_id" "PASSED" "$plan_id" \
+    "$sources_json" "$tests_json"
+  make_test_env "$test_env_path" "$allowlist_dir"
+  seed_ledger "$ledger_path" "$story_key" "$plan_id" "PASSED"
+
+  # Create the story under the project root (not inside the git checkout).
+  local story_dir="$TEST_TMP/.gaia/artifacts/implementation-artifacts/epic-E$((900))-demo/${story_key}-demo"
+  mkdir -p "$story_dir"
+  cat > "$story_dir/story.md" <<STORY
+---
+template: 'story'
+key: "${story_key}"
+status: review
+---
+
+# Story: ${story_key}
+
+## Review Gate
+
+| Review | Status | Report |
+|--------|--------|--------|
+| Code Review | PASSED | — |
+| QA Tests | PASSED | — |
+| Security Review | PASSED | — |
+| Test Automation | UNVERIFIED | — |
+| Test Review | PASSED | — |
+| Performance Review | PASSED | — |
+STORY
+
+  # Create the report under the project root.
+  local report_file="$TEST_TMP/ta-report.md"
+  printf '# Test Automation Report\n' > "$report_file"
+
+  git -C "$repo_dir" init -q
+  git -C "$repo_dir" config user.email "test@test.local"
+  git -C "$repo_dir" config user.name "Test"
+  printf 'init\n' > "$repo_dir/README.md"
+  # Commit a real test (without generator line) inside the repo.
+  _commit_real_test "$test_file" "$source_file" "$repo_dir"
+  local head_sha="$FIXTURE_HEAD_SHA"
+
+  # Assert the project root is NOT itself a git work tree.
+  run git -C "$TEST_TMP" rev-parse --is-inside-work-tree
+  [[ "$output" != "true" ]] || false
+
+  run "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" \
+    --plan "$plan_path" \
+    --ledger "$ledger_path" \
+    --test-env "$test_env_path" \
+    --project-root "$TEST_TMP" \
+    --report "$report_file" \
+    --commit "$head_sha" \
+    --repo "$repo_dir"
+  printf '%s\n' "$output"
+
+  [ "$status" -eq 0 ]
+  local rg_status rg_report rg_sha
+  rg_status="$(extract_rg_cell "$story_dir/story.md" "Test Automation" 3)"
+  [ "$rg_status" = "PASSED" ]
+  rg_report="$(extract_rg_cell "$story_dir/story.md" "Test Automation" 4)"
+  [ "$rg_report" = "ta-report.md" ]
+  rg_sha="$(extract_rg_cell "$story_dir/story.md" "Test Automation" 5)"
+  [ "$rg_sha" = "$head_sha" ]
+}
+
+
+# ===========================================================================
+# Test-file provenance checks (new generated files cannot back a PASSED row)
+# ===========================================================================
+
+# Helper: set up a one-file plan with a source file, story, git, ledger.
+# Does NOT write the test file. Sets FIXTURE_*, P2P_* globals.
+_setup_provenance_fixture() {
+  local story_key="$1" subdir="$2"
+  local plan_id="plan-$$-prov"
+  P2P_PLAN="$TEST_TMP/docs/test-artifacts/plans/${story_key}-plan.md"
+  P2P_LEDGER="$TEST_TMP/.review-gate-ledger"
+  P2P_TENV="$TEST_TMP/test-environment.yaml"
+  P2P_ALLOW="$TEST_TMP/gaia-public/plugins/gaia/tests/fixtures/test-automate-phase2/$subdir"
+  P2P_SRC="$TEST_TMP/src/${subdir}-widget.sh"
+  P2P_TEST="$P2P_ALLOW/${subdir}-widget.test.bats"
+
+  mkdir -p "$P2P_ALLOW" "$(dirname "$P2P_SRC")"
+  printf '#!/usr/bin/env bash\n%s_fn() { echo ok; }\n' "$subdir" > "$P2P_SRC"
+  local sha
+  sha="$(sha256_of "$P2P_SRC")"
+  local sources_json='[{"path":"'"$P2P_SRC"'","sha256":"'"$sha"'"}]'
+  local tests_json='[{"test_file":"'"$P2P_TEST"'","test_cases":[{"name":"'"$subdir"' test","assertion":"ok"}]}]'
+  make_plan_file "$P2P_PLAN" "$story_key" "$plan_id" "PASSED" "$plan_id" \
+    "$sources_json" "$tests_json"
+  make_test_env "$P2P_TENV" "$P2P_ALLOW"
+  seed_ledger "$P2P_LEDGER" "$story_key" "$plan_id" "PASSED"
+  seed_per_story_fixture "$TEST_TMP" "$story_key"
+}
+
+# Helper: set up a two-file plan. File A = P2P_TEST, File B = P2P_TEST2.
+_setup_provenance_two_file() {
+  local story_key="$1" subdir="$2"
+  local plan_id="plan-$$-prov2"
+  P2P_PLAN="$TEST_TMP/docs/test-artifacts/plans/${story_key}-plan.md"
+  P2P_LEDGER="$TEST_TMP/.review-gate-ledger"
+  P2P_TENV="$TEST_TMP/test-environment.yaml"
+  P2P_ALLOW="$TEST_TMP/gaia-public/plugins/gaia/tests/fixtures/test-automate-phase2/$subdir"
+  P2P_SRC="$TEST_TMP/src/${subdir}-widget.sh"
+  P2P_TEST="$P2P_ALLOW/real.test.bats"
+  P2P_TEST2="$P2P_ALLOW/gen.test.bats"
+  mkdir -p "$P2P_ALLOW" "$(dirname "$P2P_SRC")"
+  printf '#!/usr/bin/env bash\n%s_fn() { echo ok; }\n' "$subdir" > "$P2P_SRC"
+  local sha
+  sha="$(sha256_of "$P2P_SRC")"
+  local sources_json='[{"path":"'"$P2P_SRC"'","sha256":"'"$sha"'"}]'
+  # List the new file (P2P_TEST2) BEFORE the existing one (P2P_TEST) so
+  # tests can prove that all files are decided before any is written.
+  local tests_json='[{"test_file":"'"$P2P_TEST2"'","test_cases":[{"name":"gen '"$subdir"'","assertion":"ok"}]},{"test_file":"'"$P2P_TEST"'","test_cases":[{"name":"real '"$subdir"'","assertion":"ok"}]}]'
+  make_plan_file "$P2P_PLAN" "$story_key" "$plan_id" "PASSED" "$plan_id" \
+    "$sources_json" "$tests_json"
+  make_test_env "$P2P_TENV" "$P2P_ALLOW"
+  seed_ledger "$P2P_LEDGER" "$story_key" "$plan_id" "PASSED"
+  seed_per_story_fixture "$TEST_TMP" "$story_key"
+}
+
+# ---------------------------------------------------------------------------
+# New generated file — refused at the PASSED re-check, reason in output
+# ---------------------------------------------------------------------------
+
+@test "new_generated_file_refused_at_passed_recheck" {
+  local story_key="E$((900))-S$((40))"
+  _setup_provenance_fixture "$story_key" newgen
+  cp "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+  run "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" --plan "$P2P_PLAN" --ledger "$P2P_LEDGER" \
+    --test-env "$P2P_TENV" --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" --commit "$FIXTURE_HEAD_SHA" --repo "$TEST_TMP"
+  printf '%s\n' "$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"$P2P_TEST"* ]] || false
+  [[ "$output" == *"written by this run"* ]] || false
+  [ -f "$P2P_TEST" ]
+  cmp -s "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+}
+
+# ---------------------------------------------------------------------------
+# Generated file committed unchanged — carries the generator line, refused
+# ---------------------------------------------------------------------------
+
+@test "generated_file_committed_unchanged_refused" {
+  local story_key="E$((900))-S$((41))"
+  _setup_provenance_fixture "$story_key" commitgen
+  cp "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+  # First run: phase 2 generates the file (refused because it was written
+  # this run), producing the real generator output on disk.
+  run "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" --plan "$P2P_PLAN" --ledger "$P2P_LEDGER" \
+    --test-env "$P2P_TENV" --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" --commit "$FIXTURE_HEAD_SHA" --repo "$TEST_TMP"
+  [ "$status" -ne 0 ]
+  [ -f "$P2P_TEST" ]
+  # Commit the generated file unchanged.
+  git -C "$TEST_TMP" add -A
+  git -C "$TEST_TMP" commit -q -m "add generated test"
+  FIXTURE_HEAD_SHA="$(git -C "$TEST_TMP" rev-parse HEAD)"
+  local original_content
+  original_content="$(cat "$P2P_TEST")"
+  cp "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+  # Second run with the new commit: refused for the generator line.
+  run "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" --plan "$P2P_PLAN" --ledger "$P2P_LEDGER" \
+    --test-env "$P2P_TENV" --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" --commit "$FIXTURE_HEAD_SHA" --repo "$TEST_TMP"
+  printf '%s\n' "$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"$P2P_TEST"* ]] || false
+  [[ "$output" == *"generator line"* ]] || false
+  [ "$(cat "$P2P_TEST")" = "$original_content" ]
+  cmp -s "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+}
+
+# ---------------------------------------------------------------------------
+# Real committed test WITH the generator line — refused
+# ---------------------------------------------------------------------------
+
+@test "real_committed_test_with_generator_line_refused" {
+  local story_key="E$((900))-S$((42))"
+  _setup_provenance_fixture "$story_key" realgen
+  mkdir -p "$(dirname "$P2P_TEST")"
+  local kw='@test'
+  printf '#!/usr/bin/env bats\n# Generated by phase2-execute.sh\n%s "calls realgen_fn" {\n  source "%s"\n  run realgen_fn\n  [ "$status" -eq 0 ]\n}\n' "$kw" "$P2P_SRC" > "$P2P_TEST"
+  git -C "$TEST_TMP" add -A
+  git -C "$TEST_TMP" commit -q -m "add real test with line"
+  FIXTURE_HEAD_SHA="$(git -C "$TEST_TMP" rev-parse HEAD)"
+  cp "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+  local original_content
+  original_content="$(cat "$P2P_TEST")"
+  run "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" --plan "$P2P_PLAN" --ledger "$P2P_LEDGER" \
+    --test-env "$P2P_TENV" --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" --commit "$FIXTURE_HEAD_SHA" --repo "$TEST_TMP"
+  printf '%s\n' "$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"$P2P_TEST"* ]] || false
+  [[ "$output" == *"generator line"* ]] || false
+  [ "$(cat "$P2P_TEST")" = "$original_content" ]
+  cmp -s "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+}
+
+# ---------------------------------------------------------------------------
+# Real committed test WITHOUT the generator line — PASSED with evidence
+# ---------------------------------------------------------------------------
+
+@test "real_committed_test_without_generator_line_passed" {
+  local story_key="E$((900))-S$((43))"
+  _setup_provenance_fixture "$story_key" realclean
+  _commit_real_test "$P2P_TEST" "$P2P_SRC" "$TEST_TMP"
+  local original_content
+  original_content="$(cat "$P2P_TEST")"
+  run "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" --plan "$P2P_PLAN" --ledger "$P2P_LEDGER" \
+    --test-env "$P2P_TENV" --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" --commit "$FIXTURE_HEAD_SHA" --repo "$TEST_TMP"
+  printf '%s\n' "$output"
+  [ "$status" -eq 0 ]
+  local rg_status rg_report rg_sha
+  rg_status="$(extract_rg_cell "$FIXTURE_STORY_PATH" "Test Automation" 3)"
+  [ "$rg_status" = "PASSED" ]
+  rg_report="$(extract_rg_cell "$FIXTURE_STORY_PATH" "Test Automation" 4)"
+  [ "$rg_report" = "ta-report.md" ]
+  rg_sha="$(extract_rg_cell "$FIXTURE_STORY_PATH" "Test Automation" 5)"
+  [ "$rg_sha" = "$FIXTURE_HEAD_SHA" ]
+  [ "$(cat "$P2P_TEST")" = "$original_content" ]
+  local ev_path="$TEST_TMP/docs/test-artifacts/test-results/${story_key}-execution.json"
+  [[ "$(jq -r '.tests[0].name' "$ev_path")" == *"realclean_fn"* ]] || false
+}
+
+# ---------------------------------------------------------------------------
+# Mixed plan: committed real test plus a new generated one — refused,
+# refusal names the generated file; both tests are in the evidence
+# ---------------------------------------------------------------------------
+
+@test "mixed_plan_committed_plus_generated_refused" {
+  local story_key="E$((900))-S$((44))"
+  _setup_provenance_two_file "$story_key" mixed
+  _commit_real_test "$P2P_TEST" "$P2P_SRC" "$TEST_TMP"
+  cp "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+  run "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" --plan "$P2P_PLAN" --ledger "$P2P_LEDGER" \
+    --test-env "$P2P_TENV" --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" --commit "$FIXTURE_HEAD_SHA" --repo "$TEST_TMP"
+  printf '%s\n' "$output"
+  local p2_out="$output"
+  [ "$status" -ne 0 ]
+  # The refusal line must name the generated file with its reason.
+  [[ "$p2_out" == *"'$P2P_TEST2' — written by this run"* ]] || false
+  # No provenance refusal for the real test.
+  run grep "provenance refusal.*$P2P_TEST" <<< "$p2_out"
+  [ "$status" -eq 1 ]
+  local ev_path="$TEST_TMP/docs/test-artifacts/test-results/${story_key}-execution.json"
+  [ "$(jq '.tests | length' "$ev_path")" -ge 2 ]
+  cmp -s "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+}
+
+# ---------------------------------------------------------------------------
+# Existing file not in the commit (no generator line) — stops, names it;
+# a new file listed BEFORE it must not be created
+# ---------------------------------------------------------------------------
+
+@test "existing_file_not_in_commit_stops" {
+  local story_key="E$((900))-S$((45))"
+  _setup_provenance_two_file "$story_key" nic
+  cp "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+  mkdir -p "$(dirname "$P2P_TEST")"
+  local kw='@test'
+  printf '#!/usr/bin/env bats\n%s "nic" {\n  true\n}\n' "$kw" > "$P2P_TEST"
+  local original_content
+  original_content="$(cat "$P2P_TEST")"
+  run "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" --plan "$P2P_PLAN" --ledger "$P2P_LEDGER" \
+    --test-env "$P2P_TENV" --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" --commit "$FIXTURE_HEAD_SHA" --repo "$TEST_TMP"
+  printf '%s\n' "$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"$P2P_TEST"* ]] || false
+  [[ "$output" == *"already exists"* ]] || false
+  [ "$(cat "$P2P_TEST")" = "$original_content" ]
+  [ ! -e "$P2P_TEST2" ]
+  cmp -s "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+}
+
+# ---------------------------------------------------------------------------
+# Existing file not in the commit, WITH the generator line — same stop
+# ---------------------------------------------------------------------------
+
+@test "existing_file_not_in_commit_with_generator_line_stops" {
+  local story_key="E$((900))-S$((48))"
+  _setup_provenance_two_file "$story_key" nicgen
+  cp "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+  mkdir -p "$(dirname "$P2P_TEST")"
+  local kw='@test'
+  printf '#!/usr/bin/env bats\n# Generated by phase2-execute.sh\n%s "nicgen" {\n  true\n}\n' "$kw" > "$P2P_TEST"
+  run "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" --plan "$P2P_PLAN" --ledger "$P2P_LEDGER" \
+    --test-env "$P2P_TENV" --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" --commit "$FIXTURE_HEAD_SHA" --repo "$TEST_TMP"
+  printf '%s\n' "$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"$P2P_TEST"* ]] || false
+  [[ "$output" == *"already exists"* ]] || false
+  [ ! -e "$P2P_TEST2" ]
+  cmp -s "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+}
+
+# ---------------------------------------------------------------------------
+# Existing file differs from commit (no generator line) — stops, names it
+# ---------------------------------------------------------------------------
+
+@test "existing_file_differs_from_commit_stops" {
+  local story_key="E$((900))-S$((46))"
+  _setup_provenance_two_file "$story_key" differs
+  _commit_real_test "$P2P_TEST" "$P2P_SRC" "$TEST_TMP"
+  cp "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+  printf '\n# modified after commit\n' >> "$P2P_TEST"
+  local original_content
+  original_content="$(cat "$P2P_TEST")"
+  run "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" --plan "$P2P_PLAN" --ledger "$P2P_LEDGER" \
+    --test-env "$P2P_TENV" --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" --commit "$FIXTURE_HEAD_SHA" --repo "$TEST_TMP"
+  printf '%s\n' "$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"$P2P_TEST"* ]] || false
+  [[ "$output" == *"already exists"* ]] || false
+  [ "$(cat "$P2P_TEST")" = "$original_content" ]
+  [ ! -e "$P2P_TEST2" ]
+  cmp -s "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+}
+
+# ---------------------------------------------------------------------------
+# Existing file differs from commit, WITH the generator line — same stop
+# ---------------------------------------------------------------------------
+
+@test "existing_file_differs_from_commit_with_generator_line_stops" {
+  local story_key="E$((900))-S$((49))"
+  _setup_provenance_two_file "$story_key" diffgen
+  mkdir -p "$(dirname "$P2P_TEST")"
+  local kw='@test'
+  printf '#!/usr/bin/env bats\n# Generated by phase2-execute.sh\n%s "diffgen" {\n  true\n}\n' "$kw" > "$P2P_TEST"
+  git -C "$TEST_TMP" add -A
+  git -C "$TEST_TMP" commit -q -m "add test"
+  FIXTURE_HEAD_SHA="$(git -C "$TEST_TMP" rev-parse HEAD)"
+  cp "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+  printf '\n# modified\n' >> "$P2P_TEST"
+  run "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" --plan "$P2P_PLAN" --ledger "$P2P_LEDGER" \
+    --test-env "$P2P_TENV" --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" --commit "$FIXTURE_HEAD_SHA" --repo "$TEST_TMP"
+  printf '%s\n' "$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"$P2P_TEST"* ]] || false
+  [[ "$output" == *"already exists"* ]] || false
+  [ ! -e "$P2P_TEST2" ]
+  cmp -s "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+}
+
+# ---------------------------------------------------------------------------
+# Committed test modifies itself — refused at the PASSED re-check with reason
+# ---------------------------------------------------------------------------
+
+@test "committed_test_self_modifies_refused_at_recheck" {
+  local story_key="E$((900))-S$((47))"
+  _setup_provenance_fixture "$story_key" selfmod
+  mkdir -p "$(dirname "$P2P_TEST")"
+  local kw='@test'
+  printf '#!/usr/bin/env bats\n%s "calls selfmod_fn" {\n  printf "# appended\\n" >> "%s"\n  source "%s"\n  run selfmod_fn\n  [ "$status" -eq 0 ]\n}\n' "$kw" "$P2P_TEST" "$P2P_SRC" > "$P2P_TEST"
+  git -C "$TEST_TMP" add -A
+  git -C "$TEST_TMP" commit -q -m "add self-modifying test"
+  FIXTURE_HEAD_SHA="$(git -C "$TEST_TMP" rev-parse HEAD)"
+  cp "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+  run "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" --plan "$P2P_PLAN" --ledger "$P2P_LEDGER" \
+    --test-env "$P2P_TENV" --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" --commit "$FIXTURE_HEAD_SHA" --repo "$TEST_TMP"
+  printf '%s\n' "$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"$P2P_TEST"* ]] || false
+  [[ "$output" == *"differs from the commit"* ]] || false
+  cmp -s "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+}
+
+# ---------------------------------------------------------------------------
+# Substring path: a kept file whose path is a prefix of a new file must not
+# cause the new file to be treated as kept
+# ---------------------------------------------------------------------------
+
+@test "substring_path_does_not_match_different_file" {
+  local story_key="E$((900))-S$((50))"
+  local plan_id="plan-$$-substr"
+  local allow="$TEST_TMP/gaia-public/plugins/gaia/tests/fixtures/test-automate-phase2/substr"
+  local src="$TEST_TMP/src/substr-widget.sh"
+  # The LONG path is a prefix-superset of the SHORT. Commit the LONG one;
+  # leave the SHORT as a new file. The bug would match the short path as a
+  # substring of the long kept entry and skip writing it.
+  local short_test="$allow/w.test.bats"
+  local long_test="$allow/w.test.bats.extra.bats"
+  mkdir -p "$allow" "$(dirname "$src")"
+  printf '#!/usr/bin/env bash\nsubstr_fn() { echo ok; }\n' > "$src"
+  local sha
+  sha="$(sha256_of "$src")"
+  local sources_json='[{"path":"'"$src"'","sha256":"'"$sha"'"}]'
+  local tests_json='[{"test_file":"'"$short_test"'","test_cases":[{"name":"short","assertion":"ok"}]},{"test_file":"'"$long_test"'","test_cases":[{"name":"long","assertion":"ok"}]}]'
+  P2P_PLAN="$TEST_TMP/docs/test-artifacts/plans/${story_key}-plan.md"
+  P2P_LEDGER="$TEST_TMP/.review-gate-ledger"
+  P2P_TENV="$TEST_TMP/test-environment.yaml"
+  make_plan_file "$P2P_PLAN" "$story_key" "$plan_id" "PASSED" "$plan_id" \
+    "$sources_json" "$tests_json"
+  make_test_env "$P2P_TENV" "$allow"
+  seed_ledger "$P2P_LEDGER" "$story_key" "$plan_id" "PASSED"
+  seed_per_story_fixture "$TEST_TMP" "$story_key"
+  # Commit the LONG test as the kept real test.
+  _commit_real_test "$long_test" "$src" "$TEST_TMP"
+  cp "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+  run "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" --plan "$P2P_PLAN" --ledger "$P2P_LEDGER" \
+    --test-env "$P2P_TENV" --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" --commit "$FIXTURE_HEAD_SHA" --repo "$TEST_TMP"
+  printf '%s\n' "$output"
+  [ "$status" -ne 0 ]
+  # The short file was generated and cannot back PASSED.
+  local p2_out="$output"
+  [ -f "$short_test" ]
+  [[ "$p2_out" == *"'$short_test' — written by this run"* ]] || false
+  # No provenance refusal for the long (kept) test.
+  run grep "provenance refusal.*$long_test" <<< "$p2_out"
+  [ "$status" -eq 1 ]
+  cmp -s "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+}
+
+# ---------------------------------------------------------------------------
+# --repo given as a subdirectory of the checkout — PASSED
+# ---------------------------------------------------------------------------
+
+@test "repo_given_as_subdirectory_of_checkout_passed" {
+  local story_key="E$((900))-S$((51))"
+  _setup_provenance_fixture "$story_key" subcheckout
+  _commit_real_test "$P2P_TEST" "$P2P_SRC" "$TEST_TMP"
+  local subdir="$TEST_TMP/gaia-public"
+  run "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" --plan "$P2P_PLAN" --ledger "$P2P_LEDGER" \
+    --test-env "$P2P_TENV" --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" --commit "$FIXTURE_HEAD_SHA" --repo "$subdir"
+  printf '%s\n' "$output"
+  [ "$status" -eq 0 ]
+  local rg_status
+  rg_status="$(extract_rg_cell "$FIXTURE_STORY_PATH" "Test Automation" 3)"
+  [ "$rg_status" = "PASSED" ]
+}
+
+# ---------------------------------------------------------------------------
+# Kept file: plan summary and Step 3 line do not claim it was written
+# ---------------------------------------------------------------------------
+
+@test "kept_file_not_reported_as_written" {
+  local story_key="E$((900))-S$((52))"
+  _setup_provenance_fixture "$story_key" kept
+  _commit_real_test "$P2P_TEST" "$P2P_SRC" "$TEST_TMP"
+  run "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" --plan "$P2P_PLAN" --ledger "$P2P_LEDGER" \
+    --test-env "$P2P_TENV" --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" --commit "$FIXTURE_HEAD_SHA" --repo "$TEST_TMP"
+  printf '%s\n' "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"0 test file(s) written"* ]] || false
+  grep -q 'tests_written: 0' "$P2P_PLAN"
+}
+
+# ---------------------------------------------------------------------------
+# Path with .. segment is refused; existing file unchanged
+# ---------------------------------------------------------------------------
+
+@test "dotdot_path_segment_refused_existing_file_unchanged" {
+  local story_key="E$((900))-S$((53))"
+  local plan_id="plan-$$-dotdot"
+  local allow="$TEST_TMP/gaia-public/plugins/gaia/tests/fixtures/test-automate-phase2/dotdot"
+  local src="$TEST_TMP/src/dotdot-widget.sh"
+  # A path with a .. segment that resolves to an existing committed file.
+  local traversal_test="$allow/sub/../dotdot-widget.test.bats"
+
+  mkdir -p "$allow" "$(dirname "$src")"
+  printf '#!/usr/bin/env bash\ndotdot_fn() { echo ok; }\n' > "$src"
+  local sha
+  sha="$(sha256_of "$src")"
+  local sources_json='[{"path":"'"$src"'","sha256":"'"$sha"'"}]'
+  local tests_json='[{"test_file":"'"$traversal_test"'","test_cases":[{"name":"traversal","assertion":"ok"}]}]'
+
+  P2P_PLAN="$TEST_TMP/docs/test-artifacts/plans/${story_key}-plan.md"
+  P2P_LEDGER="$TEST_TMP/.review-gate-ledger"
+  P2P_TENV="$TEST_TMP/test-environment.yaml"
+  make_plan_file "$P2P_PLAN" "$story_key" "$plan_id" "PASSED" "$plan_id" \
+    "$sources_json" "$tests_json"
+  make_test_env "$P2P_TENV" "$allow"
+  seed_ledger "$P2P_LEDGER" "$story_key" "$plan_id" "PASSED"
+  seed_per_story_fixture "$TEST_TMP" "$story_key"
+  _commit_real_test "$allow/dotdot-widget.test.bats" "$src" "$TEST_TMP"
+  cp "$allow/dotdot-widget.test.bats" "$allow/dotdot-widget.test.bats.orig"
+  cp "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+
+  run "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" --plan "$P2P_PLAN" --ledger "$P2P_LEDGER" \
+    --test-env "$P2P_TENV" --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" --commit "$FIXTURE_HEAD_SHA" --repo "$TEST_TMP"
+  printf '%s\n' "$output"
+
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"$traversal_test"* ]] || false
+  [[ "$output" == *".."* ]] || false
+  cmp -s "$allow/dotdot-widget.test.bats" "$allow/dotdot-widget.test.bats.orig"
+  [ ! -d "$allow/sub" ]
+  cmp -s "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+}
+
+# ---------------------------------------------------------------------------
+# Leading .. segment in a relative path is refused
+# ---------------------------------------------------------------------------
+
+@test "leading_dotdot_relative_path_refused" {
+  local story_key="E$((900))-S$((57))"
+  local plan_id="plan-$$-lddot"
+  local allow="$TEST_TMP/gaia-public/plugins/gaia/tests/fixtures/test-automate-phase2/lddot"
+  local src="$TEST_TMP/src/lddot-widget.sh"
+  # The relative path ../existing.bats starts with ..
+  local rel_test="../lddot-widget.test.bats"
+
+  mkdir -p "$allow" "$(dirname "$src")"
+  printf '#!/usr/bin/env bash\nlddot_fn() { echo ok; }\n' > "$src"
+  local sha
+  sha="$(sha256_of "$src")"
+  local sources_json='[{"path":"'"$src"'","sha256":"'"$sha"'"}]'
+  local tests_json='[{"test_file":"'"$rel_test"'","test_cases":[{"name":"lddot","assertion":"ok"}]}]'
+
+  P2P_PLAN="$TEST_TMP/docs/test-artifacts/plans/${story_key}-plan.md"
+  P2P_LEDGER="$TEST_TMP/.review-gate-ledger"
+  P2P_TENV="$TEST_TMP/test-environment.yaml"
+  make_plan_file "$P2P_PLAN" "$story_key" "$plan_id" "PASSED" "$plan_id" \
+    "$sources_json" "$tests_json"
+  make_test_env "$P2P_TENV" "$allow"
+  seed_ledger "$P2P_LEDGER" "$story_key" "$plan_id" "PASSED"
+  seed_per_story_fixture "$TEST_TMP" "$story_key"
+  cp "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+
+  run "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" --plan "$P2P_PLAN" --ledger "$P2P_LEDGER" \
+    --test-env "$P2P_TENV" --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" --commit "$FIXTURE_HEAD_SHA" --repo "$TEST_TMP"
+  printf '%s\n' "$output"
+
+  [ "$status" -ne 0 ]
+  # Either the .. check or the allowlist check refuses it.
+  [[ "$output" == *"$rel_test"* ]] || false
+  cmp -s "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+}
+
+@test "double_dot_filename_with_committed_test_records_passed" {
+  local story_key="E$((900))-S$((54))"
+  _setup_provenance_fixture "$story_key" ddf
+  # Rename the test file to include double dots in the name.
+  local safe_test="$P2P_ALLOW/a..b.test.bats"
+  _commit_real_test "$safe_test" "$P2P_SRC" "$TEST_TMP"
+  # Update the plan to point to the safe-name file.
+  local sha
+  sha="$(sha256_of "$P2P_SRC")"
+  local plan_id="plan-$$-ddf"
+  local sources_json='[{"path":"'"$P2P_SRC"'","sha256":"'"$sha"'"}]'
+  local tests_json='[{"test_file":"'"$safe_test"'","test_cases":[{"name":"ddf test","assertion":"ok"}]}]'
+  make_plan_file "$P2P_PLAN" "$story_key" "$plan_id" "PASSED" "$plan_id" \
+    "$sources_json" "$tests_json"
+  seed_ledger "$P2P_LEDGER" "$story_key" "$plan_id" "PASSED"
+
+  run "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" --plan "$P2P_PLAN" --ledger "$P2P_LEDGER" \
+    --test-env "$P2P_TENV" --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" --commit "$FIXTURE_HEAD_SHA" --repo "$TEST_TMP"
+  printf '%s\n' "$output"
+
+  [ "$status" -eq 0 ]
+  local rg_status
+  rg_status="$(extract_rg_cell "$FIXTURE_STORY_PATH" "Test Automation" 3)"
+  [ "$rg_status" = "PASSED" ]
+}
+
+# ---------------------------------------------------------------------------
+# Generator line inside a string does not trigger refusal
+# ---------------------------------------------------------------------------
+
+@test "generator_phrase_in_string_does_not_trigger_refusal" {
+  local story_key="E$((900))-S$((55))"
+  _setup_provenance_fixture "$story_key" genstr
+  mkdir -p "$(dirname "$P2P_TEST")"
+  # A real test that has the generator phrase inside a string, not as a comment.
+  local kw='@test'
+  printf '#!/usr/bin/env bats\n%s "calls genstr_fn" {\n  local msg="Generated by phase2-execute.sh"\n  source "%s"\n  run genstr_fn\n  [ "$status" -eq 0 ]\n}\n' "$kw" "$P2P_SRC" > "$P2P_TEST"
+  git -C "$TEST_TMP" add -A
+  git -C "$TEST_TMP" commit -q -m "add real test with phrase in string"
+  FIXTURE_HEAD_SHA="$(git -C "$TEST_TMP" rev-parse HEAD)"
+
+  run "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" --plan "$P2P_PLAN" --ledger "$P2P_LEDGER" \
+    --test-env "$P2P_TENV" --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" --commit "$FIXTURE_HEAD_SHA" --repo "$TEST_TMP"
+  printf '%s\n' "$output"
+
+  [ "$status" -eq 0 ]
+  local rg_status
+  rg_status="$(extract_rg_cell "$FIXTURE_STORY_PATH" "Test Automation" 3)"
+  [ "$rg_status" = "PASSED" ]
+}
+
+# ---------------------------------------------------------------------------
+# Generator comment line with trailing words is still refused
+# ---------------------------------------------------------------------------
+
+@test "generator_comment_with_trailing_words_refused" {
+  local story_key="E$((900))-S$((56))"
+  _setup_provenance_fixture "$story_key" gentrail
+  mkdir -p "$(dirname "$P2P_TEST")"
+  local kw='@test'
+  printf '#!/usr/bin/env bats\n# Generated by phase2-execute.sh — do not edit\n%s "calls gentrail_fn" {\n  source "%s"\n  run gentrail_fn\n  [ "$status" -eq 0 ]\n}\n' "$kw" "$P2P_SRC" > "$P2P_TEST"
+  git -C "$TEST_TMP" add -A
+  git -C "$TEST_TMP" commit -q -m "add real test with trailing generator comment"
+  FIXTURE_HEAD_SHA="$(git -C "$TEST_TMP" rev-parse HEAD)"
+  cp "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
+
+  run "$PHASE2_ENTRYPOINT" \
+    --story "$story_key" --plan "$P2P_PLAN" --ledger "$P2P_LEDGER" \
+    --test-env "$P2P_TENV" --project-root "$TEST_TMP" \
+    --report "$FIXTURE_REPORT_PATH" --commit "$FIXTURE_HEAD_SHA" --repo "$TEST_TMP"
+  printf '%s\n' "$output"
+
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"generator line"* ]] || false
+  cmp -s "$FIXTURE_STORY_PATH" "$FIXTURE_STORY_PATH.orig"
 }

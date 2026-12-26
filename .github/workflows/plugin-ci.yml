@@ -1315,6 +1315,10 @@ jobs:
           bats plugins/gaia/tests/qa-runner-direct-parity.bats
           echo "::endgroup::"
 
+          echo "::group::test-automate-phase2.bats"
+          bats plugins/gaia/tests/test-automate-phase2.bats
+          echo "::endgroup::"
+
           echo "::group::cluster-7/generate-frontmatter.bats"
           bats plugins/gaia/tests/cluster-7/generate-frontmatter.bats
           echo "::endgroup::"
