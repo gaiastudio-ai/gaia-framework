@@ -11,6 +11,10 @@ fail() { printf 'FAIL: %s\n' "$1" >&2; return 1; }
 # ── Setup / teardown ─────────────────────────────────────────────────
 
 setup() {
+  # Save the original PATH so teardown can restore it before temp-dir
+  # cleanup — the runner's own post-test rm needs to survive even when
+  # a test replaces PATH dirs with shadow symlink trees.
+  _RPB_ORIG_PATH="$PATH"
   common_setup
   SCRIPT="$SCRIPTS_DIR/review-packet-builder.sh"
   [ -f "$SCRIPT" ] || fail "review-packet-builder.sh not found at $SCRIPT"
@@ -199,6 +203,7 @@ STUB
 }
 
 teardown() {
+  PATH="${_RPB_ORIG_PATH:-/usr/bin:/bin}"; export PATH
   common_teardown
 }
 
