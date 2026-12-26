@@ -334,3 +334,34 @@ _skill_path_block() { # _skill_path_block <skill>
     grep -qF 'Reports of earlier rounds are kept' "$DOCS/gaia-$p.html" || { echo "$p" >&2; false; }
   done
 }
+
+# ---------- reports named by date ----------
+
+# _keeps_same_day_reports <skill> <documented path without .md> — the skill
+# writes its report to that date-named path, and a second report of the same day
+# gets a -2 suffix instead of replacing the first. A missing file is a failure.
+_keeps_same_day_reports() {
+  local f="$SKILLS/$1/SKILL.md" name="${2##*/}" rule
+  [ -f "$f" ] || { echo "$1: SKILL.md is missing" >&2; return 1; }
+  grep -qxF -- "$2.md" "$f" || { echo "$1: report path $2.md is missing" >&2; return 1; }
+  rule="$(grep -F 'If the file already exists for the same day' "$f")" \
+    || { echo "$1: same-day rule is missing" >&2; return 1; }
+  grep -F 'write to a suffix-incremented filename' <<<"$rule" | grep -qF -- "\`$name-2.md\`" \
+    || { echo "$1: same-day rule does not name $name-2.md" >&2; return 1; }
+}
+
+@test "skills: the accessibility review names its report by date and keeps same-day reports" {
+  _keeps_same_day_reports gaia-review-a11y '{test_artifacts}/accessibility-review-{date}'
+}
+
+@test "skills: the API review names its report by date and keeps same-day reports" {
+  _keeps_same_day_reports gaia-review-api '{planning_artifacts}/api-design-review-{date}'
+}
+
+@test "skills: the dependency review names its report by date and keeps same-day reports" {
+  _keeps_same_day_reports gaia-review-deps '{test_artifacts}/dependency-audit-{date}'
+}
+
+@test "skills: the security review names its report by date and keeps same-day reports" {
+  _keeps_same_day_reports gaia-review-security '{planning_artifacts}/security-review-{date}'
+}
