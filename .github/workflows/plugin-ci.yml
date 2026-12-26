@@ -1303,6 +1303,10 @@ jobs:
           bats plugins/gaia/tests/no-leaked-ids-in-changed-files.bats
           echo "::endgroup::"
 
+          echo "::group::review-gate-proof-of-execution.bats"
+          bats plugins/gaia/tests/review-gate-proof-of-execution.bats
+          echo "::endgroup::"
+
           echo "::group::test-review-evidence-contract.bats"
           bats plugins/gaia/tests/test-review-evidence-contract.bats
           echo "::endgroup::"
