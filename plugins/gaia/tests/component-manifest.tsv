@@ -350,6 +350,7 @@ core	qa-tests-phase3a-collect.bats
 core	qa-tests-test-ac-map.bats
 core	quality-gates.bats
 core	reconcile-cross-stack.bats
+core	register-carry-gate.bats
 core	regression-rule-gate.bats
 core	republish-on-stale.bats
 core	resolve-config-e68-s1-coverage-stub.bats
