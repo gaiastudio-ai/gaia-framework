@@ -103,6 +103,7 @@ core	checkpoint.bats
 core	ci-fast-feedback-cap.bats
 core	ci-junit-ingestion.bats
 core	ci-regen-helpers-coverage.bats
+core	ci-setup-docs-only.bats
 core	ci-skip-shim-parity.bats
 core	class-b-mixed-state-triage.bats
 core	classify-commits-squash-bump.bats
