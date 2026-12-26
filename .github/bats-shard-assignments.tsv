@@ -34,6 +34,7 @@
 1	brain-static-guards.bats	4
 1	bridge-toggle-inline-generator.bats	1
 1	brownfield-gap-entry-claim-type.bats	2
+1	check-tests-need-script.bats	3
 1	ci-skip-shim-parity.bats	1
 1	completion-notes-deferral-scan.bats	1
 1	composite-verdict-aggregator.bats	1
