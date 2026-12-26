@@ -727,6 +727,7 @@
 5	check-orchestration-class.bats	2
 5	ci-config-slice.bats	1
 5	ci-prefix-detection.bats	1
+5	ci-setup-docs-only.bats	16
 5	classify-commits-shipped.bats	1
 5	classify-commits-squash-bump.bats	1
 5	component-manifest-drift-guard.bats	108
