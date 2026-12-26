@@ -9,7 +9,7 @@ The format is based on [Keep a Changelog](https:/keepachangelog.com/en/1.1.0).
 
 - (review) A review of a merged commit now diffs the commit against its first parent, so the review packet and scanner evidence are no longer empty.
 - (review-gate) A passed Test Review uses the Test Automation evidence of the same commit, and the gate checks the head commit. Review reports of earlier rounds are kept, round-suffixed, instead of being overwritten.
-- (qa-tests) The QA coverage analyzer can read a test-to-criterion map from the story folder, can name a test file from the integration branch, and counts a criterion verified by recorded evidence bound to a merged commit. The collector no longer crashes on large test trees and fails closed.
+- (qa-tests) The QA coverage analyzer can read a test-to-criterion map from the story folder, can name a test file from the integration branch, and counts a criterion verified by recorded evidence bound to a merged commit. The new record-guard-run.sh writes the recorded guard run that an integration-branch entry needs, and the new record-ac-evidence.sh writes the reproduction or CI-run evidence. The collector no longer crashes on large test trees and fails closed.
 - (qa-runner) The QA and Test Automation runner no longer leaks the paths helper state into the spawned suite, so listed tests give the same result as a direct run.
 - (dev-story) Commit titles keep a title word when cut, the cut is UTF-8 safe, and an unsupported or missing stack language is named on stderr.
 - (guard) A new guard test fails when a change publishes internal story keys or requirement ids in scripts, pages or changelog entries.
