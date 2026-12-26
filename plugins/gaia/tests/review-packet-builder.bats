@@ -202,6 +202,69 @@ teardown() {
   common_teardown
 }
 
+# ── Helper: narrow PATH so named host binaries are not found ─────────
+
+# _narrow_path_excluding BIN [BIN ...] — rebuild PATH so none of the named
+# binaries is found, while keeping every other tool.  For each PATH directory
+# that contains an excluded binary a shadow directory of symlinks is created
+# (one bulk ln, then rm the excluded names).  Dirs without excluded binaries
+# pass through unchanged.  Empty and relative entries are handled.
+_narrow_path_excluding() {
+  local -a exclude=("$@")
+  local old_ifs="$IFS" dir abs shadow base n=0
+  IFS=':'
+  local -a dirs
+  read -ra dirs <<< "$PATH"
+  IFS="$old_ifs"
+  local new_path=""
+  for dir in "${dirs[@]}"; do
+    [ -n "$dir" ] || continue
+    # Make relative entries absolute
+    case "$dir" in /*) abs="$dir" ;; *) abs="$PWD/$dir" ;; esac
+    [ -d "$abs" ] || continue
+    local needs_shadow=0
+    for base in "${exclude[@]}"; do
+      [ -x "$abs/$base" ] && { needs_shadow=1; break; }
+    done
+    if [ "$needs_shadow" -eq 0 ]; then
+      new_path="${new_path:+$new_path:}$abs"
+      continue
+    fi
+    n=$((n + 1))
+    shadow="$TEST_TMP/path-shadow-$n"
+    mkdir -p "$shadow"
+    ln -s "$abs"/* "$shadow/" 2>/dev/null || true
+    for base in "${exclude[@]}"; do
+      rm -f "$shadow/$base"
+    done
+    new_path="${new_path:+$new_path:}$shadow"
+  done
+  export PATH="$new_path"
+  # Verify excluded binaries are gone
+  for base in "${exclude[@]}"; do
+    if command -v "$base" >/dev/null 2>&1; then
+      printf 'FAIL: %s still found after PATH narrowing at %s\n' "$base" "$(command -v "$base")" >&2
+      return 1
+    fi
+  done
+  # Verify essential tools survived
+  for base in git jq bash awk; do
+    if ! command -v "$base" >/dev/null 2>&1; then
+      printf 'FAIL: essential tool %s lost during PATH narrowing\n' "$base" >&2
+      return 1
+    fi
+  done
+}
+
+# _isolate_path_for_stubs — strip the STUBS directory from PATH, narrow
+# the remaining PATH to exclude docker and gitleaks, then re-prepend STUBS.
+# Both affected tests call this so the logic cannot diverge.
+_isolate_path_for_stubs() {
+  export PATH="${PATH#"$STUBS:"}"
+  _narrow_path_excluding docker gitleaks
+  export PATH="$STUBS:$PATH"
+}
+
 # ── Helper: run the builder with standard args ───────────────────────
 
 _run_builder() {
@@ -854,11 +917,19 @@ STUB
 }
 
 @test "no gitleaks on PATH and no docker runner exits 4 with no packet" {
+  _isolate_path_for_stubs
+
   # Remove gitleaks from PATH stubs
   rm -f "$STUBS/gitleaks"
 
   # Ensure docker runner mode is native (no docker)
   export GAIA_TOOLS_RUNNER=native
+
+  # Verify neither tool is found
+  run command -v gitleaks
+  [ "$status" -ne 0 ]
+  run command -v docker
+  [ "$status" -ne 0 ]
 
   _run_builder
   [ "$status" -eq 4 ]
@@ -1644,6 +1715,8 @@ JSON
 }
 
 @test "docker route mounts the staging dir, not PROJECT_ROOT, and halts on secret" {
+  _isolate_path_for_stubs
+
   # Remove host gitleaks so the docker route is used
   rm -f "$STUBS/gitleaks"
   export GAIA_TOOLS_RUNNER=docker
@@ -1671,6 +1744,11 @@ DKSTUB
   chmod +x "$dk_dir/docker"
   export DK_LOG="$dk_log"
   export PATH="$dk_dir:$PATH"
+
+  # Verify: docker resolves to the stub, gitleaks is absent
+  [ "$(command -v docker)" = "$dk_dir/docker" ]
+  run command -v gitleaks
+  [ "$status" -ne 0 ]
 
   # (a) Clean run: verify the mount is the staging dir, not PROJECT_ROOT
   _run_builder

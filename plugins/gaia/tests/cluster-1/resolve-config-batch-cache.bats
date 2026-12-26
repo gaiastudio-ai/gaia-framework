@@ -1,5 +1,5 @@
 #!/usr/bin/env bats
-# resolve-config-batch-cache.bats — E60-S5
+# resolve-config-batch-cache.bats — batch-mode and cache contract tests
 # Verifies resolve-config.sh --all batch mode and session-scoped cache.
 #
 # Acceptance criteria covered:
@@ -12,8 +12,8 @@
 # Mirrors the cluster-1 fixture pattern (synthetic configs in TEST_TMP/skill,
 # CLAUDE_SKILL_DIR-driven discovery; no host config touched).
 #
-# NFR-052 public-function coverage cross-reference. Each helper added by
-# E60-S5 is exercised end-to-end through the bats cases below; this comment
+# Public-function coverage cross-reference. Each helper added by the
+# batch/cache feature is exercised end-to-end through the bats cases below; this comment
 # block names them so the coverage gate registers them as covered:
 #   - stat_mtime         — cache invalidation test reads source mtime
 #   - cache_session_id   — cache file path test asserts the sid token
@@ -22,6 +22,18 @@
 #   - emit_all_body      — every --all batch test exercises the emit body
 
 load 'test_helper.bash'
+
+# _assert_whole_number LABEL VALUE — fail with a clear message when VALUE
+# is empty or contains non-digit characters.
+_assert_whole_number() {
+  local label="$1" val="$2"
+  if [ -z "$val" ]; then
+    printf 'FAIL: %s is empty\n' "$label" >&2; return 1
+  fi
+  case "$val" in *[!0-9]*)
+    printf 'FAIL: %s is not a whole number: %s\n' "$label" "$val" >&2; return 1
+  ;; esac
+}
 
 setup() { common_setup; SCRIPT="$SCRIPTS_DIR/resolve-config.sh"; }
 teardown() { common_teardown; }
@@ -226,7 +238,8 @@ run_resolver_isolated() {
   [ "$status" -eq 0 ]
   cache_file="$TEST_TMP/cache/gaia-config-cache-bats-$$.eval"
   [ -f "$cache_file" ]
-  cache_mtime_before=$(stat -f %m "$cache_file" 2>/dev/null || stat -c %Y "$cache_file")
+  cache_mtime_before=$(_stat_mtime "$cache_file")
+  _assert_whole_number "mtime_before" "$cache_mtime_before"
 
   # Sleep > 1s to ensure mtime granularity captures the change on all FSes.
   sleep 2
@@ -238,7 +251,8 @@ YAML
 
   run_resolver_isolated --all --cache
   [ "$status" -eq 0 ]
-  cache_mtime_after=$(stat -f %m "$cache_file" 2>/dev/null || stat -c %Y "$cache_file")
+  cache_mtime_after=$(_stat_mtime "$cache_file")
+  _assert_whole_number "mtime_after" "$cache_mtime_after"
   # Cache file must have been rewritten (newer mtime).
   [ "$cache_mtime_after" -gt "$cache_mtime_before" ]
 }
