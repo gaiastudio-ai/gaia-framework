@@ -1,10 +1,10 @@
 #!/usr/bin/env bats
-# validate-canonical-filename.bats — E63-S4 / Work Item 6.10
+# validate-canonical-filename.bats — validate-canonical-filename.sh contract tests
 #
 # Verifies the deterministic contract of
 # gaia-public/plugins/gaia/skills/gaia-create-story/scripts/validate-canonical-filename.sh.
-# This script consumes the slug contract from E63-S1 (slugify.sh) and is folded
-# into E63-S5 (validate-frontmatter.sh) as one of its sub-checks.
+# This script consumes the slug contract from slugify.sh and is folded
+# into validate-frontmatter.sh as one of its sub-checks.
 #
 # Test scenarios trace back to the story Test Scenarios table:
 #   #1  Matching filename (happy path)         (AC1)
@@ -121,7 +121,7 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
-# Unicode title — must mirror E63-S1 unicode policy (non-ASCII -> hyphens)
+# Unicode title — must mirror slugify.sh unicode policy (non-ASCII -> hyphens)
 # ---------------------------------------------------------------------------
 
 @test "Scenario 6: unicode title -> matching basename E1-S2-caf-r-sum.md (exit 0)" {
@@ -210,14 +210,9 @@ EOF
 }
 
 @test "AC5: script is executable (mode 0755)" {
+  # git records only the execute bit; the checkout umask decides the other
+  # mode bits, so only the execute permission is asserted here.
   [ -x "$SCRIPT" ]
-  local mode
-  if mode="$(stat -f '%Lp' "$SCRIPT" 2>/dev/null)"; then
-    :
-  else
-    mode="$(stat -c '%a' "$SCRIPT")"
-  fi
-  [ "$mode" = "755" ]
 }
 
 @test "AC5: script begins with #!/usr/bin/env bash" {
@@ -236,25 +231,20 @@ EOF
   [ "$status" -eq 0 ]
 }
 
-# E55-S13 D5 (TC-DSF-5): /gaia-create-story SKILL.md Step 4 prose MUST
-# include a "Canonical basename preview" sub-step that displays the
-# slugify.sh output BEFORE the scaffold step writes the file. Without
-# this preview, authors discover slug-mismatches only after
-# validate-canonical-filename.sh rejects the write — by which point the
-# file is on disk under a wrong name and must be renamed.
-#
-# This is a documentation-layer fix per Val F5 option (c); the
-# validate-canonical-filename.sh strictness contract is preserved
-# verbatim (options a and b were rejected in the story's AC5 narrative).
-@test "TC-DSF-5: gaia-create-story SKILL.md Step 4 contains 'Canonical basename preview' sub-step" {
+# SKILL.md Step 4 prose MUST include a "Canonical basename preview"
+# sub-step that displays the slugify.sh output BEFORE the scaffold step
+# writes the file. Without this preview, authors discover slug-mismatches
+# only after validate-canonical-filename.sh rejects the write — by which
+# point the file is on disk under a wrong name and must be renamed.
+@test "SKILL.md Step 4 contains canonical basename preview sub-step" {
   local skill="$SKILLS_DIR/gaia-create-story/SKILL.md"
   [ -f "$skill" ]
   run grep -E -i 'canonical basename preview' "$skill"
   [ "$status" -eq 0 ]
 }
 
-# TC-DSF-5b: the preview MUST appear before the scaffold-story.sh invocation.
-@test "TC-DSF-5b: 'Canonical basename preview' is positioned before scaffold-story.sh in Step 4" {
+# The preview MUST appear before the scaffold-story.sh invocation.
+@test "canonical basename preview is positioned before scaffold-story.sh in Step 4" {
   local skill="$SKILLS_DIR/gaia-create-story/SKILL.md"
   local preview_line scaffold_line
   preview_line=$(grep -n -i 'canonical basename preview' "$skill" | head -1 | cut -d: -f1)

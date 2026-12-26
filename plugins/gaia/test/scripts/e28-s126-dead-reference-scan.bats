@@ -1,8 +1,6 @@
 #!/usr/bin/env bats
 # e28-s126-dead-reference-scan.bats — bats-core tests for the dead-reference-scan.sh
-# active-code scanner (E28-S126 Task 3 / AC6 / AC-EC7).
-#
-# RED phase: script does not yet exist — all tests fail until Step 7 (Green) implements it.
+# active-code scanner.
 
 PLUGIN_DIR="$(cd "$(dirname "$BATS_TEST_FILENAME")/../.." && pwd)"
 SCRIPTS_DIR="$PLUGIN_DIR/scripts"
@@ -59,19 +57,20 @@ EOF
 
 @test "CHANGELOG.md is allowlisted (exit 0)" {
   cat > "$TMP/CHANGELOG.md" <<EOF
-Removed workflow.xml per ADR-048.
+Removed workflow.xml per architecture decision.
 EOF
   run "$SCRIPT" --project-root "$TMP"
   [ "$status" -eq 0 ]
 }
 
-@test "parity-guard bats file (e28-s133-full-lifecycle-atdd.bats) is allowlisted" {
+@test "parity-guard full-lifecycle bats file is allowlisted" {
   mkdir -p "$TMP/plugins/gaia/test"
-  cat > "$TMP/plugins/gaia/test/e28-s133-full-lifecycle-atdd.bats" <<EOF
-@test "AC1: zero workflow.xml reads" {
-  run grep -cE 'load=.*workflow\.xml' trace.log
-}
-EOF
+  local fixture="$TMP/plugins/gaia/test/e28-s133-full-lifecycle-atdd.bats"
+  # Build via printf: a bare @test at column 0 in this source file would
+  # be preprocessed by bats as a phantom test definition.
+  printf '@test "AC1: zero workflow.xml reads" {\n' > "$fixture"
+  printf '  run grep -cE %sload=.*workflow\\.xml%s trace.log\n' "'" "'" >> "$fixture"
+  printf '}\n' >> "$fixture"
   run "$SCRIPT" --project-root "$TMP"
   [ "$status" -eq 0 ]
 }
@@ -96,11 +95,11 @@ EOF
 }
 
 # ============================================================================
-# E28-S127 — Extended PATTERN for retired commands/ surface (FR-329).
+# Extended pattern for retired commands/ surface.
 # The extended scanner now also flags file-path references to retired slash-command files.
 # ============================================================================
 
-@test "E28-S127: .claude/commands/gaia-*.md file-path reference triggers failure" {
+@test "retired .claude/commands/ file-path reference triggers failure" {
   cat > "$TMP/plugins/gaia/scripts/fake.sh" <<'EOF'
 #!/usr/bin/env bash
 # Loads the legacy slash-command file
@@ -111,7 +110,7 @@ EOF
   [[ "$output" == *"gaia-dev-story.md"* ]]
 }
 
-@test "E28-S127: plugins/gaia/commands/gaia-*.md file-path reference triggers failure" {
+@test "retired plugins/gaia/commands/ file-path reference triggers failure" {
   cat > "$TMP/plugins/gaia/scripts/fake.sh" <<'EOF'
 #!/usr/bin/env bash
 source plugins/gaia/commands/gaia-foo.md
@@ -121,7 +120,7 @@ EOF
   [[ "$output" == *"gaia-foo.md"* ]]
 }
 
-@test "E28-S127: invocation form /gaia-foo in SKILL.md prose does NOT trigger failure" {
+@test "invocation form /gaia-foo in SKILL.md prose does NOT trigger failure" {
   # The slash-command invocation form '/gaia-foo' is valid everywhere — SKILL bodies
   # and agent prose reference it constantly. It must NOT match the file-path regex.
   cat > "$TMP/plugins/gaia/skills/fake-skill/SKILL.md" <<'EOF'
@@ -132,7 +131,7 @@ EOF
   [ "$status" -eq 0 ]
 }
 
-@test "E28-S127: docs/ reference to .claude/commands/gaia-*.md is allowlisted" {
+@test "docs/ reference to .claude/commands/ file-path is allowlisted" {
   mkdir -p "$TMP/docs"
   cat > "$TMP/docs/legacy-note.md" <<'EOF'
 Historical: the legacy slash command lived at .claude/commands/gaia-dev-story.md.
@@ -142,13 +141,13 @@ EOF
 }
 
 # ============================================================================
-# E28-S128 — Extended PATTERN for retired workflow artifacts (FR-328).
+# Extended pattern for retired workflow artifacts.
 # Three filename types (workflow.yaml, instructions.xml, checklist.md) are
 # retired from active code. The scanner uses broad word-boundary matches
 # combined with a negative-filter pass that excludes shell-variable forms.
 # ============================================================================
 
-@test "E28-S128: backtick-prose workflow.yaml in SKILL.md triggers failure" {
+@test "backtick-prose workflow.yaml in SKILL.md triggers failure" {
   cat > "$TMP/plugins/gaia/skills/fake-skill/SKILL.md" <<'EOF'
 # Fake skill
 Verify every `workflow.yaml` has its companion files.
@@ -158,7 +157,7 @@ EOF
   [[ "$output" == *"workflow.yaml"* ]]
 }
 
-@test "E28-S128: path-form instructions.xml reference triggers failure" {
+@test "path-form instructions.xml reference triggers failure" {
   cat > "$TMP/plugins/gaia/scripts/fake.sh" <<'EOF'
 #!/usr/bin/env bash
 cat _gaia/lifecycle/workflows/foo/instructions.xml
@@ -168,7 +167,7 @@ EOF
   [[ "$output" == *"instructions.xml"* ]]
 }
 
-@test "E28-S128: parenthesized checklist.md in SKILL prose triggers failure" {
+@test "parenthesized checklist.md in SKILL prose triggers failure" {
   cat > "$TMP/plugins/gaia/skills/fake-skill/SKILL.md" <<'EOF'
 # Fake skill
 See legacy source (workflow.yaml + instructions.xml + checklist.md).
@@ -178,7 +177,7 @@ EOF
   [[ "$output" == *"checklist.md"* ]]
 }
 
-@test "E28-S128: shell variable dollar-workflow.yaml does NOT trigger failure" {
+@test "shell variable dollar-workflow.yaml does NOT trigger failure" {
   # checkpoint.sh has "$workflow.yaml" which is a variable expansion producing
   # runtime filenames like dev-story.yaml. MUST NOT be flagged.
   cat > "$TMP/plugins/gaia/scripts/fake.sh" <<'EOF'
@@ -189,7 +188,7 @@ EOF
   [ "$status" -eq 0 ]
 }
 
-@test "E28-S128: parameter expansion dollar-brace-name-dot-yaml does NOT trigger failure" {
+@test "parameter expansion dollar-brace-name-dot-yaml does NOT trigger failure" {
   cat > "$TMP/plugins/gaia/scripts/fake.sh" <<'EOF'
 #!/usr/bin/env bash
 out="${name}.yaml"
@@ -198,7 +197,7 @@ EOF
   [ "$status" -eq 0 ]
 }
 
-@test "E28-S128: shell variable with suffix dollar-workflow.yaml.lock does NOT trigger failure" {
+@test "shell variable with suffix dollar-workflow.yaml.lock does NOT trigger failure" {
   # The negative-filter must handle lines that contain $workflow.yaml embedded
   # as a prefix of a longer token (e.g., the .lock suffix in checkpoint.sh).
   cat > "$TMP/plugins/gaia/scripts/fake.sh" <<'EOF'
@@ -209,7 +208,7 @@ EOF
   [ "$status" -eq 0 ]
 }
 
-@test "E28-S128: colon-prefixed workflow.yaml:output.primary in prose triggers failure" {
+@test "colon-prefixed workflow.yaml:output.primary in prose triggers failure" {
   cat > "$TMP/plugins/gaia/skills/fake-skill/SKILL.md" <<'EOF'
 # Fake skill
 Output path inherits from the legacy workflow.yaml:output.primary field.
@@ -219,7 +218,7 @@ EOF
   [[ "$output" == *"workflow.yaml"* ]]
 }
 
-@test "E28-S128: bare instructions.xml word in SKILL body triggers failure" {
+@test "bare instructions.xml word in SKILL body triggers failure" {
   cat > "$TMP/plugins/gaia/skills/fake-skill/SKILL.md" <<'EOF'
 # Fake skill
 This skill replaces the legacy instructions.xml body with prose steps.
@@ -229,10 +228,10 @@ EOF
   [[ "$output" == *"instructions.xml"* ]]
 }
 
-@test "E28-S128: docs/ reference to workflow.yaml is allowlisted" {
+@test "docs/ reference to workflow.yaml is allowlisted" {
   mkdir -p "$TMP/docs"
   cat > "$TMP/docs/migration-guide-v2.md" <<'EOF'
-Historical: the legacy workflow.yaml file has been retired under FR-328.
+Historical: the legacy workflow.yaml file has been retired.
 EOF
   run "$SCRIPT" --project-root "$TMP"
   [ "$status" -eq 0 ]

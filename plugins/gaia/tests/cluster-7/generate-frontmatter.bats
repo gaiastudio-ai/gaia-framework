@@ -1,5 +1,5 @@
 #!/usr/bin/env bats
-# generate-frontmatter.bats — E63-S3 / Work Item 6.1
+# generate-frontmatter.bats — generate-frontmatter.sh contract tests
 #
 # Verifies the deterministic contract of
 # gaia-public/plugins/gaia/skills/gaia-create-story/scripts/generate-frontmatter.sh.
@@ -147,10 +147,10 @@ teardown() { common_teardown; }
     --story-key E99-S1 \
     --epics-file "$FIXTURES/epics-frontmatter-happy.md" \
     --project-config "$FIXTURES/project-config-frontmatter-default.yaml" \
-    --origin AF-2026-04-28-7 \
+    --origin triage-2026-04-28-7 \
     --origin-ref "Work Item 6.1"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"origin: \"AF-2026-04-28-7\""* ]]
+  [[ "$output" == *"origin: \"triage-2026-04-28-7\""* ]]
   [[ "$output" == *"origin_ref: \"Work Item 6.1\""* ]]
 }
 
@@ -219,14 +219,9 @@ teardown() { common_teardown; }
 }
 
 @test "Header: script is executable (mode 0755)" {
+  # git records only the execute bit; the checkout umask decides the other
+  # mode bits, so only the execute permission is asserted here.
   [ -x "$SCRIPT" ]
-  local mode
-  if mode="$(stat -f '%Lp' "$SCRIPT" 2>/dev/null)"; then
-    :
-  else
-    mode="$(stat -c '%a' "$SCRIPT")"
-  fi
-  [ "$mode" = "755" ]
 }
 
 @test "Header: script begins with #!/usr/bin/env bash" {
