@@ -21,6 +21,7 @@
 #   complete-round Complete a round after all gates pass
 #   assert-round-complete  Guard: exit 0 if latest round complete or legacy
 #   abandon-round  Close a stopped or obsolete round with a recorded reason
+#   carry-gate     Turn a selected gate of an open round into a carry
 #   impact-assessment  Record changed files between two rounds
 #   record-scope-revision  Record a scope change decision on an open round
 #   bind-brief     Bind a correction brief to a round by path and hash
@@ -2541,6 +2542,188 @@ _rw_cmd_abandon_round() {
   _rw_commit_register "$tmp" "$reg_path"
 }
 
+# ---------------------------------------------------------------------------
+# Subcommand: carry-gate
+# ---------------------------------------------------------------------------
+
+# Read a yq count expression, validate as an integer, abort on failure.
+# Usage: _rw_cg_count <var_name> <yq_expr> <file> <context>
+# Sets the caller-scoped variable named by $1 to the count.
+_rw_cg_count() {
+  local _var="$1" _expr="$2" _file="$3" _ctx="$4" _val
+  _val="$(yq "$_expr" "$_file" 2>/dev/null)" || \
+    _rw_abort_and_die 2 "carry-gate: failed to read $_ctx"
+  case "$_val" in
+    ''|null) _rw_abort_and_die 2 "carry-gate: failed to read $_ctx" ;;
+  esac
+  case "$_val" in
+    *[!0-9]*) _rw_abort_and_die 2 "carry-gate: failed to read $_ctx" ;;
+  esac
+  printf -v "$_var" '%s' "$_val"
+}
+
+_rw_cmd_carry_gate() {
+  local key="" run_id="" gate="" from_run="" rationale="" have_rationale=0
+
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --story) [ "$#" -ge 2 ] || _rw_die 1 "--story requires a value"; key="$2"; shift 2 ;;
+      --run-id) [ "$#" -ge 2 ] || _rw_die 1 "--run-id requires a value"; run_id="$2"; shift 2 ;;
+      --gate) [ "$#" -ge 2 ] || _rw_die 1 "--gate requires a value"; gate="$2"; shift 2 ;;
+      --from-run) [ "$#" -ge 2 ] || _rw_die 1 "--from-run requires a value"; from_run="$2"; shift 2 ;;
+      --rationale) [ "$#" -ge 2 ] || _rw_die 1 "--rationale requires a value"; rationale="$2"; have_rationale=1; shift 2 ;;
+      *) _rw_die 1 "carry-gate: unknown argument: $1" ;;
+    esac
+  done
+
+  [ -n "$key" ] || _rw_die 1 "carry-gate: --story is required"
+  [ -n "$run_id" ] || _rw_die 1 "carry-gate: --run-id is required"
+  [ -n "$gate" ] || _rw_die 1 "carry-gate: --gate is required"
+  [ -n "$from_run" ] || _rw_die 1 "carry-gate: --from-run is required"
+  [ "$have_rationale" -eq 1 ] || _rw_die 1 "carry-gate: --rationale is required"
+  case "$rationale" in
+    *$'\n'*|*$'\r'*) _rw_die 1 "carry-gate: --rationale must be a single line" ;;
+  esac
+  [ -n "${rationale//[[:space:]]/}" ] || _rw_die 1 "carry-gate: --rationale must not be empty"
+
+  _rw_validate_key "$key"
+  _rw_validate_round_id "$run_id"
+  _rw_validate_gate "$gate"
+  _rw_validate_round_id "$from_run"
+
+  if [ "$from_run" = "$run_id" ]; then
+    _rw_die 1 "carry-gate: --from-run must differ from --run-id"
+  fi
+
+  local reg_path
+  reg_path="$(_rw_resolve_path "$key")"
+
+  acquire_lock "${reg_path}.lock" 15 8
+  _RW_CLEANUP_FD="8"
+
+  [ -f "$reg_path" ] || { release_lock 8; _RW_CLEANUP_FD=""; _rw_die 1 "carry-gate: no register for: $key"; }
+  _rw_validate_structure "$reg_path"
+
+  local tmp
+  tmp="$(_rw_atomic_start "$reg_path")"
+  _RW_CLEANUP_TMP="$tmp"
+
+  # Round must exist and be open.
+  export _RW_RUN_ID="$run_id"
+  local round_status
+  round_status="$(yq '(.rounds[] | select(.run_id == strenv(_RW_RUN_ID))).status' "$tmp" 2>/dev/null)" || \
+    _rw_abort_and_die 2 "carry-gate: failed to read round status"
+  if [ -z "$round_status" ] || [ "$round_status" = "null" ]; then
+    _rw_abort_and_die 1 "carry-gate: round not found for run-id: $run_id"
+  fi
+  [ "$round_status" = "open" ] || \
+    _rw_abort_and_die 1 "carry-gate: round $run_id is not open (status: $round_status)"
+
+  # Idempotency / conflict for an already-carried gate.
+  export _RW_GATE="$gate"
+  local existing_car
+  _rw_cg_count existing_car \
+    '[(.rounds[] | select(.run_id == strenv(_RW_RUN_ID))).carried_gates[] | select(.gate == strenv(_RW_GATE))] | length' \
+    "$tmp" "carried_gates count"
+  if [ "$existing_car" != "0" ]; then
+    local ex_from ex_rat
+    ex_from="$(yq '(.rounds[] | select(.run_id == strenv(_RW_RUN_ID))).carried_gates[] | select(.gate == strenv(_RW_GATE)) | .from_run' "$tmp" 2>/dev/null)" || \
+      _rw_abort_and_die 2 "carry-gate: failed to read existing from_run"
+    ex_rat="$(yq '(.rounds[] | select(.run_id == strenv(_RW_RUN_ID))).carried_gates[] | select(.gate == strenv(_RW_GATE)) | .applicability_rationale' "$tmp" 2>/dev/null)" || \
+      _rw_abort_and_die 2 "carry-gate: failed to read existing rationale"
+    if [ "$ex_from" = "$from_run" ] && [ "$ex_rat" = "$rationale" ]; then
+      unset _RW_RUN_ID _RW_GATE
+      _rw_abort_and_exit  # Idempotent.
+    fi
+    unset _RW_RUN_ID _RW_GATE
+    _rw_abort_and_die 1 "carry-gate: gate $gate is already carried in round $run_id with a different source or rationale"
+  fi
+
+  # Gate must be in selected_gates.
+  local in_sel
+  _rw_cg_count in_sel \
+    '[(.rounds[] | select(.run_id == strenv(_RW_RUN_ID))).selected_gates[] | select(.gate == strenv(_RW_GATE))] | length' \
+    "$tmp" "selected_gates count"
+  if [ "$in_sel" = "0" ]; then
+    unset _RW_RUN_ID _RW_GATE
+    _rw_abort_and_die 1 "carry-gate: gate $gate not found in selected gates of round $run_id"
+  fi
+
+  # No report recorded yet for this gate in this round (count entries with
+  # a non-empty report_path; a failed read is exit 2, never "no report").
+  local reported_count
+  _rw_cg_count reported_count \
+    '[(.rounds[] | select(.run_id == strenv(_RW_RUN_ID))).selected_gates[] | select(.gate == strenv(_RW_GATE) and .report_path != "" and .report_path != null)] | length' \
+    "$tmp" "report_path count"
+  if [ "$reported_count" != "0" ]; then
+    unset _RW_RUN_ID _RW_GATE
+    _rw_abort_and_die 1 "carry-gate: gate $gate already has a report recorded in round $run_id"
+  fi
+
+  # No gate run recorded for this gate in this round.
+  local gr_count
+  _rw_cg_count gr_count \
+    '[.gate_runs[] | select(.run_id == strenv(_RW_RUN_ID) and .gate == strenv(_RW_GATE))] | length' \
+    "$tmp" "gate_runs count"
+  if [ "$gr_count" != "0" ]; then
+    unset _RW_RUN_ID _RW_GATE
+    _rw_abort_and_die 1 "carry-gate: gate $gate already has a gate run recorded in round $run_id"
+  fi
+
+  # Removing gate must not empty selected_gates.
+  local other_count
+  _rw_cg_count other_count \
+    '[(.rounds[] | select(.run_id == strenv(_RW_RUN_ID))).selected_gates[] | select(.gate != strenv(_RW_GATE))] | length' \
+    "$tmp" "remaining gates count"
+  if [ "$other_count" = "0" ]; then
+    unset _RW_RUN_ID _RW_GATE
+    _rw_abort_and_die 1 "carry-gate: moving gate $gate would leave the round with no selected gate"
+  fi
+
+  # Source round must exist.
+  export _RW_FROM="$from_run"
+  local src_exists
+  _rw_cg_count src_exists \
+    '[.rounds[] | select(.run_id == strenv(_RW_FROM))] | length' \
+    "$tmp" "source round query"
+  if [ "$src_exists" = "0" ]; then
+    unset _RW_RUN_ID _RW_GATE _RW_FROM
+    _rw_abort_and_die 1 "carry-gate: source round $from_run not found"
+  fi
+
+  # Source chain must not pass through an abandoned round.
+  local ab
+  ab="$(_rw_carry_chain_abandoned "$tmp" "$from_run" "$gate")" || \
+    _rw_abort_and_die 2 "carry-gate: failed to read carry chain for gate $gate"
+  if [ -n "$ab" ]; then
+    unset _RW_RUN_ID _RW_GATE _RW_FROM
+    _rw_abort_and_die 1 "carry-gate: source chain for gate $gate passes through abandoned round $ab"
+  fi
+
+  # Source chain must resolve to a recorded report.
+  local _chr_rc=0
+  _rw_carry_chain_has_report "$tmp" "$from_run" "$gate" || _chr_rc=$?
+  if [ "$_chr_rc" -eq 2 ]; then
+    unset _RW_RUN_ID _RW_GATE _RW_FROM
+    _rw_abort_and_die 2 "carry-gate: failed to read source chain for gate $gate"
+  elif [ "$_chr_rc" -ne 0 ]; then
+    unset _RW_RUN_ID _RW_GATE _RW_FROM
+    _rw_abort_and_die 1 "carry-gate: source chain for gate $gate does not resolve to a recorded report"
+  fi
+
+  # Mutation: move gate from selected to carried.
+  yq -i 'del((.rounds[] | select(.run_id == strenv(_RW_RUN_ID))).selected_gates[] | select(.gate == strenv(_RW_GATE)))' "$tmp" || \
+    _rw_abort_and_die 1 "carry-gate: yq delete failed"
+  yq -i '(.rounds[] | select(.run_id == strenv(_RW_RUN_ID))).carried_gates = ((.rounds[] | select(.run_id == strenv(_RW_RUN_ID))).carried_gates // [])' "$tmp" || \
+    _rw_abort_and_die 1 "carry-gate: yq default carried_gates failed"
+  export _RW_RAT="$rationale"
+  yq -i '(.rounds[] | select(.run_id == strenv(_RW_RUN_ID))).carried_gates += [{"gate": strenv(_RW_GATE), "from_run": strenv(_RW_FROM), "applicability_rationale": strenv(_RW_RAT)}]' "$tmp" || \
+    _rw_abort_and_die 1 "carry-gate: yq append failed"
+  unset _RW_RUN_ID _RW_GATE _RW_FROM _RW_RAT
+
+  _rw_commit_register "$tmp" "$reg_path"
+}
+
 # Refuse a write to a round that has been abandoned.
 # Usage: _rw_refuse_if_abandoned <file> <run-id> <command>
 _rw_refuse_if_abandoned() {
@@ -2589,6 +2772,43 @@ _rw_carry_chain_abandoned() {
     hop="$nxt"
   done
   return 0
+}
+
+# Walk the carry chain for <gate> starting at <from-run> and return 0 when the
+# chain terminates at a selected gate with a non-empty report_path.  Returns 1
+# when the chain breaks (unknown round, gate not found, no report at the
+# terminal, or hop limit reached including cycles).  Returns 2 on yq failure
+# or when a count read is empty or non-numeric.
+# Usage: _rw_carry_chain_has_report <file> <from-run> <gate>
+_rw_carry_chain_has_report() {
+  local file="$1" hop="$2" gate="$3" hops=0 sel nxt rp_count
+  while [ -n "$hop" ] && [ "$hop" != "null" ] && [ "$hops" -lt 10 ]; do
+    hops=$((hops + 1))
+    export _RW_CC_RUN="$hop" _RW_CC_GATE="$gate"
+    # Count entries of this gate in the round's selected_gates.
+    sel="$(yq '[(.rounds[] | select(.run_id == strenv(_RW_CC_RUN))).selected_gates[] | select(.gate == strenv(_RW_CC_GATE))] | length' "$file" 2>/dev/null)" || { unset _RW_CC_RUN _RW_CC_GATE; return 2; }
+    case "$sel" in ''|null) unset _RW_CC_RUN _RW_CC_GATE; return 2 ;; esac
+    case "$sel" in *[!0-9]*) unset _RW_CC_RUN _RW_CC_GATE; return 2 ;; esac
+    if [ "$sel" != "0" ]; then
+      # Terminal: count entries with a non-empty report_path.
+      rp_count="$(yq '[(.rounds[] | select(.run_id == strenv(_RW_CC_RUN))).selected_gates[] | select(.gate == strenv(_RW_CC_GATE) and .report_path != "" and .report_path != null)] | length' "$file" 2>/dev/null)" || { unset _RW_CC_RUN _RW_CC_GATE; return 2; }
+      case "$rp_count" in ''|null) unset _RW_CC_RUN _RW_CC_GATE; return 2 ;; esac
+      case "$rp_count" in *[!0-9]*) unset _RW_CC_RUN _RW_CC_GATE; return 2 ;; esac
+      unset _RW_CC_RUN _RW_CC_GATE
+      if [ "$rp_count" != "0" ]; then
+        return 0
+      fi
+      return 1
+    fi
+    # Check if the gate is carried in this round.
+    nxt="$(yq '[(.rounds[] | select(.run_id == strenv(_RW_CC_RUN))).carried_gates[] | select(.gate == strenv(_RW_CC_GATE)) | .from_run] | .[0] // ""' "$file" 2>/dev/null)" || { unset _RW_CC_RUN _RW_CC_GATE; return 2; }
+    unset _RW_CC_RUN _RW_CC_GATE
+    if [ -z "$nxt" ] || [ "$nxt" = "null" ]; then
+      return 1
+    fi
+    hop="$nxt"
+  done
+  return 1
 }
 
 # Print one error per carried gate of round <run-id> whose carry chain passes
@@ -3832,6 +4052,8 @@ Usage:
       [--verdict <PASSED|FAILED>]
   register-write.sh assert-round-complete --story <key>
   register-write.sh abandon-round --story <key> --run-id <id> --reason <text>
+  register-write.sh carry-gate --story <key> --run-id <id> --gate <name>
+      --from-run <source-run-id> --rationale <text>
   register-write.sh impact-assessment --story <key> --run-id <id>
       --from-run <old-run-id> --repo <path>
   register-write.sh record-scope-revision --story <key> --run-id <id>
@@ -3881,6 +4103,7 @@ case "${1:-}" in
   complete-round) shift; _rw_cmd_complete_round "$@" ;;
   assert-round-complete) shift; _rw_cmd_assert_round_complete "$@" ;;
   abandon-round) shift; _rw_cmd_abandon_round "$@" ;;
+  carry-gate) shift; _rw_cmd_carry_gate "$@" ;;
   impact-assessment) shift; _rw_cmd_impact_assessment "$@" ;;
   record-scope-revision) shift; _rw_cmd_record_scope_revision "$@" ;;
   bind-brief) shift; _rw_cmd_bind_brief "$@" ;;
