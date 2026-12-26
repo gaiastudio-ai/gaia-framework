@@ -9,14 +9,30 @@
 #   ac-coverage-analyzer.sh --story-file <path> --story-key <key> \
 #     [--test-dir <dir>] [--stack <stack>]
 #
+# A test counts for the story when the story key is in its path or name, or
+# when test-ac-map.json lists it. That file is read only from the story folder
+# (the directory of a --story-file named story.md):
+#   {"entries": [{"ac": "AC1", "file": "<repository-relative path>",
+#                 "test": "<test name>"}]}
+# An entry may also have a "ref": a full commit of the integration branch. Its
+# file is then read at that commit, not in --test-dir, and it counts only with
+# a matching run in guard-runs.json, written by record-guard-run.sh.
+# An entry may instead name recorded evidence, {"ac": "AC1", "evidence": "ev-1"},
+# an entry of ac-evidence.json in the story folder, written by
+# record-ac-evidence.sh: a reproduction record or a CI job run. It counts only
+# when the record holds, is bound to the reviewed commit, and the criterion's
+# text names that kind of check.
+#
 # Exit codes:
 #   0 — success (JSON check on stdout)
 #   1 — missing required argument or unrecoverable error (unknown stack,
-#       any test-discovery failure, including a timeout)
+#       any test-discovery failure, including a timeout, or a broken map)
 
 set -euo pipefail
 LC_ALL=C
 export LC_ALL
+
+_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # ---------------------------------------------------------------------------
 # Argument parsing
@@ -68,6 +84,65 @@ _NDJSON_UNATTR="$_WORKDIR/ndjson-unattr"
 _PATTERNS="$_WORKDIR/patterns"
 _MATCH_OUT="$_WORKDIR/matchout"
 _FIND_ERR="$_WORKDIR/find-stderr"
+_MAP_JSON="$_WORKDIR/map.json"
+_MAP_CHECK="$_WORKDIR/map-check.json"
+_MAP_PAIRS="$_WORKDIR/map-pairs"
+_REF_ENTRIES="$_WORKDIR/ref-entries.json"
+_REF_COVERED="$_WORKDIR/ref-covered.json"
+_REF_PAIRS="$_WORKDIR/ref-pairs"
+
+# ---------------------------------------------------------------------------
+# Test-to-AC map of the story folder
+#
+# Only a story.md has a folder of its own; a story file with another name lies
+# in a directory shared with other stories, so it has no map. A map that is
+# there but cannot be used fails the analyzer: it must never look like no map.
+# The file name and the problem come first in the message, because the
+# collector shortens it.
+# ---------------------------------------------------------------------------
+
+_map_fail() {
+  printf 'ac-coverage-analyzer.sh: test-ac-map.json in the story folder %s (exit 1)\n' "$1" >&2
+  exit 1
+}
+
+_HAS_MAP=0
+_map_file=""
+case "$STORY_FILE" in
+  story.md)   _map_file="./test-ac-map.json" ;;
+  */story.md) _map_file="${STORY_FILE%/*}/test-ac-map.json" ;;
+esac
+# -L as well: a dangling link is a broken map, not a missing one.
+if [ -n "$_map_file" ] && { [ -e "$_map_file" ] || [ -L "$_map_file" ]; }; then
+  _HAS_MAP=1
+  cat < "$_map_file" > "$_MAP_JSON" 2>/dev/null || _map_fail "cannot be read"
+  jq -s '.' "$_MAP_JSON" > /dev/null 2>&1 || _map_fail "is not valid JSON"
+  _map_problem="$(jq -r -s '
+    if length != 1 or (.[0] | type) != "object" then "must hold one JSON object"
+    elif (.[0].entries | type) != "array" then "has no entries array"
+    else
+      first(
+        .[0].entries | to_entries[] | (.key + 1 | tostring) as $n | .value
+        | if type != "object" then "entry \($n) is not an object"
+          elif has("evidence") then . as $e
+            | if any(("file", "test", "ref"); . as $f | $e | has($f))
+                then "entry \($n) names evidence and a file, test or ref"
+              else ("ac", "evidence") as $f
+                | select(($e[$f] | type) != "string" or $e[$f] == "")
+                | "entry \($n) has no \($f)"
+              end
+          else . as $e | ("ac", "file", "test") as $f
+            | select(($e[$f] | type) != "string" or $e[$f] == "")
+            | "entry \($n) has no \($f)"
+          end
+      ) // ""
+    end' "$_MAP_JSON")" || _map_fail "could not be checked"
+  case "$_map_problem" in
+    "") ;;
+    entry*) _map_fail "is broken: $_map_problem" ;;
+    *) _map_fail "$_map_problem" ;;
+  esac
+fi
 
 # ---------------------------------------------------------------------------
 # Stopwords list (shared between shell and awk)
@@ -610,7 +685,8 @@ _word_count() {
 #   - Write a patterns file: ac_id<TAB>primary_re<TAB>fb_possible<TAB>is_edge<TAB>gw<TAB>ww<TAB>tw
 #
 # Phase 2 (one awk invocation): read patterns, then read ALL test pairs.
-#   - For each pair, check attribution against the story key (bounded regex).
+#   - For each pair, check attribution against the story key (bounded regex)
+#     and the confirmed map entries.
 #   - For attributed pairs, test path and identifier against every AC primary regex.
 #   - For ACs with no primary match, normalize identifiers and do fallback
 #     word-pair matching entirely inside awk (no per-pair subprocesses).
@@ -712,6 +788,395 @@ while IFS="$(printf '\t')" read -r _pid _pre _pfb _pedge _pgw _pww _ptw; do
     >> "$_PATTERNS_FINAL"
 done < "$_PATTERNS"
 
+# Confirm the map against what discovery found. An entry counts only when its
+# file was discovered, its test name was extracted from that file and its AC is
+# one of the story's. The confirmed entries go to a file for the awk pass
+# (ac_id<TAB>file<TAB>identifier); every other entry is a blocking finding.
+: > "$_MAP_PAIRS"
+if [ "$_HAS_MAP" -eq 1 ]; then
+  cut -f1 "$_AC_LIST" | jq -R '.' > "$_WORKDIR/map-acs"
+  cut -f2 "$_test_files" | jq -R '.' > "$_WORKDIR/map-files"
+  jq -n -R \
+    --slurpfile map "$_MAP_JSON" \
+    --slurpfile acs "$_WORKDIR/map-acs" \
+    --slurpfile files "$_WORKDIR/map-files" '
+    def as_set: reduce .[] as $x ({}; .[$x] = true);
+    ($map[0].entries | map(select((has("ref") or has("evidence")) | not) | {ac, file, test}) | unique) as $entries
+    | ($entries | map(.file + "\t" + .test) | as_set) as $wanted
+    | (reduce inputs as $pair ({}; if $wanted[$pair] then .[$pair] = true else . end)) as $found
+    | ($acs | as_set) as $ac_set
+    | ($files | as_set) as $file_set
+    | $entries | map(
+        . as $e
+        | .pair = ($e.file + "\t" + $e.test)
+        | .problems = [
+            (if $ac_set[$e.ac] then empty else "the story has no such AC" end),
+            (if $file_set[$e.file] | not then "the file is not a discovered test file"
+             elif $found[.pair] | not then "the file has no test with that name"
+             else empty end)
+          ])
+    ' "$_TEST_PAIRS" > "$_MAP_CHECK"
+  jq -r '.[] | select(.problems == []) | .ac + "\t" + .pair' "$_MAP_CHECK" > "$_MAP_PAIRS"
+  jq -c '.[] | select(.problems != [])
+    | {rule: "ac-coverage-map", severity: "critical", blocking: true,
+       message: ("test-ac-map.json entry does not match: AC \(.ac), file \(.file), test \"\(.test)\": "
+         + (.problems | join("; ")))}' "$_MAP_CHECK" > "$_WORKDIR/map-findings"
+  if [ -s "$_WORKDIR/map-findings" ]; then
+    cat "$_WORKDIR/map-findings" >> "$_FINDINGS"
+    _has_blocking_finding=1
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Map entries with a ref
+#
+# The test file is read at a commit of the integration branch, with git
+# commands that change and fetch nothing. The test alone says nothing about the
+# reviewed change, so the entry also needs a recorded run, with exit code 0, of
+# the guard it tests over that change. An entry that fails any check is a
+# blocking finding; it is never treated as an entry without a ref.
+# ---------------------------------------------------------------------------
+
+_git_ro() {
+  GIT_NO_LAZY_FETCH=1 GIT_OPTIONAL_LOCKS=0 git -C "$_repo_top" "$@" 2>/dev/null
+}
+
+# _is_test_path <path> — the discovery patterns of _find_tests, for a path
+# relative to the repository root.
+_is_test_path() {
+  local path="/$1" name="${1##*/}"
+  case "$STACK" in
+    ts-dev)
+      case "$name" in
+        *.test.ts|*.test.tsx|*.test.js|*.test.jsx) return 0 ;;
+        *.spec.ts|*.spec.tsx|*.spec.js|*.spec.jsx) return 0 ;;
+      esac
+      case "$path" in
+        */__tests__/*.ts|*/__tests__/*.tsx|*/__tests__/*.js|*/__tests__/*.jsx) return 0 ;;
+      esac ;;
+    java-dev) case "$path" in */src/test/*Test.java) return 0 ;; esac ;;
+    python-dev) case "$name" in test_*.py|*_test.py) return 0 ;; esac ;;
+    go-dev) case "$name" in *_test.go) return 0 ;; esac ;;
+    flutter-dev) case "$path" in */test/*_test.dart) return 0 ;; esac ;;
+    mobile-dev) case "$name" in *Tests.swift|*Test.kt) return 0 ;; esac ;;
+    angular-dev) case "$name" in *.spec.ts|*.spec.js|*.test.ts|*.test.js) return 0 ;; esac ;;
+    bash-dev) case "$name" in *.bats) return 0 ;; esac ;;
+    embedded-dev) case "$name" in *_test.c|*_test.cpp) return 0 ;; esac ;;
+  esac
+  return 1
+}
+
+# _round_base <head> — the base recorded in the latest review packet of that
+# head. Only the packet header is read; the rest is quoted evidence.
+_round_base() {
+  local packet n best=0 best_base="" base
+  for packet in "${STORY_FILE%/*}"/review-packet-*.md; do
+    [ -f "$packet" ] || continue
+    n="${packet##*/review-packet-}"
+    n="${n%.md}"
+    case "$n" in ''|0*|*[!0-9]*) continue ;; esac
+    [ "$n" -gt "$best" ] || continue
+    base="$(awk -v head="$1" '
+      /^## / { exit }
+      $1 == "base_sha:" { base = $2 }
+      $1 == "head_sha:" { seen = $2 }
+      END { if (seen == head) print base }' "$packet")"
+    [ -n "$base" ] || continue
+    best="$n"
+    best_base="$base"
+  done
+  printf '%s' "$best_base"
+}
+
+# _prepare_refs — read once what all entries with a ref share. _ref_blocked
+# holds the reason when no such entry can count.
+_prepare_refs() {
+  local guard="$_SCRIPT_DIR/../../gaia-dev-story/scripts/promotion-chain-guard.sh" out ref
+  _ref_blocked="" _ref_branch="" _ref_tip="" _ref_head="" _ref_parent="" _ref_round_base=""
+  if [ -z "$_repo_top" ]; then
+    _ref_blocked="the reviewed tree is not in a git repository"
+    return 0
+  fi
+  _ref_head="$(_git_ro rev-parse --verify --quiet 'HEAD^{commit}')" || {
+    _ref_blocked="the commit under review cannot be read"
+    return 0
+  }
+  out="$(cd "$_repo_top" && PROJECT_PATH="$_repo_top" "$guard" 2>/dev/null)" || out=""
+  case "$out" in
+    PRESENT:?*) _ref_branch="${out#PRESENT:}" ;;
+    *)
+      _ref_blocked="the integration branch could not be read from the promotion chain"
+      return 0 ;;
+  esac
+  # The branch on the remote decides; the local one only when there is none.
+  for ref in "refs/remotes/origin/$_ref_branch" "refs/heads/$_ref_branch"; do
+    _ref_tip="$(_git_ro rev-parse --verify --quiet "$ref^{commit}")" && break
+    _ref_tip=""
+  done
+  if [ -z "$_ref_tip" ]; then
+    _ref_blocked="the integration branch $_ref_branch does not exist in the repository"
+    return 0
+  fi
+  # The first parent is the branch before the story only for a commit that is on
+  # the integration branch. For any other commit it may leave out earlier
+  # commits of the story, so only the base of the review round is accepted.
+  if _git_ro merge-base --is-ancestor "$_ref_head" "$_ref_tip"; then
+    _ref_parent="$(_git_ro rev-parse --verify --quiet "$_ref_head^1^{commit}")" || _ref_parent=""
+  fi
+  _ref_round_base="$(_round_base "$_ref_head")"
+}
+
+# _ref_problem <ref> <file> <test as JSON> — print why the entry cannot count,
+# or nothing. A matching run is left in $_WORKDIR/ref-run.json.
+_ref_problem() {
+  local ref="$1" file="$2" test_json="$3" copy guard
+  local records="${STORY_FILE%/*}/guard-runs.json"
+  [ -z "$_ref_blocked" ] || { printf '%s' "$_ref_blocked"; return 0; }
+  [ "$(_git_ro cat-file -t "$ref")" = "commit" ] \
+    || { printf 'the ref is not a commit of the repository'; return 0; }
+  _git_ro merge-base --is-ancestor "$ref" "$_ref_tip" \
+    || { printf 'the ref is not on the integration branch %s' "$_ref_branch"; return 0; }
+
+  # git reads a leading ./ or ../ relative to a directory; the map does not.
+  case "$file" in
+    /*|./*|../*) printf 'the file does not exist at that commit'; return 0 ;;
+  esac
+  [ "$(_git_ro cat-file -t "$ref:$file")" = "blob" ] \
+    || { printf 'the file does not exist at that commit'; return 0; }
+  _is_test_path "$file" || { printf 'the file is not a test file of the stack %s' "$STACK"; return 0; }
+  rm -rf "$_WORKDIR/ref-file"
+  mkdir "$_WORKDIR/ref-file"
+  copy="$_WORKDIR/ref-file/${file##*/}"
+  _git_ro cat-file blob "$ref:$file" > "$copy" \
+    || { printf 'the file cannot be read at that commit'; return 0; }
+  _extract_identifiers "$copy" "$STACK" | jq -R '.' > "$_WORKDIR/ref-names"
+  jq -e -n --argjson want "$test_json" --slurpfile names "$_WORKDIR/ref-names" \
+    '$names | any(. == $want)' > /dev/null \
+    || { printf 'the file has no test with that name at that commit'; return 0; }
+
+  if [ ! -e "$records" ] && [ ! -L "$records" ]; then
+    printf 'guard-runs.json is missing: record a guard run with record-guard-run.sh'
+    return 0
+  fi
+  if ! "$_SCRIPT_DIR/record-guard-run.sh" --check-format "$records" > "$_WORKDIR/ref-format" 2>/dev/null; then
+    printf '%s' "$(head -n 1 "$_WORKDIR/ref-format")"
+    [ -s "$_WORKDIR/ref-format" ] || printf 'the format of guard-runs.json could not be checked'
+    return 0
+  fi
+  # The latest run for this file, ref and head counts, so a later failure is
+  # never hidden by an earlier pass.
+  jq -n --slurpfile rec "$records" --arg file "$file" --arg ref "$ref" \
+    --arg head "$_ref_head" --arg parent "$_ref_parent" --arg round "$_ref_round_base" '
+    [$rec[0].runs[] | select(.test_file == $file)] as $by_file
+    | [$by_file[] | select(.ref == $ref)] as $by_ref
+    | [$by_ref[] | select(.head == $head)] as $by_head
+    | if $by_file == [] then {problem: "no recorded guard run names this test file (test_file)"}
+      elif $by_ref == [] then {problem: "no recorded guard run of this test file names this commit (ref)"}
+      elif $by_head == [] then {problem: "the recorded guard run is not over the commit under review \($head) (head)"}
+      else $by_head[-1]
+        | if .base == .head or (.base != $parent and .base != $round)
+            then {problem: "the base of the recorded guard run is neither the first parent of a commit under review that is on the integration branch nor the base of its review round (base)"}
+          elif .exit_code != 0
+            then {problem: "the recorded guard run failed with exit code \(.exit_code) (exit_code)"}
+          else {run: .} end
+      end' > "$_WORKDIR/ref-run.json"
+  jq -j '.problem // ""' "$_WORKDIR/ref-run.json"
+  jq -e '.run' "$_WORKDIR/ref-run.json" > /dev/null || return 0
+  guard="$(jq -r '.run.command[0]' "$_WORKDIR/ref-run.json")"
+  case "$guard" in
+    /*|./*|../*) ;;
+    *) [ "$(_git_ro cat-file -t "$ref:$guard")" != "blob" ] || return 0 ;;
+  esac
+  printf 'the guard of the recorded run does not exist at that commit (command)'
+}
+
+: > "$_REF_PAIRS"
+_ref_count=0
+if [ "$_HAS_MAP" -eq 1 ]; then
+  # Checks that need no repository. A ref of any type makes it a ref entry.
+  jq --slurpfile acs "$_WORKDIR/map-acs" '
+    def plain: explode | all(. >= 32 and . != 127);
+    def full_id: type == "string" and length == 40
+      and (explode | all((. >= 48 and . <= 57) or (. >= 97 and . <= 102)));
+    [.entries[] | select(has("ref")) | {ac, file, test, ref}] | unique
+    | map(. as $e
+      | .problems = [
+          (if $acs | any(. == $e.ac) then empty else "the story has no such AC" end),
+          (if .ref | full_id | not then "the ref is not a full 40-character commit id"
+           elif (.file | plain) and (.test | plain) | not then "the file or test name has a control character"
+           else empty end)]
+      | .usable = ((.ref | full_id) and (.file | plain) and (.test | plain)))
+    ' "$_MAP_JSON" > "$_REF_ENTRIES"
+  _ref_count="$(jq 'length' "$_REF_ENTRIES")"
+fi
+if [ "$_ref_count" -gt 0 ]; then
+  _prepare_refs
+  : > "$_WORKDIR/ref-checked"
+  _i=0
+  while [ "$_i" -lt "$_ref_count" ]; do
+    jq --argjson i "$_i" '.[$i]' "$_REF_ENTRIES" > "$_WORKDIR/ref-entry"
+    printf '{}\n' > "$_WORKDIR/ref-run.json"
+    _problem=""
+    if jq -e '.usable' "$_WORKDIR/ref-entry" > /dev/null; then
+      _problem="$(_ref_problem "$(jq -r '.ref' "$_WORKDIR/ref-entry")" \
+        "$(jq -r '.file' "$_WORKDIR/ref-entry")" "$(jq '.test' "$_WORKDIR/ref-entry")")"
+    fi
+    jq -c --arg p "$_problem" --slurpfile run "$_WORKDIR/ref-run.json" \
+      '.problems += (if $p == "" then [] else [$p] end) | .guard_run = $run[0].run' \
+      "$_WORKDIR/ref-entry" >> "$_WORKDIR/ref-checked"
+    _i=$((_i + 1))
+  done
+  jq -s --arg branch "$_ref_branch" '[.[] | select(.problems == [])
+    | {ac, file, test, source: "integration-branch", branch: $branch, ref,
+       guard_run: (.guard_run | {command, base, head, exit_code, output_sha256, recorded_at})}]' \
+    "$_WORKDIR/ref-checked" > "$_REF_COVERED"
+  jq -r '.[] | .ac + "\t" + .file + "\t" + .test' "$_REF_COVERED" > "$_REF_PAIRS"
+  jq -c 'select(.problems != [])
+    | {rule: "ac-coverage-map", severity: "critical", blocking: true,
+       message: ("test-ac-map.json entry does not match: AC \(.ac), file \(.file), test \"\(.test)\", ref \(.ref): "
+         + (.problems | join("; ")))}' "$_WORKDIR/ref-checked" > "$_WORKDIR/ref-findings"
+  if [ -s "$_WORKDIR/ref-findings" ]; then
+    cat "$_WORKDIR/ref-findings" >> "$_FINDINGS"
+    _has_blocking_finding=1
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Map entries that name recorded evidence
+#
+# Some criteria are checked by a record, not by a test: a reproduction recorded
+# before the change, or a CI job that ran the story's tests. A map entry may
+# name an entry of ac-evidence.json in the story folder, which only
+# record-ac-evidence.sh writes. It counts for its AC when the record is in the
+# script's format (a hand-written file is never counted), names the same AC,
+# still holds (a reproduction file keeps its recorded sha256; a CI run is bound
+# to the commit under review through its merged pull request), and the
+# criterion's own text names that kind of check. Any other entry covers nothing
+# and gives a blocking finding.
+# ---------------------------------------------------------------------------
+
+_EV_ENTRIES="$_WORKDIR/ev-entries.json"
+_EV_COVERED="$_WORKDIR/ev-covered.json"
+_EV_COUNTS="$_WORKDIR/ev-counts"
+
+# _evidence_kind_named <kind> <criterion text> — the text names the kind of
+# check: a reproduction record, or a CI or macOS job run.
+_evidence_kind_named() {
+  jq -n -e --arg kind "$1" --arg text "$2" '
+    ($text | ascii_downcase) as $low
+    | if $kind == "reproduction" then ($low | test("reproduc")) and ($low | test("record"))
+      elif $kind == "ci-run" then
+        (($text | test("(^|[^A-Za-z])CI([^A-Za-z]|$)")) or ($low | test("macos")))
+        and ($low | test("(^|[^a-z])(job|run)"))
+      else false end' > /dev/null 2>&1
+}
+
+# _evidence_problem <evidence id> <AC id> — print why the entry cannot count, or
+# nothing. A counted entry is left in $_WORKDIR/ev-entry.json.
+_evidence_problem() {
+  local id="$1" ac="$2" records="${STORY_FILE%/*}/ac-evidence.json" kind text root file now head
+  local recorder="$_SCRIPT_DIR/record-ac-evidence.sh"
+  if [ ! -e "$records" ] && [ ! -L "$records" ]; then
+    printf 'ac-evidence.json is missing: record the evidence with record-ac-evidence.sh'
+    return 0
+  fi
+  if ! "$recorder" --check-format "$records" > "$_WORKDIR/ev-format" 2>/dev/null; then
+    printf '%s' "$(head -n 1 "$_WORKDIR/ev-format")"
+    [ -s "$_WORKDIR/ev-format" ] || printf 'the format of ac-evidence.json could not be checked'
+    return 0
+  fi
+  jq -c --arg id "$id" 'first(.entries[] | select(.id == $id)) // empty' "$records" \
+    > "$_WORKDIR/ev-entry.json" 2>/dev/null || : > "$_WORKDIR/ev-entry.json"
+  if [ ! -s "$_WORKDIR/ev-entry.json" ]; then
+    printf 'ac-evidence.json has no entry %s' "$id"
+    return 0
+  fi
+  if [ "$(jq -r '.ac' "$_WORKDIR/ev-entry.json")" != "$ac" ]; then
+    printf 'the evidence entry %s was recorded for %s, not for %s' "$id" "$(jq -r '.ac' "$_WORKDIR/ev-entry.json")" "$ac"
+    return 0
+  fi
+  kind="$(jq -r '.kind' "$_WORKDIR/ev-entry.json")"
+  text="$(awk -F '\t' -v id="$ac" '$1 == id { print $4; exit }' "$_AC_LIST")"
+  if ! _evidence_kind_named "$kind" "$text"; then
+    case "$kind" in
+      reproduction) printf 'the criterion text does not name a reproduction record as its check' ;;
+      *) printf 'the criterion text does not name a CI or macOS job run as its check' ;;
+    esac
+    return 0
+  fi
+  if [ "$kind" = "reproduction" ]; then
+    root="$("$recorder" --project-root-of "${STORY_FILE%/*}" 2>/dev/null)" || root=""
+    if [ -z "$root" ]; then
+      printf 'no project above the story folder holds a .gaia directory'
+      return 0
+    fi
+    file="$(jq -r '.file' "$_WORKDIR/ev-entry.json")"
+    now=""
+    if [ -f "$root/$file" ] && [ ! -L "$root/$file" ]; then
+      now="$("$recorder" --sha256-of "$root/$file" 2>/dev/null)" || now=""
+    fi
+    if [ -z "$now" ]; then
+      printf 'the reproduction file %s cannot be read' "$file"
+    elif [ "$now" != "$(jq -r '.sha256' "$_WORKDIR/ev-entry.json")" ]; then
+      printf 'the reproduction file %s no longer has the recorded sha256' "$file"
+    fi
+    return 0
+  fi
+  # A CI run of a pull request ran on its head commit; the merged commit is
+  # bound to it by the pull request's merge commit.
+  if [ -z "$_repo_top" ]; then
+    printf 'the reviewed tree is not in a git repository'
+    return 0
+  fi
+  head="$(GIT_NO_LAZY_FETCH=1 GIT_OPTIONAL_LOCKS=0 git -C "$_repo_top" rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null)" || {
+    printf 'the commit under review cannot be read'
+    return 0
+  }
+  if [ "$(jq -r '.pr_merge_commit_sha' "$_WORKDIR/ev-entry.json")" != "$head" ]; then
+    printf 'the merge commit %s of pull request %s is not the commit under review %s: a CI run counts only in a review of the merged commit' \
+      "$(jq -r '.pr_merge_commit_sha' "$_WORKDIR/ev-entry.json")" "$(jq -r '.pull_request' "$_WORKDIR/ev-entry.json")" "$head"
+  fi
+}
+
+printf '[]\n' > "$_EV_COVERED"
+: > "$_EV_COUNTS"
+_ev_count=0
+if [ "$_HAS_MAP" -eq 1 ]; then
+  jq '[.entries[] | select(has("evidence")) | {ac, evidence}] | unique' "$_MAP_JSON" > "$_EV_ENTRIES"
+  _ev_count="$(jq 'length' "$_EV_ENTRIES")"
+fi
+if [ "$_ev_count" -gt 0 ]; then
+  : > "$_WORKDIR/ev-checked"
+  _i=0
+  while [ "$_i" -lt "$_ev_count" ]; do
+    _ev_ac="$(jq -r --argjson i "$_i" '.[$i].ac' "$_EV_ENTRIES")"
+    _ev_id="$(jq -r --argjson i "$_i" '.[$i].evidence' "$_EV_ENTRIES")"
+    : > "$_WORKDIR/ev-entry.json"
+    if jq -e -n --arg ac "$_ev_ac" --slurpfile acs "$_WORKDIR/map-acs" '$acs | any(. == $ac)' > /dev/null; then
+      _problem="$(_evidence_problem "$_ev_id" "$_ev_ac")"
+    else
+      _problem="the story has no such AC"
+    fi
+    [ -s "$_WORKDIR/ev-entry.json" ] || printf 'null\n' > "$_WORKDIR/ev-entry.json"
+    jq -c -n --arg ac "$_ev_ac" --arg id "$_ev_id" --arg p "$_problem" \
+      --slurpfile rec "$_WORKDIR/ev-entry.json" \
+      '{ac: $ac, evidence: $id, problem: $p, record: $rec[0]}' >> "$_WORKDIR/ev-checked"
+    _i=$((_i + 1))
+  done
+  jq -s '[.[] | select(.problem == "")
+    | {ac, source: "evidence", evidence: .evidence, kind: .record.kind}
+      + (.record | del(.id, .ac, .kind, .digest))]' "$_WORKDIR/ev-checked" > "$_EV_COVERED"
+  jq -r '.[] | .ac' "$_EV_COVERED" > "$_EV_COUNTS"
+  jq -c 'select(.problem != "")
+    | {rule: "ac-coverage-map", severity: "critical", blocking: true,
+       message: ("test-ac-map.json entry does not match: AC \(.ac), evidence \(.evidence): " + .problem)}' \
+    "$_WORKDIR/ev-checked" > "$_WORKDIR/ev-findings"
+  if [ -s "$_WORKDIR/ev-findings" ]; then
+    cat "$_WORKDIR/ev-findings" >> "$_FINDINGS"
+    _has_blocking_finding=1
+  fi
+fi
+
 # Build the attribution regex for the story key (ERE).
 # A story key is attributed when it is preceded by start or non-alphanumeric
 # and followed by end or a non-digit.
@@ -720,7 +1185,8 @@ _attr_re="(^|[^[:alnum:]])${_key_re}([^0-9]|$)"
 
 # Phase 2: single awk pass — attribution check, primary + fallback matching,
 # and unattributed NDJSON emission.  Reads the patterns file first (ARGV[1]),
-# then all test pairs (ARGV[2]).
+# then the confirmed map entries (ARGV[2]) and the confirmed entries with a ref
+# (ARGV[3]), then all test pairs (ARGV[4]).
 : > "$_NDJSON_UNATTR"
 
 awk -F '\t' \
@@ -864,14 +1330,32 @@ FILENAME == ARGV[1] {
   next
 }
 
-# Phase 2: read ALL test pairs (second file argument)
+# Confirmed map entries (second file argument): ac_id, then the pair line
+FILENAME == ARGV[2] {
+  _pair = substr($0, length($1) + 2)
+  mapped[_pair] = 1
+  mapped_ac[$1, _pair] = 1
+  next
+}
+
+# Confirmed entries with a ref (third file argument), in the same form. Their
+# files need not be in the reviewed tree, so they are counted at the end.
+FILENAME == ARGV[3] {
+  ref_ac[$1, substr($0, length($1) + 2)] = $1
+  next
+}
+
+# Phase 2: read ALL test pairs (fourth file argument)
 {
   tf = $1
   ident = $2
   if (tf == "") next
 
-  # Attribution check: story key bounded by non-alnum start and non-digit end
-  if (match(tf, attr_re) || match(ident, attr_re)) {
+  # Attribution check: story key bounded by non-alnum start and non-digit end,
+  # or listed in the map. A map entry counts only for the AC it names; the AC
+  # matching below stays reserved for pairs that carry the story key.
+  keyed = (match(tf, attr_re) || match(ident, attr_re))
+  if (keyed || ($0 in mapped)) {
     # Attributed pair — match against AC patterns
     nident_done = 0
     nident = ""
@@ -883,15 +1367,22 @@ FILENAME == ARGV[1] {
       # the search continues so an independent occurrence elsewhere in
       # the same name still credits the shorter AC.
       _matched_a = 0
-      if (match_boundary(tf, a)) {
+      if (keyed && match_boundary(tf, a)) {
         _matched_a = 1
       }
-      if (!_matched_a && match_boundary(ident, a)) {
+      if (keyed && !_matched_a && match_boundary(ident, a)) {
         _matched_a = 1
+      }
+      # Not matched by its name: the map may list it, counted once per AC.
+      if (!_matched_a && ((ac_ids[a], $0) in mapped_ac)) {
+        _matched_a = 1
+        delete mapped_ac[ac_ids[a], $0]
       }
       if (_matched_a) {
         prim_count[a]++
-      } else if (ac_fb[a] == "1" && prim_count[a] == 0) {
+        # The same test named at a commit is not counted again.
+        delete ref_ac[ac_ids[a], $0]
+      } else if (keyed && ac_fb[a] == "1" && prim_count[a] == 0) {
         # Fallback: only if no primary match yet
         if (!nident_done) {
           nident = norm_ident(ident)
@@ -911,11 +1402,21 @@ FILENAME == ARGV[1] {
 }
 
 END {
+  for (_key in ref_ac) ref_count[ref_ac[_key]]++
   for (a = 1; a <= ac_count; a++) {
+    prim_count[a] += ref_count[ac_ids[a]]
     print ac_ids[a] "\t" prim_count[a] "\t" fb_count[a] "\t" ac_edge[a]
   }
 }
-' "$_PATTERNS_FINAL" "$_TEST_PAIRS" > "$_MATCH_OUT"
+' "$_PATTERNS_FINAL" "$_MAP_PAIRS" "$_REF_PAIRS" "$_TEST_PAIRS" > "$_MATCH_OUT"
+
+# Each counted evidence entry is one more primary match of its AC.
+if [ -s "$_EV_COUNTS" ]; then
+  awk -F '\t' -v OFS='\t' '
+    FILENAME == ARGV[1] { ev[$1]++; next }
+    { $2 += ev[$1]; print }' "$_EV_COUNTS" "$_MATCH_OUT" > "$_MATCH_OUT.ev"
+  mv -f "$_MATCH_OUT.ev" "$_MATCH_OUT"
+fi
 
 # Phase 3: read awk output and write results/findings.
 # is_edge is carried in the awk output — no re-read of _AC_LIST needed.
@@ -1032,8 +1533,14 @@ printf '%s' "$_ac_arr" > "$_tmp_ac_arr"
 printf '%s' "$_find_arr" > "$_tmp_find_arr"
 printf '%s' "$_unattr_arr" > "$_tmp_unattr_arr"
 
+# Tests counted from the integration branch are listed with their source; the
+# key is absent when there are none.
+[ -s "$_REF_COVERED" ] || printf '[]\n' > "$_REF_COVERED"
+
 jq -n \
   --arg status "$_status" \
+  --slurpfile from_branch "$_REF_COVERED" \
+  --slurpfile evidence "$_EV_COVERED" \
   --slurpfile findings "$_tmp_find_arr" \
   --slurpfile ac_results "$_tmp_ac_arr" \
   --slurpfile unattributed "$_tmp_unattr_arr" \
@@ -1041,8 +1548,12 @@ jq -n \
     name: "ac-coverage",
     status: $status,
     findings: ($findings[0] | sort_by(.rule, .severity)),
-    ac_results: ($ac_results[0] | sort_by(.ac_id)),
+    ac_results: ($ac_results[0] | sort_by(.ac_id)
+      | map(.ac_id as $id
+        | ([$evidence[0][] | select(.ac == $id) | del(.ac)]) as $ev
+        | if $ev == [] then . else .evidence = $ev end)),
     unattributed_tests: ($unattributed[0] | sort_by(.file, .identifier))
-  }'
+  }
+  | if $from_branch[0] == [] then . else .integration_branch_tests = $from_branch[0] end'
 
 exit 0

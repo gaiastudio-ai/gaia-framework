@@ -6,7 +6,8 @@
 # with the next unstarted story of the SAME phase; holds a barrier before the
 # next phase; and degrades to today's one-story-at-a-time path -- never a
 # refusal -- whenever the substrate, the config, or the locking primitive
-# cannot support parallel work.
+# cannot support parallel work. One story it cannot assign to a developer is
+# the exception: see "The one stop" below.
 #
 # Sourceable (for tests and for a skill that wants one function) and runnable
 # as a CLI. Callers own their own shell options; this file sets them only when
@@ -29,6 +30,17 @@
 # A run NEVER exits non-zero because parallel execution was unavailable: it
 # says why and proceeds sequentially, because a sprint that does not run is a
 # worse outcome than a sprint that runs slowly.
+#
+# The one stop: when the project declares several different stacks, no file
+# marker decides between them, and the next story has no `stack:` of its own,
+# guessing a developer persona would be wrong and running sequentially would
+# not help. `next` (and `run`) then exits 12 and shows the story key and the
+# persona resolver's own message on stderr. Nothing is made for that story: no
+# worktree, no slot, no teammate, and a worktree it already has stays. It keeps
+# its place at the head of the queue, so later stories of the phase wait for
+# it; the mode stays parallel. `dispatch` lines printed by the same call are
+# valid, and running stories stay recorded. Set `stack:` in the story file (or
+# add a file marker) and call `next` again.
 #
 # Architecture: a RE-ENTRANT STEP ENGINE, not a bash loop that drives a story
 # to completion. A bash script cannot do the latter: dispatch-teammate.sh's
@@ -191,6 +203,13 @@ _PPO_CEILING_GIVEUP=3
 # Each attempt is itself bounded by the per-story wall-clock budget, so this
 # adds no new configuration surface.
 _PPO_MND_RETRY_MAX=2
+
+# Exit code of `next` for a story whose persona cannot be decided, and the
+# word in the resolver's stderr that names that case; the text around it is
+# free to change. The resolver exits 2 for other reasons too, so only exit 2
+# TOGETHER with this word is the stop.
+_PPO_STACK_STOP_RC=12
+_PPO_STACK_STOP_TOKEN='reason=several-stacks-no-marker'
 
 # Run state. Bash 3.2: parallel indexed arrays and newline-delimited strings,
 # never associative arrays.
@@ -1064,20 +1083,36 @@ _ppo_resolve_story_file() {
   return "$rc"
 }
 
-# _ppo_resolve_persona <story_file> — the developer persona to dispatch for
+# _ppo_probe_persona <story_file> — the developer persona to dispatch for
 # this story, via the same resolver Step 3b of gaia-dev-story uses (the
 # story's own `stack:` frontmatter, then project config, then filesystem
-# markers). `bash-dev` is the documented fallback when nothing resolves,
-# logged rather than silently substituted so an operator can see why a
-# story landed on an unexpected persona.
-_ppo_resolve_persona() {
-  local story_file="${1:-}" out="" persona=""
-  if [ -n "$story_file" ] && [ -f "$_PPO_DIR/load-stack-persona.sh" ]; then
-    out="$(bash "$_PPO_DIR/load-stack-persona.sh" --story-file "$story_file" 2>/dev/null)" || out=""
-    if [ -n "$out" ]; then
-      persona="$(printf '%s\n' "$out" | sed -n "s/^stack='\\(.*\\)'\$/\\1/p" | head -n 1)"
-    fi
+# markers). Prints the persona, or nothing when none resolves; the caller then
+# applies _ppo_persona_or_default. Returns _PPO_STACK_STOP_RC, with the
+# resolver's message on stderr, only when several different stacks are declared
+# and no marker decides.
+_ppo_probe_persona() {
+  local story_file="${1:-}" out="" rc=0
+  [ -n "$story_file" ] && [ -f "$_PPO_DIR/load-stack-persona.sh" ] || return 0
+  # Both streams in one capture: on exit 2 stdout is empty, and on success a
+  # note on stderr never starts with `stack=`.
+  out="$(bash "$_PPO_DIR/load-stack-persona.sh" --story-file "$story_file" 2>&1)" || rc=$?
+  if [ "$rc" -eq 2 ]; then
+    case " $out " in
+      *[[:space:]]"$_PPO_STACK_STOP_TOKEN"[[:space:]]*)
+        printf '%s\n' "$out" >&2
+        return "$_PPO_STACK_STOP_RC"
+        ;;
+    esac
   fi
+  [ "$rc" -eq 0 ] || return 0
+  printf '%s\n' "$out" | sed -n "s/^stack='\\(.*\\)'\$/\\1/p" | head -n 1
+}
+
+# _ppo_persona_or_default <story_file> <persona> — `bash-dev` is the documented
+# fallback when nothing resolves, logged rather than silently substituted so an
+# operator can see why a story landed on an unexpected persona.
+_ppo_persona_or_default() {
+  local story_file="${1:-}" persona="${2:-}"
   if [ -z "$persona" ]; then
     _ppo_log "no persona resolved for ${story_file:-<unknown story file>} — defaulting to bash-dev"
     persona="bash-dev"
@@ -1167,18 +1202,21 @@ ppo_shutdown_live_teammates() {
   return 0
 }
 
-# _ppo_admit_bookkeeping <story_key> <repo> — claim a ceiling reservation
+# _ppo_admit_bookkeeping <story_key> <repo> [persona] — claim a ceiling reservation
 # under the admission lock (count-and-claim against the shared registry,
 # same discipline as _ppo_engine_lock_run's own note on the race this
 # closes), then resolve the story file / persona and call the real
-# spawn_teammate. NO polling and NO backgrounding: the engine tracks the
+# spawn_teammate. `next` passes the persona it already probed (empty when none
+# resolved), so the resolver runs once per story; without that argument it is
+# probed here. NO polling and NO backgrounding: the engine tracks the
 # handle in ppo/running/<key> (see ppo_next) and returns immediately,
 # because there is nothing left for a bash loop to usefully wait on for a
 # real driven turn (see the step-engine header above). Returns 0 with the
 # persona and handle printed as `persona:<p>` / `handle:<h>` lines on
 # stdout, or an admission-status code with nothing on stdout: 1 failed or
 # ambiguous story file, 7 substrate fallback, 8 ceiling saturated, 10 lock
-# timeout, or the spawn's own unclassified raw exit code.
+# timeout, _PPO_STACK_STOP_RC undecidable persona (only without the argument),
+# or the spawn's own unclassified raw exit code.
 _ppo_admit_bookkeeping() {
   local key="${1:-}" repo="${2:-}"
   _ppo_validate_key "$key" || { _ppo_log "event=key_refused verb=admit reason=invalid-key story=${key}"; return 1; }
@@ -1233,7 +1271,16 @@ _ppo_admit_bookkeeping() {
       ;;
     *) story_file="" ;;
   esac
-  persona="$(_ppo_resolve_persona "$story_file")"
+  if [ $# -ge 3 ]; then
+    persona="$3"
+  else
+    persona="$(_ppo_probe_persona "$story_file")" || resolve_rc=$?
+    if [ "$resolve_rc" -eq "$_PPO_STACK_STOP_RC" ]; then
+      rm -f "$token" 2>/dev/null || true
+      return "$resolve_rc"
+    fi
+  fi
+  persona="$(_ppo_persona_or_default "$story_file" "$persona")"
 
   local handle="" spawn_rc=0
   handle="$(spawn_teammate "$persona" --story-key "$key" 2>/dev/null)" || spawn_rc=$?
@@ -1260,7 +1307,8 @@ _ppo_admit_bookkeeping() {
 # degradation (mode-b-fallback, ceiling-cannot-admit, admission-lock-timeout
 # -- these still end the run exactly as ppo_run_sprint's inline loop did,
 # because they are properties of the WHOLE run, not one story); `sprint_complete`
-# once no phase has pending or running work left.
+# once no phase has pending or running work left. Returns _PPO_STACK_STOP_RC
+# when the persona of the next story cannot be decided (see the file header).
 ppo_next() {
   _ppo_engine_lock_run _ppo_next_locked
 }
@@ -1359,6 +1407,17 @@ _ppo_next_locked() {
       continue
     fi
 
+    # Settle the persona before anything is made or recorded for this story, so
+    # a stop has nothing to undo and leaves the queue as it is. An ambiguous
+    # story file is refused by the admission below, not here.
+    local persona="" persona_file="" persona_rc=0
+    persona_file="$(_ppo_resolve_story_file "$key")" || persona_file=""
+    persona="$(_ppo_probe_persona "$persona_file")" || persona_rc=$?
+    if [ "$persona_rc" -eq "$_PPO_STACK_STOP_RC" ]; then
+      _ppo_log "event=story_stopped story=${key} phase=${p} action=not-dispatched — set stack: in ${persona_file} (or add a file marker), then call next again; stories already dispatched are not affected"
+      return "$persona_rc"
+    fi
+
     story_title="$(_ppo_read_story_title "$yaml_file" "$key")"
     if [ -n "$story_title" ]; then
       story_slug="$(_ppo_slugify "$story_title")"
@@ -1428,7 +1487,7 @@ _ppo_next_locked() {
     fi
 
     local out="" arc=0
-    out="$(_ppo_admit_bookkeeping "$key" "$repo")" || arc=$?
+    out="$(_ppo_admit_bookkeeping "$key" "$repo" "$persona")" || arc=$?
 
     if [ "$arc" -ne 0 ]; then
       case "$arc" in
@@ -1508,7 +1567,7 @@ _ppo_next_locked() {
     fi
 
     ceiling_refusals=0
-    local persona handle
+    local handle
     persona="$(printf '%s\n' "$out" | sed -n 's/^persona://p')"
     handle="$(printf '%s\n' "$out" | sed -n 's/^handle://p')"
     # Kept next to the worktree path: a re-queued story loses its running file,
@@ -2160,7 +2219,9 @@ ppo_run_sprint() {
   fi
 
   if [ "$honoured" -ne 1 ]; then
-    ppo_next
+    local next_rc=0
+    ppo_next || next_rc=$?
+    [ "$next_rc" -eq 0 ] || return "$next_rc"
     _ppo_emit "run: no bash-drivable dispatcher in this context — use the plan/next/record verbs from the run-sprint skill loop"
     return 0
   fi
@@ -2223,7 +2284,7 @@ ppo_run_sprint() {
     fi
 
     local out rc=0
-    out="$(ppo_next)"; rc=$?
+    out="$(ppo_next)" || rc=$?
     printf '%s\n' "$out"
 
     # Release unused grant: on barrier, sprint_complete, or zero admits,
@@ -2249,11 +2310,15 @@ ppo_run_sprint() {
         return 0
         ;;
     esac
-    if [ "$rc" -ne 0 ]; then
+    # A stop can follow admissions made by the same call: drive those first,
+    # the next pass stops again with nothing admitted.
+    if [ "$rc" -ne 0 ] && ! { [ "$rc" -eq "$_PPO_STACK_STOP_RC" ] && [ "$_ppo_admitted" -eq 1 ]; }; then
       if [ "$_ppo_ledger_granted" -eq 1 ]; then
         _ppo_ledger_release "$_ppo_ledger_sprint" "$_ppo_ledger_pid" 1 0 || true
       fi
-      return 0
+      # Let the stories already running finish; the exit trap would kill them.
+      [ "$rc" -ne "$_PPO_STACK_STOP_RC" ] || wait
+      return "$rc"
     fi
 
     # Release the unused portion: if nothing was admitted but we got a barrier,
@@ -2578,7 +2643,9 @@ _ppo_run_kill_children() {
 #
 # Verb dispatch for the step engine (see the header for the full contract):
 #   plan --repo R --yaml Y [--slots N]   preflight + queue init
-#   next                                  admit up to the slot budget
+#   next                                  admit up to the slot budget; exit 12
+#                                          when a story's persona cannot be
+#                                          decided (see "The one stop")
 #   record <key> <done|failed|timeout|merged>
 #                                          report a real turn's outcome
 #   status                                 running stories + ledger

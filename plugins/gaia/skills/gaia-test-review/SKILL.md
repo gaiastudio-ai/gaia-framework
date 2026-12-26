@@ -366,19 +366,27 @@ Phase 6 is the **persistence layer**. The fork CANNOT write — persistence is p
 
 **Malformed-payload handling.** On any of the above checks failing, the parent persists what it received with an explicit `[INCOMPLETE]` marker prepended to the report, and emits `verdict=BLOCKED` to `review-gate.sh`. Fork output untrustworthy → BLOCKED. The bats fixture covers this case explicitly.
 
-**Parent write — single-source path resolver.** The basename is the locked form `test-review-{story_key}.md` (no slug, no date suffix). Resolve the directory via the shared helper so all six review skills agree:
+**Parent write — single-source path resolver.** The basename is the locked form `test-review-{story_key}.md` (no slug, no date suffix; a `-passN` round suffix from round 2 on). Resolve the directory via the shared helper so all six review skills agree:
 
 ```bash
-REPORT_PATH="$(${CLAUDE_PLUGIN_ROOT}/scripts/resolve-review-report-path.sh --key {story_key} --type test-review)"
+# Number of the review round this report belongs to; exit 1 means that no round
+# is recorded yet (round 1). Any other failure must not reuse an earlier name.
+_round_info="$(${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh round-info --story {story_key})" \
+  || [ $? -eq 1 ] \
+  || { echo "cannot read the review round of {story_key} — refusing to write the report" >&2; exit 1; }
+ROUND="$(awk '$1 == "round_ordinal" { print $2 }' <<<"$_round_info")"
+REPORT_PATH="$(${CLAUDE_PLUGIN_ROOT}/scripts/resolve-review-report-path.sh --key {story_key} --type test-review --round "${ROUND:-1}")"
 ```
 
 Returns the per-story `…/epic-{slug}/{story_key}-{slug}/reviews/test-review-{story_key}.md` (`reviews/` created) when the story is in the new layout, else the legacy flat `.gaia/artifacts/implementation-artifacts/test-review-{story_key}.md`. Never the legacy `docs/implementation-artifacts/` path.
 
-**Per-story test-artifacts mirror.** In addition to the canonical implementation-artifacts review path above, the parent also writes a mirror under `.gaia/artifacts/test-artifacts/epic-{slug}/stories/{key}-{slug}/test-review.md` via `${CLAUDE_PLUGIN_ROOT}/scripts/lib/resolve-test-artifact-per-story.sh test-review {story_key} --write`. This is the mirror-symmetry layout extension (sister to atdd + test-automate-plan + qa-tests). The implementation-artifacts copy remains canonical for `review-gate.sh`; the test-artifacts mirror lets test-focused consumers find all per-story test outputs in ONE place. Execution-evidence under `.gaia/state/review-work/<KEY>/` is NOT migrated here — that runtime-state split is deferred to a follow-up.
+**Per-story test-artifacts mirror.** In addition to the canonical implementation-artifacts review path above, the parent also writes a mirror under `.gaia/artifacts/test-artifacts/epic-{slug}/stories/{key}-{slug}/test-review.md` via `${CLAUDE_PLUGIN_ROOT}/scripts/lib/resolve-test-artifact-per-story.sh test-review {story_key} --write`. This is the mirror-symmetry layout extension (sister to atdd + test-automate-plan + qa-tests). The implementation-artifacts copy remains canonical for `review-gate.sh`; the test-artifacts mirror lets test-focused consumers find all per-story test outputs in ONE place. Execution-evidence under `.gaia/state/review-work/<KEY>/` is NOT migrated here — that runtime-state split is deferred to a follow-up. The mirror always holds the latest round's content and is never round-suffixed; only the canonical report under `reviews/` is.
 
-**Re-run handling.** Parent **overwrites** the existing review file on re-run (latest verdict wins). No append, no version-suffix. The `review-gate.sh` row update is the source of truth for verdict history if needed.
+**Re-run handling.** Reports of earlier rounds are kept. Round 1 has the plain name; round N (N >= 2) is written to `test-review-{story_key}-passN.md`. The block above reads the number from `round_ordinal`: the open round, or the next one when the last round is finished. A re-run within the same round, or a standalone run while no round is recorded, replaces that round's report with the latest content. The Review Gate keeps one row per gate, updated in place to point at the latest round's report. Do not call `record-round-report` here: `/gaia-run-all-reviews` records each gate's report.
 
-**Gate row update.** Parent invokes the individual gate update with the story worktree's HEAD SHA, the absolute report path, and execution-evidence (required for a PASSED verdict on this test-execution gate; a FAILED verdict from a pass that executed no tests is recorded with the report alone). When `--worktree <path>` was passed by the orchestrator, `STORY_WORKTREE_PATH` is set to that value. When running standalone (no `--worktree`), resolve the worktree deterministically: (1) the dev-story checkpoint `worktree_path` for this story key, (2) the `git worktree list --porcelain` entry on a branch of the story, (3) refuse with a clear message. A branch belongs to the story when it is `feat/`, `feature/`, `fix/`, `hotfix/` or `bugfix/`, then the story key in any letter case, then `-` or the end of the name; `review-order.sh check-worktree` applies that one rule to every worktree, given or found, so a branch of another story (a longer or shorter key) or a branch that names no story is refused. A merged story with no worktree passes `--commit <sha>` instead of `--worktree`: `review-order.sh commit-checkout` refuses a commit that is not on the integration branch (the first promotion-chain branch), otherwise prints an unchanged, detached checkout of that commit, the row is bound to that commit, and the checkout is removed after the row is recorded. A checkout that the review changed is refused and kept. If `STORY_WORKTREE_PATH` is unset, empty, or does not resolve to a valid commit after resolution, the gate write MUST fail explicitly — never fall back silently to the current working directory or `PROJECT_PATH`.
+**Gate row update.** Parent invokes the individual gate update with the story worktree's HEAD SHA, the absolute report path, and execution-evidence (required for a PASSED verdict on this test-execution gate; a FAILED verdict from a pass that executed no tests is recorded with the report alone).
+
+**Evidence source for a PASSED verdict.** This review runs no tests, so a PASSED Test Review uses the Test Automation evidence of the same commit: set `EXECUTION_EVIDENCE_PATH` to the evidence file the story's Test Automation row was recorded with for this commit (for a merged commit, the `--check-merged` evidence `{story_key}-<sha>-check-merged-evidence.json` that `/gaia-test-automate` wrote under `review/test-automate/{story_key}/` in the project's state directory; the test-artifacts mirror keeps a copy at `execution-evidence/test-automation.json`). `review-gate.sh` enforces the head-commit check: it refuses the PASSED unless the Test Automation row is PASSED and bound to the same full commit as this row, the evidence's `head_sha` is that commit, and the evidence reports at least one executed test in a required suite. Review Test Automation first, at the same commit. If that row is not PASSED at this commit, record FAILED with the report or leave the row UNVERIFIED; there is no other evidence source for this gate. When `--worktree <path>` was passed by the orchestrator, `STORY_WORKTREE_PATH` is set to that value. When running standalone (no `--worktree`), resolve the worktree deterministically: (1) the dev-story checkpoint `worktree_path` for this story key, (2) the `git worktree list --porcelain` entry on a branch of the story, (3) refuse with a clear message. A branch belongs to the story when it is `feat/`, `feature/`, `fix/`, `hotfix/` or `bugfix/`, then the story key in any letter case, then `-` or the end of the name; `review-order.sh check-worktree` applies that one rule to every worktree, given or found, so a branch of another story (a longer or shorter key) or a branch that names no story is refused. A merged story with no worktree passes `--commit <sha>` instead of `--worktree`: `review-order.sh commit-checkout` refuses a commit that is not on the integration branch (the first promotion-chain branch), otherwise prints an unchanged, detached checkout of that commit, the row is bound to that commit, and the checkout is removed after the row is recorded. A checkout that the review changed is refused and kept. If `STORY_WORKTREE_PATH` is unset, empty, or does not resolve to a valid commit after resolution, the gate write MUST fail explicitly — never fall back silently to the current working directory or `PROJECT_PATH`.
 
 ```bash
 _wt_arg="{worktree}"   # value of --worktree from this skill's arguments; empty when not given
@@ -422,14 +430,16 @@ _sha="$(git -C "${STORY_WORKTREE_PATH:?STORY_WORKTREE_PATH must be set to the st
   && [ "${#_sha}" -eq 40 ] \
   || { echo "cannot resolve the story worktree HEAD from STORY_WORKTREE_PATH — refusing to record the gate" >&2; exit 1; }
 _verdict="{PASSED|FAILED}"
-# Pass execution evidence whenever this pass produced it; review-gate.sh refuses a path
-# that is not on disk and checks a PASSED verdict's evidence content. Only a FAILED
-# verdict from a pass that executed no tests may leave it out.
+# A PASSED verdict uses the Test Automation evidence of the same commit: set
+# EXECUTION_EVIDENCE_PATH to the evidence file the Test Automation row was recorded
+# with at $_sha. review-gate.sh refuses a path that is not on disk and runs the
+# head-commit check (Test Automation row PASSED at $_sha, evidence head_sha is
+# $_sha, a test executed). Only a FAILED verdict may leave it out.
 _ev_args=()
 if [ -n "${EXECUTION_EVIDENCE_PATH:-}" ]; then
   _ev_args=(--execution-evidence "$EXECUTION_EVIDENCE_PATH")
 elif [ "$_verdict" != "FAILED" ]; then
-  echo "a $_verdict Test Review verdict needs execution evidence — set EXECUTION_EVIDENCE_PATH" >&2
+  echo "a $_verdict Test Review verdict uses the Test Automation execution evidence of the same commit — set EXECUTION_EVIDENCE_PATH to the evidence the Test Automation row was recorded with at $_sha" >&2
   exit 1
 fi
 PROJECT_ROOT="$PROJECT_ROOT" ${CLAUDE_PLUGIN_ROOT}/scripts/review-gate.sh update --story "{story_key}" --gate "Test Review" \

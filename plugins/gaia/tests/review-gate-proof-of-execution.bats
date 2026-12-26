@@ -743,16 +743,20 @@ _ta_path_without_jq() {
   done
 }
 
-@test "TA head: without jq the other test gates and a Test Automation FAILED behave as before" {
+@test "TA head: without jq QA Tests and a Test Automation FAILED behave as before, a Test Review PASSED fails closed" {
   _ta_repo
-  local nojq g; nojq="$(_ta_path_without_jq)"
+  local nojq; nojq="$(_ta_path_without_jq)"
   _ta_evidence "$OLD"
-  for g in "QA Tests" "Test Review"; do
-    run env PATH="$nojq" bash "$SCRIPT" update --story "$STORY_KEY" --gate "$g" \
-      --verdict PASSED --report "$REPORT" --sha "$HEAD_X" --repo "$REPO" --execution-evidence "$EVIDENCE"
-    [ "$status" -eq 0 ]
-    [ "$(_poe_row "$g")" = "PASSED" ]
-  done
+  run env PATH="$nojq" bash "$SCRIPT" update --story "$STORY_KEY" --gate "QA Tests" \
+    --verdict PASSED --report "$REPORT" --sha "$HEAD_X" --repo "$REPO" --execution-evidence "$EVIDENCE"
+  [ "$status" -eq 0 ]
+  [ "$(_poe_row "QA Tests")" = "PASSED" ]
+  # A Test Review PASSED is checked against its evidence too, so it needs jq.
+  run env PATH="$nojq" bash "$SCRIPT" update --story "$STORY_KEY" --gate "Test Review" \
+    --verdict PASSED --report "$REPORT" --sha "$HEAD_X" --repo "$REPO" --execution-evidence "$EVIDENCE"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"jq"* ]]
+  [ "$(_poe_row "Test Review")" = "UNVERIFIED" ]
   run env PATH="$nojq" bash "$SCRIPT" update --story "$STORY_KEY" --gate "Test Automation" \
     --verdict FAILED --report "$REPORT" --sha "$HEAD_X" --repo "$REPO"
   [ "$status" -eq 0 ]
@@ -764,11 +768,14 @@ _ta_path_without_jq() {
   local g
   # Evidence naming no commit and no executed test, bound to 'none'.
   printf '{"suites":[{"name":"unit","required":true,"fail_count":0,"exit_code":0}]}' > "$EVIDENCE"
-  for g in "QA Tests" "Test Review"; do
-    _ta_update "$g" PASSED --sha none --execution-evidence "$EVIDENCE"
-    [ "$status" -eq 0 ]
-    [ "$(_poe_row "$g")" = "PASSED" ]
-  done
+  _ta_update "QA Tests" PASSED --sha none --execution-evidence "$EVIDENCE"
+  [ "$status" -eq 0 ]
+  [ "$(_poe_row "QA Tests")" = "PASSED" ]
+  # A Test Review PASSED uses the Test Automation evidence of the same commit,
+  # so evidence naming no commit, bound to 'none', is refused.
+  _ta_update "Test Review" PASSED --sha none --execution-evidence "$EVIDENCE"
+  [ "$status" -ne 0 ]
+  [ "$(_poe_row "Test Review")" = "UNVERIFIED" ]
   for g in "Code Review" "Security Review" "Performance Review"; do
     _ta_update "$g" PASSED --sha "$HEAD_X" --repo "$REPO"
     [ "$status" -eq 0 ]

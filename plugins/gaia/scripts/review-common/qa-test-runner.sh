@@ -618,9 +618,21 @@ _restore_bats_env() {
 # everything it needs from the config by the time a tier command is spawned,
 # so the child is given the environment CI would give it.
 #
+#
+# The same holds for the state of the shared paths helper. The runner (or its
+# caller) loads that helper for its own lookups, and the helper exports the
+# directories it resolved together with a "loaded" marker. A script under test
+# that loads the helper sees the marker, skips its own resolution and uses the
+# caller's directories instead of its fixture's, so tests that pass in a
+# direct bats run fail under the runner. The marker and every directory the
+# helper exports are cleared, so each suite resolves its own.
+#
 # `env -u NAME` is a no-op when NAME is unset, and is portable across BSD and
 # GNU userland — no guard needed for variables the caller never set.
 _RT_CLEAN_ENV_VARS="PROJECT_ROOT CLAUDE_PROJECT_ROOT PROJECT_PATH CLAUDE_PLUGIN_ROOT"
+_RT_CLEAN_ENV_VARS="$_RT_CLEAN_ENV_VARS _GAIA_PATHS_LOADED GAIA_CONFIG_DIR GAIA_ARTIFACTS_DIR"
+_RT_CLEAN_ENV_VARS="$_RT_CLEAN_ENV_VARS GAIA_STATE_DIR GAIA_MEMORY_DIR GAIA_CUSTOM_DIR"
+_RT_CLEAN_ENV_VARS="$_RT_CLEAN_ENV_VARS GAIA_KNOWLEDGE_DIR GAIA_CHECKPOINT_DIR MEMORY_PATH CHECKPOINT_PATH"
 
 # Print the `env -u ...` prefix (argv words, space separated) used to spawn a
 # tier command with the project-root variables cleared.

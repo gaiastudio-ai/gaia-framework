@@ -14,15 +14,23 @@
 #         writing checkpoint or emitting lifecycle event (and proceeds on success)
 #   - (g) non-git CWD skip-with-warning + detached HEAD skip (audit-v2-migration /
 #         cluster-7-chain regression seen during E55-S10 dev)
+#   - (h) missing push remote — with a promotion chain configured, finalize
+#         refuses (exit 1, names the remote, no checkpoint, no event); the
+#         message never carries git error text, a URL or credentials; with no
+#         chain, or on a skip path, finalize still completes.
 #
 # Tests are consolidated to keep CI runtime under the bats-tests 5-minute wall.
 
 load 'test_helper.bash'
 
 setup() {
+  unset PROJECT_ROOT CLAUDE_PROJECT_ROOT GAIA_PROJECT_ROOT PROJECT_PATH
   common_setup
-  VERIFY_PUSH="$(cd "$BATS_TEST_DIRNAME/../scripts" && pwd)/verify-push.sh"
-  FINALIZE="$(cd "$BATS_TEST_DIRNAME/../skills/gaia-dev-story/scripts" && pwd)/finalize.sh"
+  VERIFY_PUSH="$BATS_TEST_DIRNAME/../scripts/verify-push.sh"
+  FINALIZE="$BATS_TEST_DIRNAME/../skills/gaia-dev-story/scripts/finalize.sh"
+  # A missing script must fail every test, never skip it.
+  [ -x "$VERIFY_PUSH" ]
+  [ -x "$FINALIZE" ]
   cd "$TEST_TMP"
   STUB_BIN="$TEST_TMP/stub-bin"
   mkdir -p "$STUB_BIN"
@@ -32,6 +40,15 @@ setup() {
   "$REAL_GIT" config user.email "dev@example.com"
   "$REAL_GIT" config user.name "Dev"
   "$REAL_GIT" commit -q --allow-empty -m "init"
+  # Push verification refuses when the remote is not configured, so the
+  # success / mismatch paths need an origin remote; the ls-remote call itself
+  # is answered by the git shim. Missing-remote tests remove it.
+  "$REAL_GIT" remote add origin "$TEST_TMP/no-such-remote.git"
+  # Keep every state write and config read inside the fixture.
+  export PROJECT_CONFIG="$TEST_TMP/.gaia/config/project-config.yaml"
+  export CHECKPOINT_PATH="$TEST_TMP/mem/checkpoints" MEMORY_PATH="$TEST_TMP/mem"
+  mkdir -p "$CHECKPOINT_PATH"
+  unset GAIA_VERIFY_PUSH_REMOTE GAIA_PUSH_VERIFY
   export PATH="$STUB_BIN:$PATH"
   _install_git_shim
 }
@@ -57,22 +74,57 @@ SHIM
   chmod +x "$STUB_BIN/git"
 }
 
-# AC1 + AC3 — happy path: ls-remote sha matches local HEAD -> exit 0.
-@test "verify-push: AC1/AC3 success when remote sha matches local HEAD" {
+# Fail when the output contains the given fixed string. A bare `! grep` does
+# not fail a bats test, so the negation is spelled out.
+_absent() {
+  if grep -F -- "$1" <<<"$output" >/dev/null; then
+    printf 'unexpected text in output: %s\n' "$1" >&2
+    return 1
+  fi
+}
+
+# Write a fixture config with a promotion chain.
+_configure_chain() {
+  mkdir -p .gaia/config
+  cat > .gaia/config/project-config.yaml <<'YAML'
+ci_cd:
+  promotion_chain:
+    - id: staging
+      branch: staging
+YAML
+}
+
+# Assert finalize wrote neither a checkpoint nor a lifecycle event.
+_assert_no_finalize_writes() {
+  [ ! -e "$CHECKPOINT_PATH/gaia-dev-story.yaml" ]
+  [ ! -e "$MEMORY_PATH/lifecycle-events.jsonl" ]
+}
+
+# Assert the output carries no raw git error text, URL or credentials.
+_assert_no_leak() {
+  _absent "fatal:"
+  _absent "ls-remote failed"
+  _absent "://"
+  _absent "no-such-remote.git"
+  _absent "s3cret"
+}
+
+# happy path: ls-remote sha matches local HEAD -> exit 0.
+@test "verify-push: success when remote sha matches local HEAD" {
   run "$VERIFY_PUSH"
   [ "$status" -eq 0 ]
 }
 
-# AC2 — failure paths: sha mismatch AND branch absent on origin both halt.
+# failure paths: sha mismatch AND branch absent on origin both halt.
 # Combines two distinct failure modes into one @test to amortize git-init.
-@test "verify-push: AC2/AC4 HALTs on sha mismatch AND on branch-absent (sprint-37 regression)" {
+@test "verify-push: HALTs on sha mismatch AND on branch-absent (silent push regression)" {
   GAIA_LSREMOTE_SHA="0000000000000000000000000000000000000000" run "$VERIFY_PUSH"
   [ "$status" -ne 0 ]
-  echo "$output" | grep -Ei "sha mismatch|differs|expected" >/dev/null
+  grep -Ei "sha mismatch|differs|expected" <<<"$output" >/dev/null
 
   GAIA_LSREMOTE_EMPTY=1 run "$VERIFY_PUSH"
   [ "$status" -ne 0 ]
-  echo "$output" | grep -Ei "not found|absent|missing" >/dev/null
+  grep -Ei "not found|absent|missing" <<<"$output" >/dev/null
 }
 
 # Skip paths: protected-branch (main / staging) AND env-override AND
@@ -98,69 +150,141 @@ SHIM
   "$REAL_GIT" checkout -q --detach HEAD
   run "$VERIFY_PUSH"
   [ "$status" -eq 0 ]
-  echo "$output" | grep -Ei "detached HEAD|no branch to verify" >/dev/null
+  grep -Ei "detached HEAD|no branch to verify" <<<"$output" >/dev/null
 
   # non-git CWD
   rm -rf .git
   run "$VERIFY_PUSH"
   [ "$status" -eq 0 ]
-  echo "$output" | grep -Ei "skipped \(non-git CWD\)" >/dev/null
+  grep -Ei "skipped \(non-git CWD\)" <<<"$output" >/dev/null
 }
 
-# AC2 + AC3 wiring — finalize halts BEFORE checkpoint when verify fails,
-# and emits the verify-pass log line when verify succeeds.
-# Configure a promotion chain and an origin remote so finalize runs the push
-# verification (the ls-remote call itself is answered by the git shim).
-_configure_push_target() {
-  mkdir -p .gaia/config
-  cat > .gaia/config/project-config.yaml <<'YAML'
-ci_cd:
-  promotion_chain:
-    - id: staging
-      branch: staging
-YAML
-  "$REAL_GIT" remote add origin "$TEST_TMP/no-such-remote.git"
+@test "verify-push: refuses a missing remote, naming it without git error text" {
+  "$REAL_GIT" remote remove origin
+  "$REAL_GIT" remote add upstream "$TEST_TMP/no-such-remote.git"
+  rm -f "$STUB_BIN/git"
+  run "$VERIFY_PUSH"
+  [ "$status" -eq 1 ]
+  grep -F "remote 'origin' is not configured" <<<"$output" >/dev/null
+  _assert_no_leak
+
+  GAIA_VERIFY_PUSH_REMOTE=fork run "$VERIFY_PUSH"
+  [ "$status" -eq 1 ]
+  grep -F "remote 'fork' is not configured" <<<"$output" >/dev/null
+  _assert_no_leak
 }
 
+@test "verify-push: a remote value that is not a plain name is refused and never printed" {
+  rm -f "$STUB_BIN/git"
+  for v in "https://bob:s3cret@example.invalid/r.git" "bob-s3cret@example.invalid:r.git" "s3cret/r"; do
+    GAIA_VERIFY_PUSH_REMOTE="$v" run "$VERIFY_PUSH"
+    [ "$status" -eq 1 ]
+    grep -F "GAIA_VERIFY_PUSH_REMOTE is not a remote name" <<<"$output" >/dev/null
+    _absent "$v"
+    _absent "example.invalid"
+    _assert_no_leak
+  done
+}
+
+# finalize halts BEFORE checkpoint when verify fails, and emits the
+# verify-pass log line when verify succeeds. The origin remote comes from
+# setup(); the ls-remote call itself is answered by the git shim.
 @test "finalize.sh: halts on verify failure AND proceeds past verify on success" {
-  _configure_push_target
+  _configure_chain
   GAIA_LSREMOTE_EMPTY=1 run "$FINALIZE"
   [ "$status" -ne 0 ]
-  echo "$output" | grep -Ei "verify-push|push verification" >/dev/null
+  grep -Ei "verify-push|push verification" <<<"$output" >/dev/null
+  _assert_no_finalize_writes
 
   run "$FINALIZE"
-  echo "$output" | grep -F "push verification passed" >/dev/null
+  [ "$status" -eq 0 ]
+  grep -F "push verification passed" <<<"$output" >/dev/null
 }
 
-# Regression: a project with no remote (and so no push step) must finalize.
-# The real ls-remote is used here — no shim answers for a missing origin.
+# Regression: a project with no promotion chain (and so no push step) must
+# finalize, with or without a remote. The real ls-remote is used here.
 @test "finalize.sh: skips push verification when no promotion chain is configured" {
   rm -f "$STUB_BIN/git"
-  export CHECKPOINT_PATH="$TEST_TMP/mem/checkpoints" MEMORY_PATH="$TEST_TMP/mem"
-  mkdir -p "$CHECKPOINT_PATH"
   run "$FINALIZE"
   [ "$status" -eq 0 ]
   grep -F "push verification skipped" <<<"$output" >/dev/null
   grep -F "no promotion chain configured" <<<"$output" >/dev/null
   grep -F "finalize complete" <<<"$output" >/dev/null
-  ! grep -F "push verification failed" <<<"$output" >/dev/null
-  ! grep -F "ls-remote" <<<"$output" >/dev/null
-}
+  _absent "push verification failed"
+  _absent "ls-remote"
 
-@test "finalize.sh: skips push verification when the repository has no origin remote" {
-  mkdir -p .gaia/config
-  cat > .gaia/config/project-config.yaml <<'YAML'
-ci_cd:
-  promotion_chain:
-    - id: staging
-      branch: staging
-YAML
-  rm -f "$STUB_BIN/git"
-  export CHECKPOINT_PATH="$TEST_TMP/mem/checkpoints" MEMORY_PATH="$TEST_TMP/mem"
-  mkdir -p "$CHECKPOINT_PATH"
+  "$REAL_GIT" remote remove origin
+  rm -f "$CHECKPOINT_PATH/gaia-dev-story.yaml" "$MEMORY_PATH/lifecycle-events.jsonl"
   run "$FINALIZE"
   [ "$status" -eq 0 ]
-  grep -F "has no 'origin' remote" <<<"$output" >/dev/null
+  grep -F "no promotion chain configured" <<<"$output" >/dev/null
   grep -F "finalize complete" <<<"$output" >/dev/null
-  ! grep -F "ls-remote" <<<"$output" >/dev/null
+  [ -e "$CHECKPOINT_PATH/gaia-dev-story.yaml" ]
+}
+
+# With a promotion chain and no remote, the branch was never pushed: finalize
+# must refuse instead of closing the story.
+@test "finalize.sh: refuses when a promotion chain is configured and the repository has no remote" {
+  _configure_chain
+  "$REAL_GIT" remote remove origin
+  rm -f "$STUB_BIN/git"
+  run "$FINALIZE"
+  [ "$status" -eq 1 ]
+  grep -F "remote 'origin' is not configured" <<<"$output" >/dev/null
+  grep -F "refusing to finalize" <<<"$output" >/dev/null
+  _absent "push verification skipped"
+  _absent "finalize complete"
+  _assert_no_finalize_writes
+  _assert_no_leak
+}
+
+@test "finalize.sh: refuses when only another remote exists, naming origin" {
+  _configure_chain
+  "$REAL_GIT" remote remove origin
+  "$REAL_GIT" remote add upstream "$TEST_TMP/no-such-remote.git"
+  rm -f "$STUB_BIN/git"
+  run "$FINALIZE"
+  [ "$status" -eq 1 ]
+  grep -F "remote 'origin' is not configured" <<<"$output" >/dev/null
+  _assert_no_finalize_writes
+  _assert_no_leak
+}
+
+@test "finalize.sh: refuses when the custom push remote is missing, naming it" {
+  _configure_chain
+  rm -f "$STUB_BIN/git"
+  GAIA_VERIFY_PUSH_REMOTE=fork run "$FINALIZE"
+  [ "$status" -eq 1 ]
+  grep -F "remote 'fork' is not configured" <<<"$output" >/dev/null
+  _assert_no_finalize_writes
+  _assert_no_leak
+
+  GAIA_VERIFY_PUSH_REMOTE="https://bob:s3cret@example.invalid/r.git" run "$FINALIZE"
+  [ "$status" -eq 1 ]
+  grep -F "GAIA_VERIFY_PUSH_REMOTE is not a remote name" <<<"$output" >/dev/null
+  _absent "example.invalid"
+  _assert_no_finalize_writes
+  _assert_no_leak
+}
+
+# The skip paths stay with verify-push.sh: detached HEAD, a protected branch
+# and GAIA_PUSH_VERIFY=skip finalize even with a chain and no remote.
+@test "finalize.sh: chain and no remote still finalize on detached HEAD / staging / skip override" {
+  _configure_chain
+  "$REAL_GIT" remote remove origin
+  rm -f "$STUB_BIN/git"
+
+  GAIA_PUSH_VERIFY=skip run "$FINALIZE"
+  [ "$status" -eq 0 ]
+  grep -F "finalize complete" <<<"$output" >/dev/null
+
+  "$REAL_GIT" checkout -q -b staging
+  run "$FINALIZE"
+  [ "$status" -eq 0 ]
+  grep -F "finalize complete" <<<"$output" >/dev/null
+
+  "$REAL_GIT" checkout -q --detach HEAD
+  run "$FINALIZE"
+  [ "$status" -eq 0 ]
+  grep -F "finalize complete" <<<"$output" >/dev/null
 }

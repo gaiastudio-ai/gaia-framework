@@ -9,7 +9,7 @@
 # Usage:
 #   subcmd-check-merged.sh <story_key> --commit <sha> --code-tree <dir>
 #                          [--story-file <path>] [--config <yaml>]
-#                          [--out-dir <dir>]
+#                          [--out-dir <dir>] [--run-id <id>] [--round <N>]
 #
 #   --commit      The merged commit to check. The checkout's HEAD must be it.
 #   --code-tree   Top directory of a clean git checkout of that commit.
@@ -17,10 +17,16 @@
 #   --config      Default: project-config.yaml in the project's config directory.
 #   --out-dir     Must be outside the checkout. Default:
 #                 <state dir>/review/test-automate/<story_key>
+#   --run-id      Review run this check belongs to; named in the report.
+#   --round       Number of the review round. From round 2 on the report gets a
+#                 -pass<N> suffix, so the reports of earlier rounds are kept.
 #
 # Output, named per story and per commit:
-#   <out-dir>/<story_key>-<sha>-check-merged-evidence.json
-#   <out-dir>/<story_key>-<sha>-check-merged-report.md
+#   <out-dir>/<story_key>-<sha>-check-merged-evidence.json   (the latest run)
+#   <out-dir>/<story_key>-<sha>-check-merged-report[-pass<N>].md
+#
+# The report names the time and process of its run, so checking the same commit
+# again gives a new report and not a copy of the earlier one.
 #
 # Exit codes:
 #   0  The listed tests ran and passed; the evidence can back a PASSED
@@ -72,11 +78,11 @@ _cm_snapshot() {
   ) | sort
 }
 
-STORY_KEY="" COMMIT="" CODE_TREE="" STORY_FILE="" CONFIG="" OUT_DIR=""
+STORY_KEY="" COMMIT="" CODE_TREE="" STORY_FILE="" CONFIG="" OUT_DIR="" RUN_ID="" ROUND=1
 while [ $# -gt 0 ]; do
   case "$1" in
     -h|--help) _cm_usage; exit 0 ;;
-    --commit|--code-tree|--story-file|--config|--out-dir)
+    --commit|--code-tree|--story-file|--config|--out-dir|--run-id|--round)
       { [ $# -ge 2 ] && [ -n "$2" ]; } || _cm_die "$1 requires a value"
       case "$1" in
         --commit)     COMMIT="$2" ;;
@@ -84,6 +90,8 @@ while [ $# -gt 0 ]; do
         --story-file) STORY_FILE="$2" ;;
         --config)     CONFIG="$2" ;;
         --out-dir)    OUT_DIR="$2" ;;
+        --run-id)     RUN_ID="$2" ;;
+        --round)      ROUND="$2" ;;
       esac
       shift 2 ;;
     -*) _cm_die "unknown argument: $1" ;;
@@ -96,6 +104,8 @@ done
 [[ "$STORY_KEY" =~ ^E[0-9]+-S[0-9]+$ ]] || _cm_die "a story key is required (got '$STORY_KEY')"
 [ -n "$COMMIT" ] || _cm_die "--commit is required"
 [ -n "$CODE_TREE" ] || _cm_die "--code-tree is required"
+[[ "$ROUND" =~ ^[1-9][0-9]*$ ]] || _cm_die "--round must be a positive whole number, got '$ROUND'"
+[[ "$RUN_ID" =~ ^[A-Za-z0-9._-]*$ ]] || _cm_die "--run-id must be letters, digits, dots, dashes or underscores, got '$RUN_ID'"
 command -v jq >/dev/null 2>&1 || _cm_die "jq is required to write the evidence"
 
 [ -d "$CODE_TREE" ] || _cm_die "--code-tree is not a directory: $CODE_TREE"
@@ -213,11 +223,16 @@ else
 fi
 
 EVIDENCE="$OUT_DIR/$STORY_KEY-$HEAD_SHA-check-merged-evidence.json"
-REPORT="$OUT_DIR/$STORY_KEY-$HEAD_SHA-check-merged-report.md"
+_cm_pass_suffix=""
+[ "$ROUND" = 1 ] || _cm_pass_suffix="-pass$ROUND"
+REPORT="$OUT_DIR/$STORY_KEY-$HEAD_SHA-check-merged-report$_cm_pass_suffix.md"
 {
   printf '# Test Automation check of merged story %s\n\n' "$STORY_KEY"
   printf -- '- **Result:** %s: %s\n' "$RESULT" "$REASON"
   printf -- '- **Commit:** %s\n' "$HEAD_SHA"
+  [ -z "$RUN_ID" ] || printf -- '- **Review run:** %s\n' "$RUN_ID"
+  printf -- '- **Review round:** %s\n' "$ROUND"
+  printf -- '- **Checked at:** %s (process %s)\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$$"
   printf -- '- **Code tree:** %s\n' "$CODE_TREE"
   printf -- '- **Story file:** %s\n' "$STORY_FILE"
   printf -- '- **Evidence:** %s\n' "$EVIDENCE"

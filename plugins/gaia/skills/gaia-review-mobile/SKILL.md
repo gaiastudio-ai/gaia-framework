@@ -235,7 +235,19 @@ Verdict mapping:
 
 ### Phase 6 — Output + Gate Update
 
-Generate the report at `.gaia/artifacts/implementation-artifacts/{story_key}-mobile-review.md` containing:
+Resolve the report path via the shared helper. The basename is `mobile-review-{story_key}.md` (type first, no slug, no date suffix; a `-passN` round suffix from round 2 on):
+
+```bash
+# Number of the review round this report belongs to; exit 1 means that no round
+# is recorded yet (round 1). Any other failure must not reuse an earlier name.
+_round_info="$(${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh round-info --story {story_key})" \
+  || [ $? -eq 1 ] \
+  || { echo "cannot read the review round of {story_key} — refusing to write the report" >&2; exit 1; }
+ROUND="$(awk '$1 == "round_ordinal" { print $2 }' <<<"$_round_info")"
+REPORT_PATH="$(${CLAUDE_PLUGIN_ROOT}/scripts/resolve-review-report-path.sh --key {story_key} --type mobile-review --round "${ROUND:-1}")"
+```
+
+Write the report to `$REPORT_PATH`, containing:
 
 - Story key + title
 - Resolved `platforms[]` and `compliance[]`
@@ -253,7 +265,9 @@ Update the Review Gate row via the canonical script:
   --verdict "{PASSED|FAILED|BLOCKED}"
 ```
 
-**Idempotency (AC12):** The skill is idempotent — re-running on the same story overwrites the prior `analysis-results.json` (never appends), overwrites the prior `{story_key}-mobile-review.md` report, and updates the Review Gate row in place via `review-gate.sh` (no duplicate rows, no accumulated evidence).
+**Idempotency.** Re-running on the same story replaces the prior `analysis-results.json` (never appends) and updates the Review Gate row in place via `review-gate.sh` (no duplicate rows).
+
+**Re-run handling.** Reports of earlier rounds are kept. Round 1 has the plain name; round N (N >= 2) is written to `mobile-review-{story_key}-passN.md`. The number comes from `round_ordinal`: the open round, or the next one when the last round is finished. A re-run within the same round, or while no round is recorded, replaces that round's report. The mobile review is not a gate of the findings register, so its report is not recorded there.
 
 After the Review Gate is updated, optionally invoke the composite gate check for human display:
 

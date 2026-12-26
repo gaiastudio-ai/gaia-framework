@@ -4142,3 +4142,268 @@ _kill_probe_group() {
   grep -q '^story=K2 outcome=slot-timeout$' <<<"$ledger" \
     || { echo "K2 was not recorded slot-timeout: $ledger"; return 1; }
 }
+
+# ---------------------------------------------------------------------------
+# Several different declared stacks and no file marker: `next` stops
+# ---------------------------------------------------------------------------
+
+STACK_STOP_RC=12
+
+# _mk_multi_stack_project — a project root declaring typescript and python,
+# without a marker, plus a separate git repo for the worktrees.
+_mk_multi_stack_project() {
+  MS_ROOT="$TEST_TMP/ms-root"
+  MS_IMPL="$MS_ROOT/.gaia/artifacts/implementation-artifacts"
+  mkdir -p "$MS_ROOT/.gaia/config" "$MS_IMPL"
+  printf 'stacks:\n  - name: web\n    language: typescript\n  - name: api\n    language: python\n' \
+    > "$MS_ROOT/.gaia/config/project-config.yaml"
+  MS_REPO="$(_mk_repo "$TEST_TMP/repo")"
+  export PROJECT_ROOT="$MS_ROOT" IMPLEMENTATION_ARTIFACTS="$MS_IMPL"
+  unset GAIA_SHARED_CONFIG GAIA_PPO_DISPATCH_CMD
+  local fdir
+  fdir="$(_ensure_flock)" || { echo "no flock and no python3 to shim it"; return 1; }
+  PATH="$fdir:$PATH"
+}
+
+# _ms_story <key> [stack] — a story file, with a `stack:` only when given.
+_ms_story() {
+  mkdir -p "$MS_IMPL/epic-demo/stories"
+  {
+    printf -- '---\nkey: "%s"\n' "$1"
+    [ -z "${2:-}" ] || printf 'stack: %s\n' "$2"
+    printf -- '---\n\n# Story\n'
+  } > "$MS_IMPL/epic-demo/stories/$1-demo.md"
+}
+
+_ms_plan() {
+  local out
+  out="$(bash "$ORCH" plan --repo "$MS_REPO" --yaml "$MS_YAML" --slots "${1:-2}")"
+  grep -q '^mode=parallel' <<<"$out" || { echo "plan is not parallel: $out"; return 1; }
+}
+
+_ms_next() { run --separate-stderr bash "$ORCH" next; }
+
+# _ms_bounded <seconds> <command...> — run the command and return its exit code;
+# kill it, with everything it started, when it takes longer. macOS has no
+# `timeout`. Job control gives the command its own process group. The watchdog
+# holds none of the caller's descriptors, so `run` does not wait for it.
+_ms_bounded() {
+  local limit="$1" pid dog rc=0
+  shift
+  set -m
+  "$@" &
+  pid=$!
+  (
+    left="$limit"
+    while [ "$left" -gt 0 ]; do
+      sleep 1
+      kill -0 "$pid" || exit 0
+      left=$((left - 1))
+    done
+    kill -9 -- "-$pid"
+  ) >/dev/null 2>&1 3>&- 4>&- &
+  dog=$!
+  set +m
+  wait "$pid" || rc=$?
+  kill -- "-$dog" 2>/dev/null || true
+  wait "$dog" 2>/dev/null || true
+  return "$rc"
+}
+
+# _assert_ms_stopped <key> — non-zero with the resolver's own message and the
+# story key, still parallel, and nothing made for that story.
+_assert_ms_stopped() {
+  local key="$1" want
+  [ "$status" -eq "$STACK_STOP_RC" ] || { echo "expected exit $STACK_STOP_RC, got $status: $output / $stderr"; return 1; }
+  want="$(bash "$PLUGIN_ROOT/scripts/load-stack-persona.sh" --story-file "$MS_IMPL/epic-demo/stories/$key-demo.md" 2>&1 >/dev/null || true)"
+  [ -n "$want" ] || { echo "the resolver gave no message to compare"; return 1; }
+  [[ "$stderr" == *"$want"* ]] || { echo "resolver message not shown: $stderr"; return 1; }
+  [[ "$stderr" == *"story=$key "* ]] || { echo "story key not shown: $stderr"; return 1; }
+  [[ "$output" != *"dispatch story=$key "* ]] || { echo "dispatched: $output"; return 1; }
+  [[ "$output" != *"mode=sequential"* ]] || { echo "switched to sequential: $output"; return 1; }
+  grep -q '^mode=parallel' "$GAIA_SESSION_DIR/ppo/mode" || { echo "mode changed"; return 1; }
+  [ ! -e "$GAIA_SESSION_DIR/ppo/running/$key" ] || { echo "slot left behind"; return 1; }
+  [ ! -e "$GAIA_SESSION_DIR/slots/$key" ] || { echo "slot scratch left behind"; return 1; }
+  [ -z "$(find "$GAIA_SESSION_DIR/registry" -name "*$key*" 2>/dev/null)" ] || { echo "teammate left behind"; return 1; }
+  [ "$(head -n 1 "$GAIA_SESSION_DIR/ppo/pending")" = "$key" ] || { echo "not at the head of the queue"; return 1; }
+}
+
+@test "next stops on several different stacks without a marker and leaves nothing behind" {
+  _mk_multi_stack_project
+  MS_YAML="$(_mk_yaml "$TEST_TMP/s.yaml" K1:1 K2:1)"
+  _ms_story K1; _ms_story K2 bash
+  _ms_plan
+  local before after
+  before="$(git -C "$MS_REPO" worktree list; git -C "$MS_REPO" branch --list)"
+  _ms_next
+  _assert_ms_stopped K1
+  [[ "$output" != *"dispatch story="* ]] || { echo "a later story passed the stopped one: $output"; return 1; }
+  after="$(git -C "$MS_REPO" worktree list; git -C "$MS_REPO" branch --list)"
+  [ "$before" = "$after" ] || { echo "worktree or branch left behind: $after"; return 1; }
+}
+
+@test "after a stop, a stack value in the story or a marker lets next dispatch it" {
+  _mk_multi_stack_project
+  MS_YAML="$(_mk_yaml "$TEST_TMP/s.yaml" K1:1 K2:1)"
+  _ms_story K1; _ms_story K2
+  _ms_plan
+  _ms_next
+  _assert_ms_stopped K1
+  _ms_story K1 python
+  _ms_next
+  _assert_ms_stopped K2
+  [[ "$output" == *"dispatch story=K1 phase=1 persona=python-dev "* ]] || { echo "K1 not dispatched: $output"; return 1; }
+  : > "$MS_ROOT/go.mod"
+  _ms_next
+  [ "$status" -eq 0 ] || { echo "exit $status: $stderr"; return 1; }
+  [[ "$output" == *"dispatch story=K2 phase=1 persona=go-dev "* ]] || { echo "K2 not dispatched: $output"; return 1; }
+}
+
+@test "a story admitted before the stop stays recorded and can be completed" {
+  _mk_multi_stack_project
+  MS_YAML="$(_mk_yaml "$TEST_TMP/s.yaml" K1:1 K2:1)"
+  _ms_story K1 bash; _ms_story K2
+  _ms_plan
+  _ms_next
+  _assert_ms_stopped K2
+  [[ "$output" == *"dispatch story=K1 phase=1 persona=bash-dev "* ]] || { echo "K1 dispatch line lost: $output"; return 1; }
+  [ -f "$GAIA_SESSION_DIR/ppo/running/K1" ] || { echo "K1 not recorded as running"; return 1; }
+  # A second call before the fix stops again and does not disturb K1.
+  _ms_next
+  _assert_ms_stopped K2
+  [ -f "$GAIA_SESSION_DIR/ppo/running/K1" ] || { echo "K1 lost by the second stop"; return 1; }
+  run bash "$ORCH" record K1 "done"
+  [ "$status" -eq 0 ] || { echo "record failed: $output"; return 1; }
+  [ ! -e "$GAIA_SESSION_DIR/ppo/running/K1" ] || { echo "K1 still running after record"; return 1; }
+  run bash "$ORCH" report
+  [[ "$output" == *"story=K1 outcome=done"* ]] || { echo "K1 outcome not recorded: $output"; return 1; }
+}
+
+@test "the stop keeps an existing worktree of the resumed story" {
+  _mk_multi_stack_project
+  MS_YAML="$(_mk_yaml "$TEST_TMP/s.yaml" K1:1 K2:1)"
+  _ms_story K1; _ms_story K2 bash
+  # shellcheck disable=SC1090
+  . "$WT_LIB"
+  local wt; wt="$(worktree_create "$MS_REPO" K1 story-k1)"
+  [ -d "$wt" ] || { echo "fixture worktree missing"; return 1; }
+  printf 'work\n' > "$wt/unsaved.txt"
+  _ms_plan
+  _ms_next
+  _assert_ms_stopped K1
+  [ -f "$wt/unsaved.txt" ] || { echo "the existing worktree was removed"; return 1; }
+}
+
+@test "the stop follows the resolver's reason token, not the wording around it" {
+  _mk_multi_stack_project
+  MS_YAML="$(_mk_yaml "$TEST_TMP/s.yaml" K1:1)"
+  _ms_story K1
+  _ms_plan 2
+  local copy="$TEST_TMP/plugin-copy"
+  mkdir -p "$copy"
+  cp -R "$PLUGIN_ROOT/scripts" "$PLUGIN_ROOT/agents" "$PLUGIN_ROOT/knowledge" "$copy/"
+  # The token inside other text, with another script name and punctuation.
+  printf '#!/usr/bin/env bash\nprintf "persona lookup stopped (%%s) reason=several-stacks-no-marker\\n" x >&2\nexit 2\n' \
+    > "$copy/scripts/load-stack-persona.sh"
+  run --separate-stderr bash "$copy/scripts/phase-parallel-orchestrator.sh" next
+  [ "$status" -eq "$STACK_STOP_RC" ] || { echo "exit $status: $output / $stderr"; return 1; }
+  [[ "$stderr" == *"persona lookup stopped"* ]] || { echo "message not shown: $stderr"; return 1; }
+  # A longer word that only starts like the token is not the token.
+  printf '#!/usr/bin/env bash\nprintf "note: reason=several-stacks-no-marker-found x\\n" >&2\nexit 2\n' \
+    > "$copy/scripts/load-stack-persona.sh"
+  run --separate-stderr bash "$copy/scripts/phase-parallel-orchestrator.sh" next
+  [ "$status" -eq 0 ] || { echo "exit $status: $output / $stderr"; return 1; }
+  [[ "$output" == *"dispatch story=K1 phase=1 persona=bash-dev "* ]] || { echo "not dispatched: $output"; return 1; }
+}
+
+@test "the stop gives an unused ledger grant back" {
+  _mk_multi_stack_project
+  MS_YAML="$(_mk_yaml "$TEST_TMP/s.yaml" K1:1 K2:1)"
+  _ms_story K1; _ms_story K2
+  _ms_plan
+  # Run a copy of the scripts whose ledger only logs its calls.
+  local copy="$TEST_TMP/plugin-copy"
+  mkdir -p "$copy"
+  cp -R "$PLUGIN_ROOT/scripts" "$PLUGIN_ROOT/agents" "$PLUGIN_ROOT/knowledge" "$copy/"
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$1" >> "%s"\n' "$TEST_TMP/ledger.log" \
+    > "$copy/scripts/concurrent-resource-ledger.sh"
+  chmod +x "$copy/scripts/concurrent-resource-ledger.sh"
+  export GAIA_LEDGER_SPRINT=test-sprint GAIA_LEDGER_PID=$$
+  run bash "$copy/scripts/phase-parallel-orchestrator.sh" next
+  [ "$status" -eq "$STACK_STOP_RC" ] || { echo "exit $status: $output"; return 1; }
+  [ "$(tr '\n' ' ' < "$TEST_TMP/ledger.log")" = "claim release " ] \
+    || { echo "grant not released: $(cat "$TEST_TMP/ledger.log")"; return 1; }
+}
+
+@test "every other case without a persona still uses bash-dev and logs it" {
+  _mk_multi_stack_project
+  MS_YAML="$(_mk_yaml "$TEST_TMP/s.yaml" K1:1 K2:1)"
+
+  # No story file: K1. An unknown stack: K2.
+  _ms_story K2 nonsense
+  _ms_plan
+  _ms_next
+  [ "$status" -eq 0 ] || { echo "exit $status: $stderr"; return 1; }
+  [[ "$output" == *"dispatch story=K1 phase=1 persona=bash-dev "* ]] || { echo "no story file: $output"; return 1; }
+  [[ "$output" == *"dispatch story=K2 phase=1 persona=bash-dev "* ]] || { echo "unknown stack: $output"; return 1; }
+  [[ "$stderr" == *"no persona resolved for <unknown story file> — defaulting to bash-dev"* ]] || { echo "not logged: $stderr"; return 1; }
+  [[ "$stderr" == *"K2-demo.md — defaulting to bash-dev"* ]] || { echo "not logged: $stderr"; return 1; }
+
+  # No declared stack and no marker.
+  export GAIA_SESSION_DIR="$TEST_TMP/session2"; mkdir -p "$GAIA_SESSION_DIR"
+  MS_YAML="$(_mk_yaml "$TEST_TMP/s2.yaml" K3:1 K4:1)"
+  _ms_story K3; _ms_story K4
+  printf 'project_name: demo\n' > "$MS_ROOT/.gaia/config/project-config.yaml"
+  _ms_plan
+  _ms_next
+  [ "$status" -eq 0 ] || { echo "exit $status: $stderr"; return 1; }
+  [[ "$output" == *"dispatch story=K3 phase=1 persona=bash-dev "* ]] || { echo "nothing declared: $output"; return 1; }
+  [[ "$stderr" == *"K3-demo.md — defaulting to bash-dev"* ]] || { echo "not logged: $stderr"; return 1; }
+}
+
+@test "several stacks with a marker but no persona file: bash-dev, no stop" {
+  _mk_multi_stack_project
+  : > "$MS_ROOT/go.mod"
+  MS_YAML="$(_mk_yaml "$TEST_TMP/s.yaml" K1:1 K2:1)"
+  _ms_story K1; _ms_story K2 bash
+  local copy="$TEST_TMP/plugin-copy"
+  mkdir -p "$copy"
+  cp -R "$PLUGIN_ROOT/scripts" "$PLUGIN_ROOT/agents" "$PLUGIN_ROOT/knowledge" "$copy/"
+  rm -f "$copy/agents/go-dev.md"
+  _ms_plan
+  run --separate-stderr bash "$copy/scripts/phase-parallel-orchestrator.sh" next
+  [ "$status" -eq 0 ] || { echo "exit $status: $stderr"; return 1; }
+  [[ "$output" == *"dispatch story=K1 phase=1 persona=bash-dev "* ]] || { echo "no fallback: $output"; return 1; }
+  [[ "$stderr" == *"K1-demo.md — defaulting to bash-dev"* ]] || { echo "not logged: $stderr"; return 1; }
+}
+
+@test "the one-process run finishes admitted stories, then exits with the stop" {
+  _mk_multi_stack_project
+  MS_YAML="$(_mk_yaml "$TEST_TMP/s.yaml" K1:1 K3:1 K2:1)"
+  _ms_story K1 bash; _ms_story K3 bash; _ms_story K2
+  printf '#!/usr/bin/env bash\n[ "$1" != K3 ] || sleep 1\nprintf "%%s\\n" "$1" >> "%s"\n' "$TEST_TMP/driven.log" > "$TEST_TMP/hook.sh"
+  chmod +x "$TEST_TMP/hook.sh"
+  export GAIA_PPO_DISPATCH_CMD="$TEST_TMP/hook.sh"
+  # The driver path starts each hook through `timeout`. Where that is missing
+  # (macOS), stand in one without a limit: these hooks end by themselves.
+  if ! command -v timeout >/dev/null 2>&1; then
+    mkdir -p "$TEST_TMP/timeout-bin"
+    printf '#!/usr/bin/env bash\nshift\nexec "$@"\n' > "$TEST_TMP/timeout-bin/timeout"
+    chmod +x "$TEST_TMP/timeout-bin/timeout"
+    PATH="$TEST_TMP/timeout-bin:$PATH"
+  fi
+  run --separate-stderr _ms_bounded 60 bash "$ORCH" --repo "$MS_REPO" --yaml "$MS_YAML" --slots 3
+  _assert_ms_stopped K2
+  [ "$(sort "$TEST_TMP/driven.log" | tr '\n' ' ')" = "K1 K3 " ] || { echo "driven: $(cat "$TEST_TMP/driven.log")"; return 1; }
+  run bash "$ORCH" report
+  [[ "$output" == *"story=K1 outcome=done"* ]] || { echo "K1 not completed: $output"; return 1; }
+  [[ "$output" == *"story=K3 outcome=done"* ]] || { echo "K3 not completed: $output"; return 1; }
+}
+
+@test "the one-process run without a driver exits with the stop too" {
+  _mk_multi_stack_project
+  MS_YAML="$(_mk_yaml "$TEST_TMP/s.yaml" K1:1 K2:1)"
+  _ms_story K1; _ms_story K2
+  run --separate-stderr bash "$ORCH" --repo "$MS_REPO" --yaml "$MS_YAML" --slots 2
+  _assert_ms_stopped K1
+}

@@ -1,14 +1,10 @@
-# Fixture: re-run-different-verdict (EC-8)
+# Fixture: re-run-different-verdict
 
-Covers the re-run-with-different-verdict overwrite case: first run produces verdict=PASSED, second run produces verdict=FAILED — the parent overwrites the existing review file (no append, no version-suffix). The bats coverage for this case is structural (SKILL.md prescribes overwrite semantics) and is exercised by the `AC-EC8` SKILL.md regex assertion in `gaia-code-review.bats`. Live overwrite behavior is exercised end-to-end in CI integration tests.
-
-## Inputs
-
-- `first-run/analysis-results.json` — passing run (status=passed across all checks)
-- `second-run/analysis-results.json` — failing run (status=failed for tsc with blocking finding)
+Covers a re-run in a later review round with a different verdict: round 1 gives PASSED, round 2 gives FAILED. The report of round 1 is kept. `gaia-code-review.bats` checks the rule in the skill text; `review-report-rounds.bats` runs the skill's path block for both rounds.
 
 ## Expected
 
-- Parent writes to `docs/implementation-artifacts/code-review-E<NN>-S<NNN>.md` on first run with verdict=APPROVE.
-- Parent OVERWRITES the same path on second run with verdict=REQUEST_CHANGES.
-- review-gate.sh row reflects latest verdict only (FAILED).
+- Round 1 writes `code-review-{key}.md` with verdict APPROVE.
+- Round 2 writes `code-review-{key}-pass2.md` with verdict REQUEST_CHANGES, and `code-review-{key}.md` is unchanged.
+- A re-run within round 2 replaces `code-review-{key}-pass2.md`.
+- The Review Gate has one Code Review row: FAILED, pointing at the round 2 report.

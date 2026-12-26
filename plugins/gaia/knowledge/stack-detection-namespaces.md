@@ -7,7 +7,7 @@ the technology ecosystem — and they serve different purposes:
 
 | Namespace | Examples | Used by |
 |---|---|---|
-| **Ecosystem name** | `python`, `go`, `embedded`, `node`, `angular` | `detect-signals.sh` — emitted in the `stacks[].name` JSON field |
+| **Ecosystem name** | `python`, `go`, `embedded`, `node`, `angular` | `detect-signals.sh` — written to `stacks[].name`, or to `stacks[].language` in its proposal draft |
 | **Canonical persona token** | `python-dev`, `go-dev`, `embedded-dev`, `ts-dev`, `angular-dev` | `load-stack-persona.sh` — resolved to an agent `.md` file |
 
 The ecosystem name is the raw signal produced by file-marker detection. The
@@ -16,11 +16,22 @@ pipeline, story frontmatter, and agent routing all use.
 
 ## Mapping
 
-`load-stack-persona.sh` maps from persona token to agent filename. The ecosystem
-name produced by `detect-signals.sh` is used separately to populate
-`stacks[].name` in `project-config.yaml`; a higher-level caller (such as
-`/gaia-config-stack`) maps it to the persona token when a dev agent needs to be
-selected.
+`load-stack-persona.sh` maps a persona token to an agent filename. It also maps
+the language declared in `stacks[].language` of `project-config.yaml` (for
+example `typescript`, `node` or `bash`) to a persona token. It never reads
+`stacks[].name`.
+
+`detect-signals.sh` writes ecosystem names in two different places:
+
+- Detection and `--merge-into` write them to `stacks[].name`, with no
+  `language`.
+- Only the proposal draft (`--stacks-path-mode proposal`) writes them to
+  `stacks[].language`.
+
+A config whose stacks were filled in by `--merge-into` therefore declares no
+language and has no configured persona: the file markers decide, and one note on
+stderr says that the language is missing. Add `language:` to the stack entry
+(for example with `/gaia-config-stack`) to choose the persona from the config.
 
 Selected mappings:
 
@@ -41,7 +52,8 @@ resolved only through:
 
 - An explicit `--stack bash-dev` flag passed to `load-stack-persona.sh`
 - A `stack: bash-dev` field in a story's YAML frontmatter
-- A `project.stack: bash-dev` field in `project-config.yaml`
+- `language: bash` on the declared stack in `project-config.yaml`
+  (`stacks[].language`)
 
 `detect-signals.sh` includes a note in its source code documenting this
 explicit-only behaviour so that contributors adding a new bash auto-detect

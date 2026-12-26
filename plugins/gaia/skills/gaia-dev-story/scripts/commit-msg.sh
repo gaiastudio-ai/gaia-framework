@@ -13,6 +13,15 @@
 #
 #   Story: <story_key>
 #
+# A title that does not start with a lowercase letter gets a verb in front
+# (`feat: wire Login page`).
+#
+# The subject is at most 72 bytes. A longer one is shortened at the end of the
+# last whole word that fits, or inside the first title word when that word
+# alone is too long, but never inside a UTF-8 character. The type, the scope,
+# the verb and some title text are always kept. A shortened subject carries no
+# marker: nothing in it shows that text is missing.
+#
 # Type mapping (from frontmatter `type:` field):
 #   feature  -> feat
 #   bug      -> fix
@@ -32,7 +41,8 @@
 #
 # Exit codes:
 #   0 — success; message printed on stdout.
-#   1 — usage error / missing file / invalid scope.
+#   1 — usage error / missing file / invalid scope, or a scope
+#       so long that no title text fits in the subject.
 #   2 — malformed frontmatter / missing required field (key or title).
 
 set -euo pipefail
@@ -299,54 +309,90 @@ if [ -z "$TITLE_ONELINE" ]; then
   die_parse "title is empty after stripping the story key — provide a meaningful title"
 fi
 
-# --- Subject body: prepend lowercase verb when needed ---------------------
+# --- Subject prefix: type, scope, and a lowercase verb when needed --------
 #
-# Skip the prefix when the title already starts with a lowercase ASCII verb
+# Skip the verb when the title already starts with a lowercase ASCII letter
 # (so re-running on `wire X` does not produce `wire wire X`). Otherwise
-# always prepend `<VERB> ` so the subject body's first character is
+# always put `<VERB> ` in front so the first character after the type is
 # lowercase — that is what commitlint's `subject-case` rule cares about.
 #
 # Detection: `[[ "$TITLE_ONELINE" =~ ^[a-z] ]]` — strict ASCII lower-case
-# regex. Anything else (uppercase, digit, symbol, empty) gets the prefix.
-if [[ "$TITLE_ONELINE" =~ ^[a-z] ]]; then
-  SUBJECT_BODY="$TITLE_ONELINE"
-else
-  SUBJECT_BODY="$VERB $TITLE_ONELINE"
+# regex. Anything else (uppercase, digit, symbol) gets the verb.
+SUBJECT_PREFIX="$PREFIX"
+if [ -n "$SCOPE" ]; then
+  SUBJECT_PREFIX="${SUBJECT_PREFIX}(${SCOPE})"
+fi
+SUBJECT_PREFIX="${SUBJECT_PREFIX}: "
+if ! [[ "$TITLE_ONELINE" =~ ^[a-z] ]]; then
+  SUBJECT_PREFIX="${SUBJECT_PREFIX}${VERB} "
 fi
 
-# --- Subject construction + 72-char cap -----------------------------------
+# --- 72-byte cap ----------------------------------------------------------
 #
-# Build the subject and cap it at 72 chars. bash parameter expansion is
-# byte-based; LC_ALL=C is set so length math is consistent.
-#
-# An over-long subject is cut at the last word boundary that fits, never in
-# the middle of a word. Only when the body holds no space inside the limit
-# (one very long word) does the cut fall back to the hard 72-char limit.
-if [ -n "$SCOPE" ]; then
-  SUBJECT_HEAD="$(printf '%s(%s): ' "$PREFIX" "$SCOPE")"
-else
-  SUBJECT_HEAD="$(printf '%s: ' "$PREFIX")"
-fi
-SUBJECT="${SUBJECT_HEAD}${SUBJECT_BODY}"
-if [ "${#SUBJECT}" -gt 72 ]; then
-  CUT="${SUBJECT:0:72}"
-  if [ "${SUBJECT:72:1}" != " " ]; then
-    # The limit falls inside a word: drop that partial word, but only when
-    # a space after the type prefix leaves some body text behind.
-    BODY_PART="${CUT:${#SUBJECT_HEAD}}"
-    case "$BODY_PART" in
-      *" "*) CUT="${CUT% *}" ;;
-    esac
-  fi
-  # Trim trailing whitespace and dangling separators left by the cut.
+# LC_ALL=C is set, so lengths and offsets below are bytes. Only the title is
+# ever shortened; the prefix stays whole.
+
+# Print the text without trailing whitespace and dangling separators.
+_trim_cut_end() {
+  local s="$1"
   while :; do
-    case "$CUT" in
-      *" "|*","|*";"|*":"|*"-") CUT="${CUT%?}" ;;
+    case "$s" in
+      *" "|*","|*";"|*":"|*"-") s="${s%?}" ;;
       *) break ;;
     esac
   done
-  SUBJECT="$CUT"
+  printf '%s' "$s"
+}
+
+# Print the title shortened to at most <room> bytes (nothing when no
+# character fits). The title must be longer than <room>.
+_shorten_title() {
+  local title="$1" room="$2" cut whole back=0
+  cut="${title:0:$room}"
+
+  # Prefer whole words: drop the partial word at the end, if there is one.
+  whole="$cut"
+  if [ "${title:$room:1}" != " " ]; then
+    case "$cut" in
+      *" "*) whole="${cut% *}" ;;
+      *) whole="" ;;
+    esac
+  fi
+  whole="$(_trim_cut_end "$whole")"
+  case "$whole" in
+    # At least one letter, digit or non-ASCII character: a word is left.
+    *[A-Za-z0-9]*|*[$'\x80'-$'\xff']*) printf '%s' "$whole"; return 0 ;;
+  esac
+
+  # The first word alone does not fit: cut inside it. When the first byte left
+  # out continues a UTF-8 character, back up to where that character starts (at
+  # most 3 bytes; more means the title is not UTF-8, and the cut stays).
+  while [ "$back" -lt 4 ] && [ "$back" -lt "$room" ]; do
+    case "${title:$((room - back)):1}" in
+      [$'\x80'-$'\xbf']) back=$((back + 1)) ;;
+      *) break ;;
+    esac
+  done
+  if [ "$back" -lt 4 ]; then
+    cut="${title:0:$((room - back))}"
+  fi
+  whole="$(_trim_cut_end "$cut")"
+  # A title made of separators only keeps them.
+  printf '%s' "${whole:-$cut}"
+}
+
+if [ "$((${#SUBJECT_PREFIX} + ${#TITLE_ONELINE}))" -gt 72 ]; then
+  TITLE_ROOM=$((72 - ${#SUBJECT_PREFIX}))
+  if [ "$TITLE_ROOM" -gt 0 ]; then
+    TITLE_ONELINE="$(_shorten_title "$TITLE_ONELINE" "$TITLE_ROOM")"
+  else
+    TITLE_ONELINE=""
+  fi
+  if [ -z "$TITLE_ONELINE" ]; then
+    die_usage "scope leaves no room for the title in a 72-byte subject: $SCOPE"
+  fi
 fi
+SUBJECT="${SUBJECT_PREFIX}${TITLE_ONELINE}"
 
 # --- Emit ----------------------------------------------------------------
 #

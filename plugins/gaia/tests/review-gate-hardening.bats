@@ -423,7 +423,7 @@ _extract_code_review_link() {
 
   run bash "$SCRIPT" update \
     --story "$STORY_KEY" \
-    --gate "Test Review" \
+    --gate "QA Tests" \
     --verdict PASSED \
     --report "$report" \
     --execution-evidence "$ev_file"
@@ -666,10 +666,10 @@ _extract_code_review_link() {
 }
 
 # ---------------------------------------------------------------------------
-# Template-path report wins over pass-suffixed fallback
+# The latest round's report wins over the plain round 1 name
 # ---------------------------------------------------------------------------
 
-@test "template path report wins when both template and passN exist" {
+@test "passN report wins over the plain round 1 name, which is used when alone" {
   bash "$SCRIPT" update \
     --story "$STORY_KEY" \
     --gate "Code Review" \
@@ -687,27 +687,27 @@ _extract_code_review_link() {
   summary_file="$(echo "$output" | tail -1)"
   local link
   link="$(_extract_code_review_link "$summary_file")"
-  # Template path must win — basename has no -pass suffix.
-  [ "$(basename "$link")" = "code-review-${STORY_KEY}.md" ]
+  # Round 2 is the latest round.
+  [ "$(basename "$link")" = "code-review-${STORY_KEY}-pass2.md" ]
   [ -f "$link" ]
 
-  # Remove the template path — passN should now be linked.
-  rm "$template_report"
+  # With round 1 alone, the plain name is linked.
+  rm "$ART/code-review-${STORY_KEY}-pass2.md"
   run bash "$SUMMARY" --story "$STORY_KEY"
   [ "$status" -eq 0 ]
   summary_file="$(echo "$output" | tail -1)"
   link="$(_extract_code_review_link "$summary_file")"
-  [ "$(basename "$link")" = "code-review-${STORY_KEY}-pass2.md" ]
+  [ "$(basename "$link")" = "code-review-${STORY_KEY}.md" ]
 }
 
-@test "reviews/ subdir report wins over flat passN" {
+@test "flat passN wins over a round 1 report in reviews/, and reviews/ wins with a later round" {
   bash "$SCRIPT" update \
     --story "$STORY_KEY" \
     --gate "Code Review" \
     --verdict PASSED \
     --report-missing-reason "seeding gate"
 
-  # Create a reviews/ canonical copy AND a flat passN — reviews/ must win.
+  # A round 1 report in reviews/ and a flat round 3 report: the later round wins.
   local reviews_dir="$ART/epic-E900/${STORY_KEY}-fixture/reviews"
   mkdir -p "$reviews_dir"
   _write_report "$reviews_dir/code-review-${STORY_KEY}.md"
@@ -719,9 +719,13 @@ _extract_code_review_link() {
   summary_file="$(echo "$output" | tail -1)"
   local link
   link="$(_extract_code_review_link "$summary_file")"
-  # reviews/ canonical copy must win over flat passN — basename has no -pass suffix.
-  [ "$(basename "$link")" = "code-review-${STORY_KEY}.md" ]
-  [[ "$link" == */reviews/* ]]
+  [ "$link" = "$ART/code-review-${STORY_KEY}-pass3.md" ]
+
+  _write_report "$reviews_dir/code-review-${STORY_KEY}-pass4.md"
+  run bash "$SUMMARY" --story "$STORY_KEY"
+  [ "$status" -eq 0 ]
+  link="$(_extract_code_review_link "$(echo "$output" | tail -1)")"
+  [ "$link" = "$reviews_dir/code-review-${STORY_KEY}-pass4.md" ]
 }
 
 @test "pass2 vs pass10 ordering in reviews/ subdir picks pass10" {

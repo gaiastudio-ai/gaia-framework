@@ -481,6 +481,30 @@ _compute_overall_status() {
 
 # ---------- Renderer ----------
 
+# _latest_round_report <impl dir> <key> <basename> — print the report of the
+# latest review round: the highest <name>-pass<N>.md, else the plain <name>.md
+# (round 1). Looks in the flat directory and in the story's reviews/ directory;
+# the flat file wins when both hold the same round. Digits only after "-pass", so
+# a draft like -pass1-draft.md is never picked. Prints nothing when none exists.
+_latest_round_report() {
+  local impl="$1" key="$2" stem="${3%.md}"
+  {
+    find "$impl" -maxdepth 1 -type f \( -name "${stem}.md" -o -name "${stem}-pass*.md" \) -print 2>/dev/null || true
+    find "$impl" -type f -path "*/${key}-*/reviews/*" \( -name "${stem}.md" -o -name "${stem}-pass*.md" \) -print 2>/dev/null | sort || true
+  } | awk -v stem="$stem" '
+    {
+      name = $0; sub(/^.*\//, "", name)
+      rest = substr(name, length(stem) + 1)
+      if (rest == ".md") n = 1
+      else if (rest ~ /^-pass[0-9]+\.md$/) n = substr(rest, 6) + 0
+      else next
+      # A suffixed report wins over the plain one, also as -pass1.
+      rank = 2 * n + (rest != ".md")
+      if (rank > best) { best = rank; path = $0 }
+    }
+    END { if (path != "") print path }'
+}
+
 _render_summary() {
   local key="$1" date="$2" overall="$3" out="$4"
 
@@ -522,52 +546,15 @@ _render_summary() {
     esac
     case "$verdict_here" in
       PASSED|FAILED)
-        local found=0
-        [ -f "$abs_rp" ] && found=1
-        # Accept the report at the per-story reviews/ home too
-        # (epic-*/{key}-{slug}/reviews/<basename>), the new canonical location.
-        if [ "$found" -eq 0 ]; then
-          local _bn="${CANONICAL_REPORT_BASENAMES[$idx]//\{key\}/$key}"
-          local _hit
-          _hit="$(find "$__impl_artifacts" -type f -path "*/${key}-*/reviews/${_bn}" -print 2>/dev/null | head -1)"
-          if [ -n "$_hit" ] && [ -f "$_hit" ]; then
-            found=1
-            report_actual_paths[$idx]="$_hit"
-          fi
-        fi
-        # Accept pass-suffixed reports (e.g. code-review-{key}-pass2.md) at
-        # either the flat impl_artifacts/ location or the per-story reviews/
-        # subdir. The suffix convention is -passN.md (digits only after
-        # "pass", immediately followed by ".md") so that drafts like
-        # -pass1-draft.md are not matched. Among candidates, the highest
-        # pass number wins (pass10 > pass2).
-        if [ "$found" -eq 0 ]; then
-          local _base_no_ext="${_bn%.md}"
-          local _pass_hit
-          # Flat layout: {impl_artifacts}/<type>-{key}-passN.md
-          # grep filters to exactly -pass<digits>.md (no drafts); the
-          # sed/sort pipeline picks the highest pass number numerically.
-          # The `|| true` absorbs grep's exit 1 when no line matches
-          # (pipefail would otherwise kill the script).
-          _pass_hit="$(find "$__impl_artifacts" -maxdepth 1 -type f -name "${_base_no_ext}-pass*.md" -print 2>/dev/null \
-            | { grep -E "/${_base_no_ext}-pass[0-9]+\.md\$" || true; } \
-            | sed 's/.*-pass\([0-9][0-9]*\)\.md$/\1 &/' | sort -t' ' -k1 -n -r | head -1 | cut -d' ' -f2-)"
-          if [ -n "$_pass_hit" ] && [ -f "$_pass_hit" ]; then
-            found=1
-            report_actual_paths[$idx]="$_pass_hit"
-          fi
-        fi
-        if [ "$found" -eq 0 ]; then
-          local _base_no_ext="${_bn%.md}"
-          local _pass_hit
-          # Per-story reviews/ subdir: epic-*/{key}-*/reviews/<type>-{key}-passN.md
-          _pass_hit="$(find "$__impl_artifacts" -type f -path "*/${key}-*/reviews/${_base_no_ext}-pass*.md" -print 2>/dev/null \
-            | { grep -E "/${_base_no_ext}-pass[0-9]+\.md\$" || true; } \
-            | sed 's/.*-pass\([0-9][0-9]*\)\.md$/\1 &/' | sort -t' ' -k1 -n -r | head -1 | cut -d' ' -f2-)"
-          if [ -n "$_pass_hit" ] && [ -f "$_pass_hit" ]; then
-            found=1
-            report_actual_paths[$idx]="$_pass_hit"
-          fi
+        # The latest review round's report, at either home. The flat path stays
+        # as written in the template when it is the only one.
+        local found=0 _hit
+        _hit="$(_latest_round_report "$__impl_artifacts" "$key" "${CANONICAL_REPORT_BASENAMES[$idx]//\{key\}/$key}")"
+        if [ -n "$_hit" ] && [ -f "$_hit" ]; then
+          found=1
+          report_actual_paths[$idx]="$_hit"
+        elif [ -f "$abs_rp" ]; then
+          found=1
         fi
         if [ "$found" -eq 0 ]; then
           report_missing_idx="${report_missing_idx}${idx},"

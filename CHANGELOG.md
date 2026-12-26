@@ -9,6 +9,103 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
 
 ## [Unreleased]
 
+### Review reports of earlier rounds are kept
+
+#### Changed
+- From the second review round on, each per-story review report gets a round
+  suffix, for example `code-review-<key>-pass2.md`, instead of replacing the
+  report of the round before. The first round keeps the plain name. A re-run
+  within one round still replaces that round's report.
+- `resolve-review-report-path.sh` accepts `--round <N>`, and
+  `register-write.sh round-info` prints `round_ordinal`, the number of the
+  round a report written now belongs to.
+- The review summary links the latest round's report of each gate, and the
+  retrospective counts each gate once per story.
+- **The mobile review report is now named `mobile-review-<key>.md`** (before:
+  `<key>-mobile-review.md`).
+
+#### Fixed
+- Checking the same merged commit again in a later review round wrote a report
+  identical to the first one, so the round could not record it ("report already
+  recorded on another round"). The `--check-merged` report now names its run,
+  and takes `--run-id` and `--round`. Reusing an old report is still refused.
+
+### The stack declared in the project config chooses the developer persona
+
+#### Changed
+- The persona lookup now reads `stacks[].language` from `project-config.yaml`
+  (for example `typescript` gives the TypeScript developer). `--stack` and the
+  story's `stack:` field still come first; the file markers are used only when
+  the config gives no single answer. Before, the configured stack was never
+  used, and a project without file markers got exit 2. The developer in
+  `/gaia-dev-story` and the reviewer in the review skills can change for
+  projects whose configured language differs from their file markers.
+- **React Native projects that declare `language: TypeScript` now get the
+  TypeScript developer instead of the mobile developer**, which also changes
+  the tools the mobile review uses. To keep the mobile developer, set
+  `stack: mobile-dev` in the story file, or pass `--stack mobile-dev` to the
+  lookup.
+- When the project config cannot be read or is not valid YAML, the file markers
+  decide, and one line on stderr names the file and the problem.
+
+### Shortened commit subjects keep a title word; unsupported stack languages are named
+
+#### Changed
+- When no declared stack has a language with a developer persona (for example
+  only `rust`, or a stack entry without `language:`), the persona lookup still
+  uses the file markers, and one line on stderr now names the language or says
+  that it is missing. Before, it was skipped without a note.
+- The declared languages `java-maven` and `java-gradle` now give the Java
+  developer, and `c` and `cpp` the embedded developer.
+- The commit-message helper refuses a `--scope` that is so long that no title
+  text fits in the 72-byte subject. Before, it cut the scope itself.
+
+#### Fixed
+- A commit subject no longer shrinks to `feat: wire` when the first title word
+  is too long for the 72-byte limit; that word is cut instead.
+- A cut inside a word no longer splits a multibyte character, so the subject
+  stays valid UTF-8.
+- A parallel `/gaia-run-sprint` recognises an undecidable developer persona by
+  a fixed reason word instead of the full message text, so a reworded message
+  can no longer bring back the silent fallback to the Bash developer.
+
+### Several declared stacks: the file markers choose the developer persona
+
+#### Changed
+- When a project declares stacks that map to different developer personas, or a
+  supported language next to an unsupported or missing one, the file markers
+  in the project root now choose the persona (`go.mod` gives the Go developer),
+  and one line on stderr says so. Before, the first declared stack was used
+  without a note when no marker matched a declared stack. One declared stack,
+  or several that share one persona, work as before.
+- **Projects with several different stacks and no file marker in the project
+  root now get exit 2** from the persona lookup, so `/gaia-dev-story` and the
+  review skills stop instead of using the first declared stack. To choose the
+  developer, set `stack:` in the story file, or pass `--stack` to the lookup.
+- A parallel `/gaia-run-sprint` stops in that same case, with the same message,
+  instead of using the Bash developer. `next` exits 12 and names the story;
+  nothing is created for it, running stories continue, and after `stack:` is
+  set (or a marker is added) the next call dispatches it.
+
+#### Fixed
+- Without `yq`, the lookup now also reads a `stacks:` list that is not
+  indented, and only the `language:` of the stack entry itself.
+
+### Dev-story finalize refuses when the push remote is missing
+
+#### Fixed
+- With a promotion chain configured, `/gaia-dev-story` finalize no longer
+  closes a story when the repository has no push remote. It used to skip push
+  verification and report success although the branch was never pushed. It
+  now exits 1, names the missing remote (`origin`, or the name in
+  `GAIA_VERIFY_PUSH_REMOTE`) and writes no checkpoint and no lifecycle event.
+  Without a promotion chain, finalize still completes with its skip notice.
+- `verify-push.sh` reports a missing remote by name only, with no git error
+  text, URL or credentials. A `GAIA_VERIFY_PUSH_REMOTE` value that is not a
+  plain remote name (it contains `:`, `/` or `@`) is refused without printing
+  it. The detached-HEAD, `main`/`staging` and `GAIA_PUSH_VERIFY=skip` skips
+  still apply first.
+
 ### Review gates record verdicts for fix/ branches and merged commits
 
 #### Fixed

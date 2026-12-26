@@ -102,12 +102,14 @@ Use it when a story is already merged and its Test Automation row needs a verdic
 
 ```bash
 ${CLAUDE_PLUGIN_ROOT}/skills/gaia-test-automate/scripts/subcmd-check-merged.sh {story_key} \
-  --commit <sha> --code-tree <dir> [--story-file <path>] [--config <yaml>] [--out-dir <dir>]
+  --commit <sha> --code-tree <dir> [--story-file <path>] [--config <yaml>] [--out-dir <dir>] \
+  [--run-id <id>] [--round <N>]
 ```
 
 - `--code-tree` is the top directory of a clean git checkout whose HEAD is `--commit`; a separate worktree is the usual choice. `${CLAUDE_PLUGIN_ROOT}/skills/gaia-dev-story/scripts/review-order.sh commit-checkout --story-key {story_key} --commit <sha>` makes one: it refuses a commit that is not on the integration branch and prints a detached checkout of the commit; remove it with the same command and `--remove` once the row is recorded. Another HEAD, uncommitted or untracked files, or an output directory inside the checkout is refused (exit 1) and nothing is written.
 - Only the test files the File List itself names are run. Tests are not discovered from listed source files, and the Test Execution Bridge is not used. Every listed test must be a `.bats` file of that commit, and the project needs a local tier that runs bats; otherwise nothing runs.
 - The evidence and the report are written to `--out-dir` (default: the project's review state directory for this story), named per story and per commit. Both carry the full commit; in the evidence it is `head_sha`.
+- `--run-id` and `--round` name the review round in the report. Reports of earlier rounds are kept: from round 2 on the report name ends in `-passN`. The evidence file keeps one name per commit and holds the latest run. Every report names the time of its run, so checking the same commit again gives a new report that `record-round-report` accepts; a copy of an earlier round's report is still refused.
 
 | Exit | Meaning | Gate row |
 |------|---------|----------|
@@ -129,17 +131,17 @@ PROJECT_ROOT="${PROJECT_ROOT:?PROJECT_ROOT must be set to the project root}" ${C
   --execution-evidence "$EXECUTION_EVIDENCE_PATH"
 ```
 
-**Commit rule for a Test Automation PASSED.** `review-gate.sh` records it only when the evidence's `head_sha` is the full commit the row is bound to and a required suite executed at least one test. Evidence for another commit, evidence naming no commit, and any evidence on a host without `jq` are refused, and the row is left unchanged. FAILED and the other gates keep their own rules. Approving a plan is not a PASSED: it only approves the plan. `--report-missing-reason` records UNVERIFIED, never PASSED. The only bypass is `REVIEW_GATE_PROOF_OF_EXECUTION=off`, which turns off every proof check and exists for test fixtures.
+**Commit rule for a Test Automation PASSED.** `review-gate.sh` records it only when the evidence's `head_sha` is the full commit the row is bound to and a required suite executed at least one test. Evidence for another commit, evidence naming no commit, and any evidence on a host without `jq` are refused, and the row is left unchanged. FAILED and the other gates keep their own rules. This evidence also backs the Test Review row: a PASSED Test Review uses the Test Automation evidence of the same commit, so record this row first and pass the same file to the Test Review gate write. Approving a plan is not a PASSED: it only approves the plan. `--report-missing-reason` records UNVERIFIED, never PASSED. The only bypass is `REVIEW_GATE_PROOF_OF_EXECUTION=off`, which turns off every proof check and exists for test fixtures.
 
 ## Action Skill — Trigger Model
 
-`/gaia-test-automate` is an **action skill**, not a review skill. It is **excluded from the default `/gaia-run-all-reviews` sequence** and is only triggered by:
+`/gaia-test-automate` is an **action skill**, not a review skill. Its action flows (the Approval Gate and execution phase of the default flow, `--scaffold`, `--add-scenario`, `--mutation`) are **excluded from the `/gaia-run-all-reviews` sequence** and are only triggered by:
 
 1. **Explicit user invocation** — `/gaia-test-automate {story_key}` from the developer.
 2. **`/gaia-review-qa` gap findings** — when the QA review surfaces uncovered ACs in `qa-test-cases-{story_key}.json`, the orchestrator MAY invoke `/gaia-test-automate` to fill the gap.
 3. **`/gaia-review-test` failure findings** — when the Test Review fails on missing automation coverage for a P0 AC, the orchestrator MAY invoke `/gaia-test-automate` to land the missing automation.
 
-`/gaia-run-all-reviews` MUST NOT include `/gaia-test-automate` in its default canonical sequence (Code Review, QA Tests, Security Review, Test Review, Performance Review). The five review skills are evidence-collecting; `/gaia-test-automate` is action-taking and would otherwise mutate the codebase mid-review.
+`/gaia-run-all-reviews` runs this skill as its Test Automation slot only through a review-only entry point: `--check-merged` for a merged-commit checkout, or the read-only review (Review Phases 1–7, no Approval Gate, no execution phase) for a story worktree. It never runs an action flow, which would mutate the codebase mid-review.
 
 ### Two-phase action-skill nature
 
@@ -507,10 +509,16 @@ Phase 6 is the **persistence layer**. The fork CANNOT write — persistence is p
 
 **Malformed-payload handling.** On any of the above checks failing, the parent persists what it received with an explicit `[INCOMPLETE]` marker prepended to the report, sets the plan file's frontmatter `verdict: BLOCKED`, and short-circuits — the Approval Gate is NOT entered. Fork output untrustworthy → BLOCKED.
 
-**Parent write — review report, single-source path resolver.** The basename is the locked form `test-automate-review-{story_key}.md` (no slug, no date suffix). Resolve the directory via the shared helper:
+**Parent write — review report, single-source path resolver.** The basename is the locked form `test-automate-review-{story_key}.md` (no slug, no date suffix; a `-passN` round suffix from round 2 on). Resolve the directory via the shared helper:
 
 ```bash
-REPORT_PATH="$(${CLAUDE_PLUGIN_ROOT}/scripts/resolve-review-report-path.sh --key {story_key} --type test-automate-review)"
+# Number of the review round this report belongs to; exit 1 means that no round
+# is recorded yet (round 1). Any other failure must not reuse an earlier name.
+_round_info="$(${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh round-info --story {story_key})" \
+  || [ $? -eq 1 ] \
+  || { echo "cannot read the review round of {story_key} — refusing to write the report" >&2; exit 1; }
+ROUND="$(awk '$1 == "round_ordinal" { print $2 }' <<<"$_round_info")"
+REPORT_PATH="$(${CLAUDE_PLUGIN_ROOT}/scripts/resolve-review-report-path.sh --key {story_key} --type test-automate-review --round "${ROUND:-1}")"
 ```
 
 Returns the per-story `…/epic-{slug}/{story_key}-{slug}/reviews/test-automate-review-{story_key}.md` (`reviews/` created) when the story is in the new layout, else the legacy flat `.gaia/artifacts/implementation-artifacts/test-automate-review-{story_key}.md`. Written REGARDLESS of approval outcome.
@@ -527,7 +535,7 @@ Returns the per-story `…/epic-{slug}/{story_key}-{slug}/reviews/test-automate-
 
 **BLOCKED short-circuit.** If verdict is BLOCKED (resolver rule 1 fired), Phase 6 emits a **stub/short-form plan file** with `verdict: BLOCKED` in frontmatter, an empty plan body, and `analyzed_sources: []`. NO full plan body is written. The review report IS still written so the user has a record of the failed run. NO `review-gate.sh` invocation. The Approval Gate section is NOT entered — Phase 7 finalizes and the skill exits.
 
-**Re-run handling.** Parent **overwrites** the existing review file and plan file on re-run (latest verdict / plan_id wins). No append, no version-suffix.
+**Re-run handling.** Reports of earlier rounds are kept. Round 1 has the plain name; round N (N >= 2) is written to `test-automate-review-{story_key}-passN.md`. The block above reads the number from `round_ordinal`: the open round, or the next one when the last round is finished. A re-run within the same round, or a standalone run while no round is recorded, replaces that round's report with the latest content. The Review Gate keeps one row per gate, updated in place to point at the latest round's report. Do not call `record-round-report` here: `/gaia-run-all-reviews` records each gate's report. The plan file is never round-suffixed: it is one living document per story, the parent replaces it on a re-run (latest `plan_id` wins), and the plan-tamper check reads that stable path.
 
 **Re-confirm fork allowlist.** The frontmatter `allowed-tools` MUST remain exactly `[Read, Grep, Glob, Bash]`. The `evidence-judgment-parity.bats` assertion catches any post-merge regression that adds Write or Edit.
 

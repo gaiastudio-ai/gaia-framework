@@ -110,7 +110,7 @@ Examples:
 - Edge-case AC gap → non-blocking finding (`blocking: false`, Warning) — edge cases are awareness, not always testability targets.
 - Untested error path → Critical when the LLM confirms from source that the path is on a user-input boundary and the AC is primary; Warning otherwise.
 - Over-coverage (test_count > 1 for a single AC) → Suggestion.
-- Cross-story tests (test names/paths attributed to a different `story_key`) → not counted as coverage, reported separately as `unattributed_tests`.
+- Cross-story tests (test names/paths that neither carry the story's `story_key` nor are listed in its test-to-AC map) → not counted as coverage, reported separately as `unattributed_tests`.
 
 LLM-cannot-override invariant: a deterministic blocking finding from the AC-coverage analyzer cannot be downgraded by the LLM into APPROVE territory. The rubric tiers above apply to LLM tier classification (Suggestion vs Warning vs Critical) — NOT to the verdict-resolver.sh blocking decision when the deterministic tool emits `status: failed` with a blocking finding.
 
@@ -162,15 +162,73 @@ Exit semantics: exit 0 always writes `analysis-results.json` (even with an error
 3. **AC-coverage matching (dual-strategy).** Two-pass match per AC:
    - **Primary match** — AC-ID as a word-boundary token in test path or test identifier. Examples: `tests/{story_key}-AC1.test.ts`, `it('AC1: should reject invalid email', ...)`, `def test_AC1_rejects_invalid_email():`. Hyphen and underscore are interchangeable (AC-EC3 matches AC_EC3). **Boundary rule:** a match is credited only when it is not the prefix of a longer AC id; a post-match check rejects matches whose trailing text continues with a known extension suffix from another story AC id or an id-like continuation (`[-_]` followed by a digit). Uppercase letters after the id are accepted only in camelCase position (preceded by a lowercase letter, e.g. `TestAC1Reject`); from a standalone position (start-of-string or non-alphanumeric), uppercase after the id does not match. Edge-case AC reference form: edge-case ACs must be referenced by the full AC-EC\<n\> form; a bare EC\<n\> is not searched.
    - **Fallback match** (only when no primary match and AC has Given/When/Then structure) — extract the Given, When, and Then phrases; lowercase; strip punctuation and stopwords; require each phrase to have at least two content words (minimum-pair gate); match consecutive content-word pairs against a single normalised test identifier. The fallback holds only when ALL THREE phrases match in at least one attributed test identifier. Matches spread across different tests do not count. Known limitation: abbreviations in camelCase split poorly; negation stripped by stopwords.
-   - **Cross-story attribution scoping.** A (file, identifier) pair is attributed only when the story key appears in the file path or the test identifier. Unattributed pairs are reported separately under `unattributed_tests[]` and are never counted as coverage. The file path used for attribution and for primary path matching is repository-relative: relative to the git work tree that contains `--test-dir`, or to `--test-dir` itself outside a git work tree. The name of the checkout, or of any directory above it, never attributes a test, so an absolute and a relative `--test-dir` give the same result.
+   - **Cross-story attribution scoping.** A (file, identifier) pair is attributed only when the story key appears in the file path or the test identifier, or when the story's test-to-AC map lists it (next item). Unattributed pairs are reported separately under `unattributed_tests[]` and are never counted as coverage. The file path used for attribution and for primary path matching is repository-relative: relative to the git work tree that contains `--test-dir`, or to `--test-dir` itself outside a git work tree. The name of the checkout, or of any directory above it, never attributes a test, so an absolute and a relative `--test-dir` give the same result.
+   - **Test-to-AC map.** A project whose tests may not carry story keys lists them in `test-ac-map.json` in the story folder, next to `story.md`. The developer writes it together with the File List; it stays with the story and is not published. Each entry has three required, non-empty text fields: `ac` (an AC id of the story, written exactly as there), `file` (the repository-relative path described above) and `test` (the full test name, exactly as in the file):
+
+     ```json
+     {"entries": [{"ac": "AC1", "file": "tests/login.bats", "test": "login shows the dashboard"}]}
+     ```
+
+     - An entry counts as a primary match for the AC it names, and for no other AC, when discovery finds the file under `--test-dir` and the test name is in it. List a test once per AC it covers. A test that both the map and the story key attribute to an AC is counted once.
+     - An entry whose file is not discovered, whose test name is not in that file, or whose AC is not in the story covers nothing and gives a blocking `ac-coverage-map` finding that names all three fields. Correct or remove stale entries.
+     - An entry may also name a commit in `ref`, or name recorded evidence instead of a file and test; see the next two items. Without `ref` or `evidence`, only files discovered under `--test-dir` count.
+     - A map that cannot be read, is not one valid JSON object, has no `entries` array, has an entry without one of the fields, or has an evidence entry without a non-empty `evidence` or with a `file`, `test` or `ref` fails the analyzer: the check is errored, names the map file and the problem, and the resolver returns BLOCKED. A broken map is never treated as an empty one.
+     - Without a map only the story key attributes tests. The map is read only from the directory of a story file named `story.md`; a story file with another name (the older layouts without a story folder) has no map, and a `test-ac-map.json` anywhere else is ignored.
+     - The map adds attribution only. An AC without Given/When/Then structure stays skipped, and discovery errors still fail the check.
+
+   - **Test files of the integration branch (`ref`).** Use this only for a story that merged before the guard for one of its criteria existed: the guard and its tests are on the integration branch, not in the story's own tree. The map entry then names the commit that holds the test file, as a full 40-character id:
+
+     ```json
+     {"entries": [{"ac": "AC1", "file": "tests/guard.bats", "test": "the guard reports a forbidden word", "ref": "<full commit id>"}]}
+     ```
+
+     The guard's tests say nothing about the story's change, so the entry also needs a recorded guard run over that change. The developer records it before the review (the review fork does not write files):
+
+     ```bash
+     ${CLAUDE_PLUGIN_ROOT}/skills/gaia-qa-tests/scripts/record-guard-run.sh \
+       --story-file {story_file_path} --repo {code_tree} \
+       --ref {full commit id} --test-file tests/guard.bats \
+       --base {commit before the change} --head {reviewed commit} \
+       -- scripts/guard.sh --repo {repo} --base {base} --head {head}
+     ```
+
+     - Type `{repo}`, `{base}` and `{head}` after `--` literally: the script replaces them, and `{base}` and `{head}` are required. It runs the guard as it is at the ref, without changing the work tree, and adds the command, ref, base, head, exit code, output hash and time to `guard-runs.json` next to `story.md`. Exit 0: recorded, the guard passed. Exit 1: recorded, the guard failed. Exit 2: nothing recorded.
+     - The entry counts for the AC it names when all of this holds: the ref is on the first branch of the promotion chain (the branch on `origin` when there is one); the file at that commit matches the stack's test-file patterns and has the named test; and the latest recorded run for that file, ref and reviewed commit has exit code 0, a guard script that exists at the ref, and an accepted base. The base in the latest review packet of the reviewed commit is always accepted. The first parent of the reviewed commit is accepted only when that commit is on the integration branch; otherwise it could leave out earlier commits of the story.
+     - Everything is read with git commands that fetch nothing and change nothing. Each counted entry is listed in `integration_branch_tests[]` of the check with `source: "integration-branch"`, the branch, the ref and the guard run.
+     - **Run the recorded guard again.** The analyzer checks the record, not that the run took place, so the reviewer MUST repeat it for every entry in `integration_branch_tests[]` during Phase 3B and compare. First check that the guard in `guard_run.command` is the one the named test covers. Then run `record-guard-run.sh` with the recorded ref, test file, base, head and command, and with a copy of `story.md` in a new temporary directory as `--story-file`, so that the story folder is not written to. The new run must have exit code 0, and its `exit_code` and `output_sha256` must equal the recorded ones. A wrong guard, a run that cannot be repeated, or another exit code is a Critical finding. When only the hash differs, read the output: it is a Critical finding unless the output shows a harmless cause, such as a path or a time, which the report then states. The report gives both results for each entry.
+     - In every other case the entry covers nothing and gives a blocking `ac-coverage-map` finding with the reason, including a record that is missing or not in the format of the script. It is never counted as an entry without a `ref`. Do not write `guard-runs.json` by hand.
+
+   - **Recorded evidence (`evidence`).** Some criteria are checked by a record, not by a test: a reproduction recorded before the change, or a CI or macOS job that ran the story's tests. Such a map entry names an entry of `ac-evidence.json` in the story folder instead of a file and test:
+
+     ```json
+     {"entries": [{"ac": "AC1", "evidence": "ev-1"}]}
+     ```
+
+     `ac-evidence.json` is written only by `record-ac-evidence.sh`, never by hand. The developer records the evidence before the review, and the script prints the id of the new entry:
+
+     ```bash
+     # A reproduction: a file under the project, the command that produced it and its exit code.
+     ${CLAUDE_PLUGIN_ROOT}/skills/gaia-qa-tests/scripts/record-ac-evidence.sh \
+       --story-file {story_file_path} --ac AC1 --kind reproduction \
+       --file {file under the project} --command "{command}" --exit-code {n}
+     # A CI run: read from the platform with the gh CLI (github only).
+     ${CLAUDE_PLUGIN_ROOT}/skills/gaia-qa-tests/scripts/record-ac-evidence.sh \
+       --story-file {story_file_path} --ac AC5 --kind ci-run --platform github \
+       --pull-request {n} --run-id {run id} --attempt {n} --job "{job name}" [--repository {owner/name}]
+     ```
+
+     - The project is the nearest directory above the story folder that holds a `.gaia` directory. A reproduction records the file's path relative to it and its sha256. A CI run records the run's conclusion and head commit, the job's conclusion, and the pull request's merged state, final head commit and `merge_commit_sha`, as read from the platform. The script refuses and writes nothing when the file is missing, outside the project or a link; when the run, its jobs or the pull request cannot be read; when the run's conclusion is not success; when the named job is not in the run or its conclusion is not success (a skipped or cancelled job is refused); when the pull request is not merged; or when the run's head commit is not the pull request's final head commit. A project with no CI platform that the script can read has no CI-run evidence.
+     - The entry counts as a primary match for the AC it names when `ac-evidence.json` is in the script's format (each entry carries a digest of its values, so a hand-written or hand-edited entry is refused), the evidence entry exists and was recorded for that AC, and the criterion's own text names that kind of check: a reproduction record, or a CI or macOS job run. A reproduction file must still have the recorded sha256. A CI run must be bound to the commit under review: its head commit is the pull request's final head commit, and the pull request's `merge_commit_sha` is the reviewed commit. CI runs on the pull request, so a run never ran on the merged commit itself; a CI-run entry therefore counts only in a review of the merged commit (`--commit`), never in a review of a worktree before the merge.
+     - Each counted entry is listed in `ac_results[]` under its AC, in `evidence[]`, with `source: "evidence"`, its id, its kind and the recorded values. In every other case the entry covers nothing and gives a blocking `ac-coverage-map` finding with the reason. A criterion with no test and no accepted evidence stays NOT MET.
+     - **Read the evidence again.** The analyzer reads the record, not the platform, so during Phase 3B the reviewer MUST run `record-ac-evidence.sh --verify --story-file {story_file_path}` for the entries listed in `ac_results[].evidence[]` (`--entry {id}` limits it to one entry). It hashes each reproduction file again, and reads each CI run, its job and its pull request again from the platform. Each entry prints its recorded and current values and `match`, `MISMATCH` or `CANNOT BE READ`; exit 1 when any entry does not match. A mismatch, or a run or pull request that cannot be read, is a Critical finding. The report gives both results for each entry.
 
 4. **Primary vs edge-case differential weighting.** Primary AC gap → blocking finding. Edge-case AC gap → non-blocking finding (Warning). An edge-case NOT MET AC is ALWAYS Warning (NEVER Critical).
 
-5. **Per-AC coverage reporting.** Each AC in `ac_results[]` carries `{ac_id, matched, test_count, status}`. Status values: MET (primary match), PARTIALLY MET (fallback match only), NOT MET (neither), skipped (malformed AC with `skip_reason`). `test_count` = number of distinct (file, identifier) pairs matching the rule that set the status. MET and PARTIALLY MET are syntactic: they show that a named test exists for the AC, not that its assertions verify the criterion. Assertion strength is judged by the Phase 3B review and by execution evidence.
+5. **Per-AC coverage reporting.** Each AC in `ac_results[]` carries `{ac_id, matched, test_count, status}`, and `evidence[]` when recorded evidence counted for it. Status values: MET (primary match or map entry), PARTIALLY MET (fallback match only), NOT MET (neither), skipped (malformed AC with `skip_reason`). `test_count` = number of distinct (file, identifier) pairs matching the rule that set the status, plus the counted evidence entries. MET and PARTIALLY MET are syntactic: they show that a named test exists for the AC, not that its assertions verify the criterion. Assertion strength is judged by the Phase 3B review and by execution evidence.
 
 **Status taxonomy.** The `ac-coverage` check produces exactly one of:
 - `status: passed` — no NOT MET condition; non-blocking findings (PARTIALLY MET, ac-quality) may be present. The resolver gives APPROVE for a passed check.
-- `status: failed` — at least one NOT MET or fail-closed condition (zero ACs, all ACs malformed, any blocking finding from truncation/duplicate/malformed-with-valid-criterion-structure), with every finding carrying an explicit `blocking` value. Whether the verdict blocks is decided by the findings' blocking values: the resolver gives APPROVE for a failed check whose findings are all `blocking: false` (rule 2); REQUEST_CHANGES when any finding has `blocking: true`.
+- `status: failed` — at least one NOT MET or fail-closed condition (zero ACs, all ACs malformed, any blocking finding from truncation/duplicate/malformed-with-valid-criterion-structure or from a map entry that does not match), with every finding carrying an explicit `blocking` value. Whether the verdict blocks is decided by the findings' blocking values: the resolver gives APPROVE for a failed check whose findings are all `blocking: false` (rule 2); REQUEST_CHANGES when any finding has `blocking: true`.
 - `status: errored` — collector or analyzer failure. Maps to BLOCKED via precedence rule 1.
 - `status: skipped` — not applicable; `skip_reason` populated verbatim.
 
@@ -256,6 +314,8 @@ Phase 3B is the **judgment layer**. The fork subagent reads `analysis-results.js
 - `model: claude-opus-4-7` (recorded in the report header; the fork inherits the parent model)
 - `temperature: 0` (recorded convention)
 - Inputs forwarded into the fork: persona payload (from Phase 1), `analysis-results.json` content, story file path, severity rubric (this section), AC text (primary + edge-case).
+
+**Recorded evidence and guard runs.** Before judging coverage, the fork reads again every entry the analyzer counted from a record: each `ac_results[].evidence[]` entry with `record-ac-evidence.sh --verify` and each `integration_branch_tests[]` entry with `record-guard-run.sh`, as Phase 3A describes. A mismatch, or a record that cannot be read again, is a Critical finding, and the report lists the recorded and the current result for each entry.
 
 **Output contract.** Fork returns a structured findings JSON with shape `{ "findings": [{"category", "severity", "file", "line", "message", "ac_ref?", "fr_ref?"}, ...] }`. The fork ALSO returns the rendered report payload as its conversational output — the parent will validate the structure in Phase 6 before persisting.
 
@@ -400,21 +460,27 @@ Phase 6 is the **persistence layer**. The fork CANNOT write — persistence is p
 
 **Malformed-payload handling.** On any of the above checks failing, the parent persists what it received with an explicit `[INCOMPLETE]` marker prepended to the report, and emits `verdict=BLOCKED` to `review-gate.sh`. Fork output untrustworthy → BLOCKED. The bats fixture covers this case explicitly.
 
-**Parent write — single-source path resolver.** The basename is the locked form `qa-tests-{story_key}.md` (no slug, no date suffix). Resolve the directory via the shared helper:
+**Parent write — single-source path resolver.** The basename is the locked form `qa-tests-{story_key}.md` (no slug, no date suffix; a `-passN` round suffix from round 2 on). Resolve the directory via the shared helper:
 
 ```bash
-REPORT_PATH="$(${CLAUDE_PLUGIN_ROOT}/scripts/resolve-review-report-path.sh --key {story_key} --type qa-tests)"
+# Number of the review round this report belongs to; exit 1 means that no round
+# is recorded yet (round 1). Any other failure must not reuse an earlier name.
+_round_info="$(${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh round-info --story {story_key})" \
+  || [ $? -eq 1 ] \
+  || { echo "cannot read the review round of {story_key} — refusing to write the report" >&2; exit 1; }
+ROUND="$(awk '$1 == "round_ordinal" { print $2 }' <<<"$_round_info")"
+REPORT_PATH="$(${CLAUDE_PLUGIN_ROOT}/scripts/resolve-review-report-path.sh --key {story_key} --type qa-tests --round "${ROUND:-1}")"
 ```
 
 Returns the per-story `…/epic-{slug}/{story_key}-{slug}/reviews/qa-tests-{story_key}.md` (`reviews/` created) when the story is in the new layout, else the legacy flat `.gaia/artifacts/implementation-artifacts/qa-tests-{story_key}.md`. Never the legacy `docs/implementation-artifacts/` path. (The machine-readable `execution-evidence.json` is a SEPARATE artifact written by `qa-test-runner.sh` to `.gaia/state/review/qa-tests/{story_key}/` per Phase 3A.1 — unchanged.)
 
-**Per-story test-artifacts mirror.** In addition to the canonical implementation-artifacts review path above, the parent also writes a mirror under `.gaia/artifacts/test-artifacts/epic-{slug}/stories/{key}-{slug}/qa-tests.md` via `${CLAUDE_PLUGIN_ROOT}/scripts/lib/resolve-test-artifact-per-story.sh qa-tests {story_key} --write`. This is the mirror-symmetry layout extension (sister to atdd + test-automate-plan). The implementation-artifacts copy remains canonical for `review-gate.sh`; the test-artifacts mirror lets test-focused consumers find all per-story test outputs in ONE place. Execution-evidence under `.gaia/state/review-work/<KEY>/` is NOT migrated here — that runtime-state split is deferred to a follow-up.
+**Per-story test-artifacts mirror.** In addition to the canonical implementation-artifacts review path above, the parent also writes a mirror under `.gaia/artifacts/test-artifacts/epic-{slug}/stories/{key}-{slug}/qa-tests.md` via `${CLAUDE_PLUGIN_ROOT}/scripts/lib/resolve-test-artifact-per-story.sh qa-tests {story_key} --write`. This is the mirror-symmetry layout extension (sister to atdd + test-automate-plan). The implementation-artifacts copy remains canonical for `review-gate.sh`; the test-artifacts mirror lets test-focused consumers find all per-story test outputs in ONE place. Execution-evidence under `.gaia/state/review-work/<KEY>/` is NOT migrated here — that runtime-state split is deferred to a follow-up. The mirror always holds the latest round's content and is never round-suffixed; only the canonical report under `reviews/` is.
 
 **Phase 3C TC artifact persistence.** When Phase 3C produced uncovered-AC TCs, the parent ALSO writes the rendered TC array to `.gaia/state/review/qa-tests/{story_key}/qa-test-cases-{story_key}.json` (validating against `plugins/gaia/schemas/qa-test-cases.schema.json`). Empty arrays are omitted. The TC file is consumed downstream by `/gaia-test-automate`.
 
 **Phase 3A.1 evidence artifact.** When Phase 3A.1 ran, `.gaia/state/review/qa-tests/{story_key}/execution-evidence.json` is already present (written by `qa-test-runner.sh`). The parent does not duplicate the write; the file is referenced by the verdict-resolver invocation in Phase 5.
 
-**Re-run handling.** Parent **overwrites** the existing review file on re-run (latest verdict wins). No append, no version-suffix. The `review-gate.sh` row update is the source of truth for verdict history if needed.
+**Re-run handling.** Reports of earlier rounds are kept. Round 1 has the plain name; round N (N >= 2) is written to `qa-tests-{story_key}-passN.md`. The block above reads the number from `round_ordinal`: the open round, or the next one when the last round is finished. A re-run within the same round, or a standalone run while no round is recorded, replaces that round's report with the latest content. The Review Gate keeps one row per gate, updated in place to point at the latest round's report. Do not call `record-round-report` here: `/gaia-run-all-reviews` records each gate's report.
 
 **Gate row update.** Parent invokes the individual gate update with the story worktree's HEAD SHA, the absolute report path, and execution-evidence (required for this test-execution gate). When `--worktree <path>` was passed by the orchestrator, `STORY_WORKTREE_PATH` is set to that value. When running standalone (no `--worktree`), resolve the worktree deterministically: (1) the dev-story checkpoint `worktree_path` for this story key, (2) the `git worktree list --porcelain` entry on a branch of the story, (3) refuse with a clear message. A branch belongs to the story when it is `feat/`, `feature/`, `fix/`, `hotfix/` or `bugfix/`, then the story key in any letter case, then `-` or the end of the name; `review-order.sh check-worktree` applies that one rule to every worktree, given or found, so a branch of another story (a longer or shorter key) or a branch that names no story is refused. A merged story with no worktree passes `--commit <sha>` instead of `--worktree`: `review-order.sh commit-checkout` refuses a commit that is not on the integration branch (the first promotion-chain branch), otherwise prints an unchanged, detached checkout of that commit, the row is bound to that commit, and the checkout is removed after the row is recorded. A checkout that the review changed is refused and kept. If `STORY_WORKTREE_PATH` is unset, empty, or does not resolve to a valid commit after resolution, the gate write MUST fail explicitly — never fall back silently to the current working directory or `PROJECT_PATH`.
 

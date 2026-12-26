@@ -171,6 +171,7 @@ _load_declared_helpers() {
     /^language_to_canonical\(\) \{/,/^\}/ { print; next }
     /^find_project_config\(\) \{/,/^\}/ { print; next }
     /^declared_stack_languages\(\) \{/,/^\}/ { print; next }
+    /^config_problem\(\) \{/,/^\}/ { print; next }
     /^resolve_declared_stack\(\) \{/,/^\}/ { print; next }
   ' "$SCRIPT" > "$tmp"
   # shellcheck disable=SC1090
@@ -199,6 +200,14 @@ _cfg_with_languages() {
   [ "$(language_to_canonical java-dev)" = "java-dev" ]
 }
 
+@test "language_to_canonical: java-maven, java-gradle, c and cpp" {
+  _load_declared_helpers
+  [ "$(language_to_canonical java-maven)" = "java-dev" ]
+  [ "$(language_to_canonical java-gradle)" = "java-dev" ]
+  [ "$(language_to_canonical c)" = "embedded-dev" ]
+  [ "$(language_to_canonical cpp)" = "embedded-dev" ]
+}
+
 @test "language_to_canonical: unknown language returns non-zero" {
   _load_declared_helpers
   run language_to_canonical cobol
@@ -224,20 +233,91 @@ _cfg_with_languages() {
   [ "$got" = "typescript python " ]
 }
 
-@test "resolve_declared_stack: several declared stacks prefer the marker match" {
+@test "declared_stack_languages: an entry without a language prints a dash" {
+  _load_declared_helpers
+  local cfg="$TEST_TMP/no-lang.yaml"
+  cat > "$cfg" <<'YAML'
+stacks:
+  - name: web
+    language: typescript
+    paths:
+      - "src/**"
+  - name: infra
+    paths: ["ops/**"]
+  - name: blank
+    language:
+platforms: []
+YAML
+  local want got
+  want="$(printf 'typescript\n-\n-')"
+  got="$(declared_stack_languages "$cfg")"
+  [ "$got" = "$want" ]
+  # The awk reader (no usable yq) gives the same list.
+  yq() { return 1; }
+  got="$(declared_stack_languages "$cfg")"
+  [ "$got" = "$want" ]
+}
+
+@test "resolve_declared_stack: a matching marker does not make several different stacks an answer" {
   _load_declared_helpers
   local root="$TEST_TMP/proj-multi"
   _cfg_with_languages "$root" typescript python
   : > "$root/requirements.txt"
-  [ "$(resolve_declared_stack "$root")" = "python-dev" ]
+  run resolve_declared_stack "$root"
+  [ "$status" -eq 3 ]
+  [ -z "$output" ]
 }
 
-@test "resolve_declared_stack: marker outside the declared set yields the first declared" {
+@test "resolve_declared_stack: a marker outside the declared set does not yield the first declared" {
   _load_declared_helpers
   local root="$TEST_TMP/proj-first"
   _cfg_with_languages "$root" typescript python
   : > "$root/go.mod"
+  run resolve_declared_stack "$root"
+  [ "$status" -eq 3 ]
+  [ -z "$output" ]
+}
+
+@test "resolve_declared_stack: a supported language next to an unsupported one gives no answer" {
+  _load_declared_helpers
+  local root="$TEST_TMP/proj-unsup"
+  _cfg_with_languages "$root" typescript rust
+  run resolve_declared_stack "$root"
+  [ "$status" -eq 3 ]
+  [ -z "$output" ]
+}
+
+@test "resolve_declared_stack: only unsupported languages count as nothing declared" {
+  _load_declared_helpers
+  local root="$TEST_TMP/proj-only-unsup"
+  _cfg_with_languages "$root" rust cobol
+  run --separate-stderr resolve_declared_stack "$root"
+  [ "$status" -eq 1 ]
+  [ -z "$output" ]
+  [[ "$stderr" == *"'rust', 'cobol'"* ]] || { echo "note does not name them: $stderr"; return 1; }
+}
+
+@test "resolve_declared_stack: several declared stacks with one persona give that persona" {
+  _load_declared_helpers
+  local root="$TEST_TMP/proj-same"
+  _cfg_with_languages "$root" typescript javascript
+  : > "$root/go.mod"
   [ "$(resolve_declared_stack "$root")" = "ts-dev" ]
+}
+
+@test "config_problem: silent for a good config, names the problem otherwise" {
+  _load_declared_helpers
+  declare -F config_problem >/dev/null || { echo "config_problem is not defined"; return 1; }
+  local root="$TEST_TMP/proj-problem" cfg
+  _cfg_with_languages "$root" typescript
+  cfg="$root/.gaia/config/project-config.yaml"
+  [ -z "$(config_problem "$cfg")" ]
+  # A yq that fails on everything is unusable; it does not make the file bad.
+  yq() { return 1; }
+  [ -z "$(config_problem "$cfg")" ]
+  # A yq that works but rejects this file does.
+  yq() { local last; for last in "$@"; do :; done; [ "$last" = "-" ] && echo 1; }
+  [ "$(config_problem "$cfg")" = "is not valid YAML" ]
 }
 
 @test "resolve_declared_stack: no config returns non-zero" {
