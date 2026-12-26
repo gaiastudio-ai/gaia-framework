@@ -202,8 +202,8 @@ run_resolver_isolated() {
   # Content-based invalidation: prime the cache, then CHANGE a resolved value in
   # the config and confirm the next --cache run returns the NEW value (not the
   # stale cached one). This covers the behavioural invalidation contract without
-  # any mtime/timing dependence, so it runs in the standard CI suite (the
-  # mtime-precision variant below is excluded as hardware-dependent).
+  # any mtime/timing dependence. The mtime-precision variant below exercises a
+  # complementary path using filesystem timestamps.
   mk_shared_minimal "$TEST_TMP/skill"
   cd "$TEST_TMP"
   mkdir -p "$TEST_TMP/cache"
@@ -222,14 +222,10 @@ run_resolver_isolated() {
   [ "$output" = "/tmp/gaia-art/CHANGED/planning" ]
 }
 
-# bats test_tags=hardware-dependent
-# Asserts the cache file's mtime strictly INCREASES after a source bump. mtime
-# is second-granularity on many filesystems, so when the rewrite lands in the
-# same wall-clock second as the original write the strict `>` comparison flakes
-# on fast CI runners even though the cache was correctly invalidated. The
-# behavioural invalidation contract is covered CI-side by the content-based
-# "mutating project-config.yaml invalidates the cache" test above; this
-# mtime-precision variant is excluded from the standard run.
+# Asserts the cache file's mtime strictly INCREASES after a source bump.
+# The 2-second sleep between writes keeps them in different seconds even on
+# filesystems with one-second mtime granularity, so the strict `>` comparison
+# is stable in the standard run.
 @test "cache: bumping project-config.yaml mtime invalidates cache" {
   mk_shared_minimal "$TEST_TMP/skill"
   cd "$TEST_TMP"

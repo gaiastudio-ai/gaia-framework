@@ -1340,7 +1340,9 @@ jobs:
           echo "::endgroup::"
 
           echo "::group::cluster-1/resolve-config-batch-cache.bats"
-          bats plugins/gaia/tests/cluster-1/resolve-config-batch-cache.bats
+          # Wall-clock benchmark excluded; --filter-tags is explicit because
+          # bats does not read BATS_FILTER_TAGS from the environment.
+          bats --filter-tags '!hardware-dependent' plugins/gaia/tests/cluster-1/resolve-config-batch-cache.bats
           echo "::endgroup::"
 
           echo "::group::review-packet-builder.bats"
