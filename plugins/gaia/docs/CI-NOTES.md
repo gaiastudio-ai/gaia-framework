@@ -50,20 +50,20 @@ eligibility at the `run-with-retry.sh` level.
 
 ## TL;DR
 
-- **Architecture:** 5 parallel shard jobs (`bats-shard-1` through
-  `bats-shard-5`) feed into a `bats-tests` gate job that runs the
+- **Architecture:** 6 parallel shard jobs (`bats-shard-1` through
+  `bats-shard-6`) feed into a `bats-tests` gate job that runs the
   static public-function coverage check and plugin validation.
-- **Per-shard timeout:** 15 min (>40% headroom over the expected ~8 min).
+- **Per-shard timeout:** 15 min (expected ~9 min, up to ~12 min on a slow runner).
 - **Fast feedback:** `bats-fast-feedback` runs diff-selected tests and
   reports within minutes, independently of the full regression suite.
 - **Superseded runs:** cancelled automatically via workflow `concurrency`.
 - **Required check:** `bats-tests` (the gate job) is the branch-protection
-  required status check.  It passes only when all 5 shards pass.
+  required status check.  It passes only when all 6 shards pass.
 - **Escalation triggers:** see the bats-scaling ADR Appendix B.
 
 ## Shard architecture
 
-The monolithic `bats-tests` job was replaced by a 5-shard matrix.  Each
+The monolithic `bats-tests` job was replaced by a 6-shard matrix.  Each
 shard runs on its own runner, so temp directories, fixtures, and state
 files are inherently isolated (no shared `/tmp/gaia-*` paths).
 
@@ -72,7 +72,7 @@ files are inherently isolated (no shared `/tmp/gaia-*` paths).
 | Job | Purpose | Timeout |
 |-----|---------|---------|
 | `bats-fast-feedback` | Diff-selected tests for early signal | 5 min |
-| `bats-shard-1` .. `bats-shard-5` | Parallel regression shards | 15 min each |
+| `bats-shard-1` .. `bats-shard-6` | Parallel regression shards | 15 min each |
 | `bats-tests` | Gate: coverage check + plugin validate (needs all shards) | 10 min |
 
 ### Shard assignment file
@@ -198,7 +198,7 @@ The plugin ships **two** bats trees, both exercised by CI:
   cluster-6-e2e, cluster-7-chain, cluster-8-sprint-cycle, and
   skills-bats-tests jobs.
 - `plugins/gaia/tests/` (canonical, ~842 top-level .bats files) —
-  `bats-shard-{1..5}` (sharded regression suite) and
+  `bats-shard-{1..6}` (sharded regression suite) and
   cluster-9-run-all-reviews.
 
 The two trees are **disjoint** (zero filename or relative-path overlap),
