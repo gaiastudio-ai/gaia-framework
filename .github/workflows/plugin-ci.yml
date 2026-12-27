@@ -1357,6 +1357,10 @@ jobs:
           bats plugins/gaia/tests/review-packet-builder.bats
           echo "::endgroup::"
 
+          echo "::group::scanner-evidence.bats"
+          bats plugins/gaia/tests/scanner-evidence.bats
+          echo "::endgroup::"
+
           echo "::group::e28-s126-dead-reference-scan.bats"
           bats plugins/gaia/test/scripts/e28-s126-dead-reference-scan.bats
           echo "::endgroup::"
