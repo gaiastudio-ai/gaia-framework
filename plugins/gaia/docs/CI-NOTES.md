@@ -110,6 +110,24 @@ a shard of the Linux suite.  It runs a curated subset of
 bash-3.2-sensitive tests on a macOS runner with the system `/bin/bash`
 3.2 and BSD tools.  It is orthogonal to the 5 Linux shards.
 
+| Job | What it runs | Time limit |
+|-----|--------------|------------|
+| `macos-bash32-suites` | Every macOS test file except the race runs | 70 min |
+| `macos-bash32-race` (parts 1 and 2) | The mixed parallel race test, 25 runs in each part, 50 in total | 70 min each |
+| `macos-bash32` | No tests. Successful only when all parts succeeded, or when the change is docs-only | 5 min |
+
+- `macos-bash32` is a required check on `staging`.  Keep the name, and keep
+  `if: always()`: GitHub counts a required job that was skipped as passed.
+- `.github/scripts/macos-bash32-tests.txt` records every test file that must
+  run there.  To add or remove one, change the line in `macos-bash32-suites`
+  and the list in the same pull request.  A new file in the `scripts-lib` or
+  `scripts-sprint` component also needs a line in the list.
+- `macos-bash32-job.bats` fails and names the file when the two differ.  Run
+  `.github/scripts/check-macos-bash32-tests.sh` for the same check, or add
+  `--print` to see what the jobs run.  Run it again after merging `staging`.
+- When a part gets close to its time limit, split it further.  Do not raise
+  the limit.
+
 ## How to add new bats fixtures
 
 1. **Reuse `test_helper.bash`.** Source it from every new `.bats` file
