@@ -309,6 +309,7 @@
 2	sarif-multitool-merge.bats	3
 2	scaffold-story-ampersand-escape.bats	1
 2	schema-awareness-check.bats	1
+2	skill-argument-placeholders.bats	9
 2	skill-dispatch-brain-load.bats	1
 2	sprint-close-env-isolation-guard.bats	10
 2	sprint-plan-phase-rendering.bats	1

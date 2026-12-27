@@ -148,13 +148,11 @@ Invoke the Juno performance subagent to perform deep performance analysis on all
 - Save the report at the path resolved by the single-source helper — basename is the locked form `performance-review-{story_key}.md` (type FIRST, no slug, no date suffix; a `-passN` round suffix from round 2 on); the directory is the per-story `reviews/` home when present, else flat. The file is `performance-review-{story_key}.md`, NOT `review-perf-{story_key}.md`. The SKILL slug `gaia-review-perf` is the COMMAND name; the REPORT FILENAME follows the type-first locked form `performance-review-`. Orchestrators (run-all-reviews, retro review-extract) refer to the SKILL by its `review-perf` slug but read/write the FILE by its `performance-review-` name. Do NOT propagate the SKILL slug into the report basename — it breaks the retro consumer's glob `performance-review-*.md`.
 
   ```bash
-  # Number of the review round this report belongs to; exit 1 means that no round
-  # is recorded yet (round 1). Any other failure must not reuse an earlier name.
-  _round_info="$(${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh round-info --story {story_key})" \
-    || [ $? -eq 1 ] \
-    || { echo "cannot read the review round of {story_key} — refusing to write the report" >&2; exit 1; }
-  ROUND="$(awk '$1 == "round_ordinal" { print $2 }' <<<"$_round_info")"
-  REPORT_PATH="$(${CLAUDE_PLUGIN_ROOT}/scripts/resolve-review-report-path.sh --key {story_key} --type performance-review --round "${ROUND:-1}")"
+  # Number of the review round this report belongs to: 1 when no round is recorded
+  # yet. On any error, stop: the name of an earlier report must not be reused.
+  ROUND="$(${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh round-info --story {story_key} --field round_ordinal --report-type performance-review)" \
+    || { echo "cannot tell the review round of {story_key} — refusing to write the report" >&2; exit 1; }
+  REPORT_PATH="$(${CLAUDE_PLUGIN_ROOT}/scripts/resolve-review-report-path.sh --key {story_key} --type performance-review --round "$ROUND")" || exit 1
   ```
 
   This returns `…/epic-{slug}/{story_key}-{slug}/reviews/performance-review-{story_key}.md` (new layout, `reviews/` created) or the legacy flat `.gaia/artifacts/implementation-artifacts/performance-review-{story_key}.md`. Never the legacy `docs/implementation-artifacts/` location and never the legacy `{story_key}-performance-review.md` ordering (violates `feedback_review_report_filename_collision`).

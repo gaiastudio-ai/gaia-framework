@@ -365,13 +365,11 @@ Phase 6 is the **persistence layer**. The fork CANNOT write — persistence is p
 **Parent write — resolve the path via the single-source resolver.** The basename is the locked form `code-review-{story_key}.md` — no slug, no date suffix; a `-passN` round suffix from round 2 on. The DIRECTORY is resolved by the shared helper so all six review skills agree without re-implementing path logic:
 
 ```bash
-# Number of the review round this report belongs to; exit 1 means that no round
-# is recorded yet (round 1). Any other failure must not reuse an earlier name.
-_round_info="$(${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh round-info --story {story_key})" \
-  || [ $? -eq 1 ] \
-  || { echo "cannot read the review round of {story_key} — refusing to write the report" >&2; exit 1; }
-ROUND="$(awk '$1 == "round_ordinal" { print $2 }' <<<"$_round_info")"
-REPORT_PATH="$(${CLAUDE_PLUGIN_ROOT}/scripts/resolve-review-report-path.sh --key {story_key} --type code-review --round "${ROUND:-1}")"
+# Number of the review round this report belongs to: 1 when no round is recorded
+# yet. On any error, stop: the name of an earlier report must not be reused.
+ROUND="$(${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh round-info --story {story_key} --field round_ordinal --report-type code-review)" \
+  || { echo "cannot tell the review round of {story_key} — refusing to write the report" >&2; exit 1; }
+REPORT_PATH="$(${CLAUDE_PLUGIN_ROOT}/scripts/resolve-review-report-path.sh --key {story_key} --type code-review --round "$ROUND")" || exit 1
 ```
 
 This returns the NEW canonical per-story home `…/epic-{slug}/{story_key}-{slug}/reviews/code-review-{story_key}.md` (the `reviews/` dir is created) when the story is in the per-story layout, else the legacy flat `.gaia/artifacts/implementation-artifacts/code-review-{story_key}.md` (read-compat during migration). `review-summary-gen.sh`'s proof-of-execution accepts EITHER home. Write the rendered report to `$REPORT_PATH`.
