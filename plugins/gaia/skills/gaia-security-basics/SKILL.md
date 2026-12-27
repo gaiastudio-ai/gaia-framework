@@ -48,7 +48,7 @@ async function getOrder(userId: string, orderId: string) {
 const query = `SELECT * FROM users WHERE id = '${userId}'`;
 
 // GOOD: Parameterized query
-const query = 'SELECT * FROM users WHERE id = $1';
+const query = 'SELECT * FROM users WHERE id = ?';
 const result = await db.query(query, [userId]);
 ```
 

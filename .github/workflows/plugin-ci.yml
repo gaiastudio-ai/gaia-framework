@@ -1392,6 +1392,14 @@ jobs:
           bats plugins/gaia/tests/register-carry-gate.bats
           echo "::endgroup::"
 
+          echo "::group::review-report-rounds.bats"
+          bats plugins/gaia/tests/review-report-rounds.bats
+          echo "::endgroup::"
+
+          echo "::group::skill-argument-placeholders.bats"
+          bats plugins/gaia/tests/skill-argument-placeholders.bats
+          echo "::endgroup::"
+
           echo "::group::macos-bash32-job.bats"
           bats plugins/gaia/tests/macos-bash32-job.bats
           echo "::endgroup::"

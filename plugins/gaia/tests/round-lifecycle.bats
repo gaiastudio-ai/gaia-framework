@@ -1439,12 +1439,12 @@ _make_commit() {
   grep -qi "invalid.*run.id\|run.id.*invalid\|round run-id" <<<"$output"
 }
 
-@test "invalid run-id in round-info --run-id exits 1" {
+@test "invalid run-id in round-info --run-id exits 2" {
   local stories_dir="$IMPLEMENTATION_ARTIFACTS/epic-test/stories"
   _write_story_with_ac "$stories_dir/TEST-S1-test-story.md" "TEST-S1"
 
   run "$SCRIPT" round-info --story TEST-S1 --run-id "not-valid"
-  [ "$status" -eq 1 ]
+  [ "$status" -eq 2 ]
   [[ "$output" != *"unknown subcommand"* ]] || false
   grep -qi "invalid.*run.id\|run.id.*invalid\|round run-id" <<<"$output"
 }
@@ -3522,10 +3522,10 @@ SHIMEOF
 }
 
 # ===================================================================
-# round-info --run-id not-found exits 1 (not 2)
+# round-info --run-id not-found exits 2 (exit 1 only means: no round recorded)
 # ===================================================================
 
-@test "round-info with --run-id that does not exist exits 1" {
+@test "round-info with --run-id that does not exist exits 2" {
   local repo_dir="$TEST_TMP/repo"
   _init_git_repo "$repo_dir" >/dev/null
 
@@ -3539,7 +3539,7 @@ SHIMEOF
 
   # A different run-id that was never recorded.
   run "$SCRIPT" round-info --story TEST-S1 --run-id "$VALID_RUN_ID_3"
-  [ "$status" -eq 1 ]
+  [ "$status" -eq 2 ]
   grep -qi "not found" <<<"$output"
 }
 

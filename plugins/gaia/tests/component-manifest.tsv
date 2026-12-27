@@ -398,6 +398,7 @@ core	scripts/review-common/qa/qa-verdict-integration.bats
 core	selective-tests-workflow-wiring.bats
 core	sister-skills-shard-prd-fallback.bats
 core	sister-skills-strategy-test-artifact-fallback.bats
+core	skill-argument-placeholders.bats
 core	skill-dispatch-brain-load.bats
 core	skill-frontmatter-guard.bats
 core	skill-plugin-root-paths-guard.bats
