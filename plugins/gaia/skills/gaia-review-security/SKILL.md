@@ -99,16 +99,43 @@ scripts/review-common/security/scanner-evidence.sh \
   review: cite scanner findings in the report, and never contradict a
   scanner finding without stating why.
 - **Exit 2 (incomplete):** HALT — do not proceed with LLM judgment. Print
-  the script's message naming each adapter, its state, and a remediation
-  hint (install the tool, set `brownfield.tools.runner: docker`, change
-  `tools.<category>.provider`, or turn scanner-first off with
-  `review.scanner_first_enabled: false`).
+  the script's message naming each adapter, its state, the reason the tool
+  gave, and a remediation hint (install the tool, set
+  `brownfield.tools.runner: docker`, change `tools.<category>.provider`, or
+  turn scanner-first off with `review.scanner_first_enabled: false`).
+  The run also stops, before any scanner starts, when a listed file does not
+  exist: a scanner would leave it out without a message. The message names the
+  files.
 - **Exit 1 (caller/config error):** HALT — surface the error.
 
 When the manifest says `enabled: false` (the operator set
 `review.scanner_first_enabled: false`), the review runs without mandatory
 scanner output. State in the report that scanner-first evidence was turned
 off by config.
+
+**Scanner evidence line in the report.** Read the state with
+
+```bash
+${CLAUDE_PLUGIN_ROOT}/scripts/review-common/security/scanner-evidence-status.sh \
+  --story "$STORY_KEY" --run-id "$RUN_ID"
+```
+
+and write it into the report as `Scanner evidence: <state>`, with the detail
+when there is one. The detail ends with the commit that was scanned; compare it
+with the commit under review. The states are `scanned`, `scanned without call analysis`,
+`skipped: <reason>`, `turned off`, `failed scan` and `no evidence`.
+
+- **`no evidence` or `failed scan` is never clean.** Do not write that the
+  dependencies or the code were scanned, and do not describe the scan as
+  passed.
+- **`scanned without call analysis`** means that osv-scanner left no report on
+  its first try and the report comes from a second one that cannot tell whether
+  vulnerable code is ever called. Say so in the report, for the scan and for
+  each of its findings. Severity and blocking stay as they are. Only a
+  disposition with a reason in the findings register sets such a finding aside.
+- Name the lock files that were scanned (`scan.lockfiles_scanned` in the
+  manifest) and any build file the scanner does not read
+  (`scan.lockfiles_not_supported`).
 
 ### Step 2 — OWASP Top 10 Scan
 

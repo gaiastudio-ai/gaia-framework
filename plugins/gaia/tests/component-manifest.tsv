@@ -389,6 +389,7 @@ core	run-with-coverage.bats
 core	sbom-completeness-check.bats
 core	scaffold-story-ampersand-escape.bats
 core	scanner-evidence.bats
+core	scanner-report-check.bats
 core	scripts/review-common/qa/qa-bridge-integration.bats
 core	scripts/review-common/qa/qa-execution-evidence.bats
 core	scripts/review-common/qa/qa-tc-generation.bats

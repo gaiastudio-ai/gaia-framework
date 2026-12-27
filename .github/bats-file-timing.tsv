@@ -165,10 +165,12 @@ check-story-layout-sync.bats	1
 checkpoint.bats	2
 ci-config-slice.bats	1
 ci-fast-feedback-cap.bats	2
+ci-junit-ingestion.bats	15
 ci-prefix-detection.bats	1
 ci-regen-helpers-coverage.bats	1
+ci-setup-docs-only.bats	33
 ci-skip-shim-parity.bats	1
-ci-wait.bats	36
+ci-wait.bats	57
 ci-workflow-stitcher.bats	2
 class-b-mixed-state-triage.bats	1
 classify-commits-shipped.bats	1
@@ -656,6 +658,7 @@ review-gate-hardening.bats	5
 review-gate-proof-of-execution.bats	8
 review-gate-sprint-scope.bats	1
 review-gate.bats	3
+review-packet-builder.bats	23
 review-rubric-rebind.bats	4
 review-runner.bats	2
 review-semaphore.bats	126
@@ -674,6 +677,8 @@ sarif-multitool-merge.bats	3
 sbom-completeness-check.bats	1
 scaffold-story-ampersand-escape.bats	1
 scan-stranded-ready.bats	3
+scanner-evidence.bats	25
+scanner-report-check.bats	46
 schema-awareness-check.bats	1
 security-privacy-integration.bats	1
 selective-test-driver.bats	2

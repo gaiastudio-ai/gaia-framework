@@ -59,6 +59,13 @@ EOF
   esac
 done
 
+# Shared check: did the scanner finish and leave a valid report?
+_check_lib="$(cd "$(dirname "$0")" && pwd)/../../lib/scanner-report-check.sh"
+[ -r "$_check_lib" ] || _check_lib="${GAIA_SCANNER_REPORT_LIB:-}"
+[ -r "$_check_lib" ] || { echo "run.sh: scanner-report-check.sh not found" >&2; exit 1; }
+# shellcheck source=SCRIPTDIR/../../lib/scanner-report-check.sh
+. "$_check_lib"
+
 [ -n "$INPUT" ] || { echo "run.sh: --input required" >&2; exit 1; }
 [ -r "$INPUT" ] || { echo "run.sh: input file not readable: $INPUT" >&2; exit 1; }
 
@@ -154,10 +161,14 @@ fi
 # Findings shape conforms to checks[].findings[] in analysis-results.schema.json.
 # Each OWASP DC dependency.vulnerabilities[] entry becomes one finding keyed on the
 # CVE identifier; severity maps from CVSS3.baseSeverity (CRITICAL/HIGH -> "error",
-# MEDIUM -> "warning", LOW/INFO -> "info"). When the report is missing or unparseable,
-# we emit a zero-findings fragment with the appropriate status (passed/errored).
+# MEDIUM -> "warning", LOW/INFO -> "info"). A missing or unreadable report is an
+# error, also after exit 0: it does not show that anything was scanned.
 report="$ODC_OUTDIR/dependency-check-report.json"
-if [ "$rc" = "0" ] && [ -r "$report" ]; then
+problem=""
+findings_json=""
+if ! scanner_judge owasp-dependency-check "$rc" "$report"; then
+  problem="$SCANNER_PROBLEM"
+else
   findings_json="$(jq -c '
     [
       (.dependencies // [])[] as $d
@@ -179,25 +190,34 @@ if [ "$rc" = "0" ] && [ -r "$report" ]; then
           cwe: ((.cwes // [])[0] // null)
         }
     ]
-  ' "$report" 2>/dev/null || printf '[]')"
-  status="passed"
-else
-  findings_json="[]"
-  if [ "$rc" != "0" ]; then
-    status="errored"
-  else
-    # rc=0 but no report file readable — still emit passed with empty findings to match
-    # the run-contract: rc=0 means the adapter ran cleanly even if zero findings.
-    status="passed"
-  fi
+  ' "$report" 2>/dev/null)" || findings_json=""
+  [ -n "$findings_json" ] || problem="exit $rc, the findings in the report cannot be read"
 fi
+
+status="passed"
+detail=""
+exit_rc=0
+if [ -n "$problem" ]; then
+  status="errored"
+  findings_json="[]"
+  case "$raw" in
+    "timeout: "*) detail="$raw" ;;
+    *) detail="$(scanner_detail "$problem" "$ODC_OUTDIR/stderr.log")" ;;
+  esac
+  exit_rc="$rc"
+  [ "$exit_rc" -ne 0 ] || exit_rc=1
+  echo "run.sh: owasp-dependency-check: $detail" >&2
+fi
+scanner_record "$rc" "$detail"
 
 fragment="$(jq -nc \
   --arg name "owasp-dependency-check" \
   --arg status "$status" \
   --argjson findings "$findings_json" \
   --arg raw "$raw" \
-  '{name: $name, status: $status, findings: $findings, raw: $raw}')"
+  --arg err "$detail" \
+  '{name: $name, status: $status, findings: $findings, raw: $raw}
+   + (if $err == "" then {} else {error_detail: $err} end)')"
 
 if [ -n "$OUTPUT" ]; then
   printf '%s\n' "$fragment" > "$OUTPUT"
@@ -205,4 +225,4 @@ else
   printf '%s\n' "$fragment"
 fi
 
-exit "$rc"
+exit "$exit_rc"

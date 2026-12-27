@@ -70,7 +70,8 @@ YAML
   # Scanner evidence fixture (complete, one adapter)
   EVIDENCE_DIR="$STORY_FOLDER/scanner-evidence/run-1"
   mkdir -p "$EVIDENCE_DIR"
-  printf 'semgrep findings here\n' > "$EVIDENCE_DIR/semgrep-fragment.sarif"
+  printf '{"name":"semgrep","status":"passed","findings":[],"raw":"{\\"results\\":[]}"}\n' \
+    > "$EVIDENCE_DIR/semgrep-fragment.sarif"
   local frag_sha
   if command -v sha256sum >/dev/null 2>&1; then
     frag_sha="$(sha256sum "$EVIDENCE_DIR/semgrep-fragment.sarif" | cut -d' ' -f1)"
@@ -288,7 +289,7 @@ _run_builder() {
   chmod +x "$run_dir/review-packet-builder.sh"
 
   # Link libraries
-  for lib in escape-boundary-markers.sh gaia-paths.sh docker-runner.sh diff-base.sh; do
+  for lib in escape-boundary-markers.sh gaia-paths.sh docker-runner.sh diff-base.sh scanner-report-check.sh; do
     [ -f "$SCRIPTS_DIR/lib/$lib" ] && cp "$SCRIPTS_DIR/lib/$lib" "$run_dir/lib/$lib"
   done
 
@@ -395,7 +396,7 @@ YAML
   mkdir -p "$run_dir/../skills/gaia-dev-story/scripts"
   cp "$SCRIPT" "$run_dir/review-packet-builder.sh"
   chmod +x "$run_dir/review-packet-builder.sh"
-  for lib in escape-boundary-markers.sh gaia-paths.sh docker-runner.sh diff-base.sh; do
+  for lib in escape-boundary-markers.sh gaia-paths.sh docker-runner.sh diff-base.sh scanner-report-check.sh; do
     [ -f "$SCRIPTS_DIR/lib/$lib" ] && cp "$SCRIPTS_DIR/lib/$lib" "$run_dir/lib/$lib"
   done
   cp "$STUBS/resolve-story-file.sh" "$run_dir/resolve-story-file.sh"
@@ -1053,7 +1054,7 @@ STUB
   mkdir -p "$run_dir/../skills/gaia-dev-story/scripts"
   cp "$SCRIPT" "$run_dir/review-packet-builder.sh"
   chmod +x "$run_dir/review-packet-builder.sh"
-  for lib in escape-boundary-markers.sh gaia-paths.sh docker-runner.sh diff-base.sh; do
+  for lib in escape-boundary-markers.sh gaia-paths.sh docker-runner.sh diff-base.sh scanner-report-check.sh; do
     [ -f "$SCRIPTS_DIR/lib/$lib" ] && cp "$SCRIPTS_DIR/lib/$lib" "$run_dir/lib/$lib"
   done
   cp "$STUBS/resolve-story-file.sh" "$run_dir/resolve-story-file.sh"
@@ -1298,7 +1299,7 @@ JSON
   mkdir -p "$run_dir/lib" "$run_dir/../skills/gaia-dev-story/scripts"
   cp "$SCRIPT" "$run_dir/review-packet-builder.sh"
   chmod +x "$run_dir/review-packet-builder.sh"
-  for lib in escape-boundary-markers.sh gaia-paths.sh docker-runner.sh diff-base.sh; do
+  for lib in escape-boundary-markers.sh gaia-paths.sh docker-runner.sh diff-base.sh scanner-report-check.sh; do
     [ -f "$SCRIPTS_DIR/lib/$lib" ] && cp "$SCRIPTS_DIR/lib/$lib" "$run_dir/lib/$lib"
   done
   cp "$SCRIPTS_DIR/resolve-story-file.sh" "$run_dir/resolve-story-file.sh"
@@ -1343,7 +1344,7 @@ JSON
   mkdir -p "$run_dir/lib" "$run_dir/../skills/gaia-dev-story/scripts"
   cp "$SCRIPT" "$run_dir/review-packet-builder.sh"
   chmod +x "$run_dir/review-packet-builder.sh"
-  for lib in escape-boundary-markers.sh gaia-paths.sh docker-runner.sh diff-base.sh; do
+  for lib in escape-boundary-markers.sh gaia-paths.sh docker-runner.sh diff-base.sh scanner-report-check.sh; do
     [ -f "$SCRIPTS_DIR/lib/$lib" ] && cp "$SCRIPTS_DIR/lib/$lib" "$run_dir/lib/$lib"
   done
   cp "$SCRIPTS_DIR/resolve-story-file.sh" "$run_dir/resolve-story-file.sh"
@@ -1395,7 +1396,7 @@ JSON
   mkdir -p "$run_dir/lib" "$run_dir/../skills/gaia-dev-story/scripts"
   cp "$SCRIPT" "$run_dir/review-packet-builder.sh"
   chmod +x "$run_dir/review-packet-builder.sh"
-  for lib in escape-boundary-markers.sh gaia-paths.sh docker-runner.sh diff-base.sh; do
+  for lib in escape-boundary-markers.sh gaia-paths.sh docker-runner.sh diff-base.sh scanner-report-check.sh; do
     [ -f "$SCRIPTS_DIR/lib/$lib" ] && cp "$SCRIPTS_DIR/lib/$lib" "$run_dir/lib/$lib"
   done
   cp "$SCRIPTS_DIR/resolve-story-file.sh" "$run_dir/resolve-story-file.sh"
@@ -1503,7 +1504,7 @@ JSON
   mkdir -p "$run_dir/lib" "$run_dir/../skills/gaia-dev-story/scripts"
   cp "$SCRIPT" "$run_dir/review-packet-builder.sh"
   chmod +x "$run_dir/review-packet-builder.sh"
-  for lib in escape-boundary-markers.sh gaia-paths.sh docker-runner.sh diff-base.sh; do
+  for lib in escape-boundary-markers.sh gaia-paths.sh docker-runner.sh diff-base.sh scanner-report-check.sh; do
     [ -f "$SCRIPTS_DIR/lib/$lib" ] && cp "$SCRIPTS_DIR/lib/$lib" "$run_dir/lib/$lib"
   done
   cp "$SCRIPTS_DIR/resolve-story-file.sh" "$run_dir/resolve-story-file.sh"
