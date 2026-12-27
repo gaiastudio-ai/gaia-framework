@@ -15,10 +15,10 @@
     </aside>
     <main class="main-content">
       <nav class="breadcrumb"><a href="../index.html">Home</a><span class="separator">/</span><a href="../categories/testing.html">Testing</a><span class="separator">/</span>/gaia-test-automate</nav>
-      <header class="command-header"><div class="command-title"><h1>/gaia-test-automate</h1><span class="tag tag-user">user-facing</span></div><dl class="command-meta"><dt>Category:</dt><dd><a href="../categories/testing.html">Testing</a></dd><dt>Lifecycle phase:</dt><dd>4 -- Implementation</dd><dt>Arguments:</dt><dd><code>[story-key] [--status|--add-scenario|--scaffold|--check-merged]</code></dd></dl></header>
+      <header class="command-header"><div class="command-title"><h1>/gaia-test-automate</h1><span class="tag tag-user">user-facing</span></div><dl class="command-meta"><dt>Category:</dt><dd><a href="../categories/testing.html">Testing</a></dd><dt>Lifecycle phase:</dt><dd>4 -- Implementation</dd><dt>Arguments:</dt><dd><code>[story-key] [--status|--add-scenario|--scaffold|--check-merged|--check-worktree]</code></dd></dl></header>
 
       <section id="what-it-does"><h2>What it does</h2>
-        <p><code>/gaia-test-automate</code> expands automated test coverage for a story. In its default mode, it plans which tests to write based on acceptance criteria coverage gaps, then implements the tests using the appropriate stack developer agent. It also supports sub-commands, among them <code>--status</code> (show coverage map), <code>--add-scenario</code> (add a custom test scenario), <code>--scaffold</code> (generate placeholder test skeletons), and <code>--check-merged</code> (run a merged story's listed tests without changing anything).</p>
+        <p><code>/gaia-test-automate</code> expands automated test coverage for a story. In its default mode, it plans which tests to write based on acceptance criteria coverage gaps, then implements the tests using the appropriate stack developer agent. It also supports sub-commands, among them <code>--status</code> (show coverage map), <code>--add-scenario</code> (add a custom test scenario), <code>--scaffold</code> (generate placeholder test skeletons), <code>--check-merged</code> (run a merged story's listed tests without changing anything), and <code>--check-worktree</code> (the same check before merge, for projects that review before push).</p>
       </section>
 
       <section id="when-to-use"><h2>When to use it</h2>
@@ -28,6 +28,7 @@
           <li>You need to add a custom edge-case test scenario not covered by the standard AC-to-test mapping (<code>--add-scenario</code>).</li>
           <li>You want placeholder test skeletons generated so a developer can fill in the assertions later (<code>--scaffold</code>).</li>
           <li>A story is already merged and its Test Automation row needs a verdict on the merged code (<code>--check-merged</code>).</li>
+          <li>The project reviews before push and a story's Test Automation row needs a verdict before merge (<code>--check-worktree</code>).</li>
         </ul>
       </section>
 
@@ -43,7 +44,8 @@
 /gaia-test-automate E3-S7 --status
 /gaia-test-automate E3-S7 --add-scenario
 /gaia-test-automate E3-S7 --scaffold
-/gaia-test-automate E3-S7 --check-merged --commit &lt;sha&gt; --code-tree &lt;dir&gt;</code></pre>
+/gaia-test-automate E3-S7 --check-merged --commit &lt;sha&gt; --code-tree &lt;dir&gt;
+/gaia-test-automate E3-S7 --check-worktree --worktree &lt;dir&gt;</code></pre>
         <p>The story key is always required. The sub-command flags select which operation to perform.</p>
       </section>
 
@@ -54,8 +56,9 @@
           <li><span class="step-title">Plan tests</span> Proposes which tests to write for uncovered ACs, including test type (unit, integration, e2e).</li>
           <li><span class="step-title">Approve the plan</span> Shows the plan and asks <code>[a] Approve (PASSED) | [r] Reject (FAILED) | [x] Abort</code>. Nothing is recorded until you answer. If the run ends without an approval (you abort, nobody answers, or YOLO mode pauses), the summary says so: the Review Gate Test Automation row stays UNVERIFIED, and you approve by running <code>/gaia-test-automate {story_key}</code> in an interactive session and answering <code>[a]</code>.</li>
           <li><span class="step-title">Implement tests</span> Delegates test writing to the appropriate stack developer agent.</li>
-          <li><span class="step-title">Verify</span> Runs the new tests to confirm they pass. Updates the Review Gate Test Automation row.</li>
+          <li><span class="step-title">Verify</span> Runs every test file the plan lists. Tests written in the same run never set the Review Gate Test Automation row to PASSED, even when they pass: the run names them, exits non-zero and leaves the row unchanged. See <a href="#which-tests">Which tests can back a PASSED</a>.</li>
         </ol>
+        <p id="which-tests"><strong>Which tests can back a PASSED.</strong> Only tests that are in the reviewed commit with the same content and without the <code>Generated by phase2-execute.sh</code> line. One listed file that does not meet this is enough to refuse the PASSED. To get from a generated test to a PASSED, turn it into a test that calls the story's code, remove the <code>Generated by</code> line, commit it, and run again for the new commit. This mode can run only <code>.bats</code> files; a plan that lists any other type cannot give a PASSED. The run does not judge what a committed test checks, so review it before you commit it.</p>
         <h3>--status sub-command</h3>
         <p>Displays a coverage map showing each AC, its mapped test case, test type, and file path. Summarizes as "N/M generated (X%)".</p>
         <h3>--add-scenario sub-command</h3>
@@ -67,6 +70,11 @@
         <p><strong>What runs.</strong> Only listed test files. Tests are not discovered from listed source files, and the Test Execution Bridge is not used. Every listed test must be a <code>.bats</code> file of that commit, and the project needs a local tier that runs bats; otherwise nothing runs.</p>
         <p><strong>Exit codes.</strong> <code>0</code>: the tests passed and the evidence can back a PASSED. <code>1</code>: refused before anything ran, for example because the checkout is at another commit or has uncommitted changes. <code>2</code>: at least one listed test failed. <code>3</code>: no evidence that can back a PASSED, because no test file is listed, no test was executed, or the run changed the checkout. The report gives the reason, and changed files are never deleted or restored.</p>
         <p><strong>Recording PASSED.</strong> A Test Automation PASSED is recorded only when the evidence names the same full commit as the row and reports at least one executed test. Evidence for another commit, evidence that names no commit, and any evidence on a machine without <code>jq</code> are refused. Approving a plan is not a PASSED. The same file also backs the Test Review row: a PASSED Test Review uses the Test Automation evidence of the same commit.</p>
+        <h3>--check-worktree sub-command</h3>
+        <p>Runs the <code>--check-merged</code> check before merge, in a temporary clean copy of the story worktree's last commit. It works only in projects that review before push (<code>dev_story.review_before_merge: true</code>); in the default order it is refused and nothing changes.</p>
+        <p><strong>When it refuses.</strong> The story worktree has files that are not committed (the message names them), or the directory is not a linked worktree on a branch of the story. Nothing runs and nothing is written.</p>
+        <p><strong>The copy.</strong> A test that needs an ignored local file fails in it, and edits made in the worktree during the run have no effect. The copy is removed after a pass, a failure or an interrupt. Exit code <code>4</code> means it could not be removed; the message names the path.</p>
+        <p><strong>What the evidence covers.</strong> Only the commit it names. A new commit in the worktree, and the squash-merge commit, are other commits: the gate refuses the evidence for them. A change left uncommitted after the check started is not detected by the gate.</p>
         <h3>--mutation sub-command</h3>
         <p>Runs the mutation runner for a story to produce mutation evidence. This is the sole producer of mutation evidence; review consumers (QA, test-review) read the score but never invoke the runner. The run is wrapped in the heavy-reviewer slot semaphore. Evidence is written next to the story's execution evidence. When <code>test_execution.mutation_thresholds</code> is absent from the project config, this sub-command exits immediately with no side effects.</p>
         <p><strong>When it runs.</strong> With thresholds configured, the same run also starts automatically after a green execution. It first checks the covering tests pass on unmutated code; if they do not, it refuses to score. A run that cannot produce a usable gate records <code>blocking_failure: runner_unavailable</code> and the verdict is BLOCKED. Run it before a review round: without evidence for the current commit, QA and test review report the check as errored on P0 and P1 stories.</p>
@@ -89,6 +97,7 @@
           <tr><td><code>--add-scenario</code></td><td>Argument (optional)</td><td>Add a custom scenario to the story's test index.</td><td><code>/gaia-test-automate E3-S7 --add-scenario</code></td></tr>
           <tr><td><code>--scaffold</code></td><td>Argument (optional)</td><td>Generate placeholder test skeletons only.</td><td><code>/gaia-test-automate E3-S7 --scaffold</code></td></tr>
           <tr><td><code>--check-merged</code></td><td>Argument (optional)</td><td>Run a merged story's listed tests against a pinned checkout. Needs <code>--commit</code> and <code>--code-tree</code>.</td><td><code>/gaia-test-automate E3-S7 --check-merged --commit &lt;sha&gt; --code-tree &lt;dir&gt;</code></td></tr>
+          <tr><td><code>--check-worktree</code></td><td>Argument (optional)</td><td>Run a story's listed tests before merge in a temporary clean copy of its worktree's last commit. Needs <code>--worktree</code> and the review-before-push order.</td><td><code>/gaia-test-automate E3-S7 --check-worktree --worktree &lt;dir&gt;</code></td></tr>
           <tr><td><code>--mutation</code></td><td>Argument (optional)</td><td>Run mutation analysis and write mutation evidence.</td><td><code>/gaia-test-automate E3-S7 --mutation</code></td></tr>
         </tbody></table>
       </section>
@@ -96,8 +105,8 @@
       <section id="outputs"><h2>Outputs</h2>
         <table><thead><tr><th>Output</th><th>Location</th><th>Description</th></tr></thead><tbody>
           <tr><td>Test files</td><td>Project test directories</td><td>New or expanded test files covering the gaps.</td></tr>
-          <tr><td>Merged-story evidence and report</td><td>The project's review state directory, or <code>--out-dir</code></td><td>Named per story and per commit (<code>--check-merged</code> only).</td></tr>
-          <tr><td>Review Gate update</td><td>Story file</td><td>Test Automation row set to PASSED (default mode only).</td></tr>
+          <tr><td>Commit check evidence and report</td><td>The project's review state directory, or <code>--out-dir</code></td><td>Named per story and per commit (<code>--check-merged</code> and <code>--check-worktree</code>).</td></tr>
+          <tr><td>Review Gate update</td><td>Story file</td><td>Test Automation row (default mode only). PASSED only when every listed test is in the reviewed commit, was not generated, and passes. Newly generated tests never set it to PASSED.</td></tr>
         </tbody></table>
         <p>Reports of earlier rounds are kept. The first review round writes <code>test-automate-review-&lt;key&gt;.md</code>; round N (2 or higher) writes <code>test-automate-review-&lt;key&gt;-passN.md</code>. The report of <code>--check-merged</code> follows the same rule when <code>--round</code> is given, and names the time of its run, so the same commit can be checked again in a later round. The plan file and the evidence file have one name and hold the latest run.</p>
         <p>Findings are recorded in a shared per-story findings register. The verdict rule uses the register: a gate is failed only when an unresolved blocker that this gate raised or rated exists. Open blockers of other gates are reported but do not fail it. A PASSED verdict is refused while the gate has an unresolved blocker of its own. The shared rubric defines severity levels, the blocker definition, and the verdict rule.</p>
@@ -107,8 +116,8 @@
         <pre><code>&gt; /gaia-test-automate E3-S7 --status
 
 Coverage map for E3-S7:
-  AC1   TC-001   unit          tests/unit/login.test.ts
-  AC2   TC-002   integration   tests/int/auth.spec.ts
+  AC1   TC-001   unit          tests/unit/login.bats
+  AC2   TC-002   integration   tests/int/auth.bats
   AC3   --       --            (not yet automated)
 
 Summary: 2/3 generated (67%) | 1 pending automation
@@ -119,10 +128,12 @@ Planning tests for 1 uncovered AC...
   AC3: password-reset edge case -> unit test
 
 Implementing tests...
-  Written: tests/unit/password-reset.test.ts
+  Written: tests/unit/password-reset.bats
 
 Running tests... 1 passed.
-Review Gate updated: Test Automation -> PASSED</code></pre>
+PASSED refused: tests/unit/password-reset.bats was written by this run.
+Review Gate unchanged. Make it a real test, remove the "Generated by" line,
+commit it, and run again for the new commit.</code></pre>
       </section>
 
       <section id="what-next"><h2>What to run next</h2>
@@ -134,9 +145,9 @@ Review Gate updated: Test Automation -> PASSED</code></pre>
 
       <section id="troubleshooting"><h2>Troubleshooting</h2>
         <h3>"Story must be in review status"</h3><p>Default mode requires the story to be implemented first. Use <code>--scaffold</code> to generate skeletons before implementation.</p>
-        <h3>Test Automation row stays UNVERIFIED after a run</h3><p>The plan was written but not approved, so nothing was recorded. Run <code>/gaia-test-automate {story_key}</code> in an interactive session and answer <code>[a] Approve (PASSED)</code> at the Approval Gate prompt. The row changes once the approved plan has been executed.</p>
+        <h3>Test Automation row stays UNVERIFIED after a run</h3><p>The plan was written but not approved, so nothing was recorded. Run <code>/gaia-test-automate {story_key}</code> in an interactive session and answer <code>[a] Approve (PASSED)</code> at the Approval Gate prompt. Approval alone does not change the row, and neither do tests the run has just written: see <a href="#which-tests">Which tests can back a PASSED</a>.</p>
         <h3>PASSED is refused because of the commit in the evidence</h3><p>The evidence was captured at another commit, or names none. Run <code>--check-merged</code> on a checkout of the commit you want to record, and pass that evidence.</p>
-        <h3>Tests fail after generation</h3><p>The generated tests may need manual adjustment. Fix the assertions and re-run.</p>
+        <h3>Tests fail after generation</h3><p>The generated tests may need manual adjustment. Fix the assertions, remove the <code>Generated by</code> line, commit the file and run again for the new commit. A listed test file that is not in the commit, or differs from it, stops the run.</p>
       </section>
 
       <section id="related"><h2>Related commands</h2>

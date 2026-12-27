@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https:/keepachangelog.com/en/1.1.0).
 
 ### Added
 
+- (test-automate, run-all-reviews) In projects that review before push, Test Automation can run a story's listed tests before merge, in a temporary clean copy of the story worktree's last commit (`--check-worktree`). Its evidence can back a PASSED Test Automation and Test Review row for that commit. Files that are not committed stop the check, and the copy is removed after a pass, a failure or an interrupt. Projects on the default order see no change
 - (run-all-reviews) A selected gate in an open round can be turned into a carry with `register-write.sh carry-gate`, reusing an earlier round's report with an applicability rationale, without abandoning the round
 - (ci-setup) add `--docs-only` mode to `/gaia-config-ci` for hand-maintained CI pipelines: reads existing workflow files and writes only ci-setup.md, with per-branch blocking/non-blocking classification from operator-supplied required checks
 - (qa-tests) A test-to-AC map entry can name a test file at a commit of the integration branch, so a story that merged before the guard for one of its criteria existed can be reviewed again. The entry counts only with a recorded guard run over the story's own change that passed; the new record-guard-run.sh writes that record
