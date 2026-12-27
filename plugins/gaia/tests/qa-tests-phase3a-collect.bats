@@ -161,11 +161,53 @@ three_test_files() {
 }
 
 # Run the analyzer with the stubs first on PATH, stdout and stderr apart.
+# $1: the stack, bash-dev by default.
 analyze() {
   ANALYZE_RC=0
   PATH="$STUBS:$PATH" "$COLLECT_DIR/ac-coverage-analyzer.sh" --story-file "$STORY" \
-    --story-key "$KEY" --test-dir "$TEST_TMP/tests" --stack bash-dev \
+    --story-key "$KEY" --test-dir "$TEST_TMP/tests" --stack "${1:-bash-dev}" \
     > "$TEST_TMP/stdout" 2> "$TEST_TMP/stderr" || ANALYZE_RC=$?
+}
+
+# One line per kind of test file of every stack: stack, path, a line that
+# declares a test.
+every_kind_of_test_file() {
+  cat <<'KINDS'
+ts-dev|lost.test.ts|it('keeps the record', f)
+ts-dev|__tests__/lost.js|test('keeps the record', f)
+angular-dev|lost.spec.ts|it('keeps the record', f)
+java-dev|src/test/LostTest.java|public void testKeepsTheRecord() {}
+python-dev|test_lost.py|def test_keeps_the_record():
+go-dev|lost_test.go|func TestKeepsTheRecord(t *testing.T) {}
+flutter-dev|test/lost_test.dart|test('keeps the record', f);
+mobile-dev|LostTest.kt|fun testKeepsTheRecord() {}
+mobile-dev|LostTests.swift|func testKeepsTheRecord() {}
+bash-dev|lost.bats|@test "keeps the record" { true; }
+embedded-dev|lost_test.c|void test_keeps_the_record(void) {}
+KINDS
+}
+
+# only_test_file <path> <text> — an empty test tree with just this file.
+only_test_file() {
+  mv "$TEST_TMP/tests" "$(mktemp -d "$TEST_TMP/used-XXXXXX")/tests"
+  mkdir -p "$(dirname "$TEST_TMP/tests/$1")"
+  printf '%s\n' "$2" > "$TEST_TMP/tests/$1"
+}
+
+# A find that lists the test files and then makes $LOST unreadable. A file mode
+# does not stop the root user, so the file goes: with LOST_BECOMES=directory a
+# directory takes its place, which opens but cannot be read; otherwise nothing
+# does.
+stub_find_that_loses_a_file() {
+  REAL_FIND="$(command -v find)"
+  export REAL_FIND LOST LOST_BECOMES
+  stub_command find <<'STUB'
+"$REAL_FIND" "$@" || exit $?
+if [ -f "$LOST" ]; then
+  mv "$LOST" "$TEST_TMP/lost-file"
+  [ "$LOST_BECOMES" != directory ] || mkdir "$LOST"
+fi
+STUB
 }
 
 # The analyzer stopped in that step, for the reason in $1.
@@ -205,12 +247,16 @@ STUB
 }
 
 @test "analyzer: a write that fails half-way through the list of test names stops it" {
-  # 400 names of about 100 bytes against a file size limit of a few blocks. The
-  # shell ignores the signal, so the write itself fails, as it does on a full
-  # disk.
-  awk -v out="$TEST_TMP/tests/$KEY.bats" 'BEGIN {
-    for (t = 1; t <= 400; t++)
-      printf "@%s \"case %03d keeps every one of the listed records in the final result of the run\" { true; }\n", "test", t > out
+  # 10 files of about 2 KB against a file size limit of 8 KB: each file fits,
+  # the list of all names does not. The shell ignores the signal, so the write
+  # itself fails, as it does on a full disk.
+  awk -v dir="$TEST_TMP/tests" 'BEGIN {
+    for (f = 1; f <= 10; f++) {
+      out = sprintf("%s/many-%02d.bats", dir, f)
+      for (t = 1; t <= 20; t++)
+        printf "@%s \"case %03d keeps every one of the listed records in the final result of the run\" { true; }\n", "test", t > out
+      close(out)
+    }
   }'
   ANALYZE_RC=0
   bash -c 'trap "" XFSZ; ulimit -f 8; exec "$@"' _ \
@@ -256,13 +302,91 @@ STUB
   REAL_GREP="$(command -v grep)"
   export REAL_GREP
   stub_command grep <<'STUB'
-for a in "$@"; do
-  case "$a" in "$TEST_TMP"/tests/*|/*/tests/*.bats) for l in "$TMPDIR"/ac-cov-*/testfiles; do : > "$l"; done ;; esac
-done
+if [ "$1" = -oE ]; then
+  for l in "$TMPDIR"/ac-cov-*/testfiles; do : > "$l"; done
+fi
 exec "$REAL_GREP" "$@"
 STUB
   analyze
   analyzer_stopped_because "1 of 3 test files read"
+}
+
+@test "analyzer: a test file that cannot be read stops it, for every stack" {
+  local stack path line n=0
+  LOST_BECOMES=directory LOST=""
+  while IFS='|' read -r stack path line; do
+    echo "--- $stack $path"
+    only_test_file "$path" "$line"
+    # Readable, the file gives a complete answer with its one test.
+    LOST=""
+    stub_find_that_loses_a_file
+    analyze "$stack"
+    [ "$ANALYZE_RC" -eq 0 ]
+    [ "$(jq '.unattributed_tests | length' "$TEST_TMP/stdout")" -eq 1 ]
+    LOST="$TEST_TMP/tests/$path"
+    analyze "$stack"
+    analyzer_stopped_because "cannot read the test names of $path"
+    n=$((n + 1))
+  done < <(every_kind_of_test_file)
+  [ "$n" -eq 11 ]
+}
+
+@test "analyzer: a readable test file without tests is valid, for every stack" {
+  local stack path line text n=0
+  while IFS='|' read -r stack path line; do
+    for text in "" "no test is declared here"; do
+      echo "--- $stack $path"
+      only_test_file "$path" "$text"
+      [ -n "$text" ] || : > "$TEST_TMP/tests/$path"
+      analyze "$stack"
+      cat "$TEST_TMP/stderr"
+      [ "$ANALYZE_RC" -eq 0 ]
+      jq -e '.name == "ac-coverage" and .unattributed_tests == []' "$TEST_TMP/stdout"
+      n=$((n + 1))
+    done
+  done < <(every_kind_of_test_file)
+  [ "$n" -eq 22 ]
+}
+
+@test "analyzer: a tool that fails while it takes the names from a test file stops it" {
+  three_test_files
+  # grep reports 1 for "no match" and 2 for an error.
+  REAL_GREP="$(command -v grep)" REAL_SED="$(command -v sed)" REAL_AWK="$(command -v awk)"
+  export REAL_GREP REAL_SED REAL_AWK
+  stub_command grep <<'STUB'
+[ "$1" != -oE ] || exit 2
+exec "$REAL_GREP" "$@"
+STUB
+  analyze
+  analyzer_stopped_because "cannot read the test names of $KEY.bats"
+  mv "$STUBS/grep" "$TEST_TMP/used-grep"
+
+  stub_command sed <<'STUB'
+case "$1" in *'^@test'*) "$REAL_SED" "$@"; exit 1 ;; esac
+exec "$REAL_SED" "$@"
+STUB
+  analyze
+  analyzer_stopped_because "cannot read the test names of $KEY.bats"
+  mv "$STUBS/sed" "$TEST_TMP/used-sed"
+
+  only_test_file LostTest.kt "fun testKeepsTheRecord() {}"
+  stub_command awk <<'STUB'
+case "$1" in *Parameterized*) "$REAL_AWK" "$@"; exit 2 ;; esac
+exec "$REAL_AWK" "$@"
+STUB
+  analyze mobile-dev
+  analyzer_stopped_because "cannot read the test names of LostTest.kt"
+}
+
+@test "collector: an analyzer that cannot read a test file gives an errored check" {
+  three_test_files
+  LOST="$TEST_TMP/tests/other-2.bats" LOST_BECOMES=nothing
+  stub_find_that_loses_a_file
+  collect_with_stubs
+  [ "$status" -eq 0 ]
+  errored_because "$ANALYZER_STEP"
+  errored_because "cannot read the test names of other-2.bats"
+  no_leftovers
 }
 
 @test "collector: an analyzer that cannot sort the test names gives an errored check" {

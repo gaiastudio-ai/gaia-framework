@@ -1,7 +1,7 @@
 ---
 name: gaia-test-automate
 description: Expand automated test coverage for a story. Use when "automate tests" or /gaia-test-automate.
-argument-hint: "[story-key] [--status|--add-scenario|--scaffold|--check-merged]"
+argument-hint: "[story-key] [--status|--add-scenario|--scaffold|--check-merged|--check-worktree]"
 allowed-tools: [Read, Grep, Glob, Bash]
 orchestration_class: light-procedural
 ---
@@ -17,6 +17,7 @@ orchestration_class: light-procedural
 | `--scaffold`      | `scripts/subcmd-scaffold.sh`                          | Generates placeholder skeletons. Review Gate is **NEVER** flipped to PASSED. |
 | `--mutation`      | `scripts/subcmd-mutation.sh`                          | Runs the mutation runner for a story. Writes mutation evidence. Wrapped in the heavy-reviewer slot semaphore. |
 | `--check-merged`  | `scripts/subcmd-check-merged.sh`                      | Runs a merged story's listed tests against a pinned checkout. Read-only for the checkout; writes evidence and a report outside it. Never writes the Review Gate. |
+| `--check-worktree` | `review-order.sh commit-checkout --from-worktree`, which runs `scripts/subcmd-check-merged.sh` | Review-before-push order only. Runs a story's listed tests before merge, in a temporary clean copy of the story worktree's last commit, and removes the copy. Never writes the Review Gate. |
 | _default (no flag)_ | Phase 1..7 (existing flow below)                    | Plan-then-execute test generation.                                           |
 
 ### `--status` sub-command
@@ -106,7 +107,7 @@ ${CLAUDE_PLUGIN_ROOT}/skills/gaia-test-automate/scripts/subcmd-check-merged.sh {
   [--run-id <id>] [--round <N>]
 ```
 
-- `--code-tree` is the top directory of a clean git checkout whose HEAD is `--commit`; a separate worktree is the usual choice. `${CLAUDE_PLUGIN_ROOT}/skills/gaia-dev-story/scripts/review-order.sh commit-checkout --story-key {story_key} --commit <sha>` makes one: it refuses a commit that is not on the integration branch and prints a detached checkout of the commit; remove it with the same command and `--remove` once the row is recorded. Another HEAD, uncommitted or untracked files, or an output directory inside the checkout is refused (exit 1) and nothing is written.
+- `--code-tree` is the top directory of a clean git checkout whose HEAD is `--commit`; a separate worktree is the usual choice. `${CLAUDE_PLUGIN_ROOT}/skills/gaia-dev-story/scripts/review-order.sh commit-checkout --story-key {story_key} --commit <sha>` makes one: it refuses a commit that is not on the integration branch (the one exception is the temporary copy that `--check-worktree` uses) and prints a detached checkout of the commit; remove it with the same command and `--remove` once the row is recorded. Another HEAD, uncommitted or untracked files, or an output directory inside the checkout is refused (exit 1) and nothing is written.
 - Only the test files the File List itself names are run. Tests are not discovered from listed source files, and the Test Execution Bridge is not used. Every listed test must be a `.bats` file of that commit, and the project needs a local tier that runs bats; otherwise nothing runs.
 - The evidence and the report are written to `--out-dir` (default: the project's review state directory for this story), named per story and per commit. Both carry the full commit; in the evidence it is `head_sha`.
 - `--run-id` and `--round` name the review round in the report. Reports of earlier rounds are kept: from round 2 on the report name ends in `-passN`. The evidence file keeps one name per commit and holds the latest run. Every report names the time of its run, so checking the same commit again gives a new report that `record-round-report` accepts; a copy of an earlier round's report is still refused.
@@ -133,6 +134,34 @@ PROJECT_ROOT="${PROJECT_ROOT:?PROJECT_ROOT must be set to the project root}" ${C
 
 **Commit rule for a Test Automation PASSED.** `review-gate.sh` records it only when the evidence's `head_sha` is the full commit the row is bound to and a required suite executed at least one test. Evidence for another commit, evidence naming no commit, and any evidence on a host without `jq` are refused, and the row is left unchanged. FAILED and the other gates keep their own rules. This evidence also backs the Test Review row: a PASSED Test Review uses the Test Automation evidence of the same commit, so record this row first and pass the same file to the Test Review gate write. Approving a plan is not a PASSED: it only approves the plan. `--report-missing-reason` records UNVERIFIED, never PASSED. The only bypass is `REVIEW_GATE_PROOF_OF_EXECUTION=off`, which turns off every proof check and exists for test fixtures.
 
+### `--check-worktree` sub-command
+
+```
+usage: /gaia-test-automate {story_key} --check-worktree [--run-id <id>] [--round <N>] --worktree <dir>
+```
+
+Use it when the project reviews before push (`dev_story.review_before_merge: true`) and the story is not merged yet. It runs the same check as `--check-merged` in a separate clean copy of the story worktree's last commit. A project on the default review order is refused, and its story worktrees keep the read-only review.
+
+```bash
+_wt="<dir>"
+_sha="$(git -C "${_wt:?the story worktree is required}" rev-parse --verify HEAD^{commit})" || exit 1
+${CLAUDE_PLUGIN_ROOT}/skills/gaia-dev-story/scripts/review-order.sh commit-checkout \
+  --story-key {story_key} --commit "$_sha" --from-worktree "$_wt" -- \
+  ${CLAUDE_PLUGIN_ROOT}/skills/gaia-test-automate/scripts/subcmd-check-merged.sh {story_key} \
+    --commit "$_sha" --from-worktree "$_wt" --run-id "{run_id}" --round "{round}" --code-tree
+```
+
+`review-order.sh` adds the path of the copy as the last argument, so `--code-tree` must stay last. Leave out `--run-id` and `--round` when no review round is open. Set `PROJECT_ROOT` to the project root that holds the story.
+
+- **Refused before anything runs (exit 1):** the project uses the default review order, the directory is not a linked worktree on a branch of the story, `--commit` is not its last commit, or it has files that are not committed (untracked files included; the message names them). Nothing is written.
+- **Why a copy:** a test that passes only because of an ignored local file fails there, and an edit made in the worktree during the run has no effect.
+- **The copy** sits next to the story worktree while the check runs. The script that made it removes it, and only it, after a pass, a failure or an interrupt. Only a kill that cannot be caught leaves it behind; exit 4 means it could not be removed and names the path. Never remove other checkouts by hand here.
+- **Exit codes** are those of `--check-merged`, plus 4 (above), 2 also for a usage error of `review-order.sh` (its message says so and no report is printed), and 128 plus the signal number after an interrupt. After an interrupt or exit 4, record no PASSED.
+- **The commit rule:** the evidence names the worktree's last commit in `head_sha` and keeps the `-check-merged-evidence.json` name. It backs a PASSED for that commit only; `review-gate.sh` refuses it for a later commit and for the squash-merge commit, naming both commits.
+- **Limit:** the gate compares commits and does not look at files, so an uncommitted change made after the check started is not detected. The verdict still holds for the commit it names.
+
+Record the verdict as for `--check-merged`, with `STORY_WORKTREE_PATH` set to the story worktree (the copy is gone by then).
+
 ## Action Skill — Trigger Model
 
 `/gaia-test-automate` is an **action skill**, not a review skill. Its action flows (the Approval Gate and execution phase of the default flow, `--scaffold`, `--add-scenario`, `--mutation`) are **excluded from the `/gaia-run-all-reviews` sequence** and are only triggered by:
@@ -141,7 +170,7 @@ PROJECT_ROOT="${PROJECT_ROOT:?PROJECT_ROOT must be set to the project root}" ${C
 2. **`/gaia-review-qa` gap findings** — when the QA review surfaces uncovered ACs in `qa-test-cases-{story_key}.json`, the orchestrator MAY invoke `/gaia-test-automate` to fill the gap.
 3. **`/gaia-review-test` failure findings** — when the Test Review fails on missing automation coverage for a P0 AC, the orchestrator MAY invoke `/gaia-test-automate` to land the missing automation.
 
-`/gaia-run-all-reviews` runs this skill as its Test Automation slot only through a review-only entry point: `--check-merged` for a merged-commit checkout, or the read-only review (Review Phases 1–7, no Approval Gate, no execution phase) for a story worktree. It never runs an action flow, which would mutate the codebase mid-review.
+`/gaia-run-all-reviews` runs this skill as its Test Automation slot only through a review-only entry point: `--check-merged` for a merged-commit checkout, `--check-worktree` for a story worktree when the project reviews before push, or the read-only review (Review Phases 1–7, no Approval Gate, no execution phase) for a story worktree in the default order. It never runs an action flow, which would mutate the codebase mid-review.
 
 ### Two-phase action-skill nature
 
