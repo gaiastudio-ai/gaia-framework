@@ -828,7 +828,7 @@ SH
   cp "$PLUGIN_DIR/scripts/review-common/security/scanner-evidence.sh" "$sec_dir/"
   cp "$PLUGIN_DIR/scripts/review-common/security/scanner-findings-register.sh" "$sec_dir/"
   cp "$PLUGIN_DIR/scripts/tool-availability-probe.sh" "$tree/"
-  mkdir -p "$tree/lib" && cp "$PLUGIN_DIR/scripts/lib/diff-base.sh" "$tree/lib/"
+  mkdir -p "$tree/lib" && cp "$PLUGIN_DIR/scripts/lib/diff-base.sh" "$PLUGIN_DIR/scripts/lib/scanner-report-check.sh" "$tree/lib/"
   chmod +x "$sec_dir/scanner-evidence.sh" "$sec_dir/scanner-findings-register.sh" "$tree/tool-availability-probe.sh"
   # Stub resolve-story-file.sh so story lookup works.
   printf '#!/usr/bin/env bash\necho "%s/story.md"\n' "$STORY_DIR" > "$tree/resolve-story-file.sh"

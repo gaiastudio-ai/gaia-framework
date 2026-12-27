@@ -43,6 +43,13 @@ EOF
   esac
 done
 
+# Shared check: did the scanner finish and leave a valid report?
+_check_lib="$(cd "$(dirname "$0")" && pwd)/../../lib/scanner-report-check.sh"
+[ -r "$_check_lib" ] || _check_lib="${GAIA_SCANNER_REPORT_LIB:-}"
+[ -r "$_check_lib" ] || { echo "run.sh: scanner-report-check.sh not found" >&2; exit 1; }
+# shellcheck source=SCRIPTDIR/../../lib/scanner-report-check.sh
+. "$_check_lib"
+
 [ -n "$INPUT" ] || { echo "run.sh: --input required" >&2; exit 1; }
 [ -r "$INPUT" ] || { echo "run.sh: input file not readable: $INPUT" >&2; exit 1; }
 
@@ -53,7 +60,8 @@ done
 # In native mode, files are symlinked for efficiency.
 SCAN_TMP="$(mktemp -d -t gitleaks-scan-XXXXXX)"
 REPORT_TMP="$(mktemp -t gitleaks-report-XXXXXX.json)"
-_cleanup() { rm -rf "$SCAN_TMP" "$REPORT_TMP" 2>/dev/null || true; }
+ERR_TMP="$(mktemp -t gitleaks-err-XXXXXX)"
+_cleanup() { rm -rf "${SCAN_TMP:?}" "${REPORT_TMP:?}" "${ERR_TMP:?}" 2>/dev/null || true; }
 trap _cleanup EXIT
 
 _use_copy="false"
@@ -82,30 +90,18 @@ while IFS= read -r _line; do
   fi
 done < "$INPUT"
 
+# gitleaks writes its report to a file. It exits 1 when it found leaks, but
+# also when it could not run, so the exit code alone says nothing.
 _run_native() {
   if ! command -v gitleaks >/dev/null 2>&1; then
-    echo "run.sh: gitleaks not found on PATH" >&2
-    exit 127
+    echo "gitleaks not found on PATH" >&2
+    return 127
   fi
-  local gl_rc=0
   local args=(detect --no-git --redact --follow-symlinks --report-format json --report-path "$REPORT_TMP" --source "$SCAN_TMP")
   if [ -n "$CONFIG" ]; then
     args+=(--config "$CONFIG")
   fi
-  gitleaks "${args[@]}" 2>/dev/null || gl_rc=$?
-  # gitleaks exits 1 = leaks found (with a valid report), 0 = clean.
-  # Any other exit code is a real infrastructure error.
-  if [ "$gl_rc" -eq 0 ] || [ "$gl_rc" -eq 1 ]; then
-    if [ -f "$REPORT_TMP" ]; then
-      cat "$REPORT_TMP"
-    else
-      echo "[]"
-    fi
-    return 0
-  else
-    echo "run.sh: gitleaks exited $gl_rc" >&2
-    return "$gl_rc"
-  fi
+  gitleaks "${args[@]}"
 }
 
 _run_docker() {
@@ -119,30 +115,28 @@ _run_docker() {
   docker run --rm --network=none \
     -v "${SCAN_TMP}:/workspace:ro" \
     -v "${out_tmp}:/out" \
-    "$image" "${args[@]}" 2>/dev/null || gl_rc=$?
-  if [ "$gl_rc" -eq 0 ] || [ "$gl_rc" -eq 1 ]; then
-    if [ -f "$out_tmp/report.json" ]; then
-      cat "$out_tmp/report.json"
-    else
-      echo "[]"
-    fi
-    rm -rf "$out_tmp"
-    return 0
-  else
-    rm -rf "$out_tmp"
-    echo "run.sh: gitleaks (docker) exited $gl_rc" >&2
-    return "$gl_rc"
+    "$image" "${args[@]}" || gl_rc=$?
+  if [ -f "$out_tmp/report.json" ]; then
+    cat "$out_tmp/report.json" > "$REPORT_TMP"
   fi
+  rm -rf "${out_tmp:?}"
+  return "$gl_rc"
 }
 
 rc=0
 case "$RUNTIME_PROFILE" in
-  container) raw="$(_run_docker)" || rc=$? ;;
-  *)         raw="$(_run_native)" || rc=$? ;;
+  container) _run_docker >/dev/null 2> "$ERR_TMP" || rc=$? ;;
+  *)         _run_native >/dev/null 2> "$ERR_TMP" || rc=$? ;;
 esac
+scanner_judge gitleaks "$rc" "$REPORT_TMP" || true
+problem="$SCANNER_PROBLEM"
+raw="$(cat "$REPORT_TMP")"
+
+to_map="$raw"
+[ "$SCANNER_NO_REPORT" = "false" ] || to_map=""
 
 # Map gitleaks JSON into findings[].
-findings="$(printf '%s' "$raw" | jq -c '
+findings="$(printf '%s' "$to_map" | jq -c '
   if type == "array" then
     [.[] | {
       id: (.RuleID // "unknown"),
@@ -152,15 +146,30 @@ findings="$(printf '%s' "$raw" | jq -c '
     }]
   else []
   end
-' 2>/dev/null)" || findings="[]"
-[ -n "$findings" ] || findings="[]"
+' 2>/dev/null)" || findings=""
+if [ -z "$findings" ]; then
+  findings="[]"
+  [ -n "$problem" ] || problem="exit $rc, the findings in the report cannot be read"
+fi
+
+detail=""
+exit_rc=0
+if [ -n "$problem" ]; then
+  detail="$(scanner_detail "$problem" "$ERR_TMP")"
+  exit_rc="$rc"
+  [ "$exit_rc" -ne 0 ] || exit_rc=1
+  echo "run.sh: gitleaks: $detail" >&2
+fi
+scanner_record "$rc" "$detail"
 
 fragment="$(jq -nc \
   --arg name "gitleaks" \
-  --argjson rc "$rc" \
   --argjson findings "$findings" \
   --arg raw "$raw" \
-  '{name: $name, status: (if $rc == 0 then "passed" else "errored" end), findings: $findings, raw: $raw}')"
+  --argjson rc "$exit_rc" \
+  --arg err "$detail" \
+  '{name: $name, status: (if $rc == 0 then "passed" else "errored" end), findings: $findings, raw: $raw}
+   + (if $err == "" then {} else {error_detail: $err} end)')"
 
 if [ -n "$OUTPUT" ]; then
   printf '%s\n' "$fragment" > "$OUTPUT"
@@ -168,4 +177,4 @@ else
   printf '%s\n' "$fragment"
 fi
 
-exit "$rc"
+exit "$exit_rc"
