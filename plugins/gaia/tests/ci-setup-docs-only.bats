@@ -975,7 +975,7 @@ FAKEYQ
   diff "$TEST_TMP/snap-before.txt" "$TEST_TMP/snap-after.txt"
 }
 
-@test "docs-only: dynamic matrix with literal text, blocking by pattern" {
+@test "docs-only: dynamic matrix with literal text, a fitting name is unknown" {
   _plant_config "$(_multi_stack_config)"
   _plant_workflow "dyn-lit.yml" "$(cat <<'YAMLEOF'
 name: dyn-literal
@@ -1001,11 +1001,7 @@ YAMLEOF
   [ "$status" -eq 0 ]
 
   [ -f "$(_art)" ]
-  local _status
-  _status="$(_row_field_by_jobid "$(_art)" "run-tests" 4)"
-  grep -qF 'blocking' <<< "$_status"
-  grep -q 'pattern' <<< "$_status"
-  if grep -qF 'non-blocking' <<< "$_status"; then false; fi
+  _expect run-tests "unknown (staging, could be: run-tests (core))"
 }
 
 @test "docs-only: dynamic matrix with literal text, unrelated name not blocking" {
@@ -1063,8 +1059,8 @@ YAMLEOF
   # Inner check names are unknown.
   [ "$(_cell "$(_art)" called-job 2)" = "called-job (inner names unknown)" ]
   # The required name with the calling job as prefix is attributed to this job.
-  _expect called-job "blocking (staging, name-pattern match)"
-  if grep -qF 'no matching job' "$(_art)"; then return 1; fi
+  _expect called-job "unknown (staging, could be: called-job / inner-gate)"
+  if grep -qF '| no matching job |' "$(_art)"; then return 1; fi
   # secrets: inherit means names are unknown (inherited).
   grep -q 'unknown.*inherit' "$(_art)"
 }
@@ -1468,11 +1464,11 @@ YAMLEOF
   [ "$status" -eq 0 ]
 
   [ -f "$(_art)" ]
-  _expect actual-job-name "blocking (staging, name-pattern match)"
+  _expect actual-job-name "unknown (staging, could be: actual-job-name / inner-check)"
   local _list
   _list="$(_unmatched "$(_art)")"
-  grep -qF 'my-caller-workflow / other' <<< "$_list"
-  if grep -qF 'actual-job-name' <<< "$_list"; then return 1; fi
+  grep -qF '| my-caller-workflow / other | staging | no matching job |' <<< "$_list"
+  grep -q '| actual-job-name / inner-check | staging | unknown' <<< "$_list"
 }
 
 @test "docs-only: dynamic matrix without name expression gets suffix form" {
@@ -1533,10 +1529,7 @@ YAMLEOF
   [ "$status" -eq 0 ]
 
   [ -f "$(_art)" ]
-  local _status
-  _status="$(_row_field_by_jobid "$(_art)" "build" 4)"
-  grep -qF 'blocking' <<< "$_status"
-  grep -q 'pattern' <<< "$_status"
+  _expect build "unknown (staging, could be: build-staging)"
 }
 
 @test "docs-only: exact match wins regardless of file order" {
@@ -2059,9 +2052,7 @@ YAMLEOF
   [ "$status" -eq 0 ]
 
   [ -f "$(_art)" ]
-  local _vs
-  _vs="$(_row_field_by_jobid "$(_art)" "verify" 4)"
-  grep -q 'blocking.*(staging' <<< "$_vs"
+  _expect verify "unknown (staging, could be: verify (linux))"
 }
 
 # --- template_match middle parts ---------------------------------------------
@@ -2093,11 +2084,11 @@ YAMLEOF
   [ "$status" -eq 0 ]
 
   [ -f "$(_art)" ]
-  # a-1-b-2-c matches (all parts in order). a-1-c does not (missing -b- middle).
-  _expect ab "blocking (staging, name-pattern match: a-1-b-2-c)"
+  # a-1-b-2-c fits (all parts in order). a-1-c does not (missing -b- middle).
+  _expect ab "unknown (staging, could be: a-1-b-2-c)"
   local _list
   _list="$(_unmatched "$(_art)")"
-  if grep -qF 'a-1-b-2-c' <<< "$_list"; then return 1; fi
+  grep -q 'a-1-b-2-c | staging | unknown' <<< "$_list"
   # a-1-c must be unmatched.
   grep -q 'a-1-c.*no matching job' <<< "$_list"
 }
@@ -3153,7 +3144,7 @@ YAMLEOF
   _expect build "blocking (main)" 1
   [ "$(_cell "$(_art)" build 2 2)" = "build (3.13, windows-latest, x64)" ]
   _expect build "non-blocking" 2
-  if grep -qF 'no matching job' "$(_art)"; then return 1; fi
+  if grep -qF '| no matching job |' "$(_art)"; then return 1; fi
 }
 
 @test "names: matrix job that calls a reusable workflow" {
@@ -3170,10 +3161,10 @@ YAMLEOF
 )"
   _document 'mcall (go) / unit'
   [ "$(_cell "$(_art)" mcall 2 1)" = "mcall (go) (inner names unknown)" ]
-  _expect mcall "blocking (main, name-pattern match)" 1
+  _expect mcall "unknown (main, could be: mcall (go) / unit)" 1
   [ "$(_cell "$(_art)" mcall 2 2)" = "mcall (rust) (inner names unknown)" ]
   _expect mcall "non-blocking" 2
-  if grep -qF 'no matching job' "$(_art)"; then return 1; fi
+  if grep -qF '| no matching job |' "$(_art)"; then return 1; fi
 }
 
 @test "names: reusable job with a matrix that is only known in the run" {
@@ -3190,7 +3181,7 @@ jobs:
 YAMLEOF
 )"
   _document 'one (go) / unit'
-  _expect one "blocking (main, name-pattern match)"
+  _expect one "unknown (main, could be: one (go) / unit)"
   # Every check of job two starts with "two (", and none is required.
   _expect two "non-blocking"
 }
@@ -3210,9 +3201,9 @@ YAMLEOF
 )"
   _document 'X go / unit'
   [ "$(_cell "$(_art)" xcall 2 1)" = "X go (inner names unknown)" ]
-  _expect xcall "blocking (main, name-pattern match)" 1
+  _expect xcall "unknown (main, could be: X go / unit)" 1
   _expect xcall "non-blocking" 2
-  if grep -qF 'no matching job' "$(_art)"; then return 1; fi
+  if grep -qF '| no matching job |' "$(_art)"; then return 1; fi
 }
 
 @test "names: reusable job with an unresolved expression in its name" {
@@ -3232,7 +3223,7 @@ jobs:
 YAMLEOF
 )"
   _document 'Y push / unit'
-  _expect hit "blocking (main, name-pattern match)"
+  _expect hit "unknown (main, could be: Y push / unit)"
   _expect miss "unknown"
   _expect pure "unknown"
 }
@@ -3255,9 +3246,9 @@ jobs:
 YAMLEOF
 )"
   _document 'fb q'
-  _expect hit "blocking (main, name-pattern match: fb q)"
+  _expect hit "unknown (main, could be: fb q)"
   _expect miss "unknown"
-  if grep -qF 'no matching job' "$(_art)"; then return 1; fi
+  if grep -qF '| no matching job |' "$(_art)"; then return 1; fi
 }
 
 @test "names: an unresolved name without a match is unknown per branch" {
@@ -3301,8 +3292,8 @@ jobs:
 YAMLEOF
 )"
   _document 'side 12 end' 'v1-2'
-  _expect side "blocking (main, name-pattern match: side 12 end)"
-  _expect braces "blocking (main, name-pattern match: v1-2)"
+  _expect side "unknown (main, could be: side 12 end)"
+  _expect braces "unknown (main, could be: v1-2)"
 }
 
 @test "names: an expression that comes out empty" {
@@ -3323,11 +3314,11 @@ jobs:
 YAMLEOF
 )"
   _document 'Windows / Build and test (x64)' 'Windows (free-threading) / Build' 'unit tests' 'Windowsill'
-  _expect win "blocking (main, name-pattern match)" 1
-  _expect mid "blocking (main, name-pattern match: unit tests)"
+  _expect win "unknown (main, could be: Windows / Build and test (x64), and 1 more)" 1
+  _expect mid "unknown (main, could be: unit tests)"
   local _list
   _list="$(_unmatched "$(_art)")"
-  [ "$(grep -c '| main |' <<< "$_list")" -eq 1 ]
+  [ "$(grep -c '| main | no matching job |' <<< "$_list")" -eq 1 ]
   grep -qF '| Windowsill | main | no matching job |' <<< "$_list"
 }
 
@@ -3347,8 +3338,8 @@ jobs:
 YAMLEOF
 )"
   _document '🐍 Prüfung aéé on b ok' 'c++ [a.b] (x|y) ^$ 1?' 'c++ [aXb] (x|y) ^$ 1?'
-  _expect emoji "blocking (main, name-pattern match: 🐍 Prüfung aéé on b ok)"
-  _expect signs "blocking (main, name-pattern match: c++ [a.b] (x<pipe>y) ^\$ 1?)"
+  _expect emoji "unknown (main, could be: 🐍 Prüfung aéé on b ok)"
+  _expect signs "unknown (main, could be: c++ [a.b] (x<pipe>y) ^\$ 1?)"
   grep -qF 'c++ [aXb]' <<< "$(_unmatched "$(_art)")"
 }
 
@@ -3371,7 +3362,7 @@ YAMLEOF
   _document 'my job' 'grid (1)'
   _expect one "blocking (main)"
   _expect two "blocking (main)"
-  if grep -qF 'no matching job' "$(_art)"; then return 1; fi
+  if grep -qF '| no matching job |' "$(_art)"; then return 1; fi
 }
 
 @test "names: numbers in a matrix are written as GitHub shows them" {
@@ -3417,11 +3408,11 @@ jobs:
 YAMLEOF
 )"
   _document 'only-include (mac)' 'empty-value' 'text (1)'
-  _expect only-include "blocking (main, name-pattern match: only-include (mac))"
+  _expect only-include "unknown (main, could be: only-include (mac))"
   # The name may or may not get a suffix, so this cannot be decided.
   _expect empty-value "unknown"
   _expect no-list "non-blocking"
-  _expect text "blocking (main, name-pattern match: text (1))"
+  _expect text "unknown (main, could be: text (1))"
   # A row exists for each of them.
   [ -n "$(_cell "$(_art)" no-list 2)" ]
   grep -q 'empty-value.*unknown' <<< "$(_unmatched "$(_art)")"
@@ -3497,8 +3488,8 @@ jobs:
 YAMLEOF
 )"
   _document 'plain / unit' 'grid (go) / docs' 'unit'
-  _expect plain "blocking (main, name-pattern match)"
-  _expect grid "blocking (main, name-pattern match)"
+  _expect plain "blocking (main)"
+  _expect grid "blocking (main)"
   _expect second "non-blocking"
   [ "$(_cell "$(_art)" unit 2 1)" = "unit (reported under the calling job)" ]
   _expect unit "blocking (main)" 1
@@ -3534,8 +3525,8 @@ jobs:
 YAMLEOF
 )"
   _document 'a / b / c' 'd'
-  _expect a "blocking (main, name-pattern match)"
-  _expect b "blocking (main, name-pattern match)"
+  _expect a "blocking (main)"
+  _expect b "blocking (main)"
   _expect c "blocking (main)"
   _expect d "blocking (main)"
 }
@@ -3557,7 +3548,7 @@ jobs:
 YAMLEOF
 )"
   _document 'far / unit'
-  _expect far "blocking (main, name-pattern match)"
+  _expect far "unknown (main, could be: far / unit)"
   _expect unit "unknown"
   _expect docs "non-blocking"
 }
@@ -3597,10 +3588,207 @@ YAMLEOF
   _document 'gate'
   _expect gate "unknown"
   grep -q '| gate | main | unknown' <<< "$(_unmatched "$(_art)")"
-  # Also when another name already makes the job blocking.
+  # Also when another name fits the job.
   _document 'gate' 'gate / unit'
-  _expect gate "blocking (main, name-pattern match)"
+  _expect gate "unknown (main, could be: gate / unit)"
   grep -q '| gate | main | unknown' <<< "$(_unmatched "$(_art)")"
+}
+
+@test "blocking: a caller needs a real inner name, a removed job is not one" {
+  _plant_workflow "top.yml" "$(cat <<'YAMLEOF'
+name: top
+on: [pull_request]
+jobs:
+  call: {uses: ./.github/workflows/inner.yml}
+  grid:
+    strategy: {matrix: {lang: [go, rust]}}
+    uses: ./.github/workflows/inner.yml
+YAMLEOF
+)"
+  _plant_workflow "inner.yml" "$(cat <<'YAMLEOF'
+name: inner
+on: workflow_call
+jobs:
+  unit: {runs-on: ubuntu-latest, steps: [{run: "true"}]}
+YAMLEOF
+)"
+  local _list
+  _document 'call / removed-job'
+  _expect call "non-blocking"
+  _expect unit "non-blocking"
+  grep -qF '| call / removed-job | main | no matching job |' <<< "$(_unmatched "$(_art)")"
+  # The names are known, so the row says where they come from.
+  [ "$(_cell "$(_art)" call 2)" = "call (reports the jobs of ./.github/workflows/inner.yml)" ]
+  # A real name next to an outdated one, and one combination of a matrix.
+  _document 'call / unit' 'call / removed-job' 'grid (rust) / unit'
+  _expect call "blocking (main)"
+  _expect grid "non-blocking" 1
+  _expect grid "blocking (main)" 2
+  _expect unit "blocking (main)"
+  _list="$(_unmatched "$(_art)")"
+  [ "$(grep -c '| main |' <<< "$_list")" -eq 1 ]
+  grep -qF '| call / removed-job | main | no matching job |' <<< "$_list"
+}
+
+@test "blocking: a caller whose inner names are only partly known" {
+  _plant_workflow "top.yml" "$(cat <<'YAMLEOF'
+name: top
+on: [pull_request]
+jobs:
+  call: {uses: ./.github/workflows/inner.yml}
+  gone: {uses: ./.github/workflows/missing.yml}
+  plain: {uses: ./.github/workflows/not-called.yml}
+  dash: {name: "${{ github.a }}", uses: ./.github/workflows/inner.yml}
+YAMLEOF
+)"
+  _plant_workflow "inner.yml" "$(cat <<'YAMLEOF'
+name: inner
+on: workflow_call
+jobs:
+  tpl: {name: "deploy ${{ inputs.env }}", runs-on: ubuntu-latest, steps: [{run: "true"}]}
+  dyn:
+    strategy: {matrix: "${{ fromJSON(inputs.m) }}"}
+    runs-on: ubuntu-latest
+    steps: [{run: "true"}]
+YAMLEOF
+)"
+  _plant_workflow "not-called.yml" "$(cat <<'YAMLEOF'
+name: not-called
+on: push
+jobs:
+  p: {runs-on: ubuntu-latest, steps: [{run: "true"}]}
+YAMLEOF
+)"
+  _document 'call / deploy prod' 'call / removed' 'gone / x' 'plain / y'
+  _expect call "unknown (main, could be: call / deploy prod)"
+  _expect gone "unknown (main, could be: gone / x)"
+  _expect plain "unknown (main, could be: plain / y)"
+  [ "$(_cell "$(_art)" gone 2)" = "gone (inner names unknown)" ]
+  _expect dash "unknown"
+  _document 'call / dyn (1)'
+  _expect call "unknown (main, could be: call / dyn (1))"
+  _expect dyn "unknown (main, could be: call / dyn (1))"
+  # No required check starts with the caller's name.
+  _document 'lint'
+  _expect call "non-blocking"
+  _expect gone "non-blocking"
+}
+
+@test "blocking: a caller through a second workflow uses the names of the last one" {
+  _plant_workflow "top.yml" "$(printf 'on: push\njobs:\n  a: {uses: ./.github/workflows/mid.yml}\n')"
+  _plant_workflow "mid.yml" "$(printf 'on: workflow_call\njobs:\n  b: {uses: ./.github/workflows/leaf.yml}\n')"
+  _plant_workflow "leaf.yml" "$(printf 'on: workflow_call\njobs:\n  c: {runs-on: x, steps: []}\n')"
+  _document 'a / b / old' 'a / c'
+  _expect a "non-blocking"
+  _expect b "non-blocking"
+  _expect c "non-blocking"
+  [ "$(grep -c 'no matching job |' <<< "$(_unmatched "$(_art)")")" -eq 2 ]
+  # The old name of a caller: every caller is known, so this is certain.
+  _document 'renamed / b / c'
+  _expect c "non-blocking"
+  grep -qF '| renamed / b / c | main | no matching job |' <<< "$(_unmatched "$(_art)")"
+  # A skipped second caller reports only its own name.
+  _document 'a / b'
+  _expect a "unknown"
+  _expect b "unknown"
+}
+
+@test "blocking: a workflow that calls itself still gives a document" {
+  _plant_workflow "loop.yml" "$(printf 'on: [push, workflow_call]\njobs:\n  l: {uses: ./.github/workflows/loop.yml}\n  e: {runs-on: x, steps: []}\n')"
+  # Far more calls in a row than the names are followed.
+  local _deep
+  _deep="$(printf 'l / %.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)e"
+  _document 'l / e' "$_deep"
+  _expect l "blocking (main)"
+  grep -qF "| $_deep | main | unknown" <<< "$(_unmatched "$(_art)")"
+}
+
+@test "blocking: a caller whose inner name has an expression and is shortened" {
+  _plant_workflow "top.yml" "$(printf 'on: push\njobs:\n  call: {uses: ./.github/workflows/inner.yml}\n')"
+  _plant_workflow "inner.yml" "$(cat <<'YAMLEOF'
+on: workflow_call
+jobs:
+  tpl:
+    name: "run ${{ matrix.a || 'none' }} with a tail"
+    strategy: {matrix: {a: [1]}}
+    runs-on: ubuntu-latest
+    steps: [{run: "true"}]
+YAMLEOF
+)"
+  local _short
+  _short="call / run $(printf '%093d' 0)..."
+  _document "$_short"
+  _expect call "unknown"
+  _expect tpl "unknown"
+  grep -qF "| $_short | main | unknown (a job" <<< "$(_unmatched "$(_art)")"
+  _document 'call / walk 1...'
+  _expect call "non-blocking"
+}
+
+@test "blocking: a caller whose own long name is shortened" {
+  local _long _short
+  _long="$(printf '%0120d' 0)"
+  _short="call ($(printf '%s' "$_long" | cut -c1-91)... / unit"
+  _plant_workflow "top.yml" "$(cat <<YAMLEOF
+on: push
+jobs:
+  call:
+    strategy: {matrix: {v: ["$_long"]}}
+    uses: ./.github/workflows/inner.yml
+YAMLEOF
+)"
+  _plant_workflow "inner.yml" "$(printf 'on: workflow_call\njobs:\n  unit: {runs-on: x, steps: []}\n  docs: {runs-on: x, steps: []}\n')"
+  _document "$_short"
+  _expect call "unknown"
+  _expect unit "unknown"
+  grep -qF "| $_short | main | unknown (a job" <<< "$(_unmatched "$(_art)")"
+  _expect docs "non-blocking"
+  _document "call ($_long) / unit"
+  _expect call "blocking (main)"
+  _expect unit "blocking (main)"
+}
+
+@test "blocking: an unrelated check that fits a pattern is unknown" {
+  _plant_workflow "tpl.yml" "$(cat <<'YAMLEOF'
+name: tpl
+on: [pull_request]
+jobs:
+  tpl: {name: "deploy ${{ inputs.env }}", runs-on: ubuntu-latest, steps: [{run: "true"}]}
+  one: {name: "a-${{ inputs.x }}", runs-on: ubuntu-latest, steps: [{run: "true"}]}
+  two: {name: "a-b-${{ inputs.y }}", runs-on: ubuntu-latest, steps: [{run: "true"}]}
+YAMLEOF
+)"
+  printf 'deploy docs\na-b-1\n' > "$TEST_TMP/req.txt"
+  printf 'deploy docs\ndeploy x\ndeploy y\n' > "$TEST_TMP/rel.txt"
+  run _run_gen --docs-only --project-root "$SCRATCH_ROOT" --repo-root "$SCRATCH_REPO" \
+    --required-checks "main=$TEST_TMP/req.txt" --required-checks "rel=$TEST_TMP/rel.txt" \
+    --required-checks "dev=unknown" --required-checks "free=none"
+  [ "$status" -eq 0 ]
+  _expect tpl "non-blocking (free), unknown (dev), unknown (main, could be: deploy docs), unknown (rel, could be: deploy docs, and 2 more)"
+  _expect one "non-blocking (free), unknown (dev), unknown (main, could be: a-b-1), unknown (rel)"
+  _expect two "non-blocking (free), unknown (dev), unknown (main, could be: a-b-1), unknown (rel)"
+  # The list agrees with the rows.
+  grep -q '| deploy docs | main | unknown' <<< "$(_unmatched "$(_art)")"
+  if grep -qF 'no matching job |' <<< "$(_unmatched "$(_art)")"; then return 1; fi
+}
+
+@test "blocking: a check that another job reports is not named as a candidate" {
+  _plant_workflow "two.yml" "$(cat <<'YAMLEOF'
+name: two
+on: [pull_request]
+jobs:
+  core: {name: run core, runs-on: ubuntu-latest, steps: [{run: "true"}]}
+  tpl: {name: "run ${{ inputs.x }}", runs-on: ubuntu-latest, steps: [{run: "true"}]}
+  sign: {name: "🐍", runs-on: ubuntu-latest, steps: [{run: "true"}]}
+  sign-call: {name: "🎉", uses: octo/shared/.github/workflows/r.yml@v1}
+YAMLEOF
+)"
+  _document 'run core' '🐍' '🎉 / x'
+  _expect core "blocking (main)"
+  _expect tpl "unknown"
+  # A name without letters is still a name.
+  _expect sign "blocking (main)"
+  _expect sign-call "unknown (main, could be: 🎉 / x)"
 }
 
 @test "no matching job: says unknown when a job or file could not be read" {

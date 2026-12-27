@@ -88,7 +88,7 @@
         <h3>Documentation-only mode</h3>
         <p>For projects with hand-maintained CI, pass <code>--docs-only</code> to read existing workflow files and write a ci-setup.md document without generating or modifying any pipeline file. Supply required-check names per branch to classify jobs as blocking or non-blocking:</p>
         <pre><code>/gaia-config-ci --docs-only --required-checks staging=/path/to/checks.txt</code></pre>
-        <p>A job is marked non-blocking only when no required check can belong to it. When a check name depends on an expression that is resolved in the run, it is matched as a pattern; without a match, its status is written as unknown.</p>
+        <p>A job is marked blocking only when a required check has exactly a name that the job reports, and non-blocking only when no required check can belong to it. Everything else is written as unknown: when a check name depends on an expression that is resolved in the run, or on a called workflow that cannot be read, the status names the required check it could be. A job that calls a reusable workflow of the same repository is compared with the names of that workflow's jobs. Required checks that no job reports are listed separately.</p>
 
         <h3>Non-interactive / YOLO entry</h3>
         <p>To run without conversational prompts (CI drivers, automated runs, headless agent dispatch), use one of these mechanisms:</p>
