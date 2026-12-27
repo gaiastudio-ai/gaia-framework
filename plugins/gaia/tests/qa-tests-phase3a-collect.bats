@@ -348,6 +348,108 @@ STUB
   [ "$n" -eq 22 ]
 }
 
+# The byte itself cannot be in this file or in a shell variable, so the fixtures
+# write it with printf.
+@test "analyzer: a test file with a NUL byte stops it, for every stack" {
+  local stack path line file place n=0
+  while IFS='|' read -r stack path line; do
+    # Between two tests, inside the declaration, and inside the name.
+    for place in between declaration name; do
+      echo "--- $stack $path: $place"
+      only_test_file "$path" "$line"
+      file="$TEST_TMP/tests/$path"
+      case "$place" in
+        between) printf '%s\n\0\n%s\n' "$line" "$line" > "$file" ;;
+        declaration) printf '%s\0%s\n' "${line:0:4}" "${line:4}" > "$file" ;;
+        name) printf '%s\0eeps%s\n' "${line%%eeps*}" "${line#*eeps}" > "$file" ;;
+      esac
+      analyze "$stack"
+      analyzer_stopped_because "$path holds a NUL byte"
+      n=$((n + 1))
+    done
+  done < <(every_kind_of_test_file)
+  [ "$n" -eq 33 ]
+}
+
+# many_tests <count> — that many tests on stdout; the first one covers AC1.
+many_tests() {
+  awk -v n="$1" 'BEGIN {
+    printf "@%s \"AC1 login shows the dashboard\" { true; }\n", "test"
+    for (t = 2; t <= n; t++) printf "@%s \"another case %d\" { true; }\n", "test", t
+  }'
+}
+
+# nul_after <tests> <lines> <tests> — one test file: tests, so many lines
+# without a test, a NUL byte, more tests. Without the byte it passes the check.
+nul_after() {
+  local byte
+  only_test_file "$KEY.bats" ""
+  for byte in '' '\0'; do
+    { many_tests "$1"
+      awk -v n="$2" 'BEGIN { while (n-- > 0) print "# this line declares nothing at all" }'
+      printf "$byte\n"
+      many_tests "$3"; } > "$TEST_TMP/tests/$KEY.bats"
+    [ -z "$byte" ] || break
+    analyze
+    [ "$ANALYZE_RC" -eq 0 ]
+    jq -e '.status == "passed"' "$TEST_TMP/stdout"
+  done
+}
+
+@test "analyzer and collector: a NUL byte that hides all or some tests of a file never gives a result" {
+  local before lines after n=0
+  # With GNU grep the byte hid 2 of 2, 2 of 3 and a large part of 5001 tests;
+  # in the last two cases the check still passed.
+  while read -r before lines after; do
+    echo "--- $before tests, $lines lines, NUL byte, $after tests"
+    nul_after "$before" "$lines" "$after"
+    analyze
+    analyzer_stopped_because "$KEY.bats holds a NUL byte"
+    collect
+    [ "$status" -eq 0 ]
+    errored_because "$ANALYZER_STEP"
+    errored_because "$KEY.bats holds a NUL byte"
+    no_leftovers
+    n=$((n + 1))
+  done <<'CASES'
+1 0 1
+1 3000 2
+5000 0 1
+CASES
+  [ "$n" -eq 3 ]
+}
+
+@test "analyzer: a NUL byte in one of several test files names that file" {
+  three_test_files
+  mkdir "$TEST_TMP/tests/deep folder"
+  printf 'data \0' > "$TEST_TMP/tests/deep folder/raw 'data'.bats"
+  analyze
+  analyzer_stopped_because "deep folder/raw 'data'.bats holds a NUL byte"
+  [ "$(grep -c 'NUL byte' "$TEST_TMP/stderr")" -eq 1 ]
+}
+
+@test "analyzer: a search for NUL bytes that fails stops it" {
+  local tool
+  three_test_files
+  # Only the search deletes everything but NUL bytes, or runs find with cat.
+  REAL_TR="$(command -v tr)" REAL_FIND="$(command -v find)"
+  export REAL_TR REAL_FIND
+  for tool in tr find; do
+    echo "--- $tool"
+    stub_command "$tool" <<'STUB'
+case "${0##*/} $*" in
+  "tr -dc "*) cat > /dev/null; exit 1 ;;
+  "tr "*) exec "$REAL_TR" "$@" ;;
+  "find "*" cat "*) exit 1 ;;
+esac
+exec "$REAL_FIND" "$@"
+STUB
+    analyze
+    analyzer_stopped_because "cannot search the test files for NUL bytes"
+    mv "$STUBS/$tool" "$TEST_TMP/used-$tool"
+  done
+}
+
 @test "analyzer: a tool that fails while it takes the names from a test file stops it" {
   three_test_files
   # grep reports 1 for "no match" and 2 for an error.
