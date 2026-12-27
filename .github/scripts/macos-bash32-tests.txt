@@ -120,6 +120,7 @@ plugins/gaia/tests/sprint-close-sentinel-unconditional.bats
 plugins/gaia/tests/sprint-plan-doc-and-gates.bats
 plugins/gaia/tests/sprint-progress-audit.bats
 plugins/gaia/tests/sprint-progress-snapshot-bash32.bats
+plugins/gaia/tests/sprint-review-changed-suites.bats
 plugins/gaia/tests/sprint-state-advance.bats
 plugins/gaia/tests/sprint-state-detect-auto-close.bats
 plugins/gaia/tests/sprint-state-goals-and-state-machine.bats
