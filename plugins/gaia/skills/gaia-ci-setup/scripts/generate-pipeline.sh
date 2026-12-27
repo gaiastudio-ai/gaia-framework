@@ -636,15 +636,18 @@ def expr_re: "\\$\\{\\{(?:'[^']*'|[^'])*?\\}\\}";
 # Check-name patterns are strings with two wildcard characters:
 #   \u0001  an expression that cannot be resolved here; it may be empty
 #   \u0002  text that is only known in the run (matrix values, inner job names)
+# A pattern only finds a required check worth naming next to "unknown".  It
+# never decides a status.
 def to_pattern:
   gsub(expr_re; "\u0001") | gsub("\\$\\{\\{[\\s\\S]*"; "\u0001");
 
-def is_literal: test("[\u0001\u0002]") | not;
-
 def re_esc: gsub("(?<c>[\\\\.^$|?*+(){}\\[\\]])"; "\\" + .c);
 
-# Names are compared without outer and repeated spaces.
 def squash: gsub("\\s+"; " ") | gsub("^ | $"; "");
+
+# Names with the same key differ at most in case and spaces.
+def key: squash | ascii_downcase;
+def trim: gsub("^\\s+|\\s+$"; "");
 
 # matches_pattern($p) -- the check name in . fits the pattern as a whole.
 def matches_pattern($p):
@@ -652,7 +655,8 @@ def matches_pattern($p):
    # An empty expression also leaves one of the spaces around it, or none.
    gsub("(?<a> ?)\u0001+(?<b> ?)"; "(?:" + .a + ".+" + .b + "| ?)") |
    gsub("\u0002"; ".+") | "^" + . + "$") as $re |
-  squash | test($re);
+  # A pattern that takes too long to compare gives no hint.
+  squash | (try test($re) catch false);
 
 def env_name:
   if type == "string" then .
@@ -690,24 +694,83 @@ def word_match(w):
 # A matrix value as GitHub writes it in a check name (3.10 is the number 3.1).
 def matrix_value: if type == "number" then . + 0 | tostring else tostring end;
 
-# A matrix whose combinations can be read from the file: only lists of plain,
-# non-empty values, no expression, no include or exclude.
-def is_static_matrix:
-  type == "object" and length > 0 and (tostring | has_expr | not) and
-  (has("include") or has("exclude") | not) and
-  all(.[]; type == "array" and length > 0 and
-    all(.[]; . != "" and (type == "string" or type == "number" or type == "boolean")));
+# ---- Matrix values that are fixed in the file ---------------------------------
 
-# Every combination as a list of {key, value}, in the written order: GitHub
-# joins the values in that order.
-def combinations_in_order:
-  reduce to_entries[] as $d ([[]];
-    [.[] as $c | $d.value[] as $v | $c + [{key: $d.key, value: ($v | matrix_value)}]]);
+def is_ascii: explode | all(. < 128);
+def is_scalar: type != "object" and type != "array";
 
-# Substitute matrix variables in a template string.
-def subst_matrix($combo):
-  reduce $combo[] as $e (.;
-    gsub("\\$\\{\\{\\s*matrix\\." + ($e.key | re_esc) + "\\s*\\}\\}"; $e.value));
+# Every number under . is written in the file the way GitHub shows it, or with
+# zeros at the end of its decimals.  $raw is the same part of the file with its
+# numbers as text: 1_000 is a number for yq and a text for GitHub.
+def plain_numbers($raw):
+  . as $v |
+  all(paths(type == "number"); . as $p |
+    $raw | getpath($p) | tostring |
+    test("^(0|-?[1-9][0-9]{0,8})(\\.[0-9]{1,5})?$"));
+
+# Whether GitHub calls . and $other equal: text without regard to case.
+def same_value($other):
+  if type == "string" then ascii_downcase == ($other | ascii_downcase) else . == $other end;
+
+# Every combination of a matrix, as {named, extra}: lists of {key, value} in the
+# order in which GitHub joins the values of a check name.  extra holds values an
+# include entry adds to a combination; they are not part of its name.  Gives
+# null for every form that is not listed here:
+#   - keys with a list of texts, numbers, booleans or empty values
+#   - exclude entries that use only those keys
+#   - include entries with such values, with or without those keys
+#   - no expression, and at most 256 combinations, as GitHub allows
+def fixed_combinations($raw):
+  if type != "object" or (tostring | has_expr) or (plain_numbers($raw) | not) then null
+  else
+    (to_entries | map(select(.key != "include" and .key != "exclude"))) as $dims |
+    ([$dims[].key | ascii_downcase]) as $lower |
+    (if has("include") then .include else [] end) as $include |
+    (if has("exclude") then .exclude else [] end) as $exclude |
+    # An entry of include or exclude uses the keys as the lists write them, and
+    # compares a value only with values of the same type.
+    def entry_ok:
+      type == "object" and length > 0 and all(.[]; is_scalar) and
+      ([keys[] | ascii_downcase] | length == (unique | length)) and
+      all(to_entries[]; . as $e |
+        ([$dims[] | select(.key == $e.key)] | first) as $d |
+        if $d == null then (.key | ascii_downcase) as $k | $lower | any(. == $k) | not
+        else all($d.value[], $e.value; type == ($e.value | type) and (type != "string" or is_ascii))
+        end);
+    if ($lower | length != (unique | length)) or
+       (all($dims[]; .value | type == "array" and length > 0 and all(.[]; is_scalar)) | not) or
+       ($include | type) != "array" or ($exclude | type) != "array" or
+       (all($include[], $exclude[]; entry_ok) | not) or
+       any($exclude[] | keys[]; . as $k | $dims | any(.key == $k) | not) or
+       (reduce $dims[] as $d (1; . * ($d.value | length))) > 256 or ($include | length) > 256
+    then null
+    else
+      def fits($entry): . as $c |
+        all($entry | to_entries[]; . as $e |
+          ([$c[] | select(.key == $e.key)] | first) as $v |
+          $v == null or ($e.value | same_value($v.value)));
+      (if ($dims | length) == 0 then []
+       else reduce $dims[] as $d ([[]]; [.[] as $c | $d.value[] as $v | $c + [{key: $d.key, value: $v}]])
+       end | map(select(. as $c | any($exclude[]; . as $x | $c | fits($x)) | not))) as $cross |
+      ([$cross[] | . as $c |
+        {named: $c,
+         extra: (reduce ($include[] | select(. as $x | $c | fits($x))) as $x ({}; . + $x) | to_entries |
+                 map(select(.key as $k | $c | any(.key == $k) | not)))}] +
+       [$include[] | . as $x | select(any($cross[]; fits($x)) | not) | to_entries |
+        # GitHub puts the keys of the lists first.
+        {named: (map(select(.key as $k | $dims | any(.key == $k))) +
+                 map(select(.key as $k | $dims | any(.key == $k) | not))), extra: []}]) |
+      if length == 0 then null
+      else map(map_values(map(.value |= if . == null then "" else matrix_value end))) end
+    end
+  end;
+
+# matrix.<key> and matrix['<key>'] in a text, replaced by the values of one
+# combination.  An unset key becomes $unset, or stays when that is null.
+def subst_matrix($combo; $unset):
+  ($combo.named + $combo.extra | map({key: (.key | ascii_downcase), value}) | from_entries) as $values |
+  gsub("(?<all>\\$\\{\\{\\s*matrix(\\.(?<a>[A-Za-z_][A-Za-z0-9_-]*)|\\[\\s*'(?<b>[^']*)'\\s*\\])\\s*\\}\\})";
+    $values[.a // .b | ascii_downcase] // $unset // .all);
 
 # Texts that are evaluated as expressions: every ${{ }} and every "if".
 def expressions:
@@ -735,38 +798,58 @@ def trigger_names:
   elif type == "object" then keys
   else [] end;
 
-# The checks of one job: {label, runner, own, cut, sure, maybe}.
-#   own    pattern of the job's own name
-#   cut    patterns of the same name with its end cut off; GitHub shortens long
-#          matrix names
-#   sure   patterns of the check names it reports
-#   maybe  patterns of names it may report instead; a match decides nothing
-def job_checks($name; $runner; $matrix; $reusable):
+# ---- The names a job can report ----------------------------------------------
+# A name is {n, k, w}.  k says how certain it is:
+#   sure  the job reports exactly this name when it runs
+#   skip  it may report this name instead when it is skipped
+#   open  n is a pattern, and w says why the name is not certain
+# A status other than "unknown" needs every name of the job, so one open name
+# makes it "unknown".  Only forms that are proven may be sure; a form that is
+# not listed below has to come out as open.
+def sure_name: {n: ., k: "sure"};
+def open_name($why): {n: ., k: "open", w: $why};
+
+def why_run: "check names unknown until run";
+def why_form: "check names not certain from the file";
+def why_long: "long name, GitHub may shorten it";
+def why_inner: "inner names unknown";
+def why_caller: "another caller is possible";
+
+# A name after its matrix values are filled in.  Sure are plain texts of at most
+# 100 characters.  The space at the end of a calling job's name is dropped, as
+# seen in real runs; for other jobs that is not proven.
+def own_names($caller):
+  . as $text | trim as $n |
+  if has_expr then [to_pattern | open_name(why_run)]
+  elif $n == "" or ($n | test("[\u0000-\u001f]")) then ["\u0001" | open_name(why_form)]
+  elif ($n | if is_ascii then length else length * 2 end) > 100 then
+    [($n, $n[0:90] + "\u0002") | open_name(why_long)]
+  elif $n != $text and (($caller | not) or ($text | startswith($n) | not)) then
+    [$n | open_name(why_form)]
+  else [$n | sure_name] end;
+
+# The checks of one job: {label, runner, own, skip}.  own holds the names of the
+# job itself, skip those of the same job when it is skipped: the name without
+# the values, or with its expressions as they are written.
+def job_checks($name; $runner; $matrix; $combos; $caller):
+  ([$name, ($name | gsub(expr_re; ""))] | unique | map({n: trim, k: "skip"} | select(.n != ""))) as $skip |
   (if $matrix == null then
-     [{label: $name, runner: $runner, own: ($name | to_pattern), maybe: []}]
-   elif ($matrix | is_static_matrix) then
-     [$matrix | combinations_in_order[] as $combo |
-      (if ($name | has_expr) then ($name | subst_matrix($combo))
-       else $name + " (" + ([$combo[].value] | join(", ")) + ")" end) as $n |
-      {label: $n, runner: ($runner | subst_matrix($combo)), own: ($n | to_pattern),
-       cut: (if ($n | length) > 100 then [($n | .[0:90] | to_pattern) + "\u0002"] else [] end),
-       # A skipped job reports its name without the values.
-       maybe: [$name]}]
-   elif ($name | has_expr) then
-     [{label: $name, runner: $runner, own: ($name | to_pattern), maybe: []}]
+     [{label: $name, runner: $runner, own: ($name | own_names($caller)),
+       skip: (if $name | has_expr then $skip else [] end)}]
+   elif $combos != null then
+     [$combos[] as $combo |
+      ([$combo.named[].value | select(. != "")] | join(", ")) as $values |
+      (if ($name | has_expr) then ($name | subst_matrix($combo; ""))
+       elif $values == "" then $name
+       else $name + " (" + $values + ")" end) as $n |
+      {label: $n, runner: ($runner | subst_matrix($combo; null)), own: ($n | own_names($caller)), $skip}]
    else
-     # Without any value to show, the name stays as it is.
-     [{label: $name, runner: $runner, own: ($name + " (\u0002)"),
-       cut: [$name + " (\u0002"], maybe: [$name]}]
-   end) |
-  # With an unresolved expression the length is not known.
-  map(if $matrix != null and (.own | test("\u0001")) then
-        .cut += [(.own | split("\u0001")[0] | .[0:90]) + "\u0002..."]
-      else . end | .cut += []) |
-  map(if $reusable then
-        # A skipped caller reports only its own name.
-        .maybe += [.own] + .cut + [.cut[] + " / \u0002"] | .sure = [.own + " / \u0002"]
-      else .maybe += .cut | .sure = [.own] end);
+     (if ($matrix | tostring | has_expr) or $matrix == "unreadable" then why_run else why_form end) as $why |
+     [{label: $name, runner: $runner, $skip,
+       own: [(if ($name | has_expr) then ($name | to_pattern)
+              # Without any value to show, the name stays as it is.
+              else ($name, $name + " (\u0002)", $name + " (\u0002") end) | open_name($why)]}]
+   end);
 
 def process_workflow:
   if .error then
@@ -780,12 +863,13 @@ def process_workflow:
       triggers: "unknown",
       jobs: [], secrets: [], error: "not a workflow" }
   else
-    .data as $d | .file as $file | .rel as $rel |
+    .data as $d | .raw as $raw | .file as $file | .rel as $rel |
     ($d.name // $file | tostring) as $wf_name |
     ($d.on | trigger_names) as $on |
 
     [($d.jobs // {}) | to_entries[] |
-     .key as $jid | (.value | if type == "object" then . else {} end) as $j |
+     .key as $jid | .value as $job | ($job | if type == "object" then . else {} end) as $j |
+     (.key as $id | (try $raw.jobs[$id] catch null) // {}) as $r |
      ($j.name // "" | matrix_value | if . == "" then $jid else . end) as $jname |
      ($j."runs-on" // "unknown" | tostring) as $runner |
      ($j.uses != null) as $reusable |
@@ -796,7 +880,14 @@ def process_workflow:
        timeout: ($j."timeout-minutes" // "unknown" | tostring),
        environment: ($j.environment | env_name),
        secrets_inherit: ($j.secrets == "inherit"),
-       checks: job_checks($jname; $runner; $matrix; $reusable) }
+       checks: (job_checks($jname; $runner; $matrix;
+                           (if $matrix == null then null
+                            else $matrix | fixed_combinations(try $r.strategy.matrix catch null) end); $reusable) |
+                # A name that is a number or a boolean, or no job at all.
+                if ($job | type) == "object" and ($j.name | . == null or type == "string") and
+                   ($j.strategy | . == null or type == "object") and
+                   ($j.strategy | . == null or (has("matrix") | not) or .matrix != null) then .
+                else map(.own |= map(.k = "open" | .w //= why_form)) end) }
     ] as $jobs |
     { file: $file, rel: $rel, name: $wf_name,
       triggers: ($d.on | trigger_desc),
@@ -808,96 +899,114 @@ def process_workflow:
 
 # ---- Workflows that other workflows call ------------------------------------
 
-# Name patterns of the jobs in this repository that call workflow $rel.  A
-# caller in a called workflow has its own callers in front.  Deeper chains than
-# $depth are left to the "any caller" pattern in with_callers.  names gives the
-# patterns of one check: .own, or also .cut[].
-def caller_patterns($wfs; $rel; $depth; names):
-  [$wfs[] as $w | $w.jobs[] | select(.uses == "./" + $rel) | .checks[] | names as $own |
-   (if $w.direct then $own else empty end),
-   (if $w.called and $depth > 0 then
-      caller_patterns($wfs; $w.rel; $depth - 1; names)[] + " / " + $own
+# "<a> / <b>" for every name of the calling jobs $a and the called jobs $b.  $a
+# has no skipped names: a skipped calling job does not start its workflow.
+def join_names($a; $b):
+  [$a[] as $x | $b[] as $y |
+   {n: ($x.n + " / " + $y.n), k: (if $x.k == "open" or $y.k == "open" then "open" else $y.k end),
+    w: ($x.w // $y.w)}];
+
+# The names a job of a called workflow gets in front, from every job in this
+# repository that calls workflow $rel.  A caller in a called workflow has its
+# own callers in front.  Longer chains than $depth are open.
+def caller_names($wfs; $rel; $depth):
+  [$wfs[] as $w | $w.jobs[] | select(.uses == "./" + $rel) | .checks[].own as $own |
+   (if $w.direct then $own[] else empty end),
+   (if $w.called then
+      join_names((if $depth > 0 then caller_names($wfs; $w.rel; $depth - 1)
+                  else ["\u0002" | open_name(why_caller)] end); $own)[]
     else empty end)
   ] | unique;
 
-# One check of a job that calls a workflow of this repository: it reports one
-# check for each job of that workflow, so "\u0002" gives way to their names.
-# The names stay unknown when the file was not read, cannot be called, or the
-# chain is longer than $depth.  Adds inner: whether the names are known.
-def with_inner_names($wfs; $uses; $depth):
+# Every name one check of a job can report inside its own workflow.  A job that
+# calls a workflow reports one check for each job of that workflow ($in), or
+# only its own name when it is skipped.
+def called_names($in):
+  .skip + (if $in == null then .own
+           else (.own | map(select(.k == "sure") | .k = "skip")) + join_names(.own; $in) end);
+
+# The names of the jobs in the workflow that a job calls.  They are open when
+# the file was not read, cannot be called, is called in another form than
+# ./<file>, or when the chain of calls is longer than $depth.
+def inner_names($wfs; $uses; $depth):
   ([$wfs[] | select(.error == null and .called and "./" + .rel == $uses)] | first) as $w |
-  if $w == null or $depth == 0 then .inner = false
+  if $w == null or $depth == 0 then ["\u0002" | open_name(why_inner)]
   else
-    .own as $own | .inner = true |
-    [$w.jobs[] | .uses as $u | .checks[] |
-     if $u == null then . else with_inner_names($wfs; $u; $depth - 1) end] as $in |
-    .sure = ([$own + " / " + $in[].sure[]] | unique) |
-    .maybe = (.maybe + [$own + " / " + $in[].maybe[]] | unique)
+    [$w.jobs[] | (if .reusable then inner_names($wfs; .uses; $depth - 1) else null end) as $in |
+     .checks[] | called_names($in)[]] | unique
   end;
 
 # In a workflow started by workflow_call, a job reports as "<caller> / <job>".
-# Then settle for each check what a required name says about it:
-#   exact  names it reports; only these make it blocking
-#   fits   patterns of names it reports; a match may be another job's check
-#   open   a part of the name is an unresolved expression, so a missing match
-#          proves nothing
-# $unseen: a caller may exist that caller_patterns does not find.
-def with_callers($wfs; $unseen):
+# Then settle for each check:
+#   names  every name it can report that is a plain text
+#   open   patterns of the names that are not certain
+#   why    the reason of the first of them; null when names is complete
+# $unseen: a caller may exist that caller_names does not find.
+def with_names($wfs; $unseen):
   . as $w |
-  (if .called then caller_patterns($wfs; .rel; 4; .own) else [] end) as $callers |
-  (if .called then caller_patterns($wfs; .rel; 4; (.own, .cut[])) - $callers else [] end) as $cut |
-  .jobs |= map(. as $job | .checks |= map(
-    .sure as $s | .maybe as $m |
-    .sure = ((if $w.direct then $s else [] end) + [$callers[] + " / " + $s[]]) |
-    .maybe = ((if $w.direct then $m else [] end) + [$callers[] + " / " + $m[]] +
-              [$cut[] + " / " + ($s + $m)[]] +
-              (if $w.called and $unseen then ["\u0002 / " + ($s + $m)[]] else [] end)) |
-    .open = any(.own, $callers[]; test("\u0001")) |
-    .exact = ([.sure[] | select(is_literal) | squash] | unique) |
-    .fits = [.sure[] | select(is_literal | not)] |
-    # A name that is nothing but expressions fits every check.
-    if .own | is_literal or test("\\p{L}|\\p{N}") then . else .maybe += .fits | .fits = [] end |
-    .suffix = ((if $job.reusable and .inner then " (reports the jobs of " + ($job.uses | esc) + ")"
-                elif $job.reusable then " (inner names unknown)"
-                elif .own | is_literal then ""
-                else " (check names unknown until run)" end) +
-               (if $w.direct then "" else " (reported under the calling job)" end))));
+  (if .called then
+     caller_names($wfs; .rel; 4) + (if $unseen then ["\u0002" | open_name(why_caller)] else [] end)
+   else [] end) as $callers |
+  .jobs |= map(. as $job |
+    (if .reusable then inner_names($wfs; .uses; 4) else null end) as $in |
+    .checks |= map(
+      called_names($in) as $all |
+      ((if $w.direct then $all else [] end) + join_names($callers; $all)) as $forms |
+      ([.own[].w | values] | first) as $why_own |
+      ([$forms[].w | values] | first) as $why |
+      .names = ([$forms[] | select(.k != "open") | {n, k}] | unique) |
+      .open = ([$forms[] | select(.k == "open") | .n] | unique) |
+      .why = $why |
+      .suffix = ((if $in != null and all($in[]; .w == why_inner) then " (inner names unknown)"
+                  elif $in != null then " (reports the jobs of " + ($job.uses | esc) + ")"
+                  else "" end) +
+                 (if $why == null then ""
+                  elif $why_own != null then " (" + $why_own + ")"
+                  elif $in != null and all($in[]; .w == why_inner) then ""
+                  elif $in != null and any($in[]; .w != null) then
+                    " (" + ([$in[].w | values] | first) + ")"
+                  elif $why == why_caller then " (" + $why + ")"
+                  else " (calling job: " + $why + ")" end) +
+                 (if $w.direct then "" else " (reported under the calling job)" end))));
 
 # ---- Required-check classification -------------------------------------------
 
 # Classify one check of a job against the required checks.
-# $consumed: required names that some job reports under exactly that name.
-# Returns {status, matched, possible}: the required names this check accounts
-# for, and those it may account for.
-# "blocking" is written only when a required name is a name of the check, and
-# "non-blocking" only when no required name can belong to it.  A required name
-# that only fits a pattern may belong to another job: that is unknown, and the
-# status names it.
+# $consumed: an object with the required names that some job reports exactly.
+# Returns {status, possible}: possible lists the required names that this check
+# may account for without being certain.
+# "blocking" is written only when a required name is exactly a name the job
+# reports, and "non-blocking" only when every name the job can report is known
+# and none is required.  Everything else is unknown.  A required name that may
+# belong to the job is named in the status.
 def classify($check; $rcs; $consumed):
-  if ($rcs | length) == 0 then {status: "unknown", matched: [], possible: []}
+  if ($rcs | length) == 0 then {status: "unknown", possible: []}
   else
     reduce $rcs[] as $rc (
-      { result: [], unknown_branches: [], hints: {}, matched: [], possible: [] };
+      { result: [], unknown_branches: [], hints: {}, possible: [] };
 
       if $rc.state == "none" then
         .result += ["non-blocking (" + $rc.branch + ")"]
       elif $rc.state == "unknown" then
         .unknown_branches += [$rc.branch]
       else
-        [$rc.names[] | select(squash as $n | $check.exact | any(. == $n))] as $exact |
-        [$rc.names[] | select(. as $n | any($check.fits[]; . as $p | $n | matches_pattern($p)))] as $fit |
-        # The "any caller" pattern is only for names that no job explains.
-        [$rc.names[] | . as $n | ($consumed | any(. == $n)) as $explained |
-         select(any($check.maybe[];
-                    (($explained and startswith("\u0002")) | not) and
-                    (. as $p | $n | matches_pattern($p))))] as $possible |
-        .possible += $fit + $possible |
+        # Same name, or the same but for case, spaces or a skipped job.
+        [$check.names[] as $c | ($rc.by_key[$c.n | key] // [])[] |
+         {name: ., exact: ($c.k == "sure" and trim == $c.n)}] as $hits |
+        ([$hits[] | select(.exact) | .name] | unique) as $exact |
+        ([$hits[].name] | unique - $exact) as $near |
+        # A pattern without any text of its own fits every name.
+        [$rc.names[] | . as $n |
+         select(any($check.open[] | select(test("[^\u0001\u0002 /()]")); . as $p | $n | matches_pattern($p)))] as $fit |
+        .possible += $near + $fit |
         if ($exact | length) > 0 then
-          .result += ["blocking (" + $rc.branch + ")"] | .matched += $exact
-        elif $check.open or ($fit + $possible | length) > 0 then
+          .result += ["blocking (" + $rc.branch + ")"]
+        elif $check.why != null or ($near | length) > 0 then
           .unknown_branches += [$rc.branch] |
-          # A name that another job reports is not worth a hint.
-          ($fit - $consumed) as $hint |
+          # A name that another job reports is worth a hint only when nothing
+          # else in the row says why the status is unknown.
+          [$rc.names[] | . as $n | select($near + $fit | any(. == $n)) |
+           select($check.why == null or ($consumed[$n] | not))] as $hint |
           if ($hint | length) > 0 then
             .hints[$rc.branch] = ", could be: " + $hint[0] +
               (if ($hint | length) > 1 then ", and " + ($hint | length - 1 | tostring) + " more" else "" end)
@@ -932,19 +1041,19 @@ def classify($check; $rcs; $consumed):
        if (.result | all(startswith("non-blocking"))) then "non-blocking"
        else .result | join(", ") end
      else "unknown" end) as $status |
-    {status: $status, matched: .matched, possible: .possible}
+    {status: $status, possible: .possible}
   end;
 
 # ---- Rows of a workflow section ---------------------------------------------
-# Returns {rows, matched, possible}.
+# Returns {rows, possible}.
 def job_data($wf; $rcs; $consumed):
   reduce ($wf.jobs[] | . as $job | .checks[] | {job: $job, check: .}) as $r (
-    {rows: [], matched: [], possible: []};
+    {rows: [], possible: []};
     classify($r.check; $rcs; $consumed) as $c |
     .rows += ["| " + ($r.check.label | esc) + $r.check.suffix + " | " + ($r.job.id | esc) +
               " | " + ($c.status | esc) + " | " + ($r.check.runner | esc) + " | " +
               ($r.job.timeout | esc) + " |"] |
-    .matched += $c.matched | .possible += $c.possible
+    .possible += $c.possible
   ) | .rows |= join("\n");
 
 # ---- Stage-kind matching (whole words on name and id) -----------------------
@@ -954,16 +1063,16 @@ def stage_jobs($wfs; $word):
   ] | unique | if length == 0 then ["unknown"] else . end |
   map(esc) | join(", ");
 
-# Unmatched required checks -- names that no job accounts for.  "no matching
-# job" is certain only when every file was read and no job may report the name.
-def unmatched_checks($rcs; $matched; $possible; $unread):
+# Unmatched required checks -- names that no job reports.  "no matching job" is
+# certain only when every file was read and every name of every job is known.
+def unmatched_checks($rcs; $consumed; $possible; $unread; $uncertain):
   [$rcs[] | select(.state == "known") |
    .branch as $br | .names[] | . as $n |
-   select($matched | any(. == $n) | not) |
+   select($consumed[$n] | not) |
    "| " + esc + " | " + $br + " | " +
-   (if $possible | any(. == $n) then "unknown (a job whose check name is not certain may report it)"
+   (if $possible[$n] or ($uncertain and ($unread | not)) then
+      "unknown (a job whose check name is not certain may report it)"
     elif $unread then "unknown (a workflow file could not be read)"
-    elif length >= 100 and endswith("...") then "unknown (shortened name)"
     else "no matching job" end) + " |"
   ];
 
@@ -994,22 +1103,23 @@ def promo_section($pc):
   end;
 
 # ==== MAIN PIPELINE ==========================================================
-.required_checks as $rcs |
+[.required_checks[] |
+ .by_key = (reduce .names[] as $n ({}; .[$n | key] += [$n]))] as $rcs |
 .promo_chain as $pc |
 .wf_list as $wl |
 
 [.workflows[] | process_workflow] as $read |
-[$read[] | .jobs |= map(. as $job |
-   if .reusable then .checks |= map(with_inner_names($read; $job.uses; 4)) else . end)] as $named |
-# Every caller is known when every file was read and no chain of calls ends in
-# a workflow that was not.
+# Every caller is known when every file was read and every job that calls a
+# workflow calls one that was read, in the form ./<file>.
 ($read | any(.error != null)) as $unread |
-($unread or any($named[].jobs[] | select(.reusable) | .checks[].sure[]; endswith(" / \u0002"))) as $unseen |
-[$named[] | if .error then . else with_callers($read; $unseen) end] as $wfs |
+([$read[] | select(.error == null and .called) | "./" + .rel]) as $callable |
+($unread or any($read[].jobs[] | select(.reusable) | .uses; . as $u | $callable | any(. == $u) | not)) as $unseen |
+[$read[] | if .error then . else with_names($read; $unseen) end] as $wfs |
+any($wfs[].jobs[].checks[]; .why != null) as $uncertain |
 
-# Required names that some job reports under exactly that name.
-([$wfs[].jobs[].checks[].exact[]] | unique) as $exact_names |
-([$rcs[].names[] | select(squash as $n | $exact_names | any(. == $n))] | unique) as $consumed |
+# Required names that some job reports exactly.
+(reduce ($wfs[].jobs[].checks[].names[] | select(.k == "sure")) as $c ({}; .[$c.n] = true)) as $reported |
+(reduce ($rcs[].names[] | select($reported[trim])) as $n ({}; .[$n] = true)) as $consumed |
 
 # Pipeline summary table.
 ([$wfs[] |
@@ -1017,8 +1127,8 @@ def promo_section($pc):
   " | " + (.jobs | length | tostring) + " |"
  ] | join("\n")) as $pipeline_summary |
 
-# Per-workflow sections + collect all matched names.
-(reduce ($wfs[]) as $wf ({sections: [], matched: $consumed, possible: []};
+# Per-workflow sections, and the names that an uncertain job may report.
+(reduce ($wfs[]) as $wf ({sections: [], possible: {}};
   if $wf.error then
     .sections += ["\n### " + ($wf.name | esc) + " (" + ($wf.rel | esc) +
                   ")\n\nunknown (" + $wf.error + ")\n"]
@@ -1028,12 +1138,12 @@ def promo_section($pc):
                   ")\n\n| Check Name | Job ID | Status | Runner | Timeout |\n" +
                   "|------------|--------|--------|--------|--------|\n" +
                   $jd.rows + "\n"] |
-    .matched += $jd.matched | .possible += $jd.possible
+    .possible += (reduce $jd.possible[] as $n ({}; .[$n] = true))
   end
 )) as $wf_result |
 ($wf_result.sections | join("\n")) as $wf_sections |
 
-unmatched_checks($rcs; $wf_result.matched; $wf_result.possible; $unread) as $unmatched |
+unmatched_checks($rcs; $consumed; $wf_result.possible; $unread; $uncertain) as $unmatched |
 (if ($unmatched | length) > 0 then
   "\n### Required checks with no matching job\n\n" +
   "| Required Check | Branch | Status |\n" +
@@ -1324,10 +1434,16 @@ _docs_only_generate() {
     _wf_base="$(basename "$_f")"
     _wf_rel=".github/workflows/$_wf_base"
     _wf_list="${_wf_list:+${_wf_list}, }${_wf_rel}"
-    local _d
-    if _d="$(yq -o=json '.' "$_f" 2>/dev/null)"; then
-      printf '%s' "$_d" | jq -c --arg f "$_wf_base" --arg r "$_wf_rel" \
-        '{file:$f,rel:$r,data:.}' >> "$_DOCS_JSONL"
+    # Read twice: once as it is, once with every number as the text in the file.
+    local _d _raw _line=""
+    if _d="$(yq -o=json '.' "$_f" 2>/dev/null)" &&
+       _raw="$(yq -o=json '(.. | select(tag == "!!int" or tag == "!!float")) tag = "!!str"' "$_f" 2>/dev/null)"; then
+      # A file with more than one document is not a workflow.
+      _line="$(printf '%s\n' "$_d" "$_raw" | jq -c -s --arg f "$_wf_base" --arg r "$_wf_rel" \
+        'if length == 2 then {file:$f,rel:$r,data:.[0],raw:.[1]} else empty end' 2>/dev/null || true)"
+    fi
+    if [ -n "$_line" ]; then
+      printf '%s\n' "$_line" >> "$_DOCS_JSONL"
     else
       jq -c -n --arg f "$_wf_base" --arg r "$_wf_rel" \
         '{file:$f,rel:$r,data:null,error:"parse error"}' >> "$_DOCS_JSONL"
