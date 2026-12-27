@@ -26,8 +26,8 @@
 # Exit codes:
 #   0 — success (JSON check on stdout)
 #   1 — missing required argument or unrecoverable error (unknown stack,
-#       any test-discovery failure, including a timeout, an incomplete list
-#       of test names, or a broken map)
+#       any test-discovery failure, including a timeout, a test file that
+#       cannot be read, an incomplete list of test names, or a broken map)
 
 set -euo pipefail
 LC_ALL=C
@@ -78,6 +78,8 @@ trap 'rm -rf "$_WORKDIR"' EXIT
 _AC_LIST="$_WORKDIR/aclist"
 _TEST_PAIRS="$_WORKDIR/testpairs"
 _PAIRS_RAW="$_WORKDIR/test-pairs-raw"
+_TEST_COPY="$_WORKDIR/test-copy"
+_NAMES="$_WORKDIR/names"
 _FINDINGS="$_WORKDIR/findings"
 _AC_RESULTS="$_WORKDIR/acresults"
 _NDJSON_AC="$_WORKDIR/ndjson-ac"
@@ -427,34 +429,51 @@ _find_tests() {
 
 # ---------------------------------------------------------------------------
 # Extract test identifiers from a file
+#
+# Non-zero when the file cannot be read or a tool fails, zero when a readable
+# file has no tests. The file is copied first: cat reports every failed read,
+# while grep also uses its exit code to say that nothing matched.
 # ---------------------------------------------------------------------------
+
+# _names_in_copy <grep pattern> <sed expression>
+_names_in_copy() {
+  local rcs=""
+  # grep exits 1 for "no match" and 2 or more for an error; sed must succeed.
+  # A copy that cannot be opened leaves rcs empty.
+  { grep -oE "$1" | sed "$2"; rcs="${PIPESTATUS[*]}"; } < "$_TEST_COPY"
+  case "$rcs" in
+    "0 0"|"1 0") return 0 ;;
+    *) return 1 ;;
+  esac
+}
 
 _extract_identifiers() {
   local file="$1" stack="$2"
+  cat "$file" > "$_TEST_COPY" || return 1
   case "$stack" in
     ts-dev|angular-dev)
-      grep -oE '(it|test|describe)[[:space:]]*\([[:space:]]*['"'"'"]([^'"'"'"]+)' "$file" 2>/dev/null \
-        | sed "s/^[^'\"]*['\"]//; s/['\"]$//" || true
+      _names_in_copy '(it|test|describe)[[:space:]]*\([[:space:]]*['"'"'"]([^'"'"'"]+)' \
+        "s/^[^'\"]*['\"]//; s/['\"]$//"
       ;;
     java-dev)
-      grep -oE '(public|private|protected)?[[:space:]]*void[[:space:]]+(test[A-Za-z0-9_]+)' "$file" 2>/dev/null \
-        | sed 's/.*[[:space:]]//' || true
+      _names_in_copy '(public|private|protected)?[[:space:]]*void[[:space:]]+(test[A-Za-z0-9_]+)' \
+        's/.*[[:space:]]//'
       ;;
     python-dev)
-      grep -oE 'def[[:space:]]+(test_[A-Za-z0-9_]+)' "$file" 2>/dev/null \
-        | sed 's/^def[[:space:]]*//' || true
+      _names_in_copy 'def[[:space:]]+(test_[A-Za-z0-9_]+)' \
+        's/^def[[:space:]]*//'
       ;;
     go-dev)
-      grep -oE 'func[[:space:]]+(Test[A-Za-z0-9_]+)' "$file" 2>/dev/null \
-        | sed 's/^func[[:space:]]*//' || true
+      _names_in_copy 'func[[:space:]]+(Test[A-Za-z0-9_]+)' \
+        's/^func[[:space:]]*//'
       ;;
     flutter-dev)
-      grep -oE '(test|testWidgets)[[:space:]]*\([[:space:]]*['"'"'"]([^'"'"'"]+)' "$file" 2>/dev/null \
-        | sed "s/^[^'\"]*['\"]//; s/['\"]$//" || true
+      _names_in_copy '(test|testWidgets)[[:space:]]*\([[:space:]]*['"'"'"]([^'"'"'"]+)' \
+        "s/^[^'\"]*['\"]//; s/['\"]$//"
       ;;
     bash-dev)
-      grep -oE '@test[[:space:]]+"([^"]+)"' "$file" 2>/dev/null \
-        | sed 's/^@test[[:space:]]*"//; s/"$//' || true
+      _names_in_copy '@test[[:space:]]+"([^"]+)"' \
+        's/^@test[[:space:]]*"//; s/"$//'
       ;;
     mobile-dev)
       case "$file" in
@@ -479,17 +498,17 @@ _extract_identifiers() {
               if (pending || name ~ /^test/) print name
               pending = 0
             }
-          ' "$file" 2>/dev/null || true
+          ' < "$_TEST_COPY"
           ;;
         *)
-          grep -oE 'func[[:space:]]+(test[A-Za-z0-9_]+)' "$file" 2>/dev/null \
-            | sed 's/^func[[:space:]]*//' || true
+          _names_in_copy 'func[[:space:]]+(test[A-Za-z0-9_]+)' \
+            's/^func[[:space:]]*//'
           ;;
       esac
       ;;
     embedded-dev)
-      grep -oE 'void[[:space:]]+(test_[A-Za-z0-9_]+)' "$file" 2>/dev/null \
-        | sed 's/^void[[:space:]]*//' || true
+      _names_in_copy 'void[[:space:]]+(test_[A-Za-z0-9_]+)' \
+        's/^void[[:space:]]*//'
       ;;
   esac
 }
@@ -585,21 +604,29 @@ _pairs_fail() {
 
 # Build pairs: file<TAB>identifier (one per line), sorted for determinism
 #
-# The loop writes to a file, never into a pipe. Each test file starts a child
-# process, and when one ends while a shell builtin waits on a full pipe, bash
-# 3.2 on macOS fails that write with "Interrupted system call", which stopped
-# the analyzer at random. As a safeguard, the files read, the lines written
-# and the lines sorted are counted, so a short list can never pass as complete.
+# The loop writes to a file, never into a pipe: when a child process ends while
+# a shell builtin waits on a full pipe, bash 3.2 on macOS fails that write with
+# "Interrupted system call", which stopped the analyzer at random. A test file
+# that cannot be read stops it as well: its tests must not just be missing from
+# the result. As a safeguard, the files read, the lines written and the lines
+# sorted are counted, so a short list can never pass as complete.
 _pairs_files=0
 _pairs_written=0
 while IFS="$(printf '\t')" read -r tf ns; do
   _pairs_files=$((_pairs_files + 1))
   [ -n "$tf" ] || continue
+  # The end line, which no test name can equal, is written only after the
+  # names were taken without an error. Without it the names are not complete.
+  _names_end="$_WORKDIR $_pairs_files"
+  _names_complete=0
+  { _extract_identifiers "$tf" "$STACK" && printf '%s\n' "$_names_end"; } > "$_NAMES" || true
   while IFS= read -r ident; do
+    [ "$ident" != "$_names_end" ] || { _names_complete=1; break; }
     [ -n "$ident" ] || continue
     printf '%s\t%s\n' "$ns" "$ident" || _pairs_fail "cannot write the unsorted list"
     _pairs_written=$((_pairs_written + 1))
-  done < <(_extract_identifiers "$tf" "$STACK") || _pairs_fail "cannot read the test names of $ns"
+  done < "$_NAMES" || true
+  [ "$_names_complete" -eq 1 ] || _pairs_fail "cannot read the test names of $ns"
 done < "$_test_files" > "$_PAIRS_RAW" || _pairs_fail "cannot read the test files or cannot write the unsorted list"
 [ "$_pairs_files" -eq "$_test_file_count" ] \
   || _pairs_fail "$_pairs_files of $_test_file_count test files read"
@@ -976,7 +1003,9 @@ _ref_problem() {
   copy="$_WORKDIR/ref-file/${file##*/}"
   _git_ro cat-file blob "$ref:$file" > "$copy" \
     || { printf 'the file cannot be read at that commit'; return 0; }
-  _extract_identifiers "$copy" "$STACK" | jq -R '.' > "$_WORKDIR/ref-names"
+  _extract_identifiers "$copy" "$STACK" > "$_NAMES" \
+    || { printf 'the test names of the file cannot be read at that commit'; return 0; }
+  jq -R '.' "$_NAMES" > "$_WORKDIR/ref-names"
   jq -e -n --argjson want "$test_json" --slurpfile names "$_WORKDIR/ref-names" \
     '$names | any(. == $want)' > /dev/null \
     || { printf 'the file has no test with that name at that commit'; return 0; }
