@@ -900,7 +900,7 @@ BROKEN
   seed_ledger "$ledger_path" "$story_key" "$plan_id" "PASSED"
   seed_per_story_fixture "$TEST_TMP" "$story_key"
 
-  # Stub PATH: only a minimal stub dir with no bridge binary.
+  # Stub PATH: only a minimal stub dir; phase 2 adds the system folders itself.
   # Link jq so the head_sha injection and evidence checks work.
   local stub_bin_dir="$TEST_TMP/stub-bin"
   mkdir -p "$stub_bin_dir"
@@ -910,7 +910,23 @@ BROKEN
     ln -s "$jq_path" "$stub_bin_dir/jq"
   fi
 
-  run env PATH="$stub_bin_dir" "$PHASE2_ENTRYPOINT" \
+  # A system folder may hold bats (the Debian and Ubuntu packages put it in
+  # /usr/bin), so the PATH alone cannot make it unavailable. bash reads this
+  # file before it runs phase 2: looking bats up fails, on every host. If phase
+  # 2 starts bats by name anyway, the function below leaves a mark. Only phase 2
+  # itself reads the file, not the scripts it starts.
+  local no_bats="$TEST_TMP/no-bats.sh"
+  local bats_called="$TEST_TMP/bats-was-called"
+  cat > "$no_bats" <<NOBATS
+unset BASH_ENV
+command() {
+  case "\$*" in "-v bats"|"-V bats") return 1 ;; esac
+  builtin command "\$@"
+}
+bats() { : > "$bats_called"; return 127; }
+NOBATS
+
+  run env PATH="$stub_bin_dir" BASH_ENV="$no_bats" "$PHASE2_ENTRYPOINT" \
     --story "$story_key" \
     --plan "$plan_path" \
     --ledger "$ledger_path" \
@@ -920,20 +936,31 @@ BROKEN
     --commit "$FIXTURE_HEAD_SHA" \
     --repo "$TEST_TMP"
 
+  printf '%s\n' "$output"
+
+  # Phase 2 looked for bats, did not find it, and did not start it.
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"bats not found on PATH"* ]] || false
+  [ ! -e "$bats_called" ]
+
   # Test file must still be written despite bridge failure.
   [ -f "$test_file" ]
 
-  # Evidence file produced with bridge_failure annotation.
+  # Evidence file produced with bridge_failure annotation, and no test in it.
   [ -f "$evidence_path" ]
   grep -qi 'bridge.failure\|bridge_failure\|bridge_unavailable' "$evidence_path"
+  [ "$(jq -r '.tests_run' "$evidence_path")" = "0" ]
 
   # Plan phase still set to executed.
   grep -q 'phase: executed' "$plan_path" || grep -q '"phase":"executed"' "$plan_path"
 
-  # Review Gate row must be UNVERIFIED (bridge unavailable).
-  local rg_status
+  # Review Gate row must be UNVERIFIED (bridge unavailable). The fixture starts
+  # as UNVERIFIED too; the commit in the row shows that phase 2 wrote it.
+  local rg_status rg_sha
   rg_status="$(extract_rg_cell "$FIXTURE_STORY_PATH" "Test Automation" 3)"
   [ "$rg_status" = "UNVERIFIED" ]
+  rg_sha="$(extract_rg_cell "$FIXTURE_STORY_PATH" "Test Automation" 5)"
+  [ "$rg_sha" = "$FIXTURE_HEAD_SHA" ]
 }
 
 # ---------------------------------------------------------------------------
