@@ -238,13 +238,11 @@ Verdict mapping:
 Resolve the report path via the shared helper. The basename is `mobile-review-{story_key}.md` (type first, no slug, no date suffix; a `-passN` round suffix from round 2 on):
 
 ```bash
-# Number of the review round this report belongs to; exit 1 means that no round
-# is recorded yet (round 1). Any other failure must not reuse an earlier name.
-_round_info="$(${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh round-info --story {story_key})" \
-  || [ $? -eq 1 ] \
-  || { echo "cannot read the review round of {story_key} — refusing to write the report" >&2; exit 1; }
-ROUND="$(awk '$1 == "round_ordinal" { print $2 }' <<<"$_round_info")"
-REPORT_PATH="$(${CLAUDE_PLUGIN_ROOT}/scripts/resolve-review-report-path.sh --key {story_key} --type mobile-review --round "${ROUND:-1}")"
+# Number of the review round this report belongs to: 1 when no round is recorded
+# yet. On any error, stop: the name of an earlier report must not be reused.
+ROUND="$(${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh round-info --story {story_key} --field round_ordinal --report-type mobile-review)" \
+  || { echo "cannot tell the review round of {story_key} — refusing to write the report" >&2; exit 1; }
+REPORT_PATH="$(${CLAUDE_PLUGIN_ROOT}/scripts/resolve-review-report-path.sh --key {story_key} --type mobile-review --round "$ROUND")" || exit 1
 ```
 
 Write the report to `$REPORT_PATH`, containing:

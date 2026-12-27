@@ -27,7 +27,8 @@
 #   0 — success (JSON check on stdout)
 #   1 — missing required argument or unrecoverable error (unknown stack,
 #       any test-discovery failure, including a timeout, a test file that
-#       cannot be read, an incomplete list of test names, or a broken map)
+#       cannot be read or holds a NUL byte, an incomplete list of test names,
+#       or a broken map)
 
 set -euo pipefail
 LC_ALL=C
@@ -78,7 +79,9 @@ trap 'rm -rf "$_WORKDIR"' EXIT
 _AC_LIST="$_WORKDIR/aclist"
 _TEST_PAIRS="$_WORKDIR/testpairs"
 _PAIRS_RAW="$_WORKDIR/test-pairs-raw"
-_TEST_COPY="$_WORKDIR/test-copy"
+_TEST_COPIES="$_WORKDIR/test-copies"
+_TEST_COPY="$_TEST_COPIES/1"
+_NULS="$_WORKDIR/nuls"
 _NAMES="$_WORKDIR/names"
 _FINDINGS="$_WORKDIR/findings"
 _AC_RESULTS="$_WORKDIR/acresults"
@@ -433,7 +436,19 @@ _find_tests() {
 # Non-zero when the file cannot be read or a tool fails, zero when a readable
 # file has no tests. The file is copied first: cat reports every failed read,
 # while grep also uses its exit code to say that nothing matched.
+#
+# The names are complete only for a file without NUL bytes. grep takes such a
+# file for binary data and may stop in the middle of it with exit code 0, and
+# grep, sed and awk differ in what they do with the byte. Such a file is
+# therefore refused; see _search_nuls.
 # ---------------------------------------------------------------------------
+
+# _search_nuls <file or folder> — write the NUL bytes of the file, or of all
+# files in the folder, to $_NULS. One search covers all copies, so it costs no
+# extra process for each test file.
+_search_nuls() {
+  find "$1" -type f -exec cat {} + | tr -dc '\000' > "$_NULS"
+}
 
 # _names_in_copy <grep pattern> <sed expression>
 _names_in_copy() {
@@ -610,6 +625,10 @@ _pairs_fail() {
 # that cannot be read stops it as well: its tests must not just be missing from
 # the result. As a safeguard, the files read, the lines written and the lines
 # sorted are counted, so a short list can never pass as complete.
+#
+# Each file keeps its own copy, so that the search for NUL bytes after the loop
+# sees exactly the bytes the names were taken from.
+mkdir "$_TEST_COPIES"
 _pairs_files=0
 _pairs_written=0
 while IFS="$(printf '\t')" read -r tf ns; do
@@ -619,6 +638,7 @@ while IFS="$(printf '\t')" read -r tf ns; do
   # names were taken without an error. Without it the names are not complete.
   _names_end="$_WORKDIR $_pairs_files"
   _names_complete=0
+  _TEST_COPY="$_TEST_COPIES/$_pairs_files"
   { _extract_identifiers "$tf" "$STACK" && printf '%s\n' "$_names_end"; } > "$_NAMES" || true
   while IFS= read -r ident; do
     [ "$ident" != "$_names_end" ] || { _names_complete=1; break; }
@@ -630,6 +650,17 @@ while IFS="$(printf '\t')" read -r tf ns; do
 done < "$_test_files" > "$_PAIRS_RAW" || _pairs_fail "cannot read the test files or cannot write the unsorted list"
 [ "$_pairs_files" -eq "$_test_file_count" ] \
   || _pairs_fail "$_pairs_files of $_test_file_count test files read"
+
+_search_nuls "$_TEST_COPIES" || _pairs_fail "cannot search the test files for NUL bytes"
+if [ -s "$_NULS" ]; then
+  _nul_file=0
+  while IFS="$(printf '\t')" read -r tf ns; do
+    _nul_file=$((_nul_file + 1))
+    _search_nuls "$_TEST_COPIES/$_nul_file" || break
+    [ ! -s "$_NULS" ] || _pairs_fail "the test file $ns holds a NUL byte"
+  done < "$_test_files"
+  _pairs_fail "cannot find the test file that holds a NUL byte"
+fi
 
 sort "$_PAIRS_RAW" > "$_TEST_PAIRS" || _pairs_fail "cannot sort the list"
 _pairs_raw_count="$(wc -l < "$_PAIRS_RAW")" || _pairs_fail "cannot count the unsorted list"
@@ -1003,6 +1034,9 @@ _ref_problem() {
   copy="$_WORKDIR/ref-file/${file##*/}"
   _git_ro cat-file blob "$ref:$file" > "$copy" \
     || { printf 'the file cannot be read at that commit'; return 0; }
+  _search_nuls "$copy" \
+    || { printf 'the file cannot be searched for NUL bytes'; return 0; }
+  [ ! -s "$_NULS" ] || { printf 'the file holds a NUL byte at that commit'; return 0; }
   _extract_identifiers "$copy" "$STACK" > "$_NAMES" \
     || { printf 'the test names of the file cannot be read at that commit'; return 0; }
   jq -R '.' "$_NAMES" > "$_WORKDIR/ref-names"

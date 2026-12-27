@@ -161,7 +161,7 @@ State the decision clearly and concisely.
  *
  * @example
  * const total = calculateTotal(items, 'SAVE10');
- * // returns 90.00 for a $100 order with 10% discount
+ * // returns 90.00 for a 100 USD order with 10% discount
  */
 function calculateTotal(items: LineItem[], discountCode?: string): number {
   // ...

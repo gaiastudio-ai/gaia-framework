@@ -17,7 +17,9 @@
 #   record-round   Record a new review round with gates, commit SHA and req version
 #   record-round-report  Record a gate's report path, hash and verdict for a round
 #   round-info     Read-only: print round status, SHA, versions, per-gate evidence
-#                  and round_ordinal, the round number a report written now gets
+#                  and round_ordinal, the round number a report written now gets;
+#                  --field prints one checked value. Exit 1 only when no round is
+#                  recorded, 2 on every error
 #   complete-round Complete a round after all gates pass
 #   assert-round-complete  Guard: exit 0 if latest round complete or legacy
 #   abandon-round  Close a stopped or obsolete round with a recorded reason
@@ -2062,16 +2064,87 @@ _rw_cmd_record_round_report() {
 # Six canonical register gate names.
 _RW_CANONICAL_GATES="code-review qa-tests security-review test-automate test-review performance-review"
 
+# round-info: exit 0 with the round's lines; 1 when no round is recorded (or all
+# were abandoned), with the lines that still apply; 2 on every error.
+#
+# --field <name> prints only that value and then exits 0 also when no round is
+# recorded: round_ordinal is 1 then, or the next number after abandoned rounds;
+# escalation_state is none. The value is checked, so a caller needs no parsing.
+# --report-type <type> goes with --field round_ordinal: when all rounds were
+# abandoned and a report with that number already exists, no round is open that
+# the report could belong to, so its path is named and nothing is printed.
 _rw_cmd_round_info() {
-  local key="" run_id=""
+  local out rc field="" report_type="" key="" run_id="" prev="" arg
+  for arg in "$@"; do
+    case "$prev" in
+      --field) field="$arg" ;;
+      --report-type) report_type="$arg" ;;
+      --story) key="$arg" ;;
+      --run-id) run_id="$arg" ;;
+    esac
+    prev="$arg"
+  done
+
+  # The lines are collected first, so an error can never leave part of them.
+  set +e
+  out="$(set -e; _rw_round_info_lines "$@")"
+  rc=$?
+  set -e
+  case "$rc" in
+    0) ;;
+    3) rc=1 ;;
+    *) exit 2 ;;
+  esac
+  if [ -z "$field" ]; then
+    printf '%s\n' "$out"
+    exit "$rc"
+  fi
+  [ "$rc" -eq 0 ] || [ -z "$run_id" ] || _rw_die 2 "round-info: round not found: $run_id"
+
+  local value
+  value="$(printf '%s\n' "$out" | sed -n "s/^$field //p")"
+  if [ "$field" = escalation_state ]; then
+    [ -n "$value" ] || [ "$rc" -eq 0 ] || value="none"
+    [ -n "$value" ] || _rw_die 2 "round-info: no escalation state"
+    printf '%s\n' "$value"
+    exit 0
+  fi
+
+  local all_abandoned=0
+  if [ "$rc" -eq 1 ]; then
+    if [ -n "$value" ]; then all_abandoned=1; else value=1; fi
+  fi
+  _rw_require_integer "$value" "round number"
+  [ "$value" -ge 1 ] || _rw_die 2 "round-info: no valid round number: $value"
+  if [ "$all_abandoned" -eq 1 ] && [ -n "$report_type" ]; then
+    local report
+    report="$("$SCRIPTS_DIR/resolve-review-report-path.sh" --key "$key" --type "$report_type" --round "$value")" \
+      || _rw_die 2 "round-info: cannot tell the report path of round $value"
+    [ ! -e "$report" ] || _rw_die 2 "round-info: all recorded rounds were abandoned and $report already exists; keep it under another name, or record a new round, whose report replaces it"
+  fi
+  printf '%s\n' "$value"
+  exit 0
+}
+
+# The lines of round-info. Exit 3: no round is recorded; 1 or 2: an error.
+_rw_round_info_lines() {
+  local key="" run_id="" field="" report_type=""
 
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --story) [ "$#" -ge 2 ] || _rw_die 1 "--story requires a value"; key="$2"; shift 2 ;;
       --run-id) [ "$#" -ge 2 ] || _rw_die 1 "--run-id requires a value"; run_id="$2"; shift 2 ;;
+      --field) [ "$#" -ge 2 ] || _rw_die 1 "--field requires a value"
+        case "$2" in
+          round_ordinal|escalation_state) field="$2"; shift 2 ;;
+          *) _rw_die 1 "round-info: unknown field: $2" ;;
+        esac ;;
+      --report-type) [ -n "${2:-}" ] || _rw_die 1 "--report-type requires a value"; report_type="$2"; shift 2 ;;
       *) _rw_die 1 "round-info: unknown argument: $1" ;;
     esac
   done
+  [ -z "$report_type" ] || [ "$field" = round_ordinal ] \
+    || _rw_die 1 "round-info: --report-type needs --field round_ordinal"
 
   [ -n "$key" ] || _rw_die 1 "round-info: --story is required"
   if [ -n "$run_id" ]; then
@@ -2083,13 +2156,13 @@ _rw_cmd_round_info() {
   local reg_path
   reg_path="$(_rw_resolve_path "$key")"
 
-  # No register — print six none lines, exit 1.
+  # No register — print six none lines.
   if [ ! -f "$reg_path" ]; then
     local _g
     for _g in $_RW_CANONICAL_GATES; do
       printf 'last_completed_run %s none\n' "$_g"
     done
-    exit 1
+    exit 3
   fi
 
   _rw_validate_structure "$reg_path"
@@ -2102,7 +2175,7 @@ _rw_cmd_round_info() {
     for _g in $_RW_CANONICAL_GATES; do
       printf 'last_completed_run %s none\n' "$_g"
     done
-    exit 1
+    exit 3
   fi
 
   # The number of the round a report written now belongs to: the open round's
@@ -2140,7 +2213,7 @@ _rw_cmd_round_info() {
       for _g in $_RW_CANONICAL_GATES; do
         printf 'last_completed_run %s none\n' "$_g"
       done
-      exit 1
+      exit 3
     fi
     _rw_require_integer "$_latest_idx" "latest round index"
     target_round_json="$(yq -o=json ".rounds[$_latest_idx]" "$reg_path" 2>/dev/null)" || _rw_die 2 "round-info: failed to read latest round"
@@ -4048,6 +4121,7 @@ Usage:
   register-write.sh record-round-report --story <key> --run-id <id>
       --gate <name> --report <path> --verdict <PASSED|FAILED|UNVERIFIED>
   register-write.sh round-info --story <key> [--run-id <id>]
+      [--field <round_ordinal|escalation_state>] [--report-type <type>]
   register-write.sh complete-round --story <key> --run-id <id> --repo <path>
       [--verdict <PASSED|FAILED>]
   register-write.sh assert-round-complete --story <key>

@@ -331,7 +331,7 @@ if [ -n "$SOURCES_RAW" ] && [ "$SOURCES_RAW" != "[]" ]; then
         continue
       fi
 
-      actual_sha="$(sha256_of "$src_path")"
+      actual_sha="$(sha256_of "$src_path" </dev/null)"
       if [ "$actual_sha" != "$expected_sha" ]; then
         DRIFT_FOUND=1
         DRIFT_PATHS="${DRIFT_PATHS}  - MODIFIED: $src_path (expected: ${expected_sha:0:12}..., actual: ${actual_sha:0:12}...)"$'\n'
@@ -510,7 +510,7 @@ if [ -n "$TEST_PATHS" ]; then
     esac
     if [ -e "$test_path" ] || [ -L "$test_path" ]; then
       # Existing file (or dangling link): keep it only if it is in the commit with the same content.
-      if _p2_file_in_commit "$test_path" "$COMMIT_SHA" "$REPO_PATH"; then
+      if _p2_file_in_commit "$test_path" "$COMMIT_SHA" "$REPO_PATH" </dev/null; then
         _P2_KEEP_FILES="${_P2_KEEP_FILES}${test_path}"$'\n'
       else
         if [ -n "$COMMIT_SHA" ] && [ -n "$REPO_PATH" ]; then
@@ -719,7 +719,7 @@ else
   while IFS= read -r test_path; do
     [ -z "$test_path" ] && continue
     [ ! -f "$test_path" ] && continue
-    "$PLACEHOLDER_DETECTOR" --file "$test_path" >> "$PLACEHOLDER_HITS_FILE" 2>&1
+    "$PLACEHOLDER_DETECTOR" --file "$test_path" </dev/null >> "$PLACEHOLDER_HITS_FILE" 2>&1
     rc=$?
     if [ "$rc" -eq 1 ]; then
       PLACEHOLDER_FOUND=1
@@ -817,9 +817,14 @@ else
   # Attempt to execute test files via bats or appropriate runner
   START_TIME="$(date +%s)"
 
+  # A program started inside this loop must not inherit the loop's input: a
+  # test that reads its input would swallow the rest of the file list.
   while IFS= read -r test_path; do
     [ -z "$test_path" ] && continue
-    [ ! -f "$test_path" ] && continue
+    if [ ! -f "$test_path" ]; then
+      log "WARN: listed test file is gone, not run: $test_path"
+      continue
+    fi
 
     case "$test_path" in
       *.bats)
@@ -827,7 +832,7 @@ else
         if command -v bats &>/dev/null; then
           bats_output=""
           bats_exit=0
-          bats_output="$(bats --tap "$test_path" 2>&1)" || bats_exit=$?
+          bats_output="$(bats --tap "$test_path" </dev/null 2>&1)" || bats_exit=$?
 
           # Per-file counters for the suites entry.
           _suite_pass=0
@@ -875,8 +880,9 @@ else
 
           # Build suites entry for this file (JSON-safe name via jq).
           _suite_name="$(_jq_str "$(basename "$test_path")")"
+          _suite_file="$(_jq_str "$test_path")"
           [ -n "$SUITES_JSON" ] && SUITES_JSON="${SUITES_JSON},"
-          SUITES_JSON="${SUITES_JSON}{\"name\":${_suite_name},\"required\":true,\"exit_code\":${bats_exit},\"pass_count\":${_suite_pass},\"fail_count\":${_suite_fail},\"skip_count\":${_suite_skip}}"
+          SUITES_JSON="${SUITES_JSON}{\"name\":${_suite_name},\"file\":${_suite_file},\"required\":true,\"exit_code\":${bats_exit},\"pass_count\":${_suite_pass},\"fail_count\":${_suite_fail},\"skip_count\":${_suite_skip}}"
         else
           BRIDGE_STATUS="bridge_unavailable"
           log "WARN: bats not found on PATH — bridge unavailable"
@@ -1025,28 +1031,45 @@ info "Step 5: plan file updated (phase=executed)"
 
 # 5.2 — Update story Review Gate through review-gate.sh
 
+# The evidence stays on disk after a refusal, so it must not back a PASSED in a
+# separate review-gate.sh call. Two things see to that: the reviewed commit
+# (head_sha) is added only when every check here has passed, and a refusal is
+# recorded as a failed required check, which review-gate.sh refuses for every
+# gate that reads execution evidence, also for one that does not compare commits.
+
+# _p2_mark_refused REASON — record the refusal in the evidence file.
+_p2_mark_refused() {
+  local tmp="$EVIDENCE_PATH.tmp.$$"
+  if jq --arg r "$1" '
+      del(.head_sha) + {refused: $r}
+      | if has("PASSED") then .PASSED = false else . end
+      | .suites = ((.suites // []) + [{name: "review-gate-row-checks", required: true,
+                                       exit_code: 1, pass_count: 0, fail_count: 0}])
+    ' "$EVIDENCE_PATH" > "$tmp" 2>/dev/null && mv "$tmp" "$EVIDENCE_PATH"; then
+    return 0
+  fi
+  # Unmarked evidence must not stay usable: an empty file backs nothing.
+  rm -f "$tmp"
+  : > "$EVIDENCE_PATH"
+  log "WARN: could not record the refusal in $EVIDENCE_PATH; the file was emptied"
+}
+
+# _p2_refuse REASON — mark the evidence, then stop.
+_p2_refuse() { _p2_mark_refused "$1"; die "$1"; }
+
 # Check required arguments for the row write.
-[ -n "$REPORT_PATH" ]  || die "missing required --report for the Review Gate row write"
-[ -n "$COMMIT_SHA" ]   || die "missing required --commit for the Review Gate row write"
-[ -n "$REPO_PATH" ]    || die "missing required --repo for the Review Gate row write"
+[ -n "$REPORT_PATH" ]  || _p2_refuse "missing required --report for the Review Gate row write"
+[ -n "$COMMIT_SHA" ]   || _p2_refuse "missing required --commit for the Review Gate row write"
+[ -n "$REPO_PATH" ]    || _p2_refuse "missing required --repo for the Review Gate row write"
 
 # Resolve commit to full 40-hex.
 FULL_SHA="$(git -C "$REPO_PATH" rev-parse --verify "${COMMIT_SHA}^{commit}" 2>/dev/null)" \
-  || die "cannot resolve --commit '$COMMIT_SHA' in --repo '$REPO_PATH'"
+  || _p2_refuse "cannot resolve --commit '$COMMIT_SHA' in --repo '$REPO_PATH'"
 
 # HEAD equality check (review-gate.sh does not make this check).
 _p2_head="$(git -C "$REPO_PATH" rev-parse HEAD 2>/dev/null)" || _p2_head=""
 if [ "$_p2_head" != "$FULL_SHA" ]; then
-  die "HEAD $_p2_head does not match --commit $FULL_SHA"
-fi
-
-# Inject head_sha into the evidence now that the commit is validated.
-_p2_ev_sha_tmp="$EVIDENCE_PATH.tmp.$$"
-if jq --arg h "$FULL_SHA" '. + {head_sha: $h}' "$EVIDENCE_PATH" > "$_p2_ev_sha_tmp" 2>/dev/null; then
-  mv "$_p2_ev_sha_tmp" "$EVIDENCE_PATH"
-else
-  rm -f "$_p2_ev_sha_tmp"
-  die "failed to inject head_sha into evidence at $EVIDENCE_PATH"
+  _p2_refuse "HEAD $_p2_head does not match --commit $FULL_SHA"
 fi
 
 # Determine verdict.
@@ -1079,8 +1102,8 @@ fi
 
 # Test-file provenance re-check for PASSED verdicts.
 # Every listed test file must be in the commit with the same content, must
-# not have been written by this run, and must not carry the generator line.
-# A single bad file is enough to refuse.
+# not have been written by this run, must not carry the generator line, and
+# must have a result in the evidence. A single bad file is enough to refuse.
 if [ "$RG_VERDICT" = "PASSED" ] && [ -n "$TEST_PATHS" ]; then
   _p2_prov_bad=""
   while IFS= read -r _pf; do
@@ -1101,11 +1124,19 @@ if [ "$RG_VERDICT" = "PASSED" ] && [ -n "$TEST_PATHS" ]; then
     fi
     # Still in the commit with the same content after execution?
     if [ -z "$_pf_reason" ]; then
-      if _p2_file_in_commit "$_pf" "$FULL_SHA" "$REPO_PATH"; then
+      if _p2_file_in_commit "$_pf" "$FULL_SHA" "$REPO_PATH" </dev/null; then
         : # ok
       else
         _pf_reason="differs from the commit after execution"
       fi
+    fi
+    # Did it run? Compare full paths: two listed files can share a base name.
+    # A skipped test is a result; a file that reported no test at all has none.
+    if [ -z "$_pf_reason" ] \
+       && ! jq -e --arg f "$_pf" \
+            'any(.suites[]; .file == $f and .pass_count + .fail_count + .skip_count > 0)' \
+            "$EVIDENCE_PATH" >/dev/null 2>&1; then
+      _pf_reason="has no test result in the evidence"
     fi
     if [ -n "$_pf_reason" ]; then
       log "provenance refusal: '$_pf' — $_pf_reason"
@@ -1113,7 +1144,19 @@ if [ "$RG_VERDICT" = "PASSED" ] && [ -n "$TEST_PATHS" ]; then
     fi
   done <<< "$TEST_PATHS"
   if [ -n "$_p2_prov_bad" ]; then
-    die "PASSED verdict refused: test file(s) cannot back the row"
+    _p2_refuse "PASSED verdict refused: test file(s) cannot back the row"
+  fi
+fi
+
+# Every check has passed: name the reviewed commit in the evidence. Evidence of
+# a FAILED or UNVERIFIED run never gets it, so it cannot back a PASSED later.
+if [ "$RG_VERDICT" = "PASSED" ]; then
+  _p2_ev_sha_tmp="$EVIDENCE_PATH.tmp.$$"
+  if jq --arg h "$FULL_SHA" '. + {head_sha: $h}' "$EVIDENCE_PATH" > "$_p2_ev_sha_tmp" 2>/dev/null; then
+    mv "$_p2_ev_sha_tmp" "$EVIDENCE_PATH"
+  else
+    rm -f "$_p2_ev_sha_tmp"
+    _p2_refuse "failed to inject head_sha into evidence at $EVIDENCE_PATH"
   fi
 fi
 
@@ -1135,6 +1178,7 @@ _rg_out="$("$REVIEW_GATE" update \
 
 if [ "$_rg_rc" -ne 0 ]; then
   printf '%s\n' "$_rg_out" >&2
+  _p2_mark_refused "review-gate.sh refused the row"
   log "Review Gate row was not written (review-gate.sh refused)"
   exit "$_rg_rc"
 fi

@@ -404,15 +404,16 @@ EPIC_DIR=$(!scripts/lib/resolve-epic-slug.sh \
 # POSIX-portable glob test (`compgen` is a bash builtin that breaks
 # under zsh / dash). Use a command-list with `set --` so the test works in any
 # POSIX shell: `set --` re-binds positional params to the glob match; an unmatched
-# glob leaves the literal pattern in $1, which we detect with `-e`.
+# glob leaves the literal pattern, which `-e` skips. Read them with "$@" only: a
+# numbered parameter would be replaced by an argument of this skill.
 set -- "${IMPLEMENTATION_ARTIFACTS}/${STORY_KEY}-"*.md
-if [ -e "$1" ]; then
-  flat_path="$1"
+for flat_path in "$@"; do
+  [ -e "$flat_path" ] || continue
   nested_path="${IMPLEMENTATION_ARTIFACTS}/${EPIC_DIR}/stories/${STORY_KEY}-${SLUG}.md"
   printf '[gaia-create-story] REFUSED: legacy flat file %s exists; will NOT write nested sibling %s. Run the layout migration first.\n' \
     "$flat_path" "$nested_path" >&2
   exit 1
-fi
+done
 
 # 4. Scaffold the deterministic skeleton — delegated to scaffold-story.sh.
 #    Forces status: backlog; emits seven content section names
