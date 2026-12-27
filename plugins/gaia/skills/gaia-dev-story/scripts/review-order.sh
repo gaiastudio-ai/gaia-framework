@@ -14,6 +14,10 @@
 #                                        Decide whether a work tree may be reviewed for the story.
 #   commit-checkout --story-key <key> --commit <sha> [--remove]
 #                                        Print (or remove) an unchanged checkout of a merged commit.
+#   commit-checkout --story-key <key> --commit <sha> --from-worktree <dir> -- <command> [args]
+#                                        Review-before-push order only: run the command with the path
+#                                        of a temporary clean copy of the story worktree's last commit
+#                                        as its last argument, then remove the copy.
 #   merge-guard --story-key <key>        Allow or refuse review -> done for a pre-push story.
 #
 # Exit codes:
@@ -22,6 +26,8 @@
 #       unresolvable config, unsupported layout, no worktree, PR not verified merged)
 #   2 — usage error
 #   3 — skipped (code path outside any git work tree)
+#   With --from-worktree, once the copy is made: the command's own exit code,
+#   128 + signal number after an interrupt, or 4 when the copy could not be removed.
 
 set -euo pipefail
 LC_ALL=C
@@ -697,12 +703,144 @@ _checkout_unchanged() {
   return 0
 }
 
+# ---------- Temporary copy of a story worktree's last commit ----------
+# The one way to check out a commit that is not on the integration branch. The
+# copy never outlives this process: it is made next to the story worktree under
+# a name of its own, one command runs with its path, and it is removed after a
+# pass, a failure or an interrupt. Only the path made here is ever removed. A
+# kill that cannot be caught (KILL, power loss) leaves the copy behind.
+
+COPY_PATH=""    # set only once this process has created the directory
+COPY_REPO=""
+COPY_CHILD=""
+COPY_SIGNAL=0
+
+# Print the process ids below <pid>, one per line.
+_copy_descendants() {
+  ps -A -o pid= -o ppid= 2>/dev/null | awk -v top="$1" '
+    { parent[$1] = $2 }
+    END {
+      in_tree[top] = 1
+      do {
+        grew = 0
+        for (p in parent) if (!(p in in_tree) && (parent[p] in in_tree)) { in_tree[p] = 1; grew = 1 }
+      } while (grew)
+      for (p in in_tree) if (p != top) print p
+    }'
+}
+
+# End the command and everything it started. Its test runner puts the tests in
+# a process group of their own, so signalling the command alone is not enough.
+_copy_stop_child() {
+  local pids p alive n=0
+  [ -n "$COPY_CHILD" ] || return 0
+  pids="$COPY_CHILD $(_copy_descendants "$COPY_CHILD" | tr '\n' ' ')"
+  for p in $pids; do kill -TERM "$p" 2>/dev/null || true; done
+  while [ "$n" -lt 50 ]; do
+    alive=""
+    for p in $pids; do kill -0 "$p" 2>/dev/null && alive="$alive $p"; done
+    [ -n "$alive" ] || break
+    sleep 0.1
+    n=$((n + 1))
+  done
+  for p in $alive; do kill -KILL "$p" 2>/dev/null || true; done
+  wait "$COPY_CHILD" 2>/dev/null || true
+  COPY_CHILD=""
+}
+
+_copy_on_signal() {
+  [ "$COPY_SIGNAL" -ne 0 ] || COPY_SIGNAL="$1"
+  _copy_stop_child
+}
+
+# Remove the copy. Forced, because the command may have left files in it.
+_copy_remove() {
+  local path="$COPY_PATH"
+  trap '' INT TERM HUP
+  _copy_stop_child
+  [ -n "$path" ] || return 0
+  COPY_PATH=""
+  if ! git -C "$COPY_REPO" worktree remove --force "$path" >/dev/null 2>&1; then
+    rm -rf -- "${path:?}" 2>/dev/null || true
+    # Drops git's record of this one path; fails harmlessly when there is none.
+    git -C "$COPY_REPO" worktree remove --force "$path" >/dev/null 2>&1 || true
+  fi
+  [ ! -e "$path" ] && return 0
+  printf '%s: could not remove the temporary copy %s; remove it by hand\n' "$SCRIPT_NAME" "$path" >&2
+  return 1
+}
+
+_copy_on_exit() {
+  local rc=$?
+  trap - EXIT
+  _copy_remove || rc=4
+  [ "$rc" -eq 4 ] || [ "$COPY_SIGNAL" -eq 0 ] || rc=$((128 + COPY_SIGNAL))
+  exit "$rc"
+}
+
+# _run_in_worktree_copy <story key> <commit> <story worktree> <command> [args]
+_run_in_worktree_copy() {
+  local key="$1" commit="$2" wt="$3" mode branch full head dirty path rc=0
+  shift 3
+  mode="$(cmd_mode)" || _die "the review order could not be read; no copy is made"
+  [ "$mode" = "pre-push" ] \
+    || _die "an unmerged commit is checked out only in the review-before-push order (dev_story.review_before_merge: true); this project uses the $mode order"
+
+  [ -d "$wt" ] || _die "the story worktree does not exist or is not a directory: $wt"
+  wt="$(cd "$wt" && pwd -P)"
+  { [ "$(git -C "$wt" rev-parse --is-inside-work-tree 2>/dev/null)" = "true" ] \
+    && [ -z "$(git -C "$wt" rev-parse --show-prefix)" ]; } \
+    || _die "--from-worktree must be the top directory of the story worktree: $wt"
+  [ "$(cd "$wt" && cd "$(git rev-parse --git-dir)" && pwd -P)" != "$(cd "$wt" && cd "$(git rev-parse --git-common-dir)" && pwd -P)" ] \
+    || _die "--from-worktree must be a linked worktree, not the main checkout: $wt"
+  branch="$(git -C "$wt" symbolic-ref -q --short HEAD 2>/dev/null)" || branch=""
+  _story_branch_matches "$key" "$branch" \
+    || _die "the worktree $wt is on '${branch:-no branch}', which is not a branch of story $key"
+
+  head="$(git -C "$wt" rev-parse --verify --quiet 'HEAD^{commit}')" || _die "cannot read the last commit of $wt"
+  full="$(git -C "$wt" rev-parse --verify --quiet "${commit}^{commit}" 2>/dev/null)" \
+    || _die "commit $commit is not in the repository of $wt"
+  [ "$full" = "$head" ] || _die "asked for commit $full, but the last commit of $wt is $head"
+  dirty="$(git -C "$wt" status --porcelain --untracked-files=all 2>/dev/null)" || _die "cannot read the state of $wt"
+  [ -z "$dirty" ] || _die "the story worktree $wt has files that are not committed, so its last commit is not what you see there. Commit or remove them, then run again:"$'\n'"$dirty"
+
+  # From here on a signal ends the command, if it runs, and is noted; the copy
+  # is removed on the way out.
+  COPY_REPO="$wt"
+  trap _copy_on_exit EXIT
+  trap '_copy_on_signal 2' INT
+  trap '_copy_on_signal 15' TERM
+  trap '_copy_on_signal 1' HUP
+
+  # mkdir fails on anything that exists, so the path is certainly this run's.
+  path="$(dirname "$wt")/$key-copy-$(printf '%s' "$full" | cut -c1-12)-$$"
+  mkdir "$path" 2>/dev/null || _die "cannot create the temporary copy $path"
+  COPY_PATH="$path"
+  git -C "$wt" worktree add --detach "$path" "$full" >/dev/null 2>&1 \
+    || _die "cannot check out $full at $path"
+  [ "$COPY_SIGNAL" -eq 0 ] || exit 1
+
+  # In the background, so that an interrupt is handled at once. Job control
+  # keeps INT working in the command; a plain background job would ignore it.
+  set -m
+  "$@" "$path" </dev/null &
+  COPY_CHILD=$!
+  set +m
+  # A signal that came before COPY_CHILD was set found no command to end.
+  [ "$COPY_SIGNAL" -eq 0 ] || exit 1
+  wait "$COPY_CHILD" || rc=$?
+  [ "$COPY_SIGNAL" -eq 0 ] || exit 1
+  COPY_CHILD=""
+  exit "$rc"
+}
+
 # ---------- Subcommand: commit-checkout ----------
 # Prints the checkout of a merged story's commit, making it when absent.
 # With --remove, removes it (never forced); a changed checkout is kept.
+# With --from-worktree, runs one command in a temporary copy (see above).
 
 cmd_commit_checkout() {
-  local key="" commit="" remove=0
+  local key="" commit="" remove=0 from_wt="" run_command=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --story-key)
@@ -712,6 +850,10 @@ cmd_commit_checkout() {
         [ $# -ge 2 ] || _die_usage "commit-checkout: --commit requires a value"
         commit="$2"; shift 2 ;;
       --remove) remove=1; shift ;;
+      --from-worktree)
+        { [ $# -ge 2 ] && [ -n "$2" ]; } || _die_usage "commit-checkout: --from-worktree requires a value"
+        from_wt="$2"; shift 2 ;;
+      --) run_command=1; shift; break ;;
       *) _die_usage "commit-checkout: unknown flag: $1" ;;
     esac
   done
@@ -722,6 +864,12 @@ cmd_commit_checkout() {
     *[!0-9a-fA-F]*) _die "invalid commit: $commit (give a hexadecimal commit id)" ;;
   esac
   [ "${#commit}" -ge 7 ] && [ "${#commit}" -le 40 ] || _die "invalid commit: $commit (7 to 40 hexadecimal digits)"
+  if [ -n "$from_wt" ] || [ "$run_command" -eq 1 ]; then
+    [ -n "$from_wt" ] || _die_usage "commit-checkout: a command needs --from-worktree"
+    [ "$remove" -eq 0 ] || _die_usage "commit-checkout: --remove does not go with --from-worktree; the copy is removed by itself"
+    [ "$run_command" -eq 1 ] && [ $# -gt 0 ] || _die_usage "commit-checkout: --from-worktree needs -- <command>"
+    _run_in_worktree_copy "$key" "$commit" "$from_wt" "$@"
+  fi
 
   local root code full path
   root="$(_project_root_for_checkout)" || _die "cannot find the project root (a directory holding .gaia/config); set PROJECT_ROOT"

@@ -114,7 +114,9 @@ This loads the story file, walks all six reviewers in canonical order, writes on
   This skill routes reviews through the Skill tool and only documents the classification. The slot acquisition happens inside the heavy scripts themselves.
 - **Action-skill exclusion.** `/gaia-test-automate` is an **action skill** whose default flow generates tests. The "Test Automation" judgment in slot #4 above is a review and MUST NOT run any action part of it: not the Approval Gate or execution phase of the default flow, and not `--scaffold`, `--add-scenario` or `--mutation`. Generation would mutate the codebase mid-review. Slot 4 runs `gaia:gaia-test-automate` only in a review-only entry point:
   - **merged commit** (the code tree is a merged-commit checkout): the merged-commit check, `--check-merged --commit <sha> --code-tree {code_tree} --run-id {run_id} --round {round_ordinal}`, where `<sha>` is the HEAD of the code tree. It runs the tests the File List names against the clean checkout and writes evidence and a report outside it; its evidence can back a PASSED row.
-  - **story worktree**: the read-only review (Review Phases 1–7) with `--worktree {code_tree}`. It analyses and plans in a read-only fork, never enters the Approval Gate or the execution phase, and runs no tests. It can record FAILED with its report alone; it has no execution evidence, so it cannot record PASSED, and the row stays UNVERIFIED until the merged-commit check runs.
+  - For a story worktree, run `PROJECT_ROOT="$PROJECT_ROOT" ${CLAUDE_PLUGIN_ROOT}/skills/gaia-dev-story/scripts/review-order.sh mode` first; a non-zero exit is a HALT with its stderr, never read as the default order.
+  - **story worktree, `review-order.sh mode` prints `pre-push`** (the project reviews before push, `dev_story.review_before_merge: true`): the check before merge, `--check-worktree --run-id {run_id} --round {round_ordinal} --worktree {code_tree}`. It runs the tests the File List names in a temporary clean copy of the worktree's last commit, never in the worktree itself, and removes the copy afterwards. Its evidence names that commit and can back a PASSED row for that commit only: after a new commit, run it again. Files that are not committed stop it: exit 1 is a HALT with its stderr and no row is written. The evidence does not count for the squash-merge commit, which is another commit.
+  - **story worktree, `review-order.sh mode` prints `default`**: the read-only review (Review Phases 1–7) with `--worktree {code_tree}`. It analyses and plans in a read-only fork, never enters the Approval Gate or the execution phase, and runs no tests. It can record FAILED with its report alone; it has no execution evidence, so it cannot record PASSED, and the row stays UNVERIFIED until the merged-commit check runs.
 
   The action flows of `/gaia-test-automate` are **triggered on demand** by:
   - explicit user invocation (`/gaia-test-automate {story_key}`),
@@ -278,7 +280,9 @@ For each short_name in run:
        test-automate   → gaia:gaia-test-automate
                          (review-only entry point: for a merged-commit checkout,
                           args "{story_key} --check-merged --commit <sha> --code-tree {code_tree} --run-id {run_id} --round {round_ordinal}";
-                          for a story worktree, the read-only review (Review Phases 1–7)
+                          for a story worktree in the review-before-push order,
+                          args "{story_key} --check-worktree --run-id {run_id} --round {round_ordinal} --worktree {code_tree}";
+                          for a story worktree in the default order, the read-only review (Review Phases 1–7)
                           with the args above; see the action-skill exclusion)
        test-review     → gaia:gaia-review-test
        review-perf     → gaia:gaia-review-perf
@@ -287,7 +291,7 @@ For each short_name in run:
      CANONICAL_REPORT_RELPATHS table (the same table review-summary-gen.sh
      uses) with the round applied: `resolve-review-report-path.sh --key
      {story_key} --type <type> --round {round_ordinal}`, the same path the
-     skill wrote. The merged-commit check prints its report path instead
+     skill wrote. The merged-commit check and the check before merge print their report path instead
      (`report:` line); use that one. Assert `[ -f "$report_path" ]` — if the report file is absent,
      HALT with an explicit message naming the gate, the expected path, and
      directing the operator to re-dispatch the review skill. Do NOT write
@@ -406,7 +410,7 @@ The consolidation steps are:
    | `code-review`        | `.gaia/state/review/code-review/{story_key}/analysis-results.json`           | —                                                                             |
    | `qa-tests`           | `.gaia/state/review/qa-tests/{story_key}/analysis-results.json`              | `.gaia/state/review/qa-tests/{story_key}/execution-evidence.json`             |
    | `security-review`    | —                                                                            | —                                                                             |
-   | `test-automate`      | `.gaia/state/review/test-automate/{story_key}/analysis-results.json`         | `.gaia/state/review/test-automate/{story_key}/{story_key}-<sha>-check-merged-evidence.json` (the merged-commit check; a read-only review on a worktree has none and records FAILED or UNVERIFIED) |
+   | `test-automate`      | `.gaia/state/review/test-automate/{story_key}/analysis-results.json`         | `.gaia/state/review/test-automate/{story_key}/{story_key}-<sha>-check-merged-evidence.json` (the merged-commit check, or the check before merge in the review-before-push order; a read-only review on a worktree has none and records FAILED or UNVERIFIED) |
    | `test-review`        | `.gaia/state/review/test-review/{story_key}/analysis-results.json`           | the Test Automation evidence of the same commit (the `test-automate` file in this table, at the same `<sha>`) |
    | `performance-review` | —                                                                            | —                                                                             |
 
@@ -417,7 +421,7 @@ The consolidation steps are:
    verdict-resolver.sh --register {register_path} --gate {gate} \
      --analysis-results .gaia/state/review/{gate}/{story_key}/analysis-results.json
 
-   # test-automate and test-review when the merged-commit check wrote evidence:
+   # test-automate and test-review when the merged-commit check or the check before merge wrote evidence:
    # both pass the Test Automation evidence of the same commit
    verdict-resolver.sh --register {register_path} --gate {gate} \
      --analysis-results .gaia/state/review/{gate}/{story_key}/analysis-results.json \

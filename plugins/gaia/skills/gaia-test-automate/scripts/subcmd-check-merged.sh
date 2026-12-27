@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# subcmd-check-merged.sh — /gaia-test-automate --check-merged subcommand.
+# subcmd-check-merged.sh — /gaia-test-automate --check-merged subcommand, and the
+# check that --check-worktree runs in a temporary copy of a story worktree.
 #
-# Read-only check of an already merged story: runs the test files the story's
+# Read-only check of one commit of a story, merged or not: runs the test files the story's
 # File List names against a pinned checkout, and writes execution evidence and a
 # report that both name the checkout's full head commit. It generates and edits
 # no test, never changes the checkout, and never writes the Review Gate row.
@@ -10,8 +11,9 @@
 #   subcmd-check-merged.sh <story_key> --commit <sha> --code-tree <dir>
 #                          [--story-file <path>] [--config <yaml>]
 #                          [--out-dir <dir>] [--run-id <id>] [--round <N>]
+#                          [--from-worktree <dir>]
 #
-#   --commit      The merged commit to check. The checkout's HEAD must be it.
+#   --commit      The commit to check. The checkout's HEAD must be it.
 #   --code-tree   Top directory of a clean git checkout of that commit.
 #   --story-file  Default: resolved from the story key.
 #   --config      Default: project-config.yaml in the project's config directory.
@@ -20,6 +22,8 @@
 #   --run-id      Review run this check belongs to; named in the report.
 #   --round       Number of the review round. From round 2 on the report gets a
 #                 -pass<N> suffix, so the reports of earlier rounds are kept.
+#   --from-worktree  The story worktree the checkout is a temporary copy of.
+#                 Only named in the report; every check stays the same.
 #
 # Output, named per story and per commit:
 #   <out-dir>/<story_key>-<sha>-check-merged-evidence.json   (the latest run)
@@ -78,11 +82,11 @@ _cm_snapshot() {
   ) | sort
 }
 
-STORY_KEY="" COMMIT="" CODE_TREE="" STORY_FILE="" CONFIG="" OUT_DIR="" RUN_ID="" ROUND=1
+STORY_KEY="" COMMIT="" CODE_TREE="" STORY_FILE="" CONFIG="" OUT_DIR="" RUN_ID="" ROUND=1 FROM_WORKTREE=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -h|--help) _cm_usage; exit 0 ;;
-    --commit|--code-tree|--story-file|--config|--out-dir|--run-id|--round)
+    --commit|--code-tree|--story-file|--config|--out-dir|--run-id|--round|--from-worktree)
       { [ $# -ge 2 ] && [ -n "$2" ]; } || _cm_die "$1 requires a value"
       case "$1" in
         --commit)     COMMIT="$2" ;;
@@ -92,6 +96,7 @@ while [ $# -gt 0 ]; do
         --out-dir)    OUT_DIR="$2" ;;
         --run-id)     RUN_ID="$2" ;;
         --round)      ROUND="$2" ;;
+        --from-worktree) FROM_WORKTREE="$2" ;;
       esac
       shift 2 ;;
     -*) _cm_die "unknown argument: $1" ;;
@@ -227,13 +232,18 @@ _cm_pass_suffix=""
 [ "$ROUND" = 1 ] || _cm_pass_suffix="-pass$ROUND"
 REPORT="$OUT_DIR/$STORY_KEY-$HEAD_SHA-check-merged-report$_cm_pass_suffix.md"
 {
-  printf '# Test Automation check of merged story %s\n\n' "$STORY_KEY"
+  if [ -n "$FROM_WORKTREE" ]; then
+    printf '# Test Automation check of story %s before merge\n\n' "$STORY_KEY"
+  else
+    printf '# Test Automation check of merged story %s\n\n' "$STORY_KEY"
+  fi
   printf -- '- **Result:** %s: %s\n' "$RESULT" "$REASON"
   printf -- '- **Commit:** %s\n' "$HEAD_SHA"
   [ -z "$RUN_ID" ] || printf -- '- **Review run:** %s\n' "$RUN_ID"
   printf -- '- **Review round:** %s\n' "$ROUND"
   printf -- '- **Checked at:** %s (process %s)\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$$"
   printf -- '- **Code tree:** %s\n' "$CODE_TREE"
+  [ -z "$FROM_WORKTREE" ] || printf -- '- **Story worktree:** %s (the code tree is a temporary copy of its last commit and is removed after the run)\n' "$FROM_WORKTREE"
   printf -- '- **Story file:** %s\n' "$STORY_FILE"
   printf -- '- **Evidence:** %s\n' "$EVIDENCE"
   printf -- '- **Tests executed:** %s passed, %s failed (skipped tests are not counted)\n' "$_cm_pass" "$_cm_fail"

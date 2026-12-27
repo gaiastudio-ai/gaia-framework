@@ -1311,6 +1311,14 @@ jobs:
           bats plugins/gaia/tests/test-review-evidence-contract.bats
           echo "::endgroup::"
 
+          echo "::group::test-automate-check-merged.bats"
+          bats plugins/gaia/tests/test-automate-check-merged.bats
+          echo "::endgroup::"
+
+          echo "::group::test-automate-check-worktree.bats"
+          bats plugins/gaia/tests/test-automate-check-worktree.bats
+          echo "::endgroup::"
+
           echo "::group::qa-runner-direct-parity.bats"
           bats plugins/gaia/tests/qa-runner-direct-parity.bats
           echo "::endgroup::"
