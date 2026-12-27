@@ -87,12 +87,17 @@ When the checkout is a subdirectory of a non-git project root, `--project-root` 
 1. Reads every `.yml` / `.yaml` file under `<repo-root>/.github/workflows/` using yq (mikefarah v4) and jq.
 2. Extracts job names, check names (with static matrix expansion), triggers, runners, timeouts, secret references (by name only), and environment declarations.
 3. Classifies each job as blocking, non-blocking, or unknown per branch based on the required-checks input.
-   - Matrix values keep the order written in the workflow, as in GitHub's check names.
    - Blocking is written only when a required check has exactly a name that the job reports.
-   - A name with an expression that only the run can resolve is unknown, never blocking or non-blocking. When a required check fits it as a pattern, the status names that check: `unknown (main, could be: deploy docs)`.
-   - A job that calls a reusable workflow of this repository reports one check per job of that workflow (`<job> / <inner job>`), and is compared with those names. When the called workflow cannot be read, such as one in another repository, a required check that starts with `<job> / ` makes the status unknown. Jobs in a workflow started by `workflow_call` are matched under the name of the calling job.
-   - Non-blocking is written only when no required check on that branch can belong to the job.
-   - A required check that no job reports is listed as "no matching job". When a job with an uncertain name may report it, the list says unknown instead.
+   - Non-blocking is written only when every name the job can report is known and none of them is required.
+   - Everything else is unknown. The Check Name cell says why the names are not certain, and the status names a required check that may belong to the job: `unknown (main, could be: deploy docs)`.
+   - Names count as known only in these forms; any other form is unknown:
+     - the job id, or a plain-text `name` of at most 100 characters
+     - a matrix with fixed texts, plain numbers, booleans or empty values, also with fixed `include` and `exclude`; GitHub joins the values in the written order and leaves empty ones out
+     - a `name` whose only expressions are `matrix.<key>` or `matrix['<key>']` of such a matrix
+     - a job that calls `./.github/workflows/<file>` when that file was read, up to four calls in a row
+   - A skipped job can report its name without the values, or with the expression as written. A required check with such a name, or one that differs only in case or spaces, makes the status unknown.
+   - A job that calls a reusable workflow of this repository reports one check per job of that workflow (`<job> / <inner job>`), and is compared with those names. When the called workflow cannot be read, such as one in another repository, the status is unknown. Jobs in a workflow started by `workflow_call` are matched under the name of the calling job; they are unknown too when a workflow that cannot be read may call them.
+   - A required check that no job reports is listed as "no matching job" only when all names of all jobs are known. One job with uncertain names makes these entries unknown.
 4. Writes a single ci-setup.md that passes the existing finalize.sh checklist.
 
 ### Outputs
