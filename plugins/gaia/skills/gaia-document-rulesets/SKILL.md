@@ -417,7 +417,7 @@ For each named competitor, the artifact should declare both Strengths and Weakne
 
 ### TAM/SAM/SOM Estimates and Assumptions
 
-The `## Market Sizing` section must include three estimates: TAM, SAM, and SOM. Each estimate must be accompanied by stated assumptions (e.g., `TAM assumptions: 40M product professionals worldwide, $200 ACV per seat`). Missing any of the three estimates is a CRITICAL finding. Missing assumptions on a present estimate is a WARNING (mirrors the V1 finalize.sh `tam_assumptions` / `sam_assumptions` / `som_assumptions` items).
+The `## Market Sizing` section must include three estimates: TAM, SAM, and SOM. Each estimate must be accompanied by stated assumptions (e.g., `TAM assumptions: 40M product professionals worldwide, 200 USD ACV per seat`). Missing any of the three estimates is a CRITICAL finding. Missing assumptions on a present estimate is a WARNING (mirrors the V1 finalize.sh `tam_assumptions` / `sam_assumptions` / `som_assumptions` items).
 
 ### Customer Segment Evidence
 

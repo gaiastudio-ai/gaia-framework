@@ -463,13 +463,11 @@ Phase 6 is the **persistence layer**. The fork CANNOT write — persistence is p
 **Parent write — single-source path resolver.** The basename is the locked form `qa-tests-{story_key}.md` (no slug, no date suffix; a `-passN` round suffix from round 2 on). Resolve the directory via the shared helper:
 
 ```bash
-# Number of the review round this report belongs to; exit 1 means that no round
-# is recorded yet (round 1). Any other failure must not reuse an earlier name.
-_round_info="$(${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh round-info --story {story_key})" \
-  || [ $? -eq 1 ] \
-  || { echo "cannot read the review round of {story_key} — refusing to write the report" >&2; exit 1; }
-ROUND="$(awk '$1 == "round_ordinal" { print $2 }' <<<"$_round_info")"
-REPORT_PATH="$(${CLAUDE_PLUGIN_ROOT}/scripts/resolve-review-report-path.sh --key {story_key} --type qa-tests --round "${ROUND:-1}")"
+# Number of the review round this report belongs to: 1 when no round is recorded
+# yet. On any error, stop: the name of an earlier report must not be reused.
+ROUND="$(${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh round-info --story {story_key} --field round_ordinal --report-type qa-tests)" \
+  || { echo "cannot tell the review round of {story_key} — refusing to write the report" >&2; exit 1; }
+REPORT_PATH="$(${CLAUDE_PLUGIN_ROOT}/scripts/resolve-review-report-path.sh --key {story_key} --type qa-tests --round "$ROUND")" || exit 1
 ```
 
 Returns the per-story `…/epic-{slug}/{story_key}-{slug}/reviews/qa-tests-{story_key}.md` (`reviews/` created) when the story is in the new layout, else the legacy flat `.gaia/artifacts/implementation-artifacts/qa-tests-{story_key}.md`. Never the legacy `docs/implementation-artifacts/` path. (The machine-readable `execution-evidence.json` is a SEPARATE artifact written by `qa-test-runner.sh` to `.gaia/state/review/qa-tests/{story_key}/` per Phase 3A.1 — unchanged.)
