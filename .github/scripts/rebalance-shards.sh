@@ -9,13 +9,13 @@
 # --timing FILE   Use wall-clock seconds from a profiling TSV as weights
 #                 (produced by profile-bats-timing.sh).  Without it, uses
 #                 the per-file @test count as the weight.
-# --shards N      Number of shards (default: 4).
+# --shards N      Number of shards (default: 6).
 # --dry-run       Print the assignment without writing it.
 
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-N_SHARDS=5
+N_SHARDS=6
 TIMING_FILE=""
 DRY_RUN=0
 

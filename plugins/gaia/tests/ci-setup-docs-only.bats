@@ -4469,6 +4469,29 @@ _document_with() {
   _expect docs "non-blocking"
 }
 
+@test "required workflow: a check of a workflow here that a rule requires is unknown" {
+  # A rule ignores the filters of the workflow, so it runs for main as well.
+  _plant_workflow "scan.yml" "$(printf 'on: {pull_request: {branches: [staging]}}\njobs:\n  scan: {runs-on: x, steps: []}\n')"
+  printf 'scan\n' > "$TEST_TMP/req.txt"
+  _document_with --required-checks "main=$TEST_TMP/req.txt" --required-workflow "main=.github/workflows/scan.yml@1"
+  _expect scan "unknown (main, a rule requires a workflow with this path)"
+  _listed scan "unknown (a workflow that a rule requires may report it) |"
+  # Without the rule the filter counts, and the answer is firm.
+  _document_with --required-checks "main=$TEST_TMP/req.txt"
+  _listed scan "no matching job for a pull request (only in a workflow that does not run for one) |"
+}
+
+@test "required workflow: a check of a workflow in another repository is unknown" {
+  _plant_workflow "ci.yml" "$(printf 'on: pull_request\njobs:\n  test: {runs-on: x, steps: []}\n')"
+  printf 'scan\n' > "$TEST_TMP/req.txt"
+  _document_with --required-checks "main=$TEST_TMP/req.txt" --required-checks "staging=$TEST_TMP/req.txt" \
+    --required-workflow "main=.github/workflows/org-scan.yml@42"
+  _expect test "non-blocking"
+  grep -qF '| scan | main | unknown (a workflow that a rule requires may report it) |' <<< "$(_unmatched "$(_art)")"
+  # The rule is only for main; staging keeps its firm answer.
+  grep -qF '| scan | staging | no matching job |' <<< "$(_unmatched "$(_art)")"
+}
+
 @test "required workflow: refused without a branch and a path" {
   _plant_workflow "ci.yml" "$(_simple_workflow)"
   local _v

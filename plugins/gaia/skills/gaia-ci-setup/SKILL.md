@@ -99,7 +99,7 @@ When the checkout is a subdirectory of a non-git project root, `--project-root` 
      - A path filter does not change the answer. When it leaves out a workflow with a required check, the pull request waits for that check.
      - Branch patterns with `*`, `**`, `?`, `+` and lists such as `[0-9]` are read as GitHub documents them. Other forms, such as `**/`, are not certain.
      - A called workflow runs when the workflow that calls it runs.
-     - An `if` of a job is not read.
+     - An `if` of a job is not read. A job that its `if` skips counts as passed.
    - Names count as known only in these forms; any other form is unknown:
      - the job id, or a plain-text `name` of at most 100 characters
      - a matrix with fixed texts, plain numbers, booleans or empty values, also with fixed `include` and `exclude`; GitHub joins the values in the written order and leaves empty ones out
@@ -107,7 +107,7 @@ When the checkout is a subdirectory of a non-git project root, `--project-root` 
      - a job that calls `./.github/workflows/<file>` when that file was read, up to four calls in a row
    - A skipped job can report its name without the values, or with the expression as written. A required check with such a name, or one that differs only in case or spaces, makes the status unknown.
    - A job that calls a reusable workflow of this repository reports one check per job of that workflow (`<job> / <inner job>`), and is compared with those names. When the called workflow cannot be read, such as one in another repository, the status is unknown. Jobs in a workflow started by `workflow_call` are matched under the name of the calling job; they are unknown too when a workflow that cannot be read may call them.
-   - A required check that no job reports for a pull request to the branch is listed as "no matching job" only when all names of these jobs are known. One job with uncertain names makes these entries unknown.
+   - A required check that no job reports for a pull request to the branch is listed as "no matching job" only when all names of these jobs are known. One job with uncertain names makes these entries unknown. So does a workflow that a rule requires for the branch: it runs without its own filters, or lies in another repository, and may report the check.
    - A workflow that a rule requires as a whole is listed under "Required workflows". Its jobs are not required checks. A workflow file of this repository with the same path is unknown, because the rule may mean a file in another repository.
    - A required check that must come from another app than GitHub Actions is listed as such and not compared with jobs.
 4. Writes a single ci-setup.md that passes the existing finalize.sh checklist.

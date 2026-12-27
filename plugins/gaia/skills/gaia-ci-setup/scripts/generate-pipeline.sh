@@ -1232,17 +1232,19 @@ def stage_jobs($wfs; $word):
 
 # Unmatched required checks -- names that no job reports for a pull request to
 # the branch.  "no matching job" is certain only when every file was read and
-# every name of every job is known.  $consumed, $possible and $uncertain have an
+# every name of every job is known, and no rule requires a whole workflow: it
+# runs without its filters, or lies in another repository.  $consumed, $possible and $uncertain have an
 # entry for each branch; $reported holds the names of all jobs.
 def unmatched_checks($rcs; $consumed; $possible; $reported; $unread; $uncertain):
   [range($rcs | length) as $i | $rcs[$i] |
-   .branch as $br |
+   .branch as $br | (.workflows | length > 0) as $ruled |
    (.names[] | . as $n |
     select($consumed[$i][$n] | not) |
     "| " + esc + " | " + ($br | esc) + " | " +
     (if $possible[$i][$n] or ($uncertain[$i] and ($unread | not)) then
        "unknown (a job whose check name is not certain may report it)"
      elif $unread then "unknown (a workflow file could not be read)"
+     elif $ruled then "unknown (a workflow that a rule requires may report it)"
      elif $reported[trim] then
        "no matching job for a pull request (only in a workflow that does not run for one)"
      else "no matching job" end) + " |"),
