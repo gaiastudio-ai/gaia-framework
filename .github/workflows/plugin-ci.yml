@@ -1315,6 +1315,10 @@ jobs:
           bats plugins/gaia/tests/qa-runner-direct-parity.bats
           echo "::endgroup::"
 
+          echo "::group::test-automate-phase2.bats"
+          bats plugins/gaia/tests/test-automate-phase2.bats
+          echo "::endgroup::"
+
           echo "::group::cluster-7/generate-frontmatter.bats"
           bats plugins/gaia/tests/cluster-7/generate-frontmatter.bats
           echo "::endgroup::"
@@ -1351,6 +1355,10 @@ jobs:
 
           echo "::group::review-packet-builder.bats"
           bats plugins/gaia/tests/review-packet-builder.bats
+          echo "::endgroup::"
+
+          echo "::group::scanner-evidence.bats"
+          bats plugins/gaia/tests/scanner-evidence.bats
           echo "::endgroup::"
 
           echo "::group::e28-s126-dead-reference-scan.bats"
