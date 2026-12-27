@@ -883,3 +883,4 @@
 1	qa-runner-direct-parity.bats	4
 1	ac-coverage-evidence.bats	10
 4	register-carry-gate.bats	6
+2	macos-bash32-job.bats	28

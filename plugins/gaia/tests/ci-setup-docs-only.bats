@@ -93,6 +93,54 @@ _col_count() {
   ' "$1"
 }
 
+# _cell FILE JOB_ID FIELD_INDEX [LINE] -- a cell of the LINE-th (default first)
+# job row with this Job ID.  Unlike _row_field_by_jobid it allows an escaped
+# pipe in a cell.  Compare the result with =: a search for "blocking" also
+# finds "non-blocking".
+_cell() {
+  sed 's/\\|/<pipe>/g' "$1" | awk -F '|' -v id="$2" -v i="$3" -v want="${4:-1}" '
+  {
+    cell = $3
+    gsub(/^[[:space:]]+|[[:space:]]+$/, "", cell)
+    if (NF == 7 && cell == id && ++n == want) {
+      f = $i
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", f)
+      print f
+      exit
+    }
+  }
+  '
+}
+
+# _expect JOB_ID STATUS [LINE] -- the job row has exactly this status.
+_expect() {
+  local _got
+  _got="$(_cell "$(_art)" "$1" 4 "${3:-1}")"
+  [ "$_got" = "$2" ] || {
+    printf 'job %s row %s: expected "%s", got "%s"\n' "$1" "${3:-1}" "$2" "$_got" >&2
+    return 1
+  }
+}
+
+# _unmatched FILE -- the section that lists required checks without a job.
+_unmatched() {
+  awk '/^### Required checks with no matching job/ { on = 1; next }
+       /^## / { on = 0 }
+       on' "$1"
+}
+
+# _document NAME... -- write the document for the workflows in SCRATCH_REPO
+# with these required checks on main.
+_document() {
+  printf '%s\n' "$@" > "$TEST_TMP/required-main.txt"
+  run _run_gen --docs-only \
+    --project-root "$SCRATCH_ROOT" \
+    --repo-root "$SCRATCH_REPO" \
+    --required-checks "main=$TEST_TMP/required-main.txt"
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; return 1; }
+  [ -f "$(_art)" ]
+}
+
 # _run_gen ARGS... -- run the generator with stderr merged into stdout.
 _run_gen() {
   "$GENERATOR" "$@" 2>&1
@@ -210,6 +258,8 @@ setup() {
   export CLAUDE_PROJECT_ROOT="$SCRATCH_ROOT"
   export HOME="$SCRATCH_HOME"
   export TMPDIR="$SCRATCH_TMPDIR"
+  # Never look for a project above the scratch folder.
+  export GAIA_NO_PROJECT_WALKUP=1
   unset GAIA_PARALLEL_EXECUTION 2>/dev/null || true
 }
 
@@ -985,11 +1035,7 @@ YAMLEOF
   [ "$status" -eq 0 ]
 
   [ -f "$(_art)" ]
-  local _status
-  _status="$(_row_field_by_jobid "$(_art)" "run-tests" 4)"
-  if grep -qF 'blocking' <<< "$_status"; then
-    if grep -qF 'non-blocking' <<< "$_status"; then true; else false; fi
-  fi
+  _expect run-tests "unknown"
 }
 
 @test "docs-only: reusable workflow with secrets inherit" {
@@ -1005,7 +1051,7 @@ jobs:
     secrets: inherit
 YAMLEOF
 )"
-  printf 'caller / inner-gate\n' > "$TEST_TMP/required-staging.txt"
+  printf 'called-job / inner-gate\n' > "$TEST_TMP/required-staging.txt"
 
   run _run_gen --docs-only \
     --project-root "$SCRATCH_ROOT" \
@@ -1015,9 +1061,10 @@ YAMLEOF
 
   [ -f "$(_art)" ]
   # Inner check names are unknown.
-  grep -q 'unknown' "$(_art)"
-  # The required name with the caller prefix is attributed to this job.
-  grep -qF 'caller / inner-gate' "$(_art)"
+  [ "$(_cell "$(_art)" called-job 2)" = "called-job (inner names unknown)" ]
+  # The required name with the calling job as prefix is attributed to this job.
+  _expect called-job "blocking (staging, name-pattern match)"
+  if grep -qF 'no matching job' "$(_art)"; then return 1; fi
   # secrets: inherit means names are unknown (inherited).
   grep -q 'unknown.*inherit' "$(_art)"
 }
@@ -1127,9 +1174,8 @@ YAMLEOF
   grep -qF 'blocking' <<< "$_lint_status"
   if grep -qF 'non-blocking' <<< "$_lint_status"; then false; fi
 
-  local _wild_status
-  _wild_status="$(_row_field_by_jobid "$(_art)" "all-checks" 4)"
-  [ "$_wild_status" = "non-blocking" ]
+  # The other name cannot be read, so its status is not known.
+  _expect all-checks "unknown"
 }
 
 @test "docs-only: required-checks-stdin reads multi-branch input" {
@@ -1413,7 +1459,7 @@ jobs:
     uses: ./.github/workflows/reusable.yml
 YAMLEOF
 )"
-  printf 'actual-job-name / inner-check\n' > "$TEST_TMP/required-staging.txt"
+  printf 'actual-job-name / inner-check\nmy-caller-workflow / other\n' > "$TEST_TMP/required-staging.txt"
 
   run _run_gen --docs-only \
     --project-root "$SCRATCH_ROOT" \
@@ -1422,9 +1468,11 @@ YAMLEOF
   [ "$status" -eq 0 ]
 
   [ -f "$(_art)" ]
-  local _status
-  _status="$(_row_field_by_jobid "$(_art)" "actual-job-name" 4)"
-  grep -qF 'blocking' <<< "$_status"
+  _expect actual-job-name "blocking (staging, name-pattern match)"
+  local _list
+  _list="$(_unmatched "$(_art)")"
+  grep -qF 'my-caller-workflow / other' <<< "$_list"
+  if grep -qF 'actual-job-name' <<< "$_list"; then return 1; fi
 }
 
 @test "docs-only: dynamic matrix without name expression gets suffix form" {
@@ -1537,7 +1585,7 @@ YAMLEOF
 
   local _all_status
   _all_status="$(_row_field_by_jobid "$(_art)" "all-checks" 4)"
-  [ "$_all_status" = "non-blocking" ]
+  [ "$_all_status" = "unknown" ]
 }
 
 @test "docs-only: dynamic matrix row says check names unknown until run" {
@@ -1745,7 +1793,7 @@ YAMLEOF
   mkdir -p "$SCRATCH_ROOT/.github/workflows"
   cp "$SCRATCH_REPO/.github/workflows/ci.yml" \
      "$SCRATCH_ROOT/.github/workflows/ci.yml"
-  printf 'lint\r\nbuild\r\n' > "$TEST_TMP/required-staging.txt"
+  printf 'lint\r\nbuild\r\nother\r\n' > "$TEST_TMP/required-staging.txt"
 
   run _run_gen --docs-only \
     --project-root "$SCRATCH_ROOT" \
@@ -1753,9 +1801,10 @@ YAMLEOF
   [ "$status" -eq 0 ]
 
   [ -f "$(_art)" ]
-  local _lint_status
-  _lint_status="$(_row_field "$(_art)" "lint" 4)"
-  grep -qF 'blocking' <<< "$_lint_status"
+  _expect lint "blocking (staging)"
+  _expect build "blocking (staging)"
+  # The name is written without the carriage return.
+  grep -qF '| other | staging | no matching job |' "$(_art)"
 }
 
 @test "docs-only: provider other than github-actions refuses" {
@@ -2045,9 +2094,12 @@ YAMLEOF
 
   [ -f "$(_art)" ]
   # a-1-b-2-c matches (all parts in order). a-1-c does not (missing -b- middle).
-  grep -q 'a-1-b-2-c' "$(_art)"
+  _expect ab "blocking (staging, name-pattern match: a-1-b-2-c)"
+  local _list
+  _list="$(_unmatched "$(_art)")"
+  if grep -qF 'a-1-b-2-c' <<< "$_list"; then return 1; fi
   # a-1-c must be unmatched.
-  grep -q 'a-1-c.*no matching job' "$(_art)"
+  grep -q 'a-1-c.*no matching job' <<< "$_list"
 }
 
 # --- status names unknown branches specifically -----------------------------
@@ -2062,13 +2114,13 @@ YAMLEOF
 
   run _run_gen --docs-only \
     --project-root "$SCRATCH_ROOT" \
-    --required-checks "staging=$TEST_TMP/req.txt"
+    --required-checks "staging=$TEST_TMP/req.txt" \
+    --required-checks "main=unknown"
   [ "$status" -eq 0 ]
 
   [ -f "$(_art)" ]
-  # No --required-checks for main: main is unknown.
-  # Must NOT say "unknown (other branches)" but "unknown" with no main info.
-  if grep -qF 'other branches' "$(_art)"; then return 1; fi
+  _expect lint "blocking (staging), unknown (main)"
+  _expect build "non-blocking (staging), unknown (main)"
 }
 
 # --- matrix dimension with object values -> dynamic -------------------------
@@ -2776,9 +2828,8 @@ YAMLEOF
   [ "$status" -eq 0 ]
 
   [ -f "$(_art)" ]
-  local _ls
-  _ls="$(_row_field "$(_art)" "lint" 4)"
-  grep -qF 'blocking' <<< "$_ls"
+  _expect lint "blocking (staging)"
+  _expect build "non-blocking"
   if grep -q '"message"' "$(_art)"; then return 1; fi
 }
 
@@ -3076,4 +3127,547 @@ YAMLEOF
   local _count
   _count="$(find "$_empty_root" -mindepth 1 2>/dev/null | wc -l | tr -d ' ')"
   [ "$_count" -eq 0 ]
+}
+
+# ===========================================================================
+# A required check is never called non-blocking by guess
+# ===========================================================================
+
+@test "names: matrix values keep the order written in the workflow" {
+  _plant_workflow "order.yml" "$(cat <<'YAMLEOF'
+name: order
+on: [pull_request]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.12", "3.13"]
+        os: [windows-latest]
+        arch: [x64]
+    steps: [{run: "true"}]
+YAMLEOF
+)"
+  _document 'build (3.12, windows-latest, x64)'
+  [ "$(_cell "$(_art)" build 2 1)" = "build (3.12, windows-latest, x64)" ]
+  _expect build "blocking (main)" 1
+  [ "$(_cell "$(_art)" build 2 2)" = "build (3.13, windows-latest, x64)" ]
+  _expect build "non-blocking" 2
+  if grep -qF 'no matching job' "$(_art)"; then return 1; fi
+}
+
+@test "names: matrix job that calls a reusable workflow" {
+  _plant_workflow "mcall.yml" "$(cat <<'YAMLEOF'
+name: mcall
+on: [pull_request]
+jobs:
+  mcall:
+    strategy:
+      matrix:
+        lang: [go, rust]
+    uses: octo/shared/.github/workflows/r.yml@v1
+YAMLEOF
+)"
+  _document 'mcall (go) / unit'
+  [ "$(_cell "$(_art)" mcall 2 1)" = "mcall (go) (inner names unknown)" ]
+  _expect mcall "blocking (main, name-pattern match)" 1
+  [ "$(_cell "$(_art)" mcall 2 2)" = "mcall (rust) (inner names unknown)" ]
+  _expect mcall "non-blocking" 2
+  if grep -qF 'no matching job' "$(_art)"; then return 1; fi
+}
+
+@test "names: reusable job with a matrix that is only known in the run" {
+  _plant_workflow "mcall.yml" "$(cat <<'YAMLEOF'
+name: mcall
+on: [pull_request]
+jobs:
+  one:
+    strategy: {matrix: "${{ fromJSON(needs.plan.outputs.m) }}"}
+    uses: octo/shared/.github/workflows/r.yml@v1
+  two:
+    strategy: {matrix: "${{ fromJSON(needs.plan.outputs.m) }}"}
+    uses: octo/shared/.github/workflows/r.yml@v1
+YAMLEOF
+)"
+  _document 'one (go) / unit'
+  _expect one "blocking (main, name-pattern match)"
+  # Every check of job two starts with "two (", and none is required.
+  _expect two "non-blocking"
+}
+
+@test "names: reusable job with a matrix expression in its name" {
+  _plant_workflow "xcall.yml" "$(cat <<'YAMLEOF'
+name: xcall
+on: [pull_request]
+jobs:
+  xcall:
+    name: X ${{ matrix.lang }}
+    strategy:
+      matrix:
+        lang: [go, rust]
+    uses: octo/shared/.github/workflows/r.yml@v1
+YAMLEOF
+)"
+  _document 'X go / unit'
+  [ "$(_cell "$(_art)" xcall 2 1)" = "X go (inner names unknown)" ]
+  _expect xcall "blocking (main, name-pattern match)" 1
+  _expect xcall "non-blocking" 2
+  if grep -qF 'no matching job' "$(_art)"; then return 1; fi
+}
+
+@test "names: reusable job with an unresolved expression in its name" {
+  _plant_workflow "ycall.yml" "$(cat <<'YAMLEOF'
+name: ycall
+on: [pull_request]
+jobs:
+  hit:
+    name: Y ${{ github.event_name }}
+    uses: octo/shared/.github/workflows/r.yml@v1
+  miss:
+    name: Z ${{ github.event_name }}
+    uses: octo/shared/.github/workflows/r.yml@v1
+  pure:
+    name: ${{ github.event_name }}
+    uses: octo/shared/.github/workflows/r.yml@v1
+YAMLEOF
+)"
+  _document 'Y push / unit'
+  _expect hit "blocking (main, name-pattern match)"
+  _expect miss "unknown"
+  _expect pure "unknown"
+}
+
+@test "names: matrix expression with a fallback" {
+  _plant_workflow "fb.yml" "$(cat <<'YAMLEOF'
+name: fb
+on: [pull_request]
+jobs:
+  hit:
+    name: fb ${{ matrix.z || 'none' }}
+    runs-on: ubuntu-latest
+    strategy: {matrix: {z: [q]}}
+    steps: [{run: "true"}]
+  miss:
+    name: other ${{ matrix.z || 'none' }}
+    runs-on: ubuntu-latest
+    strategy: {matrix: {z: [q]}}
+    steps: [{run: "true"}]
+YAMLEOF
+)"
+  _document 'fb q'
+  _expect hit "blocking (main, name-pattern match: fb q)"
+  _expect miss "unknown"
+  if grep -qF 'no matching job' "$(_art)"; then return 1; fi
+}
+
+@test "names: an unresolved name without a match is unknown per branch" {
+  _plant_workflow "tpl.yml" "$(cat <<'YAMLEOF'
+name: tpl
+on: [pull_request]
+jobs:
+  plain:
+    name: ref ${{ github.ref_name }}
+    runs-on: ubuntu-latest
+    steps: [{run: "true"}]
+  mixed:
+    name: mix ${{ matrix.a }} ${{ github.ref_name }}
+    runs-on: ubuntu-latest
+    strategy: {matrix: {a: [1]}}
+    steps: [{run: "true"}]
+YAMLEOF
+)"
+  printf 'lint\n' > "$TEST_TMP/req.txt"
+  run _run_gen --docs-only --project-root "$SCRATCH_ROOT" --repo-root "$SCRATCH_REPO" \
+    --required-checks "main=$TEST_TMP/req.txt" --required-checks "dev=none"
+  [ "$status" -eq 0 ]
+  # No check at all is required on dev, so that part is certain.
+  _expect plain "non-blocking (dev), unknown (main)"
+  _expect mixed "non-blocking (dev), unknown (main)"
+}
+
+@test "names: expressions side by side and with braces inside" {
+  _plant_workflow "expr.yml" "$(cat <<'YAMLEOF'
+name: expr
+on: [pull_request]
+jobs:
+  side:
+    name: side ${{ github.a }}${{ github.b }} end
+    runs-on: ubuntu-latest
+    steps: [{run: "true"}]
+  braces:
+    name: v${{ format('{0}-{1}', github.a, '}}') }}
+    runs-on: ubuntu-latest
+    steps: [{run: "true"}]
+YAMLEOF
+)"
+  _document 'side 12 end' 'v1-2'
+  _expect side "blocking (main, name-pattern match: side 12 end)"
+  _expect braces "blocking (main, name-pattern match: v1-2)"
+}
+
+@test "names: an expression that comes out empty" {
+  _plant_workflow "empty.yml" "$(cat <<'YAMLEOF'
+name: empty
+on: [pull_request]
+jobs:
+  win:
+    name: Windows ${{ fromJSON(matrix.ft) && '(free-threading)' || '' }}
+    strategy:
+      matrix:
+        ft: [false, true]
+    uses: octo/shared/.github/workflows/r.yml@v1
+  mid:
+    name: unit ${{ inputs.a }} tests${{ inputs.b }}
+    runs-on: ubuntu-latest
+    steps: [{run: "true"}]
+YAMLEOF
+)"
+  _document 'Windows / Build and test (x64)' 'Windows (free-threading) / Build' 'unit tests' 'Windowsill'
+  _expect win "blocking (main, name-pattern match)" 1
+  _expect mid "blocking (main, name-pattern match: unit tests)"
+  local _list
+  _list="$(_unmatched "$(_art)")"
+  [ "$(grep -c '| main |' <<< "$_list")" -eq 1 ]
+  grep -qF '| Windowsill | main | no matching job |' <<< "$_list"
+}
+
+@test "names: letters outside ASCII and pattern characters are plain text" {
+  _plant_workflow "chars.yml" "$(cat <<'YAMLEOF'
+name: chars
+on: [pull_request]
+jobs:
+  emoji:
+    name: "🐍 Prüfung ${{ github.a }} on ${{ github.b }} ok"
+    runs-on: ubuntu-latest
+    steps: [{run: "true"}]
+  signs:
+    name: "c++ [a.b] (x|y) ^$ ${{ github.a }}?"
+    runs-on: ubuntu-latest
+    steps: [{run: "true"}]
+YAMLEOF
+)"
+  _document '🐍 Prüfung aéé on b ok' 'c++ [a.b] (x|y) ^$ 1?' 'c++ [aXb] (x|y) ^$ 1?'
+  _expect emoji "blocking (main, name-pattern match: 🐍 Prüfung aéé on b ok)"
+  _expect signs "blocking (main, name-pattern match: c++ [a.b] (x<pipe>y) ^\$ 1?)"
+  grep -qF 'c++ [aXb]' <<< "$(_unmatched "$(_art)")"
+}
+
+@test "names: outer and repeated spaces do not matter" {
+  _plant_workflow "space.yml" "$(cat <<'YAMLEOF'
+name: space
+on: [pull_request]
+jobs:
+  one:
+    name: "my  job "
+    runs-on: ubuntu-latest
+    steps: [{run: "true"}]
+  two:
+    name: "grid "
+    runs-on: ubuntu-latest
+    strategy: {matrix: {v: [1]}}
+    steps: [{run: "true"}]
+YAMLEOF
+)"
+  _document 'my job' 'grid (1)'
+  _expect one "blocking (main)"
+  _expect two "blocking (main)"
+  if grep -qF 'no matching job' "$(_art)"; then return 1; fi
+}
+
+@test "names: numbers in a matrix are written as GitHub shows them" {
+  _plant_workflow "num.yml" "$(cat <<'YAMLEOF'
+name: num
+on: [pull_request]
+jobs:
+  num:
+    runs-on: ubuntu-latest
+    strategy: {matrix: {v: [3.10, 1.0, "3.10", true]}}
+    steps: [{run: "true"}]
+YAMLEOF
+)"
+  _document 'num (3.1)' 'num (1)' 'num (true)'
+  _expect num "blocking (main)" 1
+  _expect num "blocking (main)" 2
+  _expect num "non-blocking" 3
+  _expect num "blocking (main)" 4
+  [ "$(_cell "$(_art)" num 2 3)" = "num (3.10)" ]
+}
+
+@test "names: matrix forms that cannot be expanded" {
+  _plant_workflow "forms.yml" "$(cat <<'YAMLEOF'
+name: forms
+on: [pull_request]
+jobs:
+  only-include:
+    runs-on: ubuntu-latest
+    strategy: {matrix: {include: [{os: linux}, {os: mac}]}}
+    steps: [{run: "true"}]
+  empty-value:
+    runs-on: ubuntu-latest
+    strategy: {matrix: {os: [""]}}
+    steps: [{run: "true"}]
+  no-list:
+    runs-on: ubuntu-latest
+    strategy: {matrix: {os: []}}
+    steps: [{run: "true"}]
+  text:
+    runs-on: ubuntu-latest
+    strategy: "${{ fromJSON(needs.plan.outputs.s) }}"
+    steps: [{run: "true"}]
+YAMLEOF
+)"
+  _document 'only-include (mac)' 'empty-value' 'text (1)'
+  _expect only-include "blocking (main, name-pattern match: only-include (mac))"
+  # The name may or may not get a suffix, so this cannot be decided.
+  _expect empty-value "unknown"
+  _expect no-list "non-blocking"
+  _expect text "blocking (main, name-pattern match: text (1))"
+  # A row exists for each of them.
+  [ -n "$(_cell "$(_art)" no-list 2)" ]
+  grep -q 'empty-value.*unknown' <<< "$(_unmatched "$(_art)")"
+}
+
+@test "names: a long matrix name that GitHub may shorten is unknown" {
+  local _long
+  _long="$(printf '%0120d' 0 | tr 0 a)"
+  _plant_workflow "long.yml" "$(cat <<YAMLEOF
+name: long
+on: [pull_request]
+jobs:
+  long:
+    runs-on: ubuntu-latest
+    strategy: {matrix: {v: [$_long]}}
+    steps: [{run: "true"}]
+YAMLEOF
+)"
+  _document "long ($(printf '%s' "$_long" | cut -c1-91)..."
+  _expect long "unknown"
+  _document "long ($_long)"
+  _expect long "blocking (main)"
+  _document "lint"
+  _expect long "non-blocking"
+}
+
+@test "names: a long name of a matrix known only in the run is unknown" {
+  _plant_workflow "long2.yml" "$(cat <<'YAMLEOF'
+name: long2
+on: [pull_request]
+jobs:
+  long2:
+    runs-on: ubuntu-latest
+    strategy: {matrix: "${{ fromJSON(needs.plan.outputs.m) }}"}
+    steps: [{run: "true"}]
+YAMLEOF
+)"
+  _document "long2 ($(printf '%090d' 0)..."
+  _expect long2 "unknown"
+  # Shortened, and the start of the name fits no job either.
+  _document "$(printf '%097d' 0)..."
+  grep -q '0\.\.\. | main | unknown (shortened name)' <<< "$(_unmatched "$(_art)")"
+}
+
+@test "called workflow: its jobs report under the calling job" {
+  _plant_workflow "caller.yml" "$(cat <<'YAMLEOF'
+name: caller
+on: [pull_request]
+jobs:
+  plain:
+    uses: ./.github/workflows/inner.yml
+  grid:
+    strategy: {matrix: {lang: [go]}}
+    uses: ./.github/workflows/inner.yml
+  second:
+    uses: ./.github/workflows/other.yml
+YAMLEOF
+)"
+  _plant_workflow "inner.yml" "$(cat <<'YAMLEOF'
+name: inner
+on: {workflow_call: {}}
+jobs:
+  unit: {runs-on: ubuntu-latest, steps: [{run: "true"}]}
+  docs: {runs-on: ubuntu-latest, steps: [{run: "true"}]}
+  tpl: {name: "t ${{ inputs.x }}", runs-on: ubuntu-latest, steps: [{run: "true"}]}
+YAMLEOF
+)"
+  _plant_workflow "other.yml" "$(cat <<'YAMLEOF'
+name: other
+on: workflow_call
+jobs:
+  unit: {name: docs, runs-on: ubuntu-latest, steps: [{run: "true"}]}
+YAMLEOF
+)"
+  _document 'plain / unit' 'grid (go) / docs' 'unit'
+  _expect plain "blocking (main, name-pattern match)"
+  _expect grid "blocking (main, name-pattern match)"
+  _expect second "non-blocking"
+  [ "$(_cell "$(_art)" unit 2 1)" = "unit (reported under the calling job)" ]
+  _expect unit "blocking (main)" 1
+  _expect docs "blocking (main)"
+  _expect tpl "unknown"
+  # other.yml has a job with the same name, but it reports as "second / docs".
+  _expect unit "non-blocking" 2
+  # No job reports the bare name.
+  grep -qF '| unit | main | no matching job |' <<< "$(_unmatched "$(_art)")"
+}
+
+@test "called workflow: through a second workflow, and with its own trigger" {
+  _plant_workflow "top.yml" "$(cat <<'YAMLEOF'
+name: top
+on: [pull_request]
+jobs:
+  a: {uses: ./.github/workflows/mid.yml}
+YAMLEOF
+)"
+  _plant_workflow "mid.yml" "$(cat <<'YAMLEOF'
+name: mid
+on: [workflow_call]
+jobs:
+  b: {uses: ./.github/workflows/leaf.yml}
+YAMLEOF
+)"
+  _plant_workflow "leaf.yml" "$(cat <<'YAMLEOF'
+name: leaf
+on: {workflow_call: null, push: null}
+jobs:
+  c: {runs-on: ubuntu-latest, steps: [{run: "true"}]}
+  d: {runs-on: ubuntu-latest, steps: [{run: "true"}]}
+YAMLEOF
+)"
+  _document 'a / b / c' 'd'
+  _expect a "blocking (main, name-pattern match)"
+  _expect b "blocking (main, name-pattern match)"
+  _expect c "blocking (main)"
+  _expect d "blocking (main)"
+}
+
+@test "called workflow: without a caller in this repository" {
+  _plant_workflow "shared.yml" "$(cat <<'YAMLEOF'
+name: shared
+on: [workflow_call]
+jobs:
+  unit: {runs-on: ubuntu-latest, steps: [{run: "true"}]}
+  docs: {runs-on: ubuntu-latest, steps: [{run: "true"}]}
+YAMLEOF
+)"
+  _plant_workflow "ext.yml" "$(cat <<'YAMLEOF'
+name: ext
+on: [pull_request]
+jobs:
+  far: {uses: octo/this/.github/workflows/shared.yml@main}
+YAMLEOF
+)"
+  _document 'far / unit'
+  _expect far "blocking (main, name-pattern match)"
+  _expect unit "unknown"
+  _expect docs "non-blocking"
+}
+
+@test "names: a skipped matrix job may report its name without values" {
+  _plant_workflow "skip2.yml" "$(cat <<'YAMLEOF'
+name: skip2
+on: [pull_request]
+jobs:
+  grid:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    strategy: {matrix: {v: [1]}}
+    steps: [{run: "true"}]
+YAMLEOF
+)"
+  _document 'grid'
+  _expect grid "unknown"
+  # Also when another job has exactly that name.
+  _plant_workflow "same.yml" "$(printf 'name: same\non: push\njobs:\n  other: {name: grid, runs-on: x, steps: []}\n')"
+  _document 'grid'
+  _expect grid "unknown"
+  _expect other "blocking (main)"
+  rm -f "$SCRATCH_REPO/.github/workflows/same.yml"
+  _document 'grid'
+  grep -q '| grid | main | unknown' <<< "$(_unmatched "$(_art)")"
+}
+
+@test "names: a skipped reusable job may report its own name" {
+  _plant_workflow "skip.yml" "$(cat <<'YAMLEOF'
+name: skip
+on: [pull_request]
+jobs:
+  gate: {uses: octo/shared/.github/workflows/r.yml@v1}
+YAMLEOF
+)"
+  _document 'gate'
+  _expect gate "unknown"
+  grep -q '| gate | main | unknown' <<< "$(_unmatched "$(_art)")"
+  # Also when another name already makes the job blocking.
+  _document 'gate' 'gate / unit'
+  _expect gate "blocking (main, name-pattern match)"
+  grep -q '| gate | main | unknown' <<< "$(_unmatched "$(_art)")"
+}
+
+@test "no matching job: says unknown when a job or file could not be read" {
+  _plant_workflow "pure.yml" "$(cat <<'YAMLEOF'
+name: pure
+on: [pull_request]
+jobs:
+  p: {name: "${{ github.a }}", runs-on: ubuntu-latest, steps: [{run: "true"}]}
+YAMLEOF
+)"
+  _document 'lint'
+  grep -q '| lint | main | unknown' <<< "$(_unmatched "$(_art)")"
+  rm -f "$SCRATCH_REPO/.github/workflows/pure.yml"
+  _plant_workflow "bad.yml" "jobs: [unclosed"
+  _document 'lint'
+  grep -q '| lint | main | unknown' <<< "$(_unmatched "$(_art)")"
+}
+
+@test "secrets: braces in an expression, computed names and unreadable files" {
+  _plant_workflow "sec.yml" "$(cat <<'YAMLEOF'
+name: sec
+on: [pull_request]
+jobs:
+  s:
+    runs-on: ubuntu-latest
+    steps: [{run: "echo ${{ format('{0}', secrets.IN_BRACES) }}"}]
+YAMLEOF
+)"
+  _plant_workflow "computed.yml" "$(cat <<'YAMLEOF'
+name: computed
+on: [pull_request]
+jobs:
+  s:
+    runs-on: ubuntu-latest
+    steps: [{run: "echo ${{ secrets[matrix.name] }}"}]
+YAMLEOF
+)"
+  _plant_workflow "words.yml" "$(cat <<'YAMLEOF'
+name: words
+on: [pull_request]
+jobs:
+  s:
+    if: contains(github.ref, 'secrets') && needs.a.outputs.secrets
+    runs-on: ubuntu-latest
+    steps: [{run: "echo ${{ secrets['QUOTED'] }}"}]
+YAMLEOF
+)"
+  _plant_workflow "bad.yml" "jobs: [unclosed"
+  _document 'lint'
+  grep -qF '| IN_BRACES | .github/workflows/sec.yml |' "$(_art)"
+  grep -qF '| QUOTED | .github/workflows/words.yml |' "$(_art)"
+  grep -qF '| (unknown) | .github/workflows/computed.yml (computed name) |' "$(_art)"
+  grep -qF '| (unknown) | .github/workflows/bad.yml (file could not be read) |' "$(_art)"
+  if grep -q '(unknown).*\(sec\|words\)\.yml' "$(_art)"; then return 1; fi
+}
+
+@test "docs-only: plain-text branches and a jobs list do not stop the run" {
+  _plant_workflow "text.yml" "$(cat <<'YAMLEOF'
+name: text
+on: {push: {branches: main, tags: v1}}
+jobs:
+  lint: {runs-on: ubuntu-latest, steps: [{run: "true"}]}
+YAMLEOF
+)"
+  _plant_workflow "list.yml" "$(printf 'name: list\non: push\njobs: [a]\n')"
+  _document 'lint'
+  _expect lint "blocking (main)"
+  grep -qF 'push [main] tags: v1' "$(_art)"
+  grep -qF 'unknown (not a workflow)' "$(_art)"
 }
