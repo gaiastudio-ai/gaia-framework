@@ -103,10 +103,10 @@ _cell() {
     cell = $3
     gsub(/^[[:space:]]+|[[:space:]]+$/, "", cell)
     if (NF == 7 && cell == id && ++n == want) {
+      # No exit here: sed would get a broken pipe on a long document.
       f = $i
       gsub(/^[[:space:]]+|[[:space:]]+$/, "", f)
       print f
-      exit
     }
   }
   '
@@ -2564,7 +2564,7 @@ YAMLEOF
   [ -f "$(_art)" ]
   # dev should appear before staging before main in the summary
   local _line
-  _line="$(grep 'Required checks' "$(_art)")"
+  _line="$(grep '^Required checks supplied' "$(_art)")"
   local _dev_pos _stg_pos _main_pos
   _dev_pos="$(printf '%s' "$_line" | awk '{print index($0, "dev")}')"
   _stg_pos="$(printf '%s' "$_line" | awk '{print index($0, "staging")}')"
@@ -2944,7 +2944,7 @@ YAMLEOF
   [ -f "$(_art)" ]
   # Header must list staging before main
   local _line
-  _line="$(grep 'Required checks' "$(_art)")"
+  _line="$(grep '^Required checks supplied' "$(_art)")"
   local _stg_pos _main_pos
   _stg_pos="$(printf '%s' "$_line" | awk '{print index($0, "staging")}')"
   _main_pos="$(printf '%s' "$_line" | awk '{print index($0, "main")}')"
@@ -3862,7 +3862,8 @@ YAMLEOF
 )"
   _plant_workflow "list.yml" "$(printf 'name: list\non: push\njobs: [a]\n')"
   _document 'lint'
-  _expect lint "blocking (main)"
+  # It runs only for a push to main itself, never for a pull request.
+  _expect lint "non-blocking"
   grep -qF 'push [main] tags: v1' "$(_art)"
   grep -qF 'unknown (not a workflow)' "$(_art)"
 }
@@ -4180,4 +4181,445 @@ YAMLEOF
   _document "${_n}1" "${_n}2"
   _expect slow "unknown"
   _listed "${_n}1" "unknown"
+}
+
+# ===========================================================================
+# Blocking only when the workflow can run for a pull request to that branch
+# ===========================================================================
+
+# _triggers -- read "<status on main>~<value of on>" lines from stdin.  Each
+# becomes one workflow whose only job is named "test", the check required on
+# main.  Reports every line with another status.
+_triggers() {
+  local _want _on _i=0 _got _bad=0
+  rm -rf "$SCRATCH_REPO/.github/workflows"
+  : > "$TEST_TMP/triggers.txt"
+  while IFS='~' read -r _want _on; do
+    [ -n "$_want" ] || continue
+    _i=$((_i + 1))
+    printf '%s~%s~%s\n' "$_i" "$_want" "$_on" >> "$TEST_TMP/triggers.txt"
+    _plant_workflow "w$_i.yml" "$(printf 'on: %s\njobs:\n  j%s: {name: test, runs-on: x, steps: []}\n' "$_on" "$_i")"
+  done
+  _document 'test' || return 1
+  while IFS='~' read -r _i _want _on; do
+    _got="$(_cell "$(_art)" "j$_i" 4)"
+    case "$_want" in
+      blocking) _want="blocking (main)" ;;
+      unknown) _want="unknown (main, could be: test, depends on the trigger)" ;;
+    esac
+    if [ "$_got" != "$_want" ]; then
+      printf 'on: %s\n  expected "%s", got "%s"\n' "$_on" "$_want" "$_got" >&2
+      _bad=1
+    fi
+  done < "$TEST_TMP/triggers.txt"
+  [ -s "$TEST_TMP/triggers.txt" ] && [ "$_bad" -eq 0 ]
+}
+
+@test "trigger: only the job that runs for a pull request is blocking" {
+  _plant_workflow "ci.yml" "$(printf 'on: pull_request\njobs:\n  pr: {name: test, runs-on: x, steps: []}\n')"
+  _plant_workflow "nightly.yml" "$(printf 'on: {schedule: [{cron: "0 0 * * *"}]}\njobs:\n  night: {name: test, runs-on: x, steps: []}\n')"
+  _plant_workflow "manual.yml" "$(printf 'on: workflow_dispatch\njobs:\n  hand: {name: test, runs-on: x, steps: []}\n')"
+  _document 'test'
+  _expect pr "blocking (main)"
+  _expect night "non-blocking"
+  _expect hand "non-blocking"
+  [ -z "$(_unmatched "$(_art)")" ]
+}
+
+@test "trigger: one workflow for each branch and one for tags" {
+  _plant_workflow "a.yml" "$(printf 'on: {pull_request: {branches: [staging]}}\njobs:\n  stag: {name: test, runs-on: x, steps: []}\n')"
+  _plant_workflow "b.yml" "$(printf 'on: {pull_request: {branches: [main]}}\njobs:\n  prod: {name: test, runs-on: x, steps: []}\n')"
+  _plant_workflow "c.yml" "$(printf 'on: {push: {tags: ["v*"]}}\njobs:\n  rel: {name: test, runs-on: x, steps: []}\n')"
+  printf 'test\n' > "$TEST_TMP/req.txt"
+  run _run_gen --docs-only --project-root "$SCRATCH_ROOT" --repo-root "$SCRATCH_REPO" \
+    --required-checks "staging=$TEST_TMP/req.txt" --required-checks "main=$TEST_TMP/req.txt"
+  [ "$status" -eq 0 ]
+  _expect stag "blocking (staging), non-blocking (main)"
+  _expect prod "non-blocking (staging), blocking (main)"
+  _expect rel "non-blocking"
+  [ -z "$(_unmatched "$(_art)")" ]
+}
+
+@test "trigger: events that run for a pull request, and events that do not" {
+  _triggers <<'EOF'
+blocking~pull_request
+blocking~pull_request_target
+blocking~pull_request_review
+blocking~[push, pull_request]
+blocking~{pull_request: null, schedule: [{cron: "0 0 * * *"}]}
+blocking~{pull_request: {types: [labeled]}}
+non-blocking~{pull_request: {types: [closed]}}
+non-blocking~{pull_request: {types: closed}}
+non-blocking~[schedule, workflow_dispatch]
+non-blocking~{release: {types: [published]}}
+non-blocking~{workflow_run: {workflows: [ci], types: [completed]}}
+non-blocking~[issue_comment, issues, repository_dispatch]
+unknown~deployment
+unknown~deployment_status
+unknown~an_event_of_tomorrow
+unknown~{pull_request: {types: [tomorrow]}}
+unknown~{pull_request: {types: []}}
+unknown~{pull_request: {branch: [main]}}
+unknown~{pull_request: [main]}
+unknown~{pull_request_review: {branches: [main]}}
+EOF
+}
+
+@test "trigger: branch filters of a pull request" {
+  _triggers <<'EOF'
+blocking~{pull_request: {branches: [main]}}
+blocking~{pull_request: {branches: main}}
+blocking~{pull_request: {branches: ["*"]}}
+blocking~{pull_request: {branches: ["**"]}}
+blocking~{pull_request: {branches: ["ma*"]}}
+blocking~{pull_request: {branches: ["rel-[0-9]+", main]}}
+blocking~{pull_request: {branches: ["!main", main]}}
+blocking~{pull_request: {branches-ignore: [staging, "rel/**"]}}
+blocking~{pull_request_target: {branches: [main]}}
+non-blocking~{pull_request: {branches: [staging]}}
+non-blocking~{pull_request: {branches: [Main]}}
+non-blocking~{pull_request: {branches: ["rel/**", "main/*", "mai", "mainx"]}}
+non-blocking~{pull_request: {branches: ["rel-[0-9]+"]}}
+non-blocking~{pull_request: {branches: ["**", "!main"]}}
+non-blocking~{pull_request: {branches: ["*/*"]}}
+non-blocking~{pull_request: {branches-ignore: ["ma**"]}}
+non-blocking~{pull_request_target: {branches: [staging]}}
+blocking~{pull_request: {branches: ["mai[a-n]"]}}
+blocking~{pull_request: {branches: ["mainx?"]}}
+blocking~{pull_request: {branches: ["ma[ij]+n+"]}}
+blocking~{pull_request: {branches-ignore: ["[0-9]+.[0-9]+"]}}
+blocking~{pull_request: {branches: [main, "**/main"]}}
+non-blocking~{pull_request: {branches: ["mai[a-m]"]}}
+non-blocking~{pull_request: {branches: ["mainx+"]}}
+non-blocking~{pull_request: {branches: ["ma.n", "mai", "ain"]}}
+non-blocking~{pull_request: {branches: ["**", "!mai[n]"]}}
+non-blocking~{pull_request: {branches-ignore: ["mai[n]"]}}
+non-blocking~{pull_request: {branches: ["x**/main", "mix?**/main"]}}
+unknown~{pull_request: {branches: ["**/main"]}}
+unknown~{pull_request: {branches: ["mx?**/ain"]}}
+unknown~{pull_request: {branches: ["mai[n"]}}
+unknown~{pull_request: {branches: ["mai[z-a]"]}}
+unknown~{pull_request: {branches: ["**", "!**/main"]}}
+unknown~{pull_request: {branches-ignore: ["**/main"]}}
+unknown~{pull_request: {branches-ignore: ["!main"]}}
+unknown~{pull_request: {branches-ignore: ["!staging", main]}}
+unknown~{pull_request: {branches: ["!staging"]}}
+unknown~{pull_request: {branches: []}}
+unknown~{pull_request: {branches: null}}
+unknown~{pull_request: {branches: [1.0]}}
+unknown~{pull_request: {branches: [main], branches-ignore: [staging]}}
+EOF
+}
+
+@test "trigger: a branch name with a slash" {
+  _plant_workflow "a.yml" "$(printf 'on: {pull_request: {branches: ["*"]}}\njobs:\n  one: {name: test, runs-on: x, steps: []}\n')"
+  _plant_workflow "b.yml" "$(printf 'on: {pull_request: {branches: ["rel/*"]}}\njobs:\n  two: {name: test, runs-on: x, steps: []}\n')"
+  _plant_workflow "c.yml" "$(printf 'on: {pull_request: {branches: ["rel.1"]}}\njobs:\n  dot: {name: test, runs-on: x, steps: []}\n')"
+  printf 'test\n' > "$TEST_TMP/req.txt"
+  run _run_gen --docs-only --project-root "$SCRATCH_ROOT" --repo-root "$SCRATCH_REPO" \
+    --required-checks "rel/1=$TEST_TMP/req.txt"
+  [ "$status" -eq 0 ]
+  _expect one "non-blocking"
+  _expect two "blocking (rel/1)"
+  _expect dot "non-blocking"
+}
+
+@test "trigger: a push counts when it runs for the branch of the pull request" {
+  _triggers <<'EOF'
+blocking~push
+blocking~{push: null}
+blocking~{push: {branches: ["**"]}}
+blocking~{push: {branches: ["**", "!main", "!bot/**"], tags: ["!**"]}}
+blocking~{push: {branches-ignore: [main, "bot/**"]}}
+non-blocking~{push: {branches: [main]}}
+non-blocking~{push: {tags: ["v*"]}}
+non-blocking~{push: {tags-ignore: ["v*"]}}
+non-blocking~{push: {tags: ["v*"], paths: ["src/**"]}}
+unknown~{push: {branches: [staging]}}
+unknown~{push: {branches: [main, "feature/**"]}}
+unknown~{push: {branches: ["*"]}}
+unknown~{push: {branches: ["**", "!**/x"]}}
+unknown~{push: {branches: ["!main"]}}
+unknown~{push: {branches: []}}
+unknown~{push: {branches-ignore: ["*"]}}
+unknown~{push: {branches: ["**"], branches-ignore: [main]}}
+unknown~{push: {types: [opened]}}
+blocking~{push: {branches: [main]}, pull_request: {branches: [main]}}
+unknown~{push: {branches: [staging]}, pull_request: {branches: [staging]}}
+EOF
+}
+
+@test "trigger: a path filter does not change the answer" {
+  # A required check of a workflow left out by its path filter stays pending,
+  # so the pull request waits for it all the same.
+  _triggers <<'EOF'
+blocking~{pull_request: {paths: ["src/**"]}}
+blocking~{pull_request: {paths-ignore: ["docs/**"]}}
+blocking~{pull_request: {branches: [main], paths: ["src/**", "!src/x/**"]}}
+blocking~{push: {paths: ["src/**"]}}
+non-blocking~{pull_request: {branches: [staging], paths: ["src/**"]}}
+non-blocking~{push: {branches: [main], paths: ["src/**"]}}
+unknown~{pull_request: {paths-ignore: ["**"]}}
+unknown~{pull_request: {paths: ["!src/**"]}}
+unknown~{pull_request: {paths: []}}
+unknown~{pull_request: {paths: ["src/**"], paths-ignore: ["docs/**"]}}
+EOF
+}
+
+@test "trigger: a merge queue alone is unknown, next to a pull request it changes nothing" {
+  _triggers <<'EOF'
+unknown~merge_group
+unknown~{merge_group: {types: [checks_requested]}}
+unknown~{merge_group: null, pull_request: {branches: [staging]}}
+blocking~{merge_group: null, pull_request: {branches: [main]}}
+blocking~[merge_group, pull_request]
+EOF
+}
+
+@test "trigger: a required name that no pull request run reports is listed" {
+  _plant_workflow "nightly.yml" "$(printf 'on: {schedule: [{cron: "0 0 * * *"}]}\njobs:\n  test: {runs-on: x, steps: []}\n  odd: {name: "${{ github.a }}", runs-on: x, steps: []}\n')"
+  _document 'test' 'other'
+  _expect test "non-blocking"
+  # Its name is not certain, but it never reports to a pull request.
+  _expect odd "non-blocking"
+  _listed test "no matching job for a pull request (only in a workflow that does not run for one)"
+  _listed other "no matching job |"
+  _plant_workflow "queue.yml" "$(printf 'on: merge_group\njobs:\n  queue: {name: test, runs-on: x, steps: []}\n')"
+  _document 'test'
+  _listed test "unknown"
+}
+
+@test "trigger: a required name is listed for the branch that misses it" {
+  _plant_workflow "a.yml" "$(printf 'on: {pull_request: {branches: [staging]}}\njobs:\n  test: {runs-on: x, steps: []}\n')"
+  printf 'test\n' > "$TEST_TMP/req.txt"
+  run _run_gen --docs-only --project-root "$SCRATCH_ROOT" --repo-root "$SCRATCH_REPO" \
+    --required-checks "staging=$TEST_TMP/req.txt" --required-checks "main=$TEST_TMP/req.txt"
+  [ "$status" -eq 0 ]
+  _listed test "no matching job for a pull request"
+  if _unmatched "$(_art)" | grep -qF '| staging |'; then return 1; fi
+  # A name that may fit is uncertain only for the branch the job runs for.
+  _plant_workflow "a.yml" "$(printf 'on: {pull_request: {branches: [staging]}}\njobs:\n  test: {name: Test, runs-on: x, steps: []}\n')"
+  run _run_gen --docs-only --project-root "$SCRATCH_ROOT" --repo-root "$SCRATCH_REPO" \
+    --required-checks "staging=$TEST_TMP/req.txt" --required-checks "main=$TEST_TMP/req.txt"
+  [ "$status" -eq 0 ]
+  _listed test "no matching job |"
+  grep -qF '| test | staging | unknown' <<< "$(_unmatched "$(_art)")"
+}
+
+@test "trigger: a called workflow runs when its caller runs" {
+  _plant_workflow "inner.yml" "$(printf 'on: workflow_call\njobs:\n  unit: {runs-on: x, steps: []}\n')"
+  _plant_workflow "top.yml" "$(printf 'on: {schedule: [{cron: "0 0 * * *"}]}\njobs:\n  call: {uses: ./.github/workflows/inner.yml}\n')"
+  _document 'call / unit'
+  _expect call "non-blocking"
+  _expect unit "non-blocking"
+  _listed 'call / unit' "no matching job for a pull request"
+  # Through a second workflow, the first one in the row decides.
+  _plant_workflow "mid.yml" "$(printf 'on: workflow_call\njobs:\n  call: {uses: ./.github/workflows/inner.yml}\n')"
+  _plant_workflow "pr.yml" "$(printf 'on: pull_request\njobs:\n  far: {uses: ./.github/workflows/mid.yml}\n')"
+  _document 'far / call / unit'
+  _expect far "blocking (main)"
+  _expect unit "blocking (main)"
+  _plant_workflow "pr.yml" "$(printf 'on: {pull_request: {branches: [staging]}}\njobs:\n  far: {uses: ./.github/workflows/mid.yml}\n')"
+  _document 'far / call / unit'
+  _expect far "non-blocking"
+  _expect unit "non-blocking"
+}
+
+@test "trigger: a called workflow with its own trigger" {
+  _plant_workflow "inner.yml" "$(printf 'on: {workflow_call: null, schedule: [{cron: "0 0 * * *"}]}\njobs:\n  unit: {runs-on: x, steps: []}\n')"
+  _plant_workflow "top.yml" "$(printf 'on: pull_request\njobs:\n  call: {uses: ./.github/workflows/inner.yml}\n')"
+  _document 'unit'
+  _expect unit "non-blocking"
+  _document 'call / unit'
+  _expect unit "blocking (main)"
+}
+
+# --- Required workflows and checks of other apps ------------------------------
+
+# _document_with ARGS... -- write the document with these arguments.
+_document_with() {
+  run _run_gen --docs-only --project-root "$SCRATCH_ROOT" --repo-root "$SCRATCH_REPO" "$@"
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; return 1; }
+}
+
+@test "required workflow: named in the document, never none required" {
+  _plant_workflow "ci.yml" "$(printf 'on: pull_request\njobs:\n  test: {runs-on: x, steps: []}\n')"
+  _document_with --required-checks main=none \
+    --required-workflow "main=.github/workflows/scan.yml@42" --required-workflow "main=.github/workflows/b.yml"
+  if grep -qF 'none required' "$(_art)"; then return 1; fi
+  grep -qF 'main (no required checks, 2 required workflows)' "$(_art)"
+  grep -qF '| .github/workflows/scan.yml (repository 42) | main |' "$(_art)"
+  grep -qF '| .github/workflows/b.yml | main |' "$(_art)"
+  _expect test "non-blocking"
+}
+
+@test "required workflow: a file with the same path here is unknown" {
+  _plant_workflow "ci.yml" "$(printf 'on: pull_request\njobs:\n  test: {runs-on: x, steps: []}\n  call: {uses: ./.github/workflows/inner.yml}\n')"
+  _plant_workflow "inner.yml" "$(printf 'on: workflow_call\njobs:\n  unit: {runs-on: x, steps: []}\n')"
+  _plant_workflow "docs.yml" "$(printf 'on: pull_request\njobs:\n  docs: {runs-on: x, steps: []}\n')"
+  printf 'docs\n' > "$TEST_TMP/req.txt"
+  _document_with --required-checks "main=$TEST_TMP/req.txt" --required-workflow "main=.github/workflows/ci.yml@1"
+  _expect docs "blocking (main)"
+  _expect test "unknown (main, a rule requires a workflow with this path)"
+  _expect call "unknown (main, a rule requires a workflow with this path)"
+  _expect unit "unknown (main, a rule requires a workflow with this path)"
+  grep -qF 'main (1 required check, 1 required workflow)' "$(_art)"
+  _document_with --required-checks main=none --required-workflow "main=.github/workflows/ci.yml@1"
+  _expect test "unknown (main, a rule requires a workflow with this path)"
+  _expect docs "non-blocking"
+}
+
+@test "required workflow: a check of a workflow here that a rule requires is unknown" {
+  # A rule ignores the filters of the workflow, so it runs for main as well.
+  _plant_workflow "scan.yml" "$(printf 'on: {pull_request: {branches: [staging]}}\njobs:\n  scan: {runs-on: x, steps: []}\n')"
+  printf 'scan\n' > "$TEST_TMP/req.txt"
+  _document_with --required-checks "main=$TEST_TMP/req.txt" --required-workflow "main=.github/workflows/scan.yml@1"
+  _expect scan "unknown (main, a rule requires a workflow with this path)"
+  _listed scan "unknown (a workflow that a rule requires may report it) |"
+  # Without the rule the filter counts, and the answer is firm.
+  _document_with --required-checks "main=$TEST_TMP/req.txt"
+  _listed scan "no matching job for a pull request (only in a workflow that does not run for one) |"
+}
+
+@test "required workflow: a check of a workflow in another repository is unknown" {
+  _plant_workflow "ci.yml" "$(printf 'on: pull_request\njobs:\n  test: {runs-on: x, steps: []}\n')"
+  printf 'scan\n' > "$TEST_TMP/req.txt"
+  _document_with --required-checks "main=$TEST_TMP/req.txt" --required-checks "staging=$TEST_TMP/req.txt" \
+    --required-workflow "main=.github/workflows/org-scan.yml@42"
+  _expect test "non-blocking"
+  grep -qF '| scan | main | unknown (a workflow that a rule requires may report it) |' <<< "$(_unmatched "$(_art)")"
+  # The rule is only for main; staging keeps its firm answer.
+  grep -qF '| scan | staging | no matching job |' <<< "$(_unmatched "$(_art)")"
+}
+
+@test "required workflow: refused without a branch and a path" {
+  _plant_workflow "ci.yml" "$(_simple_workflow)"
+  local _v
+  for _v in "main" "=x" "main="; do
+    run _run_gen --docs-only --project-root "$SCRATCH_ROOT" --repo-root "$SCRATCH_REPO" --required-workflow "$_v"
+    [ "$status" -eq 2 ]
+    run _run_gen --docs-only --project-root "$SCRATCH_ROOT" --repo-root "$SCRATCH_REPO" --other-app-check "$_v"
+    [ "$status" -eq 2 ]
+  done
+  # A branch without any answer about its checks stays unknown.
+  _document_with --required-workflow "main=.github/workflows/scan.yml"
+  _expect lint "unknown"
+  grep -qF 'main (unknown, 1 required workflow)' "$(_art)"
+}
+
+@test "other app: a check of another app is not a workflow job" {
+  _plant_workflow "ci.yml" "$(printf 'on: pull_request\njobs:\n  test: {runs-on: x, steps: []}\n')"
+  _document_with --required-checks main=none --other-app-check "main=test"
+  _expect test "non-blocking"
+  _listed test "reported by another app, not by a workflow job"
+  grep -qF 'main (1 required check)' "$(_art)"
+}
+
+# _rule_answers CLASSIC RULES -- run the block of the skill page with a gh that
+# applies the real --jq filter to these answers.  An empty CLASSIC means the
+# branch is not protected.
+_rule_answers() {
+  _plant_full_config "$(printf 'ci_cd:\n  promotion_chain:\n    - {id: production, branch: main}\n')"
+  local _dir="$TEST_TMP/answers"
+  mkdir -p "$_dir"
+  printf '%s' "$1" > "$_dir/classic"
+  printf '%s' "$2" > "$_dir/rules"
+  cat > "$_dir/gh" <<EOF
+#!/bin/sh
+_f="$_dir/rules"
+case "\$2" in *protection*)
+  _f="$_dir/classic"
+  [ -s "\$_f" ] || { echo "gh: Branch not protected (HTTP 404)" >&2; exit 1; } ;;
+esac
+while [ \$# -gt 0 ]; do
+  [ "\$1" = "--jq" ] && { jq -r "\$2" "\$_f"; exit \$?; }
+  shift
+done
+cat "\$_f"
+EOF
+  chmod +x "$_dir/gh"
+  _run_gh_block "$_dir" "$_dir"
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; return 1; }
+}
+
+@test "skill-md gh block: a rule that requires a workflow is named" {
+  _plant_workflow "ci.yml" "$(printf 'on: pull_request\njobs:\n  test: {runs-on: x, steps: []}\n')"
+  _rule_answers '' '[{"type":"deletion"},{"type":"workflows","parameters":{"workflows":[{"path":".github/workflows/scan.yml","repository_id":42,"ref":"refs/heads/main"}]}}]'
+  if grep -qF 'none required' "$(_art)"; then return 1; fi
+  grep -qF '| .github/workflows/scan.yml (repository 42) | main |' "$(_art)"
+  _expect test "non-blocking"
+  _rule_answers '' '[{"type":"workflows","parameters":{"workflows":[{"path":".github/workflows/scan.yml","repository_id":42}]}},{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"test"}]}}]'
+  _expect test "blocking (main)"
+  grep -qF 'main (1 required check, 1 required workflow)' "$(_art)"
+}
+
+@test "skill-md gh block: the app of a required check is read" {
+  _plant_workflow "ci.yml" "$(printf 'on: pull_request\njobs:\n  test: {runs-on: x, steps: []}\n  lint: {runs-on: x, steps: []}\n')"
+  _rule_answers '' '[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"test","integration_id":99},{"context":"lint","integration_id":15368}]}}]'
+  _expect test "non-blocking"
+  _expect lint "blocking (main)"
+  _listed test "reported by another app"
+  _rule_answers '{"contexts":["test","lint"],"checks":[{"context":"test","app_id":null},{"context":"lint","app_id":99}]}' '[]'
+  _expect test "blocking (main)"
+  _expect lint "non-blocking"
+  # Without the newer list the names count for every app.
+  _rule_answers '{"contexts":["test","lint"]}' '[]'
+  _expect test "blocking (main)"
+  _expect lint "blocking (main)"
+  _rule_answers '{"contexts":["test"],"checks":[{"context":"test","app_id":-1}]}' '[]'
+  _expect test "blocking (main)"
+}
+
+# --- Rules for certain names that had no test --------------------------------
+
+@test "certain: a caller may be in a workflow file that cannot be read" {
+  _plant_workflow "inner.yml" "$(printf 'on: workflow_call\njobs:\n  unit: {runs-on: x, steps: []}\n')"
+  _plant_workflow "bad.yml" "jobs: [unclosed"
+  _document 'call / unit'
+  _expect unit "unknown (main, could be: call / unit)"
+  _reason unit "(another caller is possible)"
+}
+
+@test "certain: an include entry that fits no combination puts the listed keys first" {
+  _plant_workflow "a.yml" "$(printf 'on: pull_request\njobs:\n  a: {strategy: {matrix: {os: [linux], include: [{note: n, os: win}]}}, runs-on: x, steps: []}\n')"
+  _document 'a (win, n)'
+  _expect a "non-blocking" 1
+  _expect a "blocking (main)" 2
+}
+
+@test "certain: long names, control characters and an empty matrix are unknown" {
+  local _long
+  _long="$(awk 'BEGIN { for (i = 0; i < 60; i++) printf "\303\274" }')"
+  _plant_workflow "a.yml" "$(cat <<EOF
+on: pull_request
+jobs:
+  long: {name: "$_long", runs-on: x, steps: []}
+  tab: {name: "one\\ttwo", runs-on: x, steps: []}
+  none: {strategy: {matrix: null}, runs-on: x, steps: []}
+EOF
+)"
+  _document 'lint'
+  _expect long "unknown"
+  _reason long "(long name, GitHub may shorten it)"
+  _expect tab "unknown"
+  _expect none "unknown"
+  _listed lint "unknown"
+}
+
+@test "certain: a matrix up to GitHub's limit is written out" {
+  local _v
+  _v="$(awk 'BEGIN { for (i = 1; i <= 256; i++) printf "%sv%d", (i > 1 ? ", " : ""), i }')"
+  _plant_workflow "a.yml" "$(printf 'on: pull_request\njobs:\n  a: {strategy: {matrix: {v: [%s]}}, runs-on: x, steps: []}\n' "$_v")"
+  _document 'a (v256)'
+  _expect a "non-blocking" 1
+  _expect a "blocking (main)" 256
+}
+
+@test "certain: two required names that differ only in case" {
+  _plant_workflow "a.yml" "$(printf 'on: pull_request\njobs:\n  a: {name: Build, runs-on: x, steps: []}\n')"
+  _document 'build' 'Build'
+  _expect a "blocking (main)"
+  _listed build "unknown"
+  _document 'Build' 'build'
+  _expect a "blocking (main)"
 }

@@ -46,10 +46,8 @@
 1	config-shape-detect.bats	1
 1	data-handling-lint.bats	1
 1	derive-design-scope.bats	1
-1	design-gate.bats	140
 1	design-probe.bats	5
 1	design-record-init-not-applicable.bats	2
-1	design-record.bats	72
 1	detect-orchestration-mode.bats	1
 1	discovery-board-state.bats	4
 1	dispatch-description-convention.bats	1
@@ -155,7 +153,6 @@
 1	step-boundary-token-capture.bats	2
 1	test-env-allowlist.bats	1
 1	test-environment-manifest-generator.bats	2
-1	test-hygiene-guard.bats	41
 1	test-policy-trigger-scope.bats	1
 1	test-run-invocation-mapping.bats	1
 1	tick-story-checkbox.bats	2
@@ -280,7 +277,6 @@
 2	knowledge-paths-guard.bats	1
 2	lib-env-allowlist.bats	1
 2	lib-exec-with-timeout.bats	5
-2	lock-helper.bats	80
 2	lock-sprint-state.bats	29
 2	meeting-dispatch-envelope-assertion.bats	1
 2	meeting-notes-cost-breakdown-yaml.bats	1
@@ -326,7 +322,6 @@
 2	step-report.bats	2
 2	story-parse.bats	1
 2	sync-derived-artifacts.bats	35
-2	test-automate-phase2.bats	4
 2	test-manual-skill.bats	1
 2	test-manual-surface-adapter.bats	1
 2	test-run-detection-and-vocab.bats	1
@@ -640,7 +635,6 @@
 4	no-leaked-ids-in-test-names.bats	32
 4	no-stray-gaia-dir.bats	1
 4	non-git-cwd-guard.bats	1
-4	path-split-resolution.bats	28
 4	per-sprint-release.bats	31
 4	phase-persistence.bats	6
 4	pixel-diff-unit.bats	1
@@ -657,7 +651,6 @@
 4	retro-finalize-sentinel.bats	3
 4	review-all-skip-rule.bats	1
 4	review-semaphore.bats	126
-4	round-lifecycle.bats	91
 4	round-wiring.bats	1
 4	sbom-completeness-check.bats	2
 4	selective-test-driver.bats	2
@@ -667,7 +660,6 @@
 4	sprint-progress-snapshot-hook.bats	39
 4	sprint-progress-snapshot-perf.bats	17
 4	sprint-review-yolo-fallback.bats	1
-4	sprint-state-key-alignment.bats	56
 4	sprint-state-root-isolation-lint.bats	1
 4	sprint-state-split-repo-resolution.bats	1
 4	sprint-state-trap.bats	9
@@ -729,13 +721,11 @@
 5	check-orchestration-class.bats	2
 5	ci-config-slice.bats	1
 5	ci-prefix-detection.bats	1
-5	ci-setup-docs-only.bats	16
 5	classify-commits-shipped.bats	1
 5	classify-commits-squash-bump.bats	1
 5	component-manifest-drift-guard.bats	108
 5	concurrent-sprint-binding.bats	7
 5	concurrent-sprint-merge.bats	56
-5	concurrent-sprint-state.bats	35
 5	config-hydration-allowlist-invariant.bats	1
 5	config-hydration.bats	9
 5	create-ux-claude-design.bats	31
@@ -881,8 +871,18 @@
 4	no-leaked-ids-in-changed-files.bats	24
 1	test-review-evidence-contract.bats	3
 1	qa-tests-map-integration-ref.bats	5
-5	review-report-rounds.bats	10
 1	qa-runner-direct-parity.bats	4
 1	ac-coverage-evidence.bats	10
 4	register-carry-gate.bats	6
 2	macos-bash32-job.bats	28
+6	ci-setup-docs-only.bats	16
+6	concurrent-sprint-state.bats	35
+6	design-gate.bats	140
+6	design-record.bats	72
+6	lock-helper.bats	80
+6	path-split-resolution.bats	28
+6	review-report-rounds.bats	10
+6	round-lifecycle.bats	91
+6	sprint-state-key-alignment.bats	56
+6	test-automate-phase2.bats	4
+6	test-hygiene-guard.bats	41

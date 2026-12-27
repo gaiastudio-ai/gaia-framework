@@ -1,7 +1,7 @@
 ---
 name: gaia-config-ci
 description: Scaffold or regenerate a CI pipeline with quality checks, or audit hand-maintained workflows with --docs-only. Use when "setup CI pipeline" or /gaia-config-ci (formerly /gaia-ci-setup); pass --regenerate to refresh generated workflows; pass --project-slice <service> to project a per-service config slice; pass --docs-only to write only ci-setup.md from existing workflows.
-argument-hint: "[--preset solo|small-team|standard|enterprise|custom] [--regenerate] [--project-slice <owner/repo|stack> [--out <path>]] [--docs-only [--repo-root <path>] [--required-checks <branch>=<source>] [--required-checks-stdin]]"
+argument-hint: "[--preset solo|small-team|standard|enterprise|custom] [--regenerate] [--project-slice <owner/repo|stack> [--out <path>]] [--docs-only [--repo-root <path>] [--required-checks <branch>=<source>] [--required-checks-stdin] [--required-workflow <branch>=<path>] [--other-app-check <branch>=<name>]]"
 allowed-tools: [Read, Grep, Glob, Bash, Write, Edit]
 deprecated_aliases: [gaia-ci-setup]
 deprecated_since: sprint-37
@@ -87,9 +87,19 @@ When the checkout is a subdirectory of a non-git project root, `--project-root` 
 1. Reads every `.yml` / `.yaml` file under `<repo-root>/.github/workflows/` using yq (mikefarah v4) and jq.
 2. Extracts job names, check names (with static matrix expansion), triggers, runners, timeouts, secret references (by name only), and environment declarations.
 3. Classifies each job as blocking, non-blocking, or unknown per branch based on the required-checks input.
-   - Blocking is written only when a required check has exactly a name that the job reports.
-   - Non-blocking is written only when every name the job can report is known and none of them is required.
+   - Blocking is written only when a required check has exactly a name that the job reports, in a workflow that can run for a pull request to that branch.
+   - Non-blocking is written only when none of the names the job can report for such a pull request is required, and all of them are known. A job in a workflow that never runs for a pull request to that branch is non-blocking.
    - Everything else is unknown. The Check Name cell says why the names are not certain, and the status names a required check that may belong to the job: `unknown (main, could be: deploy docs)`.
+   - Whether a workflow runs for a pull request to a branch is read from its triggers. When that is not certain and the job has a required name, the status is unknown: `unknown (main, could be: test, depends on the trigger)`.
+     - `pull_request` and `pull_request_target` run when their branch filter fits the branch. With only the type `closed` they do not count.
+     - `pull_request_review` runs for every branch.
+     - `push` counts when it runs for every branch, or for every branch except named ones, because it then runs for the branch the pull request comes from. A push only to the target branch itself, or only for tags, does not count. A push to other chosen branches is not certain.
+     - `merge_group`, `deployment`, `deployment_status` and events the skill does not know are not certain.
+     - All other events, such as `schedule`, `workflow_dispatch` and `release`, do not count: GitHub does not evaluate their checks for a pull request.
+     - A path filter does not change the answer. When it leaves out a workflow with a required check, the pull request waits for that check.
+     - Branch patterns with `*`, `**`, `?`, `+` and lists such as `[0-9]` are read as GitHub documents them. Other forms, such as `**/`, are not certain.
+     - A called workflow runs when the workflow that calls it runs.
+     - An `if` of a job is not read. A job that its `if` skips counts as passed.
    - Names count as known only in these forms; any other form is unknown:
      - the job id, or a plain-text `name` of at most 100 characters
      - a matrix with fixed texts, plain numbers, booleans or empty values, also with fixed `include` and `exclude`; GitHub joins the values in the written order and leaves empty ones out
@@ -97,7 +107,9 @@ When the checkout is a subdirectory of a non-git project root, `--project-root` 
      - a job that calls `./.github/workflows/<file>` when that file was read, up to four calls in a row
    - A skipped job can report its name without the values, or with the expression as written. A required check with such a name, or one that differs only in case or spaces, makes the status unknown.
    - A job that calls a reusable workflow of this repository reports one check per job of that workflow (`<job> / <inner job>`), and is compared with those names. When the called workflow cannot be read, such as one in another repository, the status is unknown. Jobs in a workflow started by `workflow_call` are matched under the name of the calling job; they are unknown too when a workflow that cannot be read may call them.
-   - A required check that no job reports is listed as "no matching job" only when all names of all jobs are known. One job with uncertain names makes these entries unknown.
+   - A required check that no job reports for a pull request to the branch is listed as "no matching job" only when all names of these jobs are known. One job with uncertain names makes these entries unknown. So does a workflow that a rule requires for the branch: it runs without its own filters, or lies in another repository, and may report the check.
+   - A workflow that a rule requires as a whole is listed under "Required workflows". Its jobs are not required checks. A workflow file of this repository with the same path is unknown, because the rule may mean a file in another repository.
+   - A required check that must come from another app than GitHub Actions is listed as such and not compared with jobs.
 4. Writes a single ci-setup.md that passes the existing finalize.sh checklist.
 
 ### Outputs
@@ -111,9 +123,11 @@ When the checkout is a subdirectory of a non-git project root, `--project-root` 
 - `--required-checks staging=none` -- explicitly no required checks on that branch.
 - `--required-checks staging=unknown` -- explicitly mark checks as unknown (the status is not "none"; the skill cannot determine which checks exist).
 - `--required-checks staging=-` -- read names from stdin (one branch only).
+- `--required-workflow main=.github/workflows/scan.yml@42` -- a workflow that a rule requires as a whole; `@42` is the id of its repository and may be left out. Repeatable.
+- `--other-app-check main=license` -- a required check that must come from another app than GitHub Actions. Repeatable.
 - `--required-checks-stdin` -- read `<branch><TAB><name>` lines from stdin (multi-branch). A line with an empty name makes the named branch unknown. Any non-blank line without a TAB is refused (exit 2).
 
-The flag is repeatable (one per branch). A branch must not appear in both `--required-checks` and `--required-checks-stdin`. Missing, unreadable, or empty input is NOT "none": the status is unknown for that branch with a warning on stderr.
+`--required-checks` is repeatable (one per branch). A branch must not appear in both `--required-checks` and `--required-checks-stdin`. Missing, unreadable, or empty input is NOT "none": the status is unknown for that branch with a warning on stderr.
 
 ### Reading required checks from GitHub (read-only)
 
@@ -135,6 +149,11 @@ fi
 
 rc_args=()
 stdin_lines=""
+_tab="$(printf '\t')"
+# One line per required check: its name, or "<TAB>app<TAB>name" when it has to
+# come from another app than GitHub Actions (15368).
+_app_line='def app_line($id):
+  if $id == null or $id == -1 or $id == 15368 then .context else "\tapp\t\(.context)" end; '
 for branch in $branches; do
   # Classic branch protection — stdout only; stderr probed on failure.
   # Real gh prints the JSON error body to stdout even with --jq on failure,
@@ -142,7 +161,8 @@ for branch in $branches; do
   _classic_rc=0
   _classic_out="$(cd "$_repo_root" && \
     gh api "repos/{owner}/{repo}/branches/${branch}/protection/required_status_checks" \
-    --jq '.contexts[]' 2>/dev/null)" || _classic_rc=$?
+    --jq "$_app_line"'(.checks // [.contexts[] | {context: .}])[] | app_line(.app_id)' \
+    2>/dev/null)" || _classic_rc=$?
   _classic_404=false
   if [ "$_classic_rc" -ne 0 ]; then
     _classic_out=""
@@ -157,7 +177,10 @@ for branch in $branches; do
   _rules_out="$(cd "$_repo_root" && \
     gh api "repos/{owner}/{repo}/rules/branches/${branch}" \
     --paginate \
-    --jq '.[].parameters.required_status_checks // empty | .[].context' 2>/dev/null)" || _rules_rc=$?
+    --jq "$_app_line"'.[] | .type as $type | .parameters | values |
+      ((.required_status_checks // [])[] | app_line(.integration_id)),
+      (select($type == "workflows") | .workflows[]? |
+       "\tworkflow\t\(.path)@\(.repository_id // "")")' 2>/dev/null)" || _rules_rc=$?
 
   # Determine the branch source: known only when rulesets succeeded AND
   # (classic succeeded OR gave the explicit "Branch not protected" 404).
@@ -171,7 +194,19 @@ for branch in $branches; do
     rc_args+=("--required-checks" "${branch}=unknown")
   else
     # Both readable: union of names (classic may be empty on 404).
-    _names="$(printf '%s\n%s\n' "$_classic_out" "$_rules_out" | sort -u | grep -v '^$' || true)"
+    _all="$(printf '%s\n%s\n' "$_classic_out" "$_rules_out" | sort -u | grep -v '^$' || true)"
+    _names="$(printf '%s\n' "$_all" | grep -v "^${_tab}" | grep -v '^$' || true)"
+    # Workflows that a rule requires, and checks of other apps.
+    while IFS= read -r _n; do
+      case "$_n" in
+        "${_tab}workflow${_tab}"*) _n="${_n#"${_tab}workflow${_tab}"}"
+          rc_args+=("--required-workflow" "${branch}=${_n%@}") ;;
+        "${_tab}app${_tab}"*)
+          rc_args+=("--other-app-check" "${branch}=${_n#"${_tab}app${_tab}"}") ;;
+      esac
+    done <<EOF
+$_all
+EOF
     if [ -z "$_names" ]; then
       rc_args+=("--required-checks" "${branch}=none")
     else

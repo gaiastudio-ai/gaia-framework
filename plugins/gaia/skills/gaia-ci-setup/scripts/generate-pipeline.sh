@@ -620,7 +620,7 @@ _check_jq() {
 # ---------------------------------------------------------------------------
 # jq program that builds the data model and renders ci-setup.md.
 # Input: { workflows: [{file,rel,data,error?}...],
-#           required_checks: [{branch,state,names}...],
+#           required_checks: [{branch,state,names,workflows,apps}...],
 #           promo_chain: [...], wf_list: "..." }
 # Output: the full markdown document as a string.
 # ---------------------------------------------------------------------------
@@ -798,6 +798,150 @@ def trigger_names:
   elif type == "object" then keys
   else [] end;
 
+# ---- Whether a workflow runs for a pull request to a branch ------------------
+# Every def here answers "yes", "no" or "maybe".  Only a form that is proven may
+# give "yes" or "no".
+#   pull_request, pull_request_target   the branch filter and the types decide
+#   pull_request_review                 yes, it has no branch filter
+#   push                                it runs for the branch the changes come
+#       from: yes when it runs for every branch, no when it runs only for tags or
+#       for the target branch itself, else maybe
+#   merge_group, deployment, deployment_status   maybe: the file does not show
+#       whether there is a merge queue or a deployment
+#   events that GitHub does not evaluate for a pull request   no
+# A path filter changes nothing: a required check that it leaves out stays
+# pending, so the pull request waits for it.
+
+def other_events: [
+  "branch_protection_rule", "check_run", "check_suite", "create", "delete",
+  "discussion", "discussion_comment", "fork", "gollum", "issue_comment",
+  "issues", "label", "milestone", "page_build", "public",
+  "pull_request_review_comment", "registry_package", "release",
+  "repository_dispatch", "schedule", "status", "watch", "workflow_dispatch",
+  "workflow_run"];
+
+def pull_request_types: [
+  "assigned", "unassigned", "labeled", "unlabeled", "opened", "edited",
+  "closed", "reopened", "synchronize", "converted_to_draft", "locked",
+  "unlocked", "enqueued", "dequeued", "milestoned", "demilestoned",
+  "ready_for_review", "review_requested", "review_request_removed",
+  "auto_merge_enabled", "auto_merge_disabled"];
+
+def one_of($list): . as $x | $list | any(. == $x);
+
+# All parts have to hold.
+def every($parts):
+  if any($parts[]; . == "no") then "no" elif any($parts[]; . == "maybe") then "maybe" else "yes" end;
+
+# The texts of a filter, or null when it is empty or holds anything else.
+def filter_list:
+  (if type == "array" then . elif type == "string" then [.] else [] end) |
+  if length > 0 and all(.[]; type == "string") then . else null end;
+
+# Whether the branch pattern in . (without "!") fits $branch.  Read exactly, as
+# GitHub documents them: "*" without a slash, "**", a list such as [0-9a-f], and
+# ? or + after a character or a list.  Any other form, such as "**/", is only
+# compared up to its first special character.
+def pattern_fits($branch):
+  if test("^([^*?+\\[\\]\\\\!][?+]?|\\[([A-Za-z0-9](-[A-Za-z0-9])?)+\\][?+]?|\\*(?![*?+])|\\*\\*(?![*/?+]))+$") then
+    (gsub("\\*\\*"; "\u0001") | gsub("(?<c>[.^$|(){}])"; "\\" + .c) |
+     gsub("\\*"; "[^/]*") | gsub("\u0001"; ".*")) as $re |
+    (try ($branch | test("^" + $re + "$")) catch null) |
+    if . == null then "maybe" elif . then "yes" else "no" end
+  else
+    capture("^(?<p>[^?+\\[\\]\\\\!*]*)(?<c>.?)") |
+    # ? and + belong to the character before them.
+    (if .c == "?" or .c == "+" then .p[:-1] else .p end) as $start |
+    if $branch | startswith($start) then "maybe" else "no" end
+  end;
+
+# The branches and branches-ignore filters of an event in ., for $branch.
+def branch_filter($branch):
+  if has("branches") and has("branches-ignore") then "maybe"
+  elif has("branches") then
+    (.branches | filter_list) as $list |
+    if $list == null or all($list[]; startswith("!")) then "maybe"
+    else
+      # A later pattern overrules an earlier one.
+      reduce $list[] as $p ("no";
+        ($p | startswith("!")) as $not |
+        ($p | if $not then .[1:] else . end | pattern_fits($branch)) as $fit |
+        (if $not then "no" else "yes" end) as $to |
+        if $fit == "yes" then $to elif $fit == "maybe" and . != $to then "maybe" else . end)
+    end
+  elif has("branches-ignore") then
+    (.["branches-ignore"] | filter_list) as $list |
+    if $list == null or any($list[]; startswith("!")) then "maybe"
+    else [$list[] | pattern_fits($branch)] |
+      if any(.[]; . == "yes") then "no" elif any(.[]; . == "maybe") then "maybe" else "yes" end
+    end
+  else "yes" end;
+
+# A path filter that some change can pass.
+def path_filter:
+  if has("paths") and has("paths-ignore") then "maybe"
+  elif has("paths") then
+    (.paths | filter_list) as $list |
+    if $list == null or all($list[]; startswith("!")) then "maybe" else "yes" end
+  elif has("paths-ignore") then
+    (.["paths-ignore"] | filter_list) as $list |
+    if $list == null or any($list[]; startswith("!") or startswith("**")) then "maybe" else "yes" end
+  else "yes" end;
+
+def type_filter:
+  if has("types") | not then "yes"
+  else
+    (.types | filter_list) as $list |
+    if $list == null or any($list[]; one_of(pull_request_types) | not) then "maybe"
+    elif all($list[]; . == "closed") then "no"
+    else "yes" end
+  end;
+
+# Whether a push runs for the branch a pull request comes from, which can be
+# any branch but $branch.
+def push_filter($branch):
+  if has("branches") and has("branches-ignore") then "maybe"
+  elif has("branches") then
+    (.branches | filter_list) as $list |
+    if $list == null then "maybe"
+    elif all($list[]; . == $branch and (test("[*?+\\[\\]\\\\!]") | not)) then "no"
+    elif ($list | rindex(["**"])) as $all |
+         $all != null and all($list[$all + 1:][]; test("^![^*?+\\[\\]\\\\!]")) then "yes"
+    else "maybe" end
+  elif has("branches-ignore") then
+    (.["branches-ignore"] | filter_list) as $list |
+    if $list != null and all($list[]; test("^[^*?+\\[\\]\\\\!]")) then "yes" else "maybe" end
+  elif has("tags") or has("tags-ignore") then "no"
+  else "yes" end;
+
+# One event with its settings $set.
+def event_runs($event; $set; $branch):
+  ($set // {}) as $c |
+  def only($allowed): ($c | type) == "object" and all($c | keys[]; one_of($allowed));
+  if $event | one_of(other_events) then "no"
+  elif $event == "pull_request" or $event == "pull_request_target" then
+    if only(["branches", "branches-ignore", "paths", "paths-ignore", "types"]) then
+      every([$c | branch_filter($branch), path_filter, type_filter])
+    else "maybe" end
+  elif $event == "pull_request_review" and only(["types"]) then "yes"
+  elif $event == "push" and
+       only(["branches", "branches-ignore", "tags", "tags-ignore", "paths", "paths-ignore"]) then
+    every([$c | push_filter($branch), path_filter])
+  else "maybe" end;
+
+# The value of "on" in ., for one branch.  A workflow_call runs when its caller
+# runs, so it is left to the callers.
+def runs_for($branch):
+  (if type == "string" then [[., null]]
+   elif type == "array" then map([tostring, null])
+   elif type == "object" then to_entries | map([.key, .value])
+   else [] end) as $events |
+  if $events == [] then "maybe"
+  else
+    [$events[] | select(.[0] != "workflow_call") | event_runs(.[0]; .[1]; $branch)] |
+    if any(.[]; . == "yes") then "yes" elif any(.[]; . == "maybe") then "maybe" else "no" end
+  end;
+
 # ---- The names a job can report ----------------------------------------------
 # A name is {n, k, w}.  k says how certain it is:
 #   sure  the job reports exactly this name when it runs
@@ -806,6 +950,8 @@ def trigger_names:
 # A status other than "unknown" needs every name of the job, so one open name
 # makes it "unknown".  Only forms that are proven may be sure; a form that is
 # not listed below has to come out as open.
+# with_names adds r: for every branch, whether the workflow that starts the job
+# runs for a pull request (runs), and whether a rule requires it (ruled).
 def sure_name: {n: ., k: "sure"};
 def open_name($why): {n: ., k: "open", w: $why};
 
@@ -851,7 +997,7 @@ def job_checks($name; $runner; $matrix; $combos; $caller):
               else ($name, $name + " (\u0002)", $name + " (\u0002") end) | open_name($why)]}]
    end);
 
-def process_workflow:
+def process_workflow($rcs):
   if .error then
     { file, rel, name: .file,
       triggers: "unknown (parse error)",
@@ -892,6 +1038,8 @@ def process_workflow:
     { file: $file, rel: $rel, name: $wf_name,
       triggers: ($d.on | trigger_desc),
       called: ($on | any(. == "workflow_call")),
+      r: [$rcs[] | {runs: (.branch as $b | $d.on | runs_for($b)),
+                    ruled: (.workflows | any(.path == $rel))}],
       direct: ($on == [] or ($on | any(. != "workflow_call"))),
       jobs: $jobs, secrets: ($d | extract_secrets),
       secrets_computed: ($d | has_computed_secret) }
@@ -904,17 +1052,21 @@ def process_workflow:
 def join_names($a; $b):
   [$a[] as $x | $b[] as $y |
    {n: ($x.n + " / " + $y.n), k: (if $x.k == "open" or $y.k == "open" then "open" else $y.k end),
-    w: ($x.w // $y.w)}];
+    w: ($x.w // $y.w), r: $x.r}];
+
+# A caller that is not known may run at any time.
+def unknown_caller($wfs):
+  "\u0002" | open_name(why_caller) | .r = [$wfs[0].r[]? | {runs: "maybe", ruled: false}];
 
 # The names a job of a called workflow gets in front, from every job in this
 # repository that calls workflow $rel.  A caller in a called workflow has its
 # own callers in front.  Longer chains than $depth are open.
 def caller_names($wfs; $rel; $depth):
   [$wfs[] as $w | $w.jobs[] | select(.uses == "./" + $rel) | .checks[].own as $own |
-   (if $w.direct then $own[] else empty end),
+   (if $w.direct then $own[] | .r = $w.r else empty end),
    (if $w.called then
       join_names((if $depth > 0 then caller_names($wfs; $w.rel; $depth - 1)
-                  else ["\u0002" | open_name(why_caller)] end); $own)[]
+                  else [unknown_caller($wfs)] end); $own)[]
     else empty end)
   ] | unique;
 
@@ -939,23 +1091,23 @@ def inner_names($wfs; $uses; $depth):
 # In a workflow started by workflow_call, a job reports as "<caller> / <job>".
 # Then settle for each check:
 #   names  every name it can report that is a plain text
-#   open   patterns of the names that are not certain
+#   open   patterns of the names that are not certain, each with its reason w
 #   why    the reason of the first of them; null when names is complete
 # $unseen: a caller may exist that caller_names does not find.
 def with_names($wfs; $unseen):
   . as $w |
   (if .called then
-     caller_names($wfs; .rel; 4) + (if $unseen then ["\u0002" | open_name(why_caller)] else [] end)
+     caller_names($wfs; .rel; 4) + (if $unseen then [unknown_caller($wfs)] else [] end)
    else [] end) as $callers |
   .jobs |= map(. as $job |
     (if .reusable then inner_names($wfs; .uses; 4) else null end) as $in |
     .checks |= map(
       called_names($in) as $all |
-      ((if $w.direct then $all else [] end) + join_names($callers; $all)) as $forms |
+      ((if $w.direct then $all | map(.r = $w.r) else [] end) + join_names($callers; $all)) as $forms |
       ([.own[].w | values] | first) as $why_own |
       ([$forms[].w | values] | first) as $why |
-      .names = ([$forms[] | select(.k != "open") | {n, k}] | unique) |
-      .open = ([$forms[] | select(.k == "open") | .n] | unique) |
+      .names = ([$forms[] | select(.k != "open") | {n, k, r}] | unique) |
+      .open = ([$forms[] | select(.k == "open") | {n, w, r}] | unique) |
       .why = $why |
       .suffix = ((if $in != null and all($in[]; .w == why_inner) then " (inner names unknown)"
                   elif $in != null then " (reports the jobs of " + ($job.uses | esc) + ")"
@@ -972,44 +1124,59 @@ def with_names($wfs; $unseen):
 # ---- Required-check classification -------------------------------------------
 
 # Classify one check of a job against the required checks.
-# $consumed: an object with the required names that some job reports exactly.
-# Returns {status, possible}: possible lists the required names that this check
-# may account for without being certain.
+# $consumed: a list with, for each branch, an object with the required names that
+# some job reports exactly for a pull request to that branch.
+# Returns {status, possible}: possible holds, for each branch, the required names
+# that this check may account for without being certain.
 # "blocking" is written only when a required name is exactly a name the job
-# reports, and "non-blocking" only when every name the job can report is known
-# and none is required.  Everything else is unknown.  A required name that may
+# reports in a workflow that runs for a pull request to the branch.
+# "non-blocking" is written only when no name the job can report there is
+# required and all of them are known; a workflow that never runs for a pull
+# request reports none.  Everything else is unknown.  A required name that may
 # belong to the job is named in the status.
 def classify($check; $rcs; $consumed):
   if ($rcs | length) == 0 then {status: "unknown", possible: []}
   else
-    reduce $rcs[] as $rc (
+    reduce range($rcs | length) as $i (
       { result: [], unknown_branches: [], hints: {}, possible: [] };
 
-      if $rc.state == "none" then
-        .result += ["non-blocking (" + $rc.branch + ")"]
+      $rcs[$i] as $rc |
+      # What the job can report for a pull request to this branch.
+      [$check.names[] | select(.r[$i].runs != "no")] as $names |
+      [$check.open[] | select(.r[$i].runs != "no")] as $open |
+      ([$open[].w] | first) as $why |
+      any(($check.names + $check.open)[]; .r[$i].ruled) as $ruled |
+
+      if $rc.state == "none" and ($ruled | not) then
+        .possible += [[]] | .result += ["non-blocking (" + $rc.branch + ")"]
       elif $rc.state == "unknown" then
-        .unknown_branches += [$rc.branch]
+        .possible += [[]] | .unknown_branches += [$rc.branch]
       else
         # Same name, or the same but for case, spaces or a skipped job.
-        [$check.names[] as $c | ($rc.by_key[$c.n | key] // [])[] |
-         {name: ., exact: ($c.k == "sure" and trim == $c.n)}] as $hits |
-        ([$hits[] | select(.exact) | .name] | unique) as $exact |
+        [$names[] as $c | ($rc.by_key[$c.n | key] // [])[] |
+         {name: ., same: ($c.k == "sure" and trim == $c.n), runs: $c.r[$i].runs}] as $hits |
+        ([$hits[] | select(.same and .runs == "yes") | .name] | unique) as $exact |
         ([$hits[].name] | unique - $exact) as $near |
+        # The name is certain, only the trigger is not.
+        [$hits[] | select(.same) | .name] as $same |
         # A pattern without any text of its own fits every name.
         [$rc.names[] | . as $n |
-         select(any($check.open[] | select(test("[^\u0001\u0002 /()]")); . as $p | $n | matches_pattern($p)))] as $fit |
-        .possible += $near + $fit |
+         select(any($open[].n | select(test("[^\u0001\u0002 /()]")); . as $p | $n | matches_pattern($p)))] as $fit |
+        .possible += [$near + $fit] |
         if ($exact | length) > 0 then
           .result += ["blocking (" + $rc.branch + ")"]
-        elif $check.why != null or ($near | length) > 0 then
+        elif $why != null or ($near | length) > 0 or $ruled then
           .unknown_branches += [$rc.branch] |
           # A name that another job reports is worth a hint only when nothing
           # else in the row says why the status is unknown.
           [$rc.names[] | . as $n | select($near + $fit | any(. == $n)) |
-           select($check.why == null or ($consumed[$n] | not))] as $hint |
+           select($why == null or ($consumed[$i][$n] | not))] as $hint |
           if ($hint | length) > 0 then
             .hints[$rc.branch] = ", could be: " + $hint[0] +
+              (if $same | any(. == $hint[0]) then ", depends on the trigger" else "" end) +
               (if ($hint | length) > 1 then ", and " + ($hint | length - 1 | tostring) + " more" else "" end)
+          elif $ruled then
+            .hints[$rc.branch] = ", a rule requires a workflow with this path"
           else . end
         else
           .result += ["non-blocking (" + $rc.branch + ")"]
@@ -1048,12 +1215,12 @@ def classify($check; $rcs; $consumed):
 # Returns {rows, possible}.
 def job_data($wf; $rcs; $consumed):
   reduce ($wf.jobs[] | . as $job | .checks[] | {job: $job, check: .}) as $r (
-    {rows: [], possible: []};
+    {rows: [], possible: [$rcs[] | []]};
     classify($r.check; $rcs; $consumed) as $c |
     .rows += ["| " + ($r.check.label | esc) + $r.check.suffix + " | " + ($r.job.id | esc) +
               " | " + ($c.status | esc) + " | " + ($r.check.runner | esc) + " | " +
               ($r.job.timeout | esc) + " |"] |
-    .possible += $c.possible
+    .possible = [range($rcs | length) as $i | .possible[$i] + ($c.possible[$i] // [])]
   ) | .rows |= join("\n");
 
 # ---- Stage-kind matching (whole words on name and id) -----------------------
@@ -1063,17 +1230,25 @@ def stage_jobs($wfs; $word):
   ] | unique | if length == 0 then ["unknown"] else . end |
   map(esc) | join(", ");
 
-# Unmatched required checks -- names that no job reports.  "no matching job" is
-# certain only when every file was read and every name of every job is known.
-def unmatched_checks($rcs; $consumed; $possible; $unread; $uncertain):
-  [$rcs[] | select(.state == "known") |
-   .branch as $br | .names[] | . as $n |
-   select($consumed[$n] | not) |
-   "| " + esc + " | " + $br + " | " +
-   (if $possible[$n] or ($uncertain and ($unread | not)) then
-      "unknown (a job whose check name is not certain may report it)"
-    elif $unread then "unknown (a workflow file could not be read)"
-    else "no matching job" end) + " |"
+# Unmatched required checks -- names that no job reports for a pull request to
+# the branch.  "no matching job" is certain only when every file was read and
+# every name of every job is known, and no rule requires a whole workflow: it
+# runs without its filters, or lies in another repository.  $consumed, $possible and $uncertain have an
+# entry for each branch; $reported holds the names of all jobs.
+def unmatched_checks($rcs; $consumed; $possible; $reported; $unread; $uncertain):
+  [range($rcs | length) as $i | $rcs[$i] |
+   .branch as $br | (.workflows | length > 0) as $ruled |
+   (.names[] | . as $n |
+    select($consumed[$i][$n] | not) |
+    "| " + esc + " | " + ($br | esc) + " | " +
+    (if $possible[$i][$n] or ($uncertain[$i] and ($unread | not)) then
+       "unknown (a job whose check name is not certain may report it)"
+     elif $unread then "unknown (a workflow file could not be read)"
+     elif $ruled then "unknown (a workflow that a rule requires may report it)"
+     elif $reported[trim] then
+       "no matching job for a pull request (only in a workflow that does not run for one)"
+     else "no matching job" end) + " |"),
+   (.apps[] | "| " + esc + " | " + ($br | esc) + " | reported by another app, not by a workflow job |")
   ];
 
 # ---- Promotion chain -------------------------------------------------------
@@ -1108,18 +1283,23 @@ def promo_section($pc):
 .promo_chain as $pc |
 .wf_list as $wl |
 
-[.workflows[] | process_workflow] as $read |
+[.workflows[] | process_workflow($rcs)] as $read |
 # Every caller is known when every file was read and every job that calls a
 # workflow calls one that was read, in the form ./<file>.
 ($read | any(.error != null)) as $unread |
 ([$read[] | select(.error == null and .called) | "./" + .rel]) as $callable |
 ($unread or any($read[].jobs[] | select(.reusable) | .uses; . as $u | $callable | any(. == $u) | not)) as $unseen |
 [$read[] | if .error then . else with_names($read; $unseen) end] as $wfs |
-any($wfs[].jobs[].checks[]; .why != null) as $uncertain |
+[range($rcs | length) as $i |
+ any($wfs[].jobs[].checks[].open[]; .r[$i].runs != "no")] as $uncertain |
 
-# Required names that some job reports exactly.
-(reduce ($wfs[].jobs[].checks[].names[] | select(.k == "sure")) as $c ({}; .[$c.n] = true)) as $reported |
-(reduce ($rcs[].names[] | select($reported[trim])) as $n ({}; .[$n] = true)) as $consumed |
+# Required names that some job reports exactly: in any run, and for each branch
+# in the runs for a pull request.
+[$wfs[].jobs[].checks[].names[] | select(.k == "sure")] as $sure |
+(reduce $sure[] as $c ({}; .[$c.n] = true)) as $reported |
+[range($rcs | length) as $i |
+ (reduce ($sure[] | select(.r[$i].runs == "yes")) as $c ({}; .[$c.n] = true)) as $here |
+ reduce ($rcs[$i].names[] | select($here[trim])) as $n ({}; .[$n] = true)] as $consumed |
 
 # Pipeline summary table.
 ([$wfs[] |
@@ -1128,7 +1308,7 @@ any($wfs[].jobs[].checks[]; .why != null) as $uncertain |
  ] | join("\n")) as $pipeline_summary |
 
 # Per-workflow sections, and the names that an uncertain job may report.
-(reduce ($wfs[]) as $wf ({sections: [], possible: {}};
+(reduce ($wfs[]) as $wf ({sections: [], possible: [$rcs[] | {}]};
   if $wf.error then
     .sections += ["\n### " + ($wf.name | esc) + " (" + ($wf.rel | esc) +
                   ")\n\nunknown (" + $wf.error + ")\n"]
@@ -1138,18 +1318,28 @@ any($wfs[].jobs[].checks[]; .why != null) as $uncertain |
                   ")\n\n| Check Name | Job ID | Status | Runner | Timeout |\n" +
                   "|------------|--------|--------|--------|--------|\n" +
                   $jd.rows + "\n"] |
-    .possible += (reduce $jd.possible[] as $n ({}; .[$n] = true))
+    .possible = [range($rcs | length) as $i |
+      reduce $jd.possible[$i][] as $n (.possible[$i]; .[$n] = true)]
   end
 )) as $wf_result |
 ($wf_result.sections | join("\n")) as $wf_sections |
 
-unmatched_checks($rcs; $consumed; $wf_result.possible; $unread; $uncertain) as $unmatched |
+unmatched_checks($rcs; $consumed; $wf_result.possible; $reported; $unread; $uncertain) as $unmatched |
 (if ($unmatched | length) > 0 then
   "\n### Required checks with no matching job\n\n" +
   "| Required Check | Branch | Status |\n" +
   "|----------------|--------|--------|\n" +
   ($unmatched | join("\n")) + "\n"
  else "" end) as $unmatched_section |
+
+# Whole workflows that a rule requires.
+([$rcs[] | .branch as $br | .workflows[] |
+  "| " + (.label | esc) + " | " + ($br | esc) + " |"]) as $ruled |
+(if ($ruled | length) > 0 then
+  "\n### Required workflows\n\n" +
+  "A rule requires these workflows as a whole. They must pass, but their jobs are not required checks.\n\n" +
+  "| Workflow | Branch |\n|----------|--------|\n" + ($ruled | join("\n")) + "\n"
+ else "" end) as $ruled_section |
 
 # Quality gates.
 stage_jobs($wfs; "build") as $build_jobs |
@@ -1181,12 +1371,14 @@ stage_jobs($wfs; "coverage") as $cov_jobs |
 (if ($rcs | length) > 0 then
   "Required checks supplied for " + ($rcs | length | tostring) + " branch(es): " +
   ([$rcs[] |
+    ((.names | length) + (.apps | length)) as $n | (.workflows | length) as $w |
     .branch + " (" +
-    (if .state == "known" then
-       (.names | length | tostring) + " required check" +
-       (if (.names | length) != 1 then "s" else "" end)
-     elif .state == "none" then "none required"
-     else "unknown" end) +
+    (if .state == "unknown" then "unknown"
+     elif $n > 0 then ($n | tostring) + " required check" + (if $n != 1 then "s" else "" end)
+     elif $w > 0 then "no required checks"
+     else "none required" end) +
+    (if $w > 0 then ", " + ($w | tostring) + " required workflow" + (if $w != 1 then "s" else "" end)
+     else "" end) +
     ")"
   ] | join(", ")) + "."
  else "" end) as $rc_summary |
@@ -1200,7 +1392,7 @@ stage_jobs($wfs; "coverage") as $cov_jobs |
 "|----------|------|----------|------|\n" +
 $pipeline_summary + "\n" +
 $wf_sections + "\n" +
-$unmatched_section + "\n" +
+$unmatched_section + $ruled_section + "\n" +
 (if ($rc_summary | length) > 0 then $rc_summary + "\n\n" else "" end) +
 "## Quality Gates\n\n" +
 "Stage-kind coverage (jobs whose name or id contain the keyword as a whole word, singular or plural):\n\n" +
@@ -1376,6 +1568,23 @@ _build_rc_json() {
     fi
   fi
 
+  # Every branch gets the workflows that a rule requires and the checks of other
+  # apps.  A branch without any answer about its checks is unknown.
+  _json="$(printf '%s' "$_json" | jq 'map(. + {workflows: [], apps: []})')"
+  _i=0
+  while [ "$_i" -lt "${_RULE_ENTRY_COUNT:-0}" ]; do
+    _json="$(printf '%s' "$_json" | jq --arg k "${_RULE_KINDS[$_i]}" --arg e "${_RULE_ENTRIES[$_i]}" '
+      ($e | index("=")) as $at | $e[:$at] as $b | $e[$at + 1:] as $v |
+      (if any(.[]; .branch == $b) then .
+       else . + [{branch: $b, state: "unknown", names: [], workflows: [], apps: []}] end) |
+      map(if .branch != $b then .
+          elif $k == "app" then .apps += [$v]
+          else ($v | capture("^(?<p>.*?)(@(?<id>[0-9]+))?$")) as $w |
+            .workflows += [{path: $w.p,
+              label: ($w.p + (if $w.id then " (repository " + $w.id + ")" else "" end))}] end)')"
+    _i=$((_i + 1))
+  done
+
   printf '%s' "$_json"
 }
 
@@ -1492,6 +1701,9 @@ _parse_docs_only_args() {
   _PROJECT_SLICE=0
   _RC_ENTRIES=()
   _RC_ENTRY_COUNT=0
+  _RULE_KINDS=()
+  _RULE_ENTRIES=()
+  _RULE_ENTRY_COUNT=0
   _STDIN_CHECKS=0
   _STDIN_SOURCE=0
 
@@ -1533,6 +1745,18 @@ _parse_docs_only_args() {
         shift 2 ;;
       --required-checks-stdin)
         _STDIN_CHECKS=1; shift ;;
+      --required-workflow|--other-app-check)
+        [ $# -ge 2 ] || _die "$1 requires a value" 2
+        case "$2" in
+          =*|*=) _die "$1 value must be <branch>=<value> (got: $2)" 2 ;;
+          *=*) : ;;
+          *) _die "$1 value must be <branch>=<value> (got: $2)" 2 ;;
+        esac
+        _RULE_KINDS[_RULE_ENTRY_COUNT]=workflow
+        [ "$1" = "--required-workflow" ] || _RULE_KINDS[_RULE_ENTRY_COUNT]=app
+        _RULE_ENTRIES[_RULE_ENTRY_COUNT]="$2"
+        _RULE_ENTRY_COUNT=$((_RULE_ENTRY_COUNT + 1))
+        shift 2 ;;
       -h|--help)
         cat <<EOF
 $SCRIPT_NAME — deterministic CI workflow generator
@@ -1541,6 +1765,8 @@ Usage:
   $0 --docs-only --project-root <dir> [--repo-root <dir>]
         [--required-checks <branch>=<file|none|->]
         [--required-checks-stdin]
+        [--required-workflow <branch>=<path>[@<repository id>]]
+        [--other-app-check <branch>=<name>]
 
   $0 --provider <ci> --stack <stack> --project-root <dir>
   $0 --provider <ci> --config <config> --project-root <dir>
@@ -1587,7 +1813,7 @@ EOF
 _has_docs_only_flag() {
   while [ $# -gt 0 ]; do
     case "$1" in
-      --provider|--stack|--project-root|--config|--repo-root|--required-checks)
+      --provider|--stack|--project-root|--config|--repo-root|--required-checks|--required-workflow|--other-app-check)
         if [ $# -ge 2 ]; then shift 2; else shift; fi ;;
       --docs-only) return 0 ;;
       *) shift ;;
