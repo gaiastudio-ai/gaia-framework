@@ -506,7 +506,7 @@ verdict() {
 @test "the test file runs in the macOS bash 3.2 job and has a shard (AC6)" {
   ci="$BATS_TEST_DIRNAME/../../../.github/workflows/plugin-ci.yml"
   shards="$BATS_TEST_DIRNAME/../../../.github/bats-shard-assignments.tsv"
-  job="$(awk '/^  macos-bash32:/ { on = 1; next } on && /^  [a-z0-9_-]+:/ { exit } on' "$ci")"
+  job="$(awk '/^  macos-bash32-suites:/ { on = 1; next } on && /^  [a-z0-9_-]+:/ { exit } on' "$ci")"
   [[ "$job" == *"bats plugins/gaia/tests/ac-coverage-evidence.bats"* ]] || false
   awk -F '\t' '$2 == "ac-coverage-evidence.bats" { found = 1 } END { exit !found }' "$shards"
 }
