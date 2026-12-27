@@ -118,6 +118,9 @@ _story() {
 # _lock <dir> [name]: a lock file. The stand-in never reads its content.
 _lock() { mkdir -p "$1"; printf '{}\n' > "$1/${2:-package-lock.json}"; }
 
+# _touch <path...>: files of the story, below the repository.
+_touch() { local f; for f in "$@"; do mkdir -p "$REPO/$(dirname "$f")"; printf 'x\n' > "$REPO/$f"; done; }
+
 # _no_root_lock: the story's folders have the only lock files.
 _no_root_lock() { rm -f "${REPO:?}/package-lock.json"; }
 
@@ -164,20 +167,20 @@ if [ "$tool" = osv-scanner ]; then
       *) d="$(cd "$a" && pwd)" ;;
     esac
     while IFS= read -r f; do
-      # The real tool reads no go.sum and no gradle build file.
-      case "$f" in */go.sum|*/build.gradle) continue ;; esac
       if [ -f "$S/omit" ] && [ "$(basename "$(dirname "$f")")" = "$(cat "$S/omit")" ]; then
         printf 'Attempted to scan lockfile but failed: %s\n' "$f" >&2
         continue
       fi
       [ -n "$ws" ] && f="/workspace${f#"$ws"}"
       printf 'Scanned %s file and found 1 package\n' "$f" >&2
-    done < <(find "$d" -type f \( -name package-lock.json -o -name go.mod -o -name go.sum -o -name build.gradle \) | sort)
+    done < <(find "$d" -type f | grep -E '/(package-lock\.json|go\.mod|(buildscript-)?gradle\.lockfile|conan\.lock|mix\.lock|packages\.lock\.json|pdm\.lock|pubspec\.lock|renv\.lock)$' | sort)
   done
 fi
 if [ "$tool" = gitleaks ]; then
   while [ "$#" -gt 0 ]; do
     [ "$1" = --report-path ] && report="$2"
+    # The files it can really read, relative to the scanned folder.
+    [ "$1" = --source ] && [ -z "$ws" ] && (cd "$2" && find -L . -type f | sort) > "$S/gitleaks.files"
     shift
   done
   [ -n "$out" ] && report="$out/report.json"
@@ -261,6 +264,7 @@ _must_fail() {
 }
 
 # _collect <run id> <adapter...>: run scanner-evidence.sh for these adapters.
+# With an empty LIST it takes the files from the story's diff.
 # Sets ERC, M (manifest path) and EERR.
 _collect() {
   local id="$1" a i=0; shift
@@ -401,6 +405,28 @@ _state() { printf '%s\n' "$SOUT" | cut -f2; }
     _adapter "$a"
     _must_fail "$a says it found something but reports nothing"
   done
+}
+
+@test "scanner report check: osv-scanner exit 1 needs a vulnerability in the report" {
+  local rep
+  for rep in '{"results":[{"source":{"path":"/x"},"packages":[]}]}' \
+             '{"results":[{"source":{"path":"/x"},"packages":[{"package":{"name":"p"},"vulnerabilities":[]}]}]}'; do
+    _set osv-scanner 1 "$rep"
+    _adapter osv-scanner
+    _must_fail "$rep"
+  done
+}
+
+@test "scanner report check: osv-scanner and semgrep reports are told apart" {
+  _set osv-scanner 1 "$(_findings_report semgrep)"
+  _adapter osv-scanner
+  _must_fail "a semgrep report in osv-scanner"
+  _set osv-scanner 0 "$(_findings_report semgrep)"
+  _adapter osv-scanner
+  _must_fail "the same with exit 0"
+  _set semgrep 0 "$(_findings_report osv-scanner)"
+  _adapter semgrep
+  _must_fail "an osv-scanner report in semgrep"
 }
 
 @test "scanner report check: another exit code stays an error when a report exists" {
@@ -566,7 +592,7 @@ _scanned()  { jq -r '.adapters[0].scan.lockfiles_scanned | join(" ")' "$M"; }
 @test "scanner report check: every folder with a lock file is scanned and named" {
   _no_root_lock
   _lock "$REPO/a"; _lock "$REPO/b c" go.mod; _lock "$REPO/other"
-  mkdir -p "$REPO/a/deep"
+  _touch a/deep/x.js "b c/main.go" a/y.js
   printf 'a/deep/x.js\nb c/main.go\na/y.js\n' > "$LIST"
   _set osv-scanner 0 "$(_clean_report osv-scanner)"
   _collect folders osv-scanner
@@ -591,6 +617,7 @@ _scanned()  { jq -r '.adapters[0].scan.lockfiles_scanned | join(" ")' "$M"; }
 
 @test "scanner report check: a folder inside another scanned folder is not scanned twice" {
   _lock "$REPO/sub"
+  _touch sub/x.js
   printf 'src/app.py\nsub/x.js\n' > "$LIST"
   _set osv-scanner 0 "$(_clean_report osv-scanner)"
   _collect nested osv-scanner
@@ -602,6 +629,7 @@ _scanned()  { jq -r '.adapters[0].scan.lockfiles_scanned | join(" ")' "$M"; }
 @test "scanner report check: a lock file that was not scanned makes the evidence incomplete" {
   _no_root_lock
   _lock "$REPO/a"; _lock "$REPO/broken"
+  _touch a/x.js broken/x.js
   printf 'a/x.js\nbroken/x.js\n' > "$LIST"
   echo broken > "$ST/omit"
   local rc rep
@@ -622,6 +650,7 @@ _scanned()  { jq -r '.adapters[0].scan.lockfiles_scanned | join(" ")' "$M"; }
 @test "scanner report check: a folder with only an unreadable kind of build file is not clean" {
   _no_root_lock
   _lock "$REPO/a"; _lock "$REPO/app" build.gradle
+  _touch a/x.js app/Main.java
   printf 'a/x.js\napp/Main.java\n' > "$LIST"
   _set osv-scanner 0 "$(_clean_report osv-scanner)"
   _collect gradle osv-scanner
@@ -640,6 +669,40 @@ _scanned()  { jq -r '.adapters[0].scan.lockfiles_scanned | join(" ")' "$M"; }
   has "$PTEXT" "build.gradle" "not supported file in the packet"
 }
 
+@test "scanner report check: a gradle.lockfile counts, the build file beside it is only named" {
+  _no_root_lock
+  local f
+  for f in build.gradle build.gradle.kts; do
+    rm -rf "${REPO:?}/app"
+    _lock "$REPO/app" "$f"; _lock "$REPO/app" gradle.lockfile
+    printf 'app/%s\n' "$f" > "$LIST"
+    _set osv-scanner 0 "$(_clean_report osv-scanner)"
+    _collect "gl-$f" osv-scanner
+    same "$ERC" 0 "$f: exit code of the evidence run: $EERR"
+    same "$(_expected)" "app/gradle.lockfile" "$f: expected lock files"
+    same "$(jq -r '.adapters[0].scan.lockfiles_not_supported[]' "$M")" "app/$f" "$f: not read"
+    _set osv-scanner 1 "$(_findings_report osv-scanner)"
+    _collect "glv-$f" osv-scanner
+    same "$ERC" 0 "$f: exit code with a finding: $EERR"
+    same "$(jq '.findings | length' "$STORY/scanner-evidence/glv-$f/osv-scanner.json")" 1 "$f: findings"
+  done
+}
+
+@test "scanner report check: every lock file that the pinned osv-scanner reads is scanned" {
+  _no_root_lock
+  local n
+  for n in gradle.lockfile buildscript-gradle.lockfile conan.lock mix.lock packages.lock.json pdm.lock pubspec.lock renv.lock; do
+    rm -rf "${REPO:?}/app"
+    _lock "$REPO/app" "$n"
+    printf 'app/%s\n' "$n" > "$LIST"
+    _set osv-scanner 0 "$(_clean_report osv-scanner)"
+    _collect "one-$n" osv-scanner
+    same "$ERC" 0 "$n: exit code of the evidence run: $EERR"
+    same "$(jq -r '.adapters[0].state' "$M")" available "$n: state"
+    same "$(_scanned)" "app/$n" "$n: scanned"
+  done
+}
+
 @test "scanner report check: a story without a lock file is still skipped" {
   _no_root_lock
   _set osv-scanner 0
@@ -648,6 +711,78 @@ _scanned()  { jq -r '.adapters[0].scan.lockfiles_scanned | join(" ")' "$M"; }
   same "$(jq -r '.adapters[0].state' "$M")" not_applicable "state"
   same "$(jq -r '.adapters[0].skip_reason' "$M")" "no lockfiles found" "reason"
   [ ! -f "$ST/osv-scanner.calls" ] || oops "the tool was started"
+}
+
+# --- The file list ---
+
+# _branch: put the repository on a story branch, so that its diff is the list.
+_branch() { git -C "$REPO" branch -M main; git -C "$REPO" checkout -q -b story; LIST=""; }
+_commit() { git -C "$REPO" add -A; git -C "$REPO" -c user.email=a@b -c user.name=a commit -qm story; }
+
+@test "scanner report check: files and folders with accents in their names are scanned" {
+  _no_root_lock
+  _branch
+  _lock "$REPO/dé pot"; printf 'x = 1\n' > "$REPO/dé pot/clé.py"
+  _commit
+  _set gitleaks 0 "$(_clean_report gitleaks)"
+  _set osv-scanner 0 "$(_clean_report osv-scanner)"
+  _collect accent gitleaks osv-scanner
+  same "$ERC" 0 "exit code of the evidence run: $EERR"
+  has "$(cat "$ST/gitleaks.files")" "./dé pot/clé.py" "files given to gitleaks"
+  same "$(jq -r '.adapters[1].scan.lockfiles_scanned | join(" ")' "$M")" "dé pot/package-lock.json" "scanned lock files"
+}
+
+# _refused_list <run id> <missing name>: the run must have stopped before any
+# scan and must name the file everywhere.
+_refused_list() {
+  same "$ERC" 2 "$1: exit code of the evidence run"
+  same "$(jq -r '.complete' "$M")" false "$1: complete"
+  [ ! -f "$ST/gitleaks.calls" ] || oops "$1: a scanner was started"
+  has "$EERR" "$2" "$1: HALT message"
+  _status --story "$KEY" --run-id "$1"
+  same "$(_state)" "failed scan" "$1: state"
+  has "$SOUT" "$2" "$1: reason of the status command"
+  _packet "$1"
+  same "$PRC" 7 "$1: packet"
+  has "$PLOG" "$2" "$1: reason of the packet"
+}
+
+@test "scanner report check: a listed file that does not exist makes the evidence incomplete" {
+  _set gitleaks 0 "$(_clean_report gitleaks)"
+  printf 'src/app.py\nsrc/gone.py\n' > "$LIST"
+  _collect gone gitleaks
+  _refused_list gone "src/gone.py"
+  lacks "$EERR" "src/app.py" "only missing files are named"
+  # A name that git can only write in quotes.
+  _branch
+  printf 'x = 1\n' > "$REPO/src/a${TAB}b.py"
+  _commit
+  _collect tab gitleaks
+  _refused_list tab 'src/a\tb.py'
+}
+
+@test "scanner report check: a long list of missing files is cut off" {
+  local i
+  for i in 01 02 03 04 05 06 07 08 09 10 11 12; do printf 'gone%s.py\n' "$i"; done > "$LIST"
+  _collect many gitleaks
+  has "$EERR" "gone10.py" "the tenth name"
+  lacks "$EERR" "gone11.py" "the eleventh name"
+  has "$EERR" "12 listed files" "their number"
+}
+
+@test "scanner report check: a deleted file, a full path and a link without a target are no missing files" {
+  _branch
+  git -C "$REPO" rm -q src/app.py
+  mkdir -p "$REPO/src"; ln -s nowhere "$REPO/src/link"
+  printf 'x = 1\n' > "$REPO/src/b.py"
+  _commit
+  _set gitleaks 0 "$(_clean_report gitleaks)"
+  _collect fine gitleaks
+  same "$ERC" 0 "exit code of the evidence run: $EERR"
+  LIST="$W/files.txt"
+  printf '%s/src/b.py\n' "$REPO" > "$LIST"
+  _collect full gitleaks
+  same "$ERC" 0 "exit code with a full path: $EERR"
 }
 
 # --- Valid reports keep their result ---
@@ -729,6 +864,32 @@ _scanned()  { jq -r '.adapters[0].scan.lockfiles_scanned | join(" ")' "$M"; }
   : > "$ST/osv-scanner.calls"
   _collect again osv-scanner
   [ ! -s "$ST/osv-scanner.calls" ] || oops "good evidence was scanned again"
+}
+
+@test "scanner report check: a skipped scanner is used again, a scanner added later is run" {
+  _no_root_lock
+  _set semgrep 0 "$(_clean_report semgrep)"
+  _collect same semgrep osv-scanner
+  : > "$ST/semgrep.calls"
+  _collect same semgrep osv-scanner
+  [ ! -s "$ST/semgrep.calls" ] || oops "good evidence with a skipped scanner was scanned again"
+  _set gitleaks 0 "$(_clean_report gitleaks)"
+  _collect same semgrep osv-scanner gitleaks
+  same "$ERC" 0 "exit code: $EERR"
+  same "$(jq -r '[.adapters[].name] | join(" ")' "$M")" "semgrep osv-scanner gitleaks" "scanners in the evidence"
+}
+
+@test "scanner report check: a result of an earlier commit does not count for an adapter that writes none" {
+  _set osv-scanner 0 "$(_clean_report osv-scanner)"
+  _collect stale osv-scanner
+  same "$ERC" 0 "first run: $EERR"
+  printf 'x = 2\n' > "$REPO/src/app.py"
+  _commit
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$AD/osv-scanner/run.sh"
+  _collect stale osv-scanner
+  same "$ERC" 2 "exit code of the second run"
+  same "$(jq -r '.adapters[0].failure_kind' "$M")" missing_fragment "reason"
+  same "$(find "$STORY/scanner-evidence/stale" -name '.*' | wc -l | tr -d ' ')" 0 "files left behind"
 }
 
 @test "scanner report check: the packet refuses old evidence of a crashed scan" {
@@ -860,6 +1021,71 @@ E999-S8${TAB}failed scan" "list"
   rm -f "${STORY:?}/scanner-evidence/r1/osv-scanner.json"
   _status
   same "$(_state)" "failed scan" "state"
+}
+
+@test "scanner evidence status: damaged evidence is a failed scan, also for the packet" {
+  local a raw good n=0 what frag f
+  f="$STORY/scanner-evidence/r1/osv-scanner.json"
+  # Changed after it was recorded: the checksum no longer fits.
+  _old_evidence "$KEY" r1 "$OLD_CLEAN"
+  printf ' ' >> "$f"
+  _status
+  same "$(_state)" "failed scan" "changed later: state"
+  has "$SOUT" "checksum" "changed later: reason"
+  # Recorded in this form: the checksum fits.
+  for a in osv-scanner semgrep gitleaks checkov pa11y-a11y; do
+    raw="$(_clean_report "$a")"
+    good="$(jq -nc --arg n "$a" --arg r "$raw" '{name:$n,status:"passed",findings:[],raw:$r}')"
+    for what in good cut empty text list other errored; do
+      case "$what" in
+        good) frag="$good" ;;
+        cut) frag="${good%????????}" ;;
+        empty) frag="" ;;
+        text) frag="crash" ;;
+        list) frag="[]" ;;
+        other) frag="$(printf '%s' "$good" | jq -c '.name = "another"')" ;;
+        errored) frag="$(printf '%s' "$good" | jq -c '.status = "errored"')" ;;
+      esac
+      n=$((n + 1))
+      _old_evidence "$KEY" "d$n" "$frag"
+      jq -c --arg n "$a" '.adapters[0].name = $n' "$STORY/scanner-evidence/d$n/evidence-manifest.json" > "$W/m.json"
+      cp "$W/m.json" "$STORY/scanner-evidence/d$n/evidence-manifest.json"
+      _status --run-id "d$n"
+      _packet "d$n"
+      if [ "$what" = good ]; then
+        same "$(_state)" "scanned" "$a, $what: state"
+        same "$PRC" 0 "$a, $what: packet: $PLOG"
+      else
+        same "$(_state)" "failed scan" "$a, $what: state"
+        same "$PRC" 7 "$a, $what: packet"
+      fi
+    done
+  done
+}
+
+@test "scanner evidence status: an unreadable result of any other scanner is a failed scan" {
+  local frag
+  for frag in "" "crash" '{"name":"my-scan"'; do
+    _old_evidence "$KEY" r1 "$frag"
+    jq -c '.adapters[0].name = "my-scan"' "$STORY/scanner-evidence/r1/evidence-manifest.json" > "$W/m.json"
+    cp "$W/m.json" "$STORY/scanner-evidence/r1/evidence-manifest.json"
+    _status
+    same "$(_state)" "failed scan" "result '$frag'"
+  done
+}
+
+@test "scanner evidence status: the commit of the evidence is named" {
+  _old_evidence "$KEY" r1 "$OLD_CLEAN"
+  _status
+  has "$SOUT" "commit $(git -C "$REPO" rev-parse HEAD | cut -c1-12)" "commit"
+}
+
+@test "scanner evidence status: a story file with Windows line endings is listed" {
+  _old_evidence "$KEY" r1 "$OLD_CLEAN"
+  sed "s/\$/$(printf '\r')/" "$STORY/story.md" > "$W/s.md"
+  cp "$W/s.md" "$STORY/story.md"
+  _status
+  same "$(printf '%s\n' "$SOUT" | cut -f1,2)" "$KEY${TAB}scanned" "line"
 }
 
 @test "scanner evidence status: wrong use and an unknown story are errors" {

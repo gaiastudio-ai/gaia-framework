@@ -58,8 +58,9 @@ _check_lib="$(cd "$(dirname "$0")" && pwd)/../../lib/scanner-report-check.sh"
 [ -n "$INPUT" ] || { echo "run.sh: --input required" >&2; exit 1; }
 [ -r "$INPUT" ] || { echo "run.sh: input file not readable: $INPUT" >&2; exit 1; }
 
-# Lock files that osv-scanner reads.
+# Lock files that osv-scanner reads, tried with the pinned version.
 _lockfile_names="package-lock.json yarn.lock pnpm-lock.yaml go.mod Cargo.lock Gemfile.lock composer.lock poetry.lock Pipfile.lock requirements.txt pom.xml"
+_lockfile_names="$_lockfile_names gradle.lockfile buildscript-gradle.lockfile conan.lock mix.lock packages.lock.json pdm.lock pubspec.lock renv.lock"
 # These mark a folder with dependencies too, but osv-scanner does not read them.
 _unread_names="go.sum build.gradle build.gradle.kts"
 

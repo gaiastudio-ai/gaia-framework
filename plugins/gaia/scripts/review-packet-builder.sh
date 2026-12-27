@@ -383,7 +383,7 @@ _rpb_build_scanner_sections() {
     if [ -n "$missing_adapters" ]; then
       _rpb_log "scanner evidence incomplete — $missing_adapters"
     else
-      _rpb_log "scanner evidence incomplete"
+      _rpb_log "scanner evidence incomplete$(jq -r '.error.detail? // empty | " — " + .' "$manifest" 2>/dev/null || true)"
     fi
     return 7
   fi
@@ -448,7 +448,7 @@ _rpb_build_scanner_sections() {
       fi
       # Evidence of an older version may call a crashed scan passed.
       if ! scanner_fragment_proven "$a_name" "$frag_path"; then
-        _rpb_log "scanner evidence halt: failed scan recorded as passed for $a_category/$a_name: the raw report is empty or not readable. Collect the evidence again."
+        _rpb_log "scanner evidence halt: failed scan recorded as passed for $a_category/$a_name: the result file is damaged or of another scanner, or the raw report in it is empty or not readable. Collect the evidence again."
         return 7
       fi
     fi

@@ -678,7 +678,7 @@ sbom-completeness-check.bats	1
 scaffold-story-ampersand-escape.bats	1
 scan-stranded-ready.bats	3
 scanner-evidence.bats	25
-scanner-report-check.bats	33
+scanner-report-check.bats	46
 schema-awareness-check.bats	1
 security-privacy-integration.bats	1
 selective-test-driver.bats	2

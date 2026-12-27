@@ -28,8 +28,12 @@ scanner_report_valid() {
       ((.results | type == "object" and (.failed_checks | type == "array"))
        or ((.passed | type == "number") and (.failed | type == "number")));
     length == 1 and (.[0] |
-      if $tool == "osv-scanner" or $tool == "semgrep" then
-        type == "object" and (.results | type == "array")
+      if $tool == "osv-scanner" then
+        type == "object" and (.results | type == "array"
+          and all(.[]; type == "object" and (.packages | type == "array")))
+      elif $tool == "semgrep" then
+        type == "object" and (.results | type == "array"
+          and all(.[]; type == "object" and (.check_id | type == "string")))
       elif $tool == "gitleaks" or $tool == "pa11y-a11y" then
         type == "array"
       elif $tool == "checkov" then
@@ -68,7 +72,8 @@ scanner_judge() {
     SCANNER_PROBLEM="exit $rc"
     return 1
   fi
-  if ! jq -e '(if type == "object" then .results else . end) | length > 0' "$file" >/dev/null 2>&1; then
+  if ! jq -e 'if type == "object" then any(.results[].packages[]; (.vulnerabilities // []) | length > 0)
+              else length > 0 end' "$file" >/dev/null 2>&1; then
     SCANNER_PROBLEM="exit $rc means findings, but the report has none"
     return 1
   fi
@@ -106,18 +111,30 @@ scanner_record() {
 }
 
 # scanner_fragment_proven <adapter> <fragment file>
-# 1 when the fragment says "passed" but the raw report in it is empty or not
-# readable: a failed scan that was recorded as clean. A fragment that cannot
-# be judged (another format, or an adapter that keeps no raw report) gives 0.
+# For a scan that is recorded as good: does its fragment show that? 1 when the
+# fragment is not readable, belongs to another scanner, does not say "passed",
+# or holds a raw report that is empty or not readable. A fragment without a
+# raw report gives 0. Of a scanner that is not in the list below only the JSON
+# is checked.
 scanner_fragment_proven() {
   case "$1" in
     osv-scanner|semgrep|gitleaks|checkov|pa11y-a11y) ;;
-    *) return 0 ;;
+    *) jq -e . "$2" >/dev/null 2>&1; return ;;
   esac
-  jq -e --arg n "$1" 'type == "object" and .name == $n and .status == "passed" and has("raw")' \
-    "$2" >/dev/null 2>&1 || return 0
+  jq -e --arg n "$1" 'type == "object" and .name == $n and .status == "passed"' \
+    "$2" >/dev/null 2>&1 || return 1
+  jq -e 'has("raw")' "$2" >/dev/null 2>&1 || return 0
   jq -j '.raw | if type == "string" then . else tojson end' "$2" 2>/dev/null \
     | scanner_report_valid "$1" /dev/stdin
+}
+
+# scanner_file_sha256 <file>
+scanner_file_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum < "$1" | cut -d' ' -f1
+  else
+    shasum -a 256 < "$1" | cut -d' ' -f1
+  fi
 }
 
 # scanner_scan_notes: read one adapter entry of an evidence manifest from

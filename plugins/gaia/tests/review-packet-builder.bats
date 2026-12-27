@@ -70,7 +70,8 @@ YAML
   # Scanner evidence fixture (complete, one adapter)
   EVIDENCE_DIR="$STORY_FOLDER/scanner-evidence/run-1"
   mkdir -p "$EVIDENCE_DIR"
-  printf 'semgrep findings here\n' > "$EVIDENCE_DIR/semgrep-fragment.sarif"
+  printf '{"name":"semgrep","status":"passed","findings":[],"raw":"{\\"results\\":[]}"}\n' \
+    > "$EVIDENCE_DIR/semgrep-fragment.sarif"
   local frag_sha
   if command -v sha256sum >/dev/null 2>&1; then
     frag_sha="$(sha256sum "$EVIDENCE_DIR/semgrep-fragment.sarif" | cut -d' ' -f1)"

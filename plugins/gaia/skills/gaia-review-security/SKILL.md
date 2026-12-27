@@ -103,6 +103,9 @@ scripts/review-common/security/scanner-evidence.sh \
   gave, and a remediation hint (install the tool, set
   `brownfield.tools.runner: docker`, change `tools.<category>.provider`, or
   turn scanner-first off with `review.scanner_first_enabled: false`).
+  The run also stops, before any scanner starts, when a listed file does not
+  exist: a scanner would leave it out without a message. The message names the
+  files.
 - **Exit 1 (caller/config error):** HALT — surface the error.
 
 When the manifest says `enabled: false` (the operator set
@@ -118,7 +121,8 @@ ${CLAUDE_PLUGIN_ROOT}/scripts/review-common/security/scanner-evidence-status.sh 
 ```
 
 and write it into the report as `Scanner evidence: <state>`, with the detail
-when there is one. The states are `scanned`, `scanned without call analysis`,
+when there is one. The detail ends with the commit that was scanned; compare it
+with the commit under review. The states are `scanned`, `scanned without call analysis`,
 `skipped: <reason>`, `turned off`, `failed scan` and `no evidence`.
 
 - **`no evidence` or `failed scan` is never clean.** Do not write that the

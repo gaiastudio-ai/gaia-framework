@@ -90,7 +90,8 @@ OUTPUT=""
 while [ "$#" -gt 0 ]; do
   case "$1" in --output) OUTPUT="$2"; shift 2 ;; *) shift ;; esac
 done
-frag='{"name":"stub","status":"passed","findings":[]}'
+# The result names the scanner it stands in for, as a real one does.
+frag="{\"name\":\"$(basename "$(dirname "$0")")\",\"status\":\"passed\",\"findings\":[]}"
 if [ -n "$OUTPUT" ]; then printf '%s\n' "$frag" > "$OUTPUT"; else printf '%s\n' "$frag"; fi
 exit 0
 SH

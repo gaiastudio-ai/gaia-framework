@@ -14,10 +14,14 @@
 #   turned off                     scanner-first evidence is off in the config
 #   failed scan                    a scanner is missing, crashed or left no
 #                                  readable report, also when older evidence
-#                                  calls that passed
+#                                  calls that passed; or a result file is
+#                                  damaged or was changed later
 #   no evidence                    there is no evidence file
 #
 # Without --story it lists every story whose Security Review row is PASSED.
+#
+# The detail ends with the commit that was scanned, when it is recorded. It is
+# not compared with the commit of the review.
 #
 # The newest round counts, unless --run-id names one. Limits: evidence that
 # was written before the scanned lock files were recorded cannot show whether a
@@ -37,6 +41,7 @@ ME="scanner-evidence-status.sh"
 PLUGIN_SCRIPTS="$(cd "$(dirname "$0")/../.." && pwd)"
 usage_error() { printf '%s: %s\n' "$ME" "$1" >&2; exit 2; }
 
+TAB="$(printf '\t')"
 STORY=""
 RUN_ID=""
 while [ "$#" -gt 0 ]; do
@@ -116,8 +121,10 @@ _judge() {
         frag="$(printf '%s' "$a" | jq -r '.fragment // ""')"
         if [ -z "$frag" ] || [ ! -f "$dir/$frag" ]; then
           failed="${failed:+$failed; }$name: the result file is missing"
+        elif text="$(printf '%s' "$a" | jq -r '.sha256 // ""')"; [ -n "$text" ] && [ "$text" != "$(scanner_file_sha256 "$dir/$frag")" ]; then
+          failed="${failed:+$failed; }$name: the result file was changed later (its checksum differs)"
         elif ! scanner_fragment_proven "$name" "$dir/$frag"; then
-          failed="${failed:+$failed; }$name: recorded as passed, but the raw report is empty or not readable"
+          failed="${failed:+$failed; }$name: recorded as passed, but the result file is damaged or of another scanner, or the raw report in it is empty or not readable"
         else
           scanned=true
           if printf '%s' "$a" | jq -e '.scan.call_analysis? == "off"' >/dev/null; then no_calls=true; fi
@@ -133,7 +140,7 @@ _judge() {
     esac
   done
   if [ -z "$failed" ] && ! jq -e '.complete == true' "$m" >/dev/null; then
-    failed="the evidence is incomplete"
+    failed="$(jq -r '.error.detail? // "the evidence is incomplete"' "$m" | tr '\t\n' '  ' | sed 's/ $//')"
   fi
   if [ -n "$failed" ]; then
     printf 'failed scan\t%s\n' "$failed"
@@ -153,12 +160,17 @@ _judge() {
 
 # _line <key> <story file>
 _line() {
-  local m
+  local m text sha
   m="$(_newest_manifest "$(dirname "$2")" "$1")"
   if [ -z "$m" ]; then
     printf '%s\tno evidence\n' "$1"
   else
-    printf '%s\t%s\n' "$1" "$(_judge "$m")"
+    text="$(_judge "$m")"
+    sha="$(jq -r '.head_sha // "" | .[0:12]' "$m" 2>/dev/null)" || sha=""
+    if [ -n "$sha" ]; then
+      case "$text" in *"$TAB"*) text="$text; commit $sha" ;; *) text="$text${TAB}commit $sha" ;; esac
+    fi
+    printf '%s\t%s\n' "$1" "$text"
   fi
 }
 
@@ -173,7 +185,7 @@ fi
   | while IFS= read -r file; do
       # The story key from the frontmatter; other files with such a table
       # (summaries, reports) have none.
-      key="$(awk 'NR == 1 && $0 != "---" { exit } NR > 1 && $0 == "---" { exit } /^key:/ { sub(/^key:[ \t]*/, ""); gsub(/["\047 \r]/, ""); print; exit }' "$file")"
+      key="$(awk '{ sub(/\r$/, "") } NR == 1 && $0 != "---" { exit } NR > 1 && $0 == "---" { exit } /^key:/ { sub(/^key:[ \t]*/, ""); gsub(/["\047 \r]/, ""); print; exit }' "$file")"
       [ -n "$key" ] || continue
       _line "$key" "$file"
     done
