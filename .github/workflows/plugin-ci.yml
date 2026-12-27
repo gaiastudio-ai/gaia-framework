@@ -1173,8 +1173,19 @@ jobs:
           echo "Portability lint passed: all violations within baseline ceilings."
 
   # ---------- macOS bash 3.2 with real BSD tools ----------
-  macos-bash32:
-    name: macos-bash32
+  #
+  # Three jobs. Two do the work on macOS, the third is the required check:
+  #   macos-bash32-suites  every test file except the 50 race runs
+  #   macos-bash32-race    the 50 race runs, 25 in each of two parts
+  #   macos-bash32         runs no tests; successful only when the others are
+  #
+  # Every test file that runs here is recorded in
+  # .github/scripts/macos-bash32-tests.txt. When you add or remove a line that
+  # runs one, change that list too: macos-bash32-job.bats compares both.
+  # The steps before the tests are the same in both macOS jobs, and the same
+  # test compares them.
+  macos-bash32-suites:
+    name: macos-bash32-suites
     needs: [diff-classify]
     # Gate on diff-classify: skip for docs-only changes.
     if: needs.diff-classify.outputs.change_type != 'docs-only'
@@ -1381,11 +1392,15 @@ jobs:
           bats plugins/gaia/tests/register-carry-gate.bats
           echo "::endgroup::"
 
+          echo "::group::macos-bash32-job.bats"
+          bats plugins/gaia/tests/macos-bash32-job.bats
+          echo "::endgroup::"
+
           echo "::group::sprint-review-changed-suites.bats"
           bats plugins/gaia/tests/sprint-review-changed-suites.bats
           echo "::endgroup::"
 
-          # --- Lock helper reaper overlap regression and race stability ---
+          # --- Lock helper reaper overlap regression ---
           # Must run under native macOS bash 3.2 + BSD tools, with NO skips.
           # The GAIA_CI_MACOS_BASH32 env var is set so tests can assert the
           # interpreter and tools at runtime (local runs on bash 5 are not
@@ -1414,37 +1429,6 @@ jobs:
             echo "::error::lock-helper reaper tests: zero tests executed"
             exit 1
           fi
-          echo "::endgroup::"
-
-          echo "::group::mixed parallel race 50/50 under bash 3.2"
-          for _run in $(seq 1 50); do
-            _mp_t0="$(date +%s)"
-            _mp_out="$(bats --tap -f 'mixed parallel resolves and appends preserve all updates' \
-              plugins/gaia/tests/concurrent-sprint-lifecycle-scoped.bats 2>&1)"
-            _mp_t1="$(date +%s)"
-            _mp_dur=$(( _mp_t1 - _mp_t0 ))
-            if echo "$_mp_out" | grep -q '^not ok'; then
-              echo "$_mp_out"
-              echo "run $_run/50: ${_mp_dur}s FAIL"
-              echo "::error::mixed parallel race failed on run $_run/50 (${_mp_dur}s)"
-              exit 1
-            fi
-            if echo "$_mp_out" | grep -qE '# skip|^ok .* # skip'; then
-              echo "$_mp_out"
-              echo "run $_run/50: ${_mp_dur}s SKIP"
-              echo "::error::mixed parallel race must not skip on macOS bash 3.2 (run $_run/50)"
-              exit 1
-            fi
-            _mp_plan="$(echo "$_mp_out" | grep '^1\.\.' | head -1)"
-            _mp_n="${_mp_plan#1..}"
-            if [ -z "$_mp_n" ] || [ "$_mp_n" -eq 0 ] 2>/dev/null; then
-              echo "run $_run/50: ${_mp_dur}s ZERO-TESTS"
-              echo "::error::mixed parallel race: zero tests executed on run $_run/50"
-              exit 1
-            fi
-            echo "run $_run/50: ${_mp_dur}s ok"
-          done
-          echo "50/50 mixed parallel race runs passed."
           echo "::endgroup::"
 
           echo "Disposition: fallback-only macOS bash 3.2 checks completed."
@@ -1487,3 +1471,159 @@ jobs:
             exit 1
           fi
           echo "Disposition: flock identity VERIFIED under macOS bash 3.2."
+
+  macos-bash32-race:
+    name: macos-bash32-race (${{ matrix.part }})
+    needs: [diff-classify]
+    # Gate on diff-classify: skip for docs-only changes.
+    if: needs.diff-classify.outputs.change_type != 'docs-only'
+    runs-on: macos-latest
+    timeout-minutes: 70
+    strategy:
+      # One failed part must not cancel the other.
+      fail-fast: false
+      matrix:
+        # Parts times RACE_RUNS below must stay 50.
+        part: [1, 2]
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4.2.2
+
+      - name: Report platform and bash version
+        run: |
+          echo "bash --version:"
+          /bin/bash --version | head -3
+          echo ""
+          echo "BASH_VERSION=$BASH_VERSION"
+          echo "uname -a: $(uname -a)"
+          echo ""
+          echo "Tool versions (BSD):"
+          echo "  awk: $(/usr/bin/awk --version 2>&1 | head -1 || echo 'BSD awk (no --version)')"
+          echo "  sed: $(/usr/bin/sed --version 2>&1 | head -1 || echo 'BSD sed (no --version)')"
+          echo "  stat: /usr/bin/stat"
+          echo "  date: /bin/date"
+          echo "  find: /usr/bin/find"
+
+      - name: Verify BSD tools are in use (not GNU overrides)
+        run: |
+          set -euo pipefail
+
+          # awk: BSD awk (One True Awk) prints "awk version YYYYMMDD";
+          # GNU gawk prints "GNU Awk x.y.z". Check the output for "GNU".
+          awk_ver="$(/usr/bin/awk --version 2>&1 | head -1 || true)"
+          if echo "$awk_ver" | grep -qi 'GNU'; then
+            echo "::error::awk at /usr/bin/awk is GNU awk ($awk_ver); expected BSD awk"
+            exit 1
+          fi
+          echo "OK: /usr/bin/awk is BSD awk ($awk_ver)"
+
+          # sed: BSD sed does not support --version; GNU sed does.
+          if /usr/bin/sed --version >/dev/null 2>&1; then
+            echo "::error::sed at /usr/bin/sed appears to be GNU sed; expected BSD sed"
+            exit 1
+          fi
+          echo "OK: /usr/bin/sed is BSD sed"
+
+          # Verify bash is 3.x (not Homebrew bash 5).
+          bash_major="$(/bin/bash -c 'echo "${BASH_VERSINFO[0]}"')"
+          if [ "$bash_major" != "3" ]; then
+            echo "::error::/bin/bash is version $bash_major, expected 3 (macOS system bash)"
+            exit 1
+          fi
+          echo "OK: /bin/bash is version 3.x"
+
+      - name: Install bats and deps via Homebrew
+        run: |
+          brew install bats-core jq
+          # The action-items writer needs mikefarah yq v4 for structural
+          # verification. Install it so tests that exercise aiw_resolve do
+          # not skip or produce false failures.
+          brew install yq
+
+      - name: Ensure BSD tools are ahead of Homebrew GNU tools in PATH
+        run: |
+          # Remove Homebrew GNU coreutils from PATH if present, and ensure
+          # /usr/bin and /bin are searched first. This prevents Homebrew from
+          # shadowing BSD awk/sed/stat/date/find.
+          export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$(echo "$PATH" | tr ':' '\n' | grep -v '/usr/local/opt/coreutils' | grep -v 'gnubin' | tr '\n' ':')"
+          echo "PATH=$PATH" >> "$GITHUB_ENV"
+          echo "Adjusted PATH (BSD tools first): $PATH"
+
+      - name: Install Python for YAML/JSON-schema backends
+        run: |
+          # Some bats tests degrade to skip when PyYAML/jsonschema are absent,
+          # reporting green on guards that never executed. Install to match
+          # the Linux CI environment.
+          python3 -m pip install --break-system-packages PyYAML jsonschema 2>/dev/null || true
+
+      - name: Run the mixed parallel race test under macOS bash 3.2
+        env:
+          RACE_PART: ${{ matrix.part }}
+          RACE_RUNS: '25'
+          # Lets the test assert the interpreter and the BSD tools at runtime.
+          GAIA_CI_MACOS_BASH32: '1'
+        run: |
+          set -euo pipefail
+
+          case "$RACE_RUNS" in
+            ''|0*|*[!0-9]*)
+              echo "::error::RACE_RUNS must be a positive number, got '$RACE_RUNS'"
+              exit 1 ;;
+          esac
+          # The race must exercise the fallback lock, so flock must be absent.
+          if command -v flock >/dev/null 2>&1; then
+            echo "::error::flock is unexpectedly available in the race job"
+            exit 1
+          fi
+
+          echo "::group::mixed parallel race under bash 3.2, part $RACE_PART"
+          for _run in $(seq 1 "$RACE_RUNS"); do
+            _mp_t0="$(date +%s)"
+            _mp_rc=0
+            _mp_out="$(bats --tap -f 'mixed parallel resolves and appends preserve all updates' \
+              plugins/gaia/tests/concurrent-sprint-lifecycle-scoped.bats 2>&1)" || _mp_rc=$?
+            _mp_t1="$(date +%s)"
+            _mp_dur=$(( _mp_t1 - _mp_t0 ))
+            if [ "$_mp_rc" -ne 0 ] || echo "$_mp_out" | grep -q '^not ok'; then
+              echo "$_mp_out"
+              echo "run $_run/$RACE_RUNS: ${_mp_dur}s FAIL"
+              echo "::error::mixed parallel race failed on run $_run/$RACE_RUNS (${_mp_dur}s)"
+              exit 1
+            fi
+            if echo "$_mp_out" | grep -qE '# skip|^ok .* # skip'; then
+              echo "$_mp_out"
+              echo "run $_run/$RACE_RUNS: ${_mp_dur}s SKIP"
+              echo "::error::mixed parallel race must not skip on macOS bash 3.2 (run $_run/$RACE_RUNS)"
+              exit 1
+            fi
+            _mp_plan="$(echo "$_mp_out" | grep '^1\.\.' | head -1 || true)"
+            _mp_n="${_mp_plan#1..}"
+            if [ -z "$_mp_n" ] || [ "$_mp_n" -eq 0 ] 2>/dev/null; then
+              echo "run $_run/$RACE_RUNS: ${_mp_dur}s ZERO-TESTS"
+              echo "::error::mixed parallel race: zero tests executed on run $_run/$RACE_RUNS"
+              exit 1
+            fi
+            echo "run $_run/$RACE_RUNS: ${_mp_dur}s ok"
+          done
+          echo "::endgroup::"
+          echo "$RACE_RUNS/$RACE_RUNS mixed parallel race runs passed in part $RACE_PART."
+
+  # The required check. It must always run: GitHub counts a required job that
+  # was skipped as passed, so a skip here would let a failed part through.
+  macos-bash32:
+    name: macos-bash32
+    needs: [diff-classify, macos-bash32-suites, macos-bash32-race]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4.2.2
+
+      - name: Require every macOS bash 3.2 part
+        env:
+          CLASSIFY_RESULT: ${{ needs.diff-classify.result }}
+          CHANGE_TYPE: ${{ needs.diff-classify.outputs.change_type }}
+          SUITES_RESULT: ${{ needs.macos-bash32-suites.result }}
+          RACE_RESULT: ${{ needs.macos-bash32-race.result }}
+        run: |
+          bash .github/scripts/macos-bash32-result.sh "$CLASSIFY_RESULT" "$CHANGE_TYPE" \
+            "macos-bash32-suites=$SUITES_RESULT" "macos-bash32-race=$RACE_RESULT"
