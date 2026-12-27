@@ -4,12 +4,19 @@
 # Contract: run --input <file-list> --config <adapter-config> --output <fragment.json>
 #               --runtime-profile {subprocess|container|network} --timeout {seconds}
 #
-# Runs osv-scanner against the project root (derived from the file list) and
-# maps its JSON output into a deterministic analysis-results fragment.
+# Runs osv-scanner once over every folder that holds a lock file of the listed
+# files and maps its JSON output into a deterministic analysis-results fragment.
+#
+# Exit 1 of osv-scanner means "vulnerabilities found" as well as "crashed", so
+# only a valid report counts. Without one the scan is tried a second time with
+# --no-call-analysis=all, because the call analysis is a known cause of crashes.
+# Such a scan cannot tell whether vulnerable code is ever called; each of its
+# findings says so. A lock file that was expected but not scanned is an error.
 #
 # Exit codes:
 #   0   — scan completed (findings may be present), or not_applicable
-#   1   — scanner errored (not "findings found" — that is exit 0)
+#   1   — scanner errored, left no valid report, or left out a lock file
+#         (not "findings found" — that is exit 0)
 #   127 — osv-scanner not found on PATH
 
 set -euo pipefail
@@ -41,40 +48,58 @@ EOF
   esac
 done
 
+# Shared check: did the scanner finish and leave a valid report?
+_check_lib="$(cd "$(dirname "$0")" && pwd)/../../lib/scanner-report-check.sh"
+[ -r "$_check_lib" ] || _check_lib="${GAIA_SCANNER_REPORT_LIB:-}"
+[ -r "$_check_lib" ] || { echo "run.sh: scanner-report-check.sh not found" >&2; exit 1; }
+# shellcheck source=SCRIPTDIR/../../lib/scanner-report-check.sh
+. "$_check_lib"
+
 [ -n "$INPUT" ] || { echo "run.sh: --input required" >&2; exit 1; }
 [ -r "$INPUT" ] || { echo "run.sh: input file not readable: $INPUT" >&2; exit 1; }
 
-# Known lockfiles that osv-scanner can consume.
-_lockfile_names="package-lock.json yarn.lock pnpm-lock.yaml go.sum go.mod Cargo.lock Gemfile.lock composer.lock poetry.lock Pipfile.lock requirements.txt pom.xml build.gradle build.gradle.kts"
+# Lock files that osv-scanner reads, tried with the pinned version.
+_lockfile_names="package-lock.json yarn.lock pnpm-lock.yaml go.mod Cargo.lock Gemfile.lock composer.lock poetry.lock Pipfile.lock requirements.txt pom.xml"
+_lockfile_names="$_lockfile_names gradle.lockfile buildscript-gradle.lockfile conan.lock mix.lock packages.lock.json pdm.lock pubspec.lock renv.lock"
+# These mark a folder with dependencies too, but osv-scanner does not read them.
+_unread_names="go.sum build.gradle build.gradle.kts"
 
-# Collect unique parent directories of every listed file, plus the repo root
-# (first entry's ancestor). Walk up from each to find a lockfile.
-_found_root=""
-_seen_dirs=""
+SCAN_TMP="$(mktemp -d "${TMPDIR:-/tmp}/osv-scan-XXXXXX")"
+trap 'rm -rf "${SCAN_TMP:?}" 2>/dev/null || true' EXIT
 
 _has_lockfile() {
   local dir="$1"
   local lf
-  for lf in $_lockfile_names; do
+  for lf in $_lockfile_names $_unread_names; do
     [ -f "$dir/$lf" ] && return 0
   done
   return 1
 }
 
-# Read the file list and search for a directory containing a lockfile.
+# For every listed file, find the nearest folder with a lock file: its own
+# folder or one above it. Each folder is kept once, in the order found.
+_nl='
+'
+_cwd="$(pwd)"
+_seen_dirs="$_nl"
+FOUND_DIRS=()
 while IFS= read -r _line; do
   [ -n "$_line" ] || continue
+  _line="${_line#"$_cwd"/}"
+  _line="${_line#./}"
   # Get the directory of this file. Handle root-level files (no /).
-  local_dir="${_line%/*}"
-  [ "$local_dir" = "$_line" ] && local_dir="."
+  d="${_line%/*}"
+  [ "$d" = "$_line" ] && d="."
 
-  # Walk up from local_dir to the repo root ("."), checking each directory
-  # for lockfiles. The loop must always reach "." even for single-component
-  # paths like "src" (where ${d%/*} == d without a slash).
-  d="$local_dir"
+  # Walk up to the repo root ("."), checking each directory for lockfiles.
+  # The loop must always reach "." even for single-component paths like
+  # "src" (where ${d%/*} == d without a slash).
   while true; do
     if _has_lockfile "$d"; then
-      _found_root="$d"
+      case "$_seen_dirs" in
+        *"$_nl$d$_nl"*) ;;
+        *) _seen_dirs="$_seen_dirs$d$_nl"; FOUND_DIRS+=("$d") ;;
+      esac
       break
     fi
     # Already at the root — stop.
@@ -89,58 +114,134 @@ while IFS= read -r _line; do
       d="$parent"
     fi
   done
-  [ -n "$_found_root" ] && break
 done < "$INPUT"
 
-if [ -z "$_found_root" ]; then
+if [ "${#FOUND_DIRS[@]}" -eq 0 ]; then
   # No lockfiles found — not applicable. Emit a status fragment.
   fragment="$(jq -nc '{name:"osv-scanner",status:"not_applicable",reason:"no lockfiles found",findings:[]}')"
   if [ -n "$OUTPUT" ]; then printf '%s\n' "$fragment" > "$OUTPUT"; else printf '%s\n' "$fragment"; fi
   exit 0
 fi
 
-project_root="$_found_root"
+# The lock files that must have been scanned at the end. A folder that holds
+# only files osv-scanner does not read expects those, so it is never clean.
+_expected="$SCAN_TMP/expected"
+_unread="$SCAN_TMP/unread"
+: > "$_expected"
+: > "$_unread"
+SCAN_DIRS=()
+for d in "${FOUND_DIRS[@]}"; do
+  prefix="$d/"
+  [ "$d" = "." ] && prefix=""
+  readable=false
+  for lf in $_lockfile_names; do
+    if [ -f "$d/$lf" ]; then
+      printf '%s\n' "$prefix$lf" >> "$_expected"
+      readable=true
+    fi
+  done
+  for lf in $_unread_names; do
+    [ -f "$d/$lf" ] || continue
+    if [ "$readable" = "false" ]; then
+      printf '%s\n' "$prefix$lf" >> "$_expected"
+    elif [ "$lf" != "go.sum" ] || [ ! -f "$d/go.mod" ]; then
+      printf '%s\n' "$prefix$lf" >> "$_unread"
+    fi
+  done
+  # The scan is recursive: leave out a folder inside another one.
+  inside=false
+  for other in "${FOUND_DIRS[@]}"; do
+    [ "$other" != "$d" ] || continue
+    if [ "$other" = "." ]; then inside=true; break; fi
+    case "$d" in "$other"/*) inside=true; break ;; esac
+  done
+  [ "$inside" = "true" ] || SCAN_DIRS+=("$d")
+done
+sort -u -o "$_expected" "$_expected"
+sort -u -o "$_unread" "$_unread"
 
 _run_native() {
   if ! command -v osv-scanner >/dev/null 2>&1; then
-    echo "run.sh: osv-scanner not found on PATH" >&2
-    exit 127
+    echo "osv-scanner not found on PATH" >&2
+    return 127
   fi
-  local osv_rc=0
-  # Capture stderr separately to avoid merging progress output into JSON.
-  osv-scanner scan --format json --recursive -- "$project_root" 2>/dev/null || osv_rc=$?
-  return "$osv_rc"
+  # Error output is captured separately to avoid merging progress into JSON.
+  osv-scanner scan "$@" --format json --recursive -- "${SCAN_DIRS[@]}"
 }
 
 _run_docker() {
   local image="${GAIA_TOOLS_IMAGE:-ghcr.io/gaiastudio-ai/gaia-tools:latest}"
-  local osv_rc=0
+  local targets=()
+  local t
+  for t in "${SCAN_DIRS[@]}"; do
+    if [ "$t" = "." ]; then targets+=("/workspace"); else targets+=("/workspace/$t"); fi
+  done
   docker run --rm --network=none \
-    -v "${project_root}:/workspace:ro" \
-    "$image" osv-scanner scan --format json --recursive -- /workspace 2>/dev/null || osv_rc=$?
-  return "$osv_rc"
+    -v "${_cwd}:/workspace:ro" \
+    "$image" osv-scanner scan "$@" --format json --recursive -- "${targets[@]}"
 }
 
-rc=0
-case "$RUNTIME_PROFILE" in
-  container) raw="$(_run_docker)" || rc=$? ;;
-  *)         raw="$(_run_native)" || rc=$? ;;
-esac
-
-# osv-scanner exits 1 when vulnerabilities are found, 0 when clean.
-# Exit > 1 is an infrastructure error. Treat 1 as "ran, findings present".
-scanner_errored=false
-if [ "$rc" -gt 1 ]; then
-  scanner_errored=true
-elif [ "$rc" -eq 1 ]; then
-  # rc 1 = vulnerabilities found (not an error).
+# _scan [<extra flag>]: one scan. Sets rc; report and error output in SCAN_TMP.
+_scan() {
   rc=0
+  case "$RUNTIME_PROFILE" in
+    container) _run_docker "$@" > "$SCAN_TMP/report" 2> "$SCAN_TMP/err" || rc=$? ;;
+    *)         _run_native "$@" > "$SCAN_TMP/report" 2> "$SCAN_TMP/err" || rc=$? ;;
+  esac
+}
+
+_scan
+if [ "$rc" -eq 127 ] && [ ! -s "$SCAN_TMP/report" ] && grep -q '^osv-scanner not found on PATH$' "$SCAN_TMP/err"; then
+  echo "run.sh: osv-scanner not found on PATH" >&2
+  scanner_record "$rc" "osv-scanner not found on PATH"
+  exit 127
 fi
+
+call_analysis="default"
+first_rc=null
+first_detail=""
+problem=""
+if ! scanner_judge osv-scanner "$rc" "$SCAN_TMP/report" && [ "$SCANNER_NO_REPORT" = "true" ]; then
+  # Second try. The first failure is recorded even when this one works.
+  first_rc="$rc"
+  first_detail="$(scanner_detail "$SCANNER_PROBLEM" "$SCAN_TMP/err")"
+  call_analysis="off"
+  _scan --no-call-analysis=all
+  scanner_judge osv-scanner "$rc" "$SCAN_TMP/report" || true
+fi
+problem="$SCANNER_PROBLEM"
+
+# Which lock files were scanned. The report names only those with findings;
+# the error output has one line for each file.
+{
+  sed -n 's/^Scanned \(.*\) file and found [0-9][0-9]* packages\{0,1\}$/\1/p' "$SCAN_TMP/err"
+  jq -r '.results[]? | .source.path? // empty' "$SCAN_TMP/report" 2>/dev/null || true
+} | {
+  phys="$(pwd -P)"
+  while IFS= read -r _path; do
+    [ "$RUNTIME_PROFILE" = "container" ] && _path="${_path#/workspace/}"
+    _path="${_path#"$_cwd"/}"
+    _path="${_path#"$phys"/}"
+    printf '%s\n' "${_path#./}"
+  done
+} | sort -u > "$SCAN_TMP/scanned"
+
+if [ "$SCANNER_NO_REPORT" = "false" ]; then
+  _missing="$(comm -23 "$_expected" "$SCAN_TMP/scanned" | tr '\n' ' ' | sed 's/ $//')"
+  if [ -n "$_missing" ]; then
+    problem="${problem:-exit $rc}, lock files not scanned: $_missing"
+  fi
+fi
+
+raw="$(cat "$SCAN_TMP/report")"
+
+to_map="$raw"
+[ "$SCANNER_NO_REPORT" = "false" ] || to_map=""
 
 # Map osv-scanner JSON into findings[]. Each finding carries the
 # affected package name so cross-source dedup can match on (package, id)
 # rather than advisory id alone.
-findings="$(printf '%s' "$raw" | jq -c '
+findings="$(printf '%s' "$to_map" | jq -c --arg ca "$call_analysis" '
   [(.results // [])[] | (.packages // [])[] | . as $pkg |
    ($pkg.vulnerabilities // [])[] |
    {
@@ -150,26 +251,44 @@ findings="$(printf '%s' "$raw" | jq -c '
                 elif (.database_specific.severity // "MODERATE") == "HIGH" then "high"
                 elif (.database_specific.severity // "MODERATE") == "MODERATE" then "medium"
                 else "low" end),
-     message: (.summary // .id // "vulnerability detected"),
+     message: ((.summary // .id // "vulnerability detected")
+               + (if $ca == "off" then " [scanned without call analysis: may be in code that is never called]" else "" end)),
      source: "osv-scanner"
    }]
-' 2>/dev/null)" || findings="[]"
-[ -n "$findings" ] || findings="[]"
+' 2>/dev/null)" || findings=""
+if [ -z "$findings" ]; then
+  findings="[]"
+  [ -n "$problem" ] || problem="exit $rc, the findings in the report cannot be read"
+fi
 
-if [ "$scanner_errored" = "true" ]; then
+detail=""
+status="passed"
+exit_rc=0
+if [ -n "$problem" ]; then
+  detail="$(scanner_detail "$problem" "$SCAN_TMP/err")"
   status="errored"
   exit_rc=1
-else
-  status="passed"
-  exit_rc=0
+  echo "run.sh: osv-scanner: $detail" >&2
 fi
+
+jq -nc --arg ca "$call_analysis" --argjson frc "$first_rc" --arg fd "$first_detail" \
+  --rawfile exp "$_expected" --rawfile got "$SCAN_TMP/scanned" --rawfile un "$_unread" '
+  def lines: split("\n") | map(select(length > 0));
+  {call_analysis: $ca,
+   first_failure: (if $fd == "" then null else {exit_code: $frc, detail: $fd} end),
+   lockfiles_expected: ($exp | lines),
+   lockfiles_scanned: ($got | lines),
+   lockfiles_not_supported: ($un | lines)}' > "$SCAN_TMP/scan.json"
+scanner_record "$rc" "$detail" "$SCAN_TMP/scan.json"
 
 fragment="$(jq -nc \
   --arg name "osv-scanner" \
   --arg status "$status" \
   --argjson findings "$findings" \
   --arg raw "$raw" \
-  '{name: $name, status: $status, findings: $findings, raw: $raw}')"
+  --arg err "$detail" \
+  '{name: $name, status: $status, findings: $findings, raw: $raw}
+   + (if $err == "" then {} else {error_detail: $err} end)')"
 
 if [ -n "$OUTPUT" ]; then
   printf '%s\n' "$fragment" > "$OUTPUT"

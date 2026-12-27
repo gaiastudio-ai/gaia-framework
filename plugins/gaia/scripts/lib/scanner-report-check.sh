@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# scanner-report-check.sh — did a scanner really finish? Sourced, not run.
+#
+# A scanner that crashed looks like a clean one when only its exit code or its
+# (empty) output is read: exit 1 of osv-scanner and gitleaks means "found
+# something" as well as "crashed". Only a valid report proves a scan. The
+# scanner adapters, scanner-evidence.sh, scanner-evidence-status.sh and the
+# review packet builder all use this one check.
+#
+# Tools are named by their adapter: osv-scanner, semgrep, gitleaks, checkov,
+# pa11y-a11y, owasp-dependency-check.
+#
+# Sourcing changes no shell options. Works with bash 3.2.
+
+# Longest part of a tool's error output that is kept, in bytes.
+_SCANNER_ERROR_MAX=1000
+
+# scanner_report_valid <tool> <file>
+# 0 when the file holds exactly one JSON document of the shape this tool
+# writes. An empty list is valid: it is what a clean scan leaves behind.
+scanner_report_valid() {
+  [ -r "$2" ] || return 1
+  # checkov writes one result object, a list of them, or, when no file
+  # matches, a short summary with counters.
+  jq -s -e --arg tool "$1" '
+    def checkov_result:
+      type == "object" and
+      ((.results | type == "object" and (.failed_checks | type == "array"))
+       or ((.passed | type == "number") and (.failed | type == "number")));
+    length == 1 and (.[0] |
+      if $tool == "osv-scanner" then
+        type == "object" and (.results | type == "array"
+          and all(.[]; type == "object" and (.packages | type == "array")))
+      elif $tool == "semgrep" then
+        type == "object" and (.results | type == "array"
+          and all(.[]; type == "object" and (.check_id | type == "string")))
+      elif $tool == "gitleaks" or $tool == "pa11y-a11y" then
+        type == "array"
+      elif $tool == "checkov" then
+        checkov_result or (type == "array" and length > 0 and all(.[]; checkov_result))
+      elif $tool == "owasp-dependency-check" then
+        type == "object" and (.dependencies | type == "array")
+      else false end)' "$2" >/dev/null 2>&1
+}
+
+# scanner_judge <tool> <exit code> <report file>
+# Decide whether the scan counts. Sets
+#   SCANNER_PROBLEM    empty when it counts, otherwise what is wrong
+#   SCANNER_NO_REPORT  true when there is no valid report
+# Returns 0 when the scan counts.
+# shellcheck disable=SC2034  # both variables are read by the caller
+scanner_judge() {
+  local tool="$1" rc="$2" file="$3" found_rc=0
+  SCANNER_PROBLEM=""
+  SCANNER_NO_REPORT=false
+  if ! scanner_report_valid "$tool" "$file"; then
+    SCANNER_NO_REPORT=true
+    if [ -s "$file" ]; then
+      SCANNER_PROBLEM="exit $rc, no valid report (not the JSON this tool writes)"
+    else
+      SCANNER_PROBLEM="exit $rc, no valid report (missing or empty)"
+    fi
+    return 1
+  fi
+  [ "$rc" -ne 0 ] || return 0
+  # The exit code with which the tool says that it found something.
+  case "$tool" in
+    osv-scanner|gitleaks) found_rc=1 ;;
+    pa11y-a11y) found_rc=2 ;;
+  esac
+  if [ "$rc" -ne "$found_rc" ]; then
+    SCANNER_PROBLEM="exit $rc"
+    return 1
+  fi
+  if ! jq -e 'if type == "object" then any(.results[].packages[]; (.vulnerabilities // []) | length > 0)
+              else length > 0 end' "$file" >/dev/null 2>&1; then
+    SCANNER_PROBLEM="exit $rc means findings, but the report has none"
+    return 1
+  fi
+  return 0
+}
+
+# scanner_error_tail <file>: the last part of an error output on one line,
+# without colour codes and control characters.
+scanner_error_tail() {
+  local esc; esc="$(printf '\033')"
+  [ -r "$1" ] || return 0
+  LC_ALL=C sed "s/${esc}\[[0-9;]*[A-Za-z]//g" "$1" 2>/dev/null \
+    | LC_ALL=C tr -d '\000' \
+    | LC_ALL=C tr -s '\001-\040\177' ' ' \
+    | LC_ALL=C tail -c "$_SCANNER_ERROR_MAX" \
+    | LC_ALL=C sed -e 's/^ //' -e 's/ $//'
+}
+
+# scanner_detail <problem> <error output file>: both in one line.
+scanner_detail() {
+  local text; text="$(scanner_error_tail "$2")"
+  printf '%s' "$1${text:+: $text}"
+}
+
+# scanner_record <exit code> <detail> [<scan json file>]
+# Hand the outcome to scanner-evidence.sh, which names the file in
+# GAIA_SCANNER_RECORD_OUT and copies it into the evidence manifest. An empty
+# detail means the scan counts. Without that variable nothing is written.
+scanner_record() {
+  [ -n "${GAIA_SCANNER_RECORD_OUT:-}" ] || return 0
+  local scan="${3:-/dev/null}"
+  jq -nc --argjson rc "$1" --arg detail "$2" --slurpfile scan "$scan" \
+    '{error: (if $detail == "" then null else {exit_code: $rc, detail: $detail} end),
+      scan: ($scan[0] // null)}' > "$GAIA_SCANNER_RECORD_OUT"
+}
+
+# scanner_fragment_proven <adapter> <fragment file>
+# For a scan that is recorded as good: does its fragment show that? 1 when the
+# fragment is not readable, belongs to another scanner, does not say "passed",
+# or holds a raw report that is empty or not readable. A fragment without a
+# raw report gives 0. Of a scanner that is not in the list below only the JSON
+# is checked.
+scanner_fragment_proven() {
+  case "$1" in
+    osv-scanner|semgrep|gitleaks|checkov|pa11y-a11y) ;;
+    *) jq -e . "$2" >/dev/null 2>&1; return ;;
+  esac
+  jq -e --arg n "$1" 'type == "object" and .name == $n and .status == "passed"' \
+    "$2" >/dev/null 2>&1 || return 1
+  jq -e 'has("raw")' "$2" >/dev/null 2>&1 || return 0
+  jq -j '.raw | if type == "string" then . else tojson end' "$2" 2>/dev/null \
+    | scanner_report_valid "$1" /dev/stdin
+}
+
+# scanner_file_sha256 <file>
+scanner_file_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum < "$1" | cut -d' ' -f1
+  else
+    shasum -a 256 < "$1" | cut -d' ' -f1
+  fi
+}
+
+# scanner_scan_notes: read one adapter entry of an evidence manifest from
+# stdin and print what a reviewer must know about the scan, one note per line.
+scanner_scan_notes() {
+  jq -r '
+    if .name != "osv-scanner" or .state == "not_applicable" then empty
+    elif .scan == null then "lock files scanned: not recorded"
+    else .scan |
+      (if .call_analysis == "off" then
+         "scanned without call analysis (second try): findings may be in code that is never called"
+       else empty end),
+      (if .first_failure != null then "first try failed: " + (.first_failure.detail // "") else empty end),
+      "lock files expected: " + ((.lockfiles_expected // []) | join(", ")),
+      "lock files scanned: " + ((.lockfiles_scanned // []) | join(", ")),
+      (if ((.lockfiles_not_supported // []) | length) > 0 then
+         "build files the scanner does not read: " + (.lockfiles_not_supported | join(", "))
+       else empty end)
+    end' 2>/dev/null || true
+}

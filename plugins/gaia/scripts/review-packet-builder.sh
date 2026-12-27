@@ -27,6 +27,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/lib/escape-boundary-markers.sh"
 # shellcheck source=lib/diff-base.sh
 . "$SCRIPT_DIR/lib/diff-base.sh"
+# shellcheck source=lib/scanner-report-check.sh
+. "$SCRIPT_DIR/lib/scanner-report-check.sh"
 
 _rpb_log()  { printf 'review-packet-builder: %s\n' "$*" >&2; }
 _rpb_die()  { local rc="$1"; shift; _rpb_log "$@"; exit "$rc"; }
@@ -350,13 +352,13 @@ _rpb_build_scanner_sections() {
 
   # Missing evidence directory
   if [ ! -d "$evidence_dir" ]; then
-    _rpb_log "scanner evidence directory missing: $evidence_dir"
+    _rpb_log "no evidence — scanner evidence directory missing: $evidence_dir"
     return 7
   fi
 
   # Missing manifest
   if [ ! -f "$manifest" ]; then
-    _rpb_log "scanner evidence manifest missing: $manifest"
+    _rpb_log "no evidence — scanner evidence manifest missing: $manifest"
     return 7
   fi
 
@@ -377,11 +379,11 @@ _rpb_build_scanner_sections() {
   if [ "$complete" != "true" ]; then
     # Report which adapters are missing or errored
     local missing_adapters
-    missing_adapters="$(jq -r '.adapters[]? | select(.state == "expected_and_missing" or .state == "ran_and_errored") | "\(.category)/\(.name): \(.state)"' "$manifest" 2>/dev/null)" || true
+    missing_adapters="$(jq -r '.adapters[]? | select(.state == "expected_and_missing" or .state == "ran_and_errored") | "\(.category)/\(.name): \(.state)" + (if (.error.detail? // "") != "" then " (\(.error.detail))" else "" end)' "$manifest" 2>/dev/null)" || true
     if [ -n "$missing_adapters" ]; then
       _rpb_log "scanner evidence incomplete — $missing_adapters"
     else
-      _rpb_log "scanner evidence incomplete"
+      _rpb_log "scanner evidence incomplete$(jq -r '.error.detail? // empty | " — " + .' "$manifest" 2>/dev/null || true)"
     fi
     return 7
   fi
@@ -444,6 +446,11 @@ _rpb_build_scanner_sections() {
           return 7
         fi
       fi
+      # Evidence of an older version may call a crashed scan passed.
+      if ! scanner_fragment_proven "$a_name" "$frag_path"; then
+        _rpb_log "scanner evidence halt: failed scan recorded as passed for $a_category/$a_name: the result file is damaged or of another scanner, or the raw report in it is empty or not readable. Collect the evidence again."
+        return 7
+      fi
     fi
 
     i=$((i + 1))
@@ -487,6 +494,12 @@ _rpb_build_scanner_sections() {
       esc_n="$(printf '%s' "$n" | tr '\n\r' '  ' | escape_boundary_markers)"
       local section_body=""
       section_body="$(printf 'adapter: %s/%s\nstate: %s\n' "$esc_c" "$esc_n" "$s")"
+      # How it was scanned: missing call analysis, first failure, lock files.
+      local notes
+      notes="$(printf '%s' "$aj" | scanner_scan_notes | escape_boundary_markers)"
+      if [ -n "$notes" ]; then
+        section_body="$(printf '%s\n%s\n' "$section_body" "$notes")"
+      fi
       if [ "$s" = "not_applicable" ]; then
         if [ -n "$sr" ] && [ "$sr" != "null" ]; then
           esc_sr="$(printf '%s' "$sr" | escape_boundary_markers)"

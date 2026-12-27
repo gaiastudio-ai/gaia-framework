@@ -137,6 +137,7 @@
 1	run-with-retry.bats	1
 1	safe-grep-log.bats	14
 1	scanner-evidence.bats	9
+1	scanner-report-check.bats	20
 1	selective-tests-workflow-wiring.bats	1
 1	sgr-velocity-003-floor-scaling.bats	4
 1	skill-plugin-root-paths-guard.bats	1

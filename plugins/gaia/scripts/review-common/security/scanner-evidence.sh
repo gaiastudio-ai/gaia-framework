@@ -11,7 +11,18 @@
 #   Manifest:   evidence-manifest.json
 #     Fields: version, story, run_id, head_sha, enabled, complete,
 #             adapters[{name, category, state, failure_kind, skip_reason,
-#                       fragment, sha256}]
+#                       fragment, sha256, error, scan}]
+#     error:  null, or {exit_code, detail} of a failed scan: the exit code of
+#             the tool (null when unknown) and the last part of its error
+#             output.
+#     scan:   null, or for osv-scanner {call_analysis: default|off,
+#             first_failure: null|{exit_code, detail}, lockfiles_expected,
+#             lockfiles_scanned, lockfiles_not_supported}. "off" means that
+#             the first try failed and the report comes from a second one
+#             without call analysis.
+#             error also stands beside adapters when the run stopped before
+#             any scanner was started: no diff base, or a listed file that
+#             does not exist.
 #   Fragments:  {adapter}.json (analysis-results shape). When the diff base
 #               is known, every finding that carries a path and line gets
 #               in_diff: true/false — whether it touches a line the story
@@ -19,7 +30,8 @@
 #               the fragment but are not written to the findings register.
 #   Exit codes: 0 = complete or turned off
 #               1 = caller/config error
-#               2 = incomplete (missing/errored scanners)
+#               2 = incomplete (missing/errored scanners, no diff base, or a
+#                   listed file that does not exist)
 #   Stdout:     manifest path (on exit 0 or 2)
 #
 # Usage:
@@ -35,6 +47,10 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PLUGIN_SCRIPTS="$(cd "$SCRIPT_DIR/../.." && pwd)"
 # shellcheck source=SCRIPTDIR/../../lib/diff-base.sh
 . "$PLUGIN_SCRIPTS/lib/diff-base.sh" || { printf 'scanner-evidence.sh: cannot load lib/diff-base.sh\n' >&2; exit 1; }
+# shellcheck source=SCRIPTDIR/../../lib/scanner-report-check.sh
+. "$PLUGIN_SCRIPTS/lib/scanner-report-check.sh" || { printf 'scanner-evidence.sh: cannot load lib/scanner-report-check.sh\n' >&2; exit 1; }
+# An adapter that was copied out of the plugin finds the check through this.
+export GAIA_SCANNER_REPORT_LIB="$PLUGIN_SCRIPTS/lib/scanner-report-check.sh"
 PROBE="$PLUGIN_SCRIPTS/tool-availability-probe.sh"
 BUILTIN_ADAPTERS="${BUILTIN_ADAPTERS_DIR:-$PLUGIN_SCRIPTS/adapters}"
 
@@ -155,22 +171,23 @@ _check_reusable() {
   [ "$m_sha" = "$head_sha" ] && [ -n "$head_sha" ] || return 1
   local m_complete; m_complete="$(jq -r '.complete // false' "$manifest_file" 2>/dev/null)" || return 1
   [ "$m_complete" = "true" ] || return 1
+  # The same scanners as configured now.
+  local m_set; m_set="$(jq -r '.adapters[].name' "$manifest_file" 2>/dev/null | sort)" || return 1
+  [ "$m_set" = "$(printf '%s\n' "${_scanner_set[@]}" | sort)" ] || return 1
   # Verify every fragment hash.
-  local frag_name frag_sha256
-  while IFS=$'\t' read -r frag_name frag_sha256; do
+  local frag_name frag_sha256 frag_state
+  while IFS=$'\t' read -r frag_name frag_sha256 frag_state; do
     [ -n "$frag_name" ] || continue
     local frag_path="$EVIDENCE_DIR/$frag_name"
     [ -f "$frag_path" ] || return 1
     local actual_sha; actual_sha="$(shasum -a 256 "$frag_path" | awk '{print $1}')"
     [ "$actual_sha" = "$frag_sha256" ] || return 1
-  done < <(jq -r '.adapters[] | select(.fragment != null) | [.fragment, .sha256] | @tsv' "$manifest_file" 2>/dev/null)
+    # Older versions recorded a crashed scan as passed. Scan that again.
+    [ "$frag_state" = "available" ] || continue
+    scanner_fragment_proven "${frag_name%.json}" "$frag_path" || return 1
+  done < <(jq -r '.adapters[] | select(.fragment != null) | [.fragment, .sha256, .state] | @tsv' "$manifest_file" 2>/dev/null)
   return 0
 }
-
-if _check_reusable; then
-  printf '%s\n' "$EVIDENCE_DIR/evidence-manifest.json"
-  exit 0
-fi
 
 # ---------------------------------------------------------------------------
 # Resolve the scanner set.
@@ -223,6 +240,11 @@ if [ "${#_scanner_set[@]}" -eq 0 ]; then
   _scanner_set=(semgrep osv-scanner)
 fi
 
+if _check_reusable; then
+  printf '%s\n' "$EVIDENCE_DIR/evidence-manifest.json"
+  exit 0
+fi
+
 # Custom adapter root (for the loop below).
 _custom_root="${GAIA_CUSTOM_DIR:-${PROJECT_ROOT}/.gaia/custom}/adapters"
 
@@ -240,12 +262,34 @@ fi
 # ---------------------------------------------------------------------------
 _file_list_tmp="$(mktemp -t scanner-files-XXXXXX)"
 _cleanup_files=("$_file_list_tmp")
+_new_dir=""
 _cleanup() {
+  [ -z "$_new_dir" ] || rm -rf "${_new_dir:?}"
   for f in "${_cleanup_files[@]}"; do
     rm -f "$f" 2>/dev/null || true
   done
 }
 trap _cleanup EXIT
+
+# _stop_incomplete <reason>: write an incomplete manifest without any scanner
+# result and exit 2.
+_stop_incomplete() {
+  local manifest tmp
+  mkdir -p "$EVIDENCE_DIR"
+  manifest="$(jq -nc \
+    --argjson version 1 \
+    --arg story "$STORY_KEY" \
+    --arg run_id "$RUN_ID" \
+    --arg head_sha "$head_sha" \
+    --arg detail "$1" \
+    '{version: $version, story: $story, run_id: $run_id, head_sha: $head_sha,
+      enabled: true, complete: false, error: {exit_code: null, detail: $detail}, adapters: []}')"
+  tmp="$(mktemp "$EVIDENCE_DIR/evidence-manifest.json.XXXXXX")"
+  printf '%s\n' "$manifest" > "$tmp"
+  mv "$tmp" "$EVIDENCE_DIR/evidence-manifest.json"
+  printf '%s\n' "$EVIDENCE_DIR/evidence-manifest.json"
+  exit 2
+}
 
 # Diff base for the story; stays empty when the file list is supplied or the
 # repository is not a git work tree (no line filtering then).
@@ -304,7 +348,8 @@ elif [ -d "$REPO_PATH" ]; then
     fi
     if [ -n "$_base" ]; then
       # Only include files that exist (--diff-filter=d excludes deletions).
-      git -C "$REPO_PATH" diff --diff-filter=d --name-only "$_base"..HEAD 2>/dev/null > "$_file_list_tmp"
+      # Without quotePath=false git writes names with accents as number codes.
+      git -C "$REPO_PATH" -c core.quotePath=false diff --diff-filter=d --name-only "$_base"..HEAD 2>/dev/null > "$_file_list_tmp"
     fi
     # If no base could be resolved, the run is incomplete — never fall back
     # to another branch or to the whole repository.
@@ -314,24 +359,34 @@ elif [ -d "$REPO_PATH" ]; then
       fi
       printf '%s: cannot resolve diff base (%s). Run is incomplete.\n' "$SCRIPT_NAME" "$_resolved" >&2
       printf '%s: set ci_cd.promotion_chain[0].branch in project config, or create that branch on origin or locally.\n' "$SCRIPT_NAME" >&2
-      # Write an incomplete manifest and exit 2.
-      mkdir -p "$EVIDENCE_DIR"
-      manifest="$(jq -nc \
-        --argjson version 1 \
-        --arg story "$STORY_KEY" \
-        --arg run_id "$RUN_ID" \
-        --arg head_sha "$head_sha" \
-        '{version: $version, story: $story, run_id: $run_id, head_sha: $head_sha,
-          enabled: true, complete: false, adapters: []}')"
-      _tmp="$(mktemp "$EVIDENCE_DIR/evidence-manifest.json.XXXXXX")"
-      printf '%s\n' "$manifest" > "$_tmp"
-      mv "$_tmp" "$EVIDENCE_DIR/evidence-manifest.json"
-      printf '%s\n' "$EVIDENCE_DIR/evidence-manifest.json"
-      exit 2
+      _stop_incomplete "cannot resolve the diff base ($_resolved)"
     fi
   else
     find "$REPO_PATH" -type f 2>/dev/null | sed "s|^${REPO_PATH}/||" > "$_file_list_tmp"
   fi
+fi
+
+# ---------------------------------------------------------------------------
+# A listed file that does not exist would be left out of the scan without a
+# message, so it stops the run. That is also what happens to a name with a
+# quote, a tab or a line break: git writes it in quotes, and no file has that
+# name. A link without a target exists.
+# ---------------------------------------------------------------------------
+_gone=""
+_gone_count=0
+while IFS= read -r _line || [ -n "$_line" ]; do
+  [ -n "$_line" ] || continue
+  case "$_line" in /*) _path="$_line" ;; *) _path="$REPO_PATH/$_line" ;; esac
+  if [ -e "$_path" ] || [ -L "$_path" ]; then continue; fi
+  _gone_count=$((_gone_count + 1))
+  [ "$_gone_count" -gt 10 ] || _gone="${_gone:+$_gone, }$_line"
+done < "$_file_list_tmp"
+if [ "$_gone_count" -gt 0 ]; then
+  [ "$_gone_count" -le 10 ] || _gone="$_gone, ..."
+  _gone="$_gone_count listed files do not exist: $_gone"
+  printf '%s: HALT — %s\n' "$SCRIPT_NAME" "$_gone" >&2
+  printf '  remediation: restore the files or commit their deletion; rename a file whose name holds a quote, a backslash, a tab or a line break\n' >&2
+  _stop_incomplete "$_gone"
 fi
 
 # ---------------------------------------------------------------------------
@@ -439,8 +494,13 @@ export SEMGREP_EXTRA_RULE_CONFIGS="$_extra_rule_configs"
 # Collect evidence: run each adapter from the repo directory.
 # ---------------------------------------------------------------------------
 mkdir -p "$EVIDENCE_DIR"
+# Adapters write here, so a result of an earlier run is never taken for theirs.
+_new_dir="$(mktemp -d "$EVIDENCE_DIR/.new-XXXXXX")"
 adapters_json="[]"
 all_complete=true
+_record="$(mktemp -t scanner-record-XXXXXX)"
+_probe_err="$(mktemp -t scanner-detail-XXXXXX)"
+_cleanup_files+=("$_record" "$_probe_err")
 
 for _adapter_name in "${_scanner_set[@]}"; do
   # Resolve adapter directory.
@@ -458,12 +518,15 @@ for _adapter_name in "${_scanner_set[@]}"; do
   _category="$(jq -r '.category // ""' "$_adapter_dir/adapter.json" 2>/dev/null)" || _category=""
 
   # Fragment output file.
-  _frag_file="$EVIDENCE_DIR/${_adapter_name}.json"
+  _frag_file="$_new_dir/${_adapter_name}.json"
 
   # Run the probe with --output passthrough, from the repo directory.
+  # The adapter writes the tool's exit code, error output and scan details to
+  # _record.
   _probe_json=""
   _probe_rc=0
-  if _probe_json="$(cd "$REPO_PATH" && "$PROBE" --adapter-dir "$_adapter_dir" --file-list "$_file_list_tmp" \
+  : > "$_record"
+  if _probe_json="$(cd "$REPO_PATH" && GAIA_SCANNER_RECORD_OUT="$_record" "$PROBE" --adapter-dir "$_adapter_dir" --file-list "$_file_list_tmp" \
                      --runtime-profile "$_runtime_profile" --output "$_frag_file" 2>/dev/null)"; then
     _probe_rc=0
   else
@@ -494,6 +557,14 @@ for _adapter_name in "${_scanner_set[@]}"; do
     fi
   fi
 
+  # A fragment that says passed without a readable report is a failed scan,
+  # also when the adapter is a project's own copy of an older version.
+  if [ -f "$_frag_file" ] && [ "$_state" = "available" ] \
+     && ! scanner_fragment_proven "$_adapter_name" "$_frag_file"; then
+    _state="ran_and_errored"
+    _failure_kind="no_valid_report"
+  fi
+
   # Mark findings outside the story's changed lines (before hashing).
   if [ -f "$_frag_file" ] && [ "$_state" = "available" ]; then
     _mark_in_diff "$_frag_file"
@@ -516,6 +587,19 @@ for _adapter_name in "${_scanner_set[@]}"; do
     _state="ran_and_errored"
     _failure_kind="missing_fragment"
   fi
+  if [ -f "$_frag_file" ]; then mv "$_frag_file" "$EVIDENCE_DIR/${_adapter_name}.json"; fi
+
+  # Why it failed, and how it scanned.
+  _error_json="null"
+  if [ "$_state" = "ran_and_errored" ]; then
+    _error_json="$(jq -c '.error // null' "$_record" 2>/dev/null)" || _error_json="null"
+    if [ -z "$_error_json" ] || [ "$_error_json" = "null" ]; then
+      printf '%s' "$_probe_json" | jq -r '.error_detail // ""' > "$_probe_err" 2>/dev/null || true
+      _detail="$(scanner_error_tail "$_probe_err")"
+      _error_json="$(jq -nc --arg d "${_detail:-$_failure_kind}" '{exit_code: null, detail: $d}')"
+    fi
+  fi
+  jq -e . "$_record" >/dev/null 2>&1 || printf 'null\n' > "$_record"
 
   # Completeness: available and not_applicable with valid fragment are complete.
   case "$_state" in
@@ -525,6 +609,9 @@ for _adapter_name in "${_scanner_set[@]}"; do
       printf '%s: HALT — adapter %s: state=%s' "$SCRIPT_NAME" "$_adapter_name" "$_state" >&2
       if [ "$_failure_kind" != "null" ] && [ -n "$_failure_kind" ]; then
         printf ', failure_kind=%s' "$_failure_kind" >&2
+      fi
+      if [ "$_error_json" != "null" ]; then
+        printf ' — %s' "$(printf '%s' "$_error_json" | jq -r '.detail')" >&2
       fi
       printf '\n' >&2
       printf '  remediation: install %s, set brownfield.tools.runner: docker, change tools.<category>.provider, or turn scanner-first off with review.scanner_first_enabled: false\n' "$_adapter_name" >&2
@@ -540,6 +627,8 @@ for _adapter_name in "${_scanner_set[@]}"; do
     --arg sr "$_skip_reason" \
     --arg frag "$_frag_basename" \
     --arg sha "$_frag_sha256" \
+    --argjson error "$_error_json" \
+    --slurpfile record "$_record" \
     '. + [{
       name: $name,
       category: $category,
@@ -547,7 +636,9 @@ for _adapter_name in "${_scanner_set[@]}"; do
       failure_kind: (if $fk == "null" or $fk == "" then null else $fk end),
       skip_reason: (if $sr == "null" or $sr == "" then null else $sr end),
       fragment: (if $frag == "" then null else $frag end),
-      sha256: (if $sha == "" then null else $sha end)
+      sha256: (if $sha == "" then null else $sha end),
+      error: $error,
+      scan: ($record[0].scan? // null)
     }]')"
 done
 

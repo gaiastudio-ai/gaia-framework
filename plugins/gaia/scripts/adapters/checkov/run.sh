@@ -41,6 +41,13 @@ EOF
   esac
 done
 
+# Shared check: did the scanner finish and leave a valid report?
+_check_lib="$(cd "$(dirname "$0")" && pwd)/../../lib/scanner-report-check.sh"
+[ -r "$_check_lib" ] || _check_lib="${GAIA_SCANNER_REPORT_LIB:-}"
+[ -r "$_check_lib" ] || { echo "run.sh: scanner-report-check.sh not found" >&2; exit 1; }
+# shellcheck source=SCRIPTDIR/../../lib/scanner-report-check.sh
+. "$_check_lib"
+
 [ -n "$INPUT" ] || { echo "run.sh: --input required" >&2; exit 1; }
 [ -r "$INPUT" ] || { echo "run.sh: input file not readable: $INPUT" >&2; exit 1; }
 
@@ -56,14 +63,14 @@ fi
 
 _run_native() {
   if ! command -v checkov >/dev/null 2>&1; then
-    echo "run.sh: checkov not found on PATH" >&2
-    exit 127
+    echo "checkov not found on PATH" >&2
+    return 127
   fi
   local args=(--soft-fail --output json --no-guide --download-external-modules false)
   for t in "${TARGETS[@]}"; do
     args+=(-f "$t")
   done
-  checkov "${args[@]}" 2>/dev/null
+  checkov "${args[@]}"
 }
 
 _run_docker() {
@@ -75,17 +82,28 @@ _run_docker() {
   local code_root; code_root="$(pwd)"
   docker run --rm --network=none \
     -v "${code_root}:/workspace:ro" \
-    "$image" "${args[@]}" 2>/dev/null
+    "$image" "${args[@]}"
 }
+
+REPORT_TMP="$(mktemp -t checkov-report-XXXXXX)"
+ERR_TMP="$(mktemp -t checkov-err-XXXXXX)"
+trap 'rm -f "$REPORT_TMP" "$ERR_TMP" 2>/dev/null || true' EXIT
 
 rc=0
 case "$RUNTIME_PROFILE" in
-  container) raw="$(_run_docker)" || rc=$? ;;
-  *)         raw="$(_run_native)" || rc=$? ;;
+  container) _run_docker > "$REPORT_TMP" 2> "$ERR_TMP" || rc=$? ;;
+  *)         _run_native > "$REPORT_TMP" 2> "$ERR_TMP" || rc=$? ;;
 esac
+# Exit 0 without a valid report is a failed scan, not a clean one.
+scanner_judge checkov "$rc" "$REPORT_TMP" || true
+problem="$SCANNER_PROBLEM"
+raw="$(cat "$REPORT_TMP")"
+
+to_map="$raw"
+[ "$SCANNER_NO_REPORT" = "false" ] || to_map=""
 
 # Map checkov JSON into findings[].
-findings="$(printf '%s' "$raw" | jq -c '
+findings="$(printf '%s' "$to_map" | jq -c '
   def map_sev: if . == "CRITICAL" then "critical"
                elif . == "HIGH" then "high"
                elif . == "MEDIUM" then "medium"
@@ -100,15 +118,30 @@ findings="$(printf '%s' "$raw" | jq -c '
       source: "checkov"
     }
   ]
-' 2>/dev/null)" || findings="[]"
-[ -n "$findings" ] || findings="[]"
+' 2>/dev/null)" || findings=""
+if [ -z "$findings" ]; then
+  findings="[]"
+  [ -n "$problem" ] || problem="exit $rc, the findings in the report cannot be read"
+fi
+
+detail=""
+exit_rc=0
+if [ -n "$problem" ]; then
+  detail="$(scanner_detail "$problem" "$ERR_TMP")"
+  exit_rc="$rc"
+  [ "$exit_rc" -ne 0 ] || exit_rc=1
+  echo "run.sh: checkov: $detail" >&2
+fi
+scanner_record "$rc" "$detail"
 
 fragment="$(jq -nc \
   --arg name "checkov" \
-  --argjson rc "$rc" \
   --argjson findings "$findings" \
   --arg raw "$raw" \
-  '{name: $name, status: (if $rc == 0 then "passed" else "errored" end), findings: $findings, raw: $raw}')"
+  --argjson rc "$exit_rc" \
+  --arg err "$detail" \
+  '{name: $name, status: (if $rc == 0 then "passed" else "errored" end), findings: $findings, raw: $raw}
+   + (if $err == "" then {} else {error_detail: $err} end)')"
 
 if [ -n "$OUTPUT" ]; then
   printf '%s\n' "$fragment" > "$OUTPUT"
@@ -116,4 +149,4 @@ else
   printf '%s\n' "$fragment"
 fi
 
-exit "$rc"
+exit "$exit_rc"
