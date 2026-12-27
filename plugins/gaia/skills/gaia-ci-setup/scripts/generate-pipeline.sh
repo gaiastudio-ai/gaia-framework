@@ -630,17 +630,38 @@ def esc: gsub("[|]";"\\|") | gsub("\r";" ") | gsub("\n";" ") | gsub("[`]";"\\`")
 
 def has_expr: test("\\$\\{\\{");
 
-def is_pure_expr:
-  gsub("\\$\\{\\{[^}]*\\}\\}";"") | gsub("\\s";"") | length == 0;
+# One ${{ }} expression.  Quoted text inside it may contain braces.
+def expr_re: "\\$\\{\\{(?:'[^']*'|[^'])*?\\}\\}";
 
-def has_nonmatrix_expr:
-  gsub("\\$\\{\\{\\s*matrix\\.[^}]*\\}\\}";"") | test("\\$\\{\\{");
+# Check-name patterns are strings with two wildcard characters:
+#   \u0001  an expression that cannot be resolved here; it may be empty
+#   \u0002  text that is only known in the run (matrix values, inner job names)
+def to_pattern:
+  gsub(expr_re; "\u0001") | gsub("\\$\\{\\{[\\s\\S]*"; "\u0001");
+
+def is_literal: test("[\u0001\u0002]") | not;
+
+def re_esc: gsub("(?<c>[\\\\.^$|?*+(){}\\[\\]])"; "\\" + .c);
+
+# Names are compared without outer and repeated spaces.
+def squash: gsub("\\s+"; " ") | gsub("^ | $"; "");
+
+# matches_pattern($p) -- the check name in . fits the pattern as a whole.
+def matches_pattern($p):
+  ($p | squash | re_esc |
+   # An empty expression also leaves one of the spaces around it, or none.
+   gsub("(?<a> ?)\u0001+(?<b> ?)"; "(?:" + .a + ".+" + .b + "| ?)") |
+   gsub("\u0002"; ".+") | "^" + . + "$") as $re |
+  squash | test($re);
 
 def env_name:
   if type == "string" then .
   elif type == "object" then (.name // "unknown" | tostring)
   else "unknown"
   end;
+
+# A list, or one value written without a list, as text.
+def name_list: if type == "array" then map(tostring) | join(", ") else tostring end;
 
 def trigger_desc:
   if . == null then "unknown"
@@ -652,9 +673,9 @@ def trigger_desc:
      if $c == null or $c == true then $e
      elif ($c | type) == "object" then
        ([$e] +
-        (if $c.branches then ["[" + ($c.branches | map(tostring) | join(", ")) + "]"]
+        (if $c.branches then ["[" + ($c.branches | name_list) + "]"]
          else [] end) +
-        (if $c.tags then ["tags: " + ($c.tags | map(tostring) | join(", "))]
+        (if $c.tags then ["tags: " + ($c.tags | name_list)]
          else [] end) +
         (if ($c | has("paths")) or ($c | has("paths-ignore")) then ["(path-filtered)"]
          else [] end)
@@ -666,83 +687,89 @@ def trigger_desc:
 def word_match(w):
   [splits("[^a-zA-Z0-9]+") | select(length > 0)] | map(ascii_downcase) | any(. == w or . == (w + "s"));
 
-# Static matrix cross product (dimensions only, no include/exclude).
-def cross_product:
-  . as $m |
-  [keys[] | select(. != "include" and . != "exclude")] as $dims |
-  if ($dims | length) == 0 then [{}]
-  else
-    reduce $dims[] as $d ([{}];
-      . as $cur |
-      [$m[$d] | if type == "array" then .[] else . end | tostring] as $vs |
-      [$cur[] as $c | $vs[] as $v | $c + {($d): $v}]
-    )
-  end;
+# A matrix value as GitHub writes it in a check name (3.10 is the number 3.1).
+def matrix_value: if type == "number" then . + 0 | tostring else tostring end;
+
+# A matrix whose combinations can be read from the file: only lists of plain,
+# non-empty values, no expression, no include or exclude.
+def is_static_matrix:
+  type == "object" and length > 0 and (tostring | has_expr | not) and
+  (has("include") or has("exclude") | not) and
+  all(.[]; type == "array" and length > 0 and
+    all(.[]; . != "" and (type == "string" or type == "number" or type == "boolean")));
+
+# Every combination as a list of {key, value}, in the written order: GitHub
+# joins the values in that order.
+def combinations_in_order:
+  reduce to_entries[] as $d ([[]];
+    [.[] as $c | $d.value[] as $v | $c + [{key: $d.key, value: ($v | matrix_value)}]]);
 
 # Substitute matrix variables in a template string.
 def subst_matrix($combo):
-  reduce ($combo | to_entries[]) as $e (.;
-    gsub("\\$\\{\\{\\s*matrix\\." + $e.key + "\\s*\\}\\}"; $e.value)
-  );
+  reduce $combo[] as $e (.;
+    gsub("\\$\\{\\{\\s*matrix\\." + ($e.key | re_esc) + "\\s*\\}\\}"; $e.value));
 
-# Build a regex from a name template for matching required check names.
-# Check whether a candidate check name matches a template.
-# Template: a name containing ${{ }} expressions.  Literal parts must
-# appear in order inside the candidate.
-# template_match — verify ALL literal parts appear in order,
-# each expression matching at least one character.
-def template_match($candidate):
-  gsub("\\$\\{\\{[^}]*\\}\\}"; "\u0001") | split("\u0001") |
-  . as $parts |
-  if ($parts | length) <= 1 then $candidate == ($parts | join(""))
-  else
-    # Walk through parts left-to-right, consuming the candidate.
-    # Each expression placeholder must consume >= 1 character.
-    ($parts | length) as $n |
-    reduce range($n) as $i ({ok: true, pos: 0};
-      if .ok | not then .
-      elif $i == 0 then
-        # First part: candidate must start with it.
-        if ($candidate | startswith($parts[0])) then
-          .pos = ($parts[0] | length)
-        else .ok = false end
-      elif $i == ($n - 1) then
-        # Last part: remaining candidate must end with it,
-        # and the expression before it consumed >= 1 char.
-        ($candidate | length) as $clen |
-        ($parts[$i] | length) as $plen |
-        if ($clen - .pos) >= ($plen + 1) and
-           ($candidate[($clen - $plen):] == $parts[$i]) then
-          .pos = $clen
-        else .ok = false end
-      else
-        # Middle part: find it in the remaining candidate after consuming >= 1 char.
-        (.pos + 1) as $search_from |
-        ($candidate[$search_from:] | index($parts[$i])) as $found |
-        if $found == null then .ok = false
-        else .pos = ($search_from + $found + ($parts[$i] | length))
-        end
-      end
-    ) | .ok
-  end;
+# Texts that are evaluated as expressions: every ${{ }} and every "if".
+def expressions:
+  [.. | strings | scan(expr_re)] +
+  [.. | objects | select(has("if")) | .["if"] | select(type == "string")];
 
 # Extract secret names from expression contexts only.
 def extract_secrets:
-  [.. | strings | [scan("\\$\\{\\{([^}]*)\\}\\}")] | .[] | .[0]] as $exprs |
-  [.. | objects | select(has("if")) | .["if"] |
-   select(type == "string")] as $ifs |
-  [($exprs + $ifs)[] |
+  [expressions[] |
    ([scan("(?<![a-zA-Z0-9_])secrets\\.([A-Za-z_][A-Za-z0-9_]*)") | .[0]] +
     [scan("(?<![a-zA-Z0-9_])secrets\\[\\s*['\"]([^'\"]+)['\"]\\s*\\]") | .[0]]) | .[]
   ] | unique;
 
+# Whether a secret is used by a name that is not in the file, such as
+# secrets[matrix.name] or toJSON(secrets).
+def has_computed_secret:
+  any(expressions[];
+    gsub("\\[\\s*['\"][^'\"]*['\"]\\s*\\]"; ".name") | gsub("'[^']*'"; "") |
+    test("(?<![a-zA-Z0-9_.-])secrets(?!\\s*\\.\\s*[A-Za-z_]|[a-zA-Z0-9_-])"));
+
 # ---- Process a single workflow into a model ---------------------------------
+def trigger_names:
+  if type == "string" then [.]
+  elif type == "array" then map(tostring)
+  elif type == "object" then keys
+  else [] end;
+
+# The checks of one job: {label, runner, own, sure, maybe}.
+#   own    pattern of the job's own name
+#   sure   patterns of the check names it reports
+#   maybe  patterns of names it may report instead; a match decides nothing
+def job_checks($name; $runner; $matrix; $reusable):
+  (if $matrix == null then
+     [{label: $name, runner: $runner, own: ($name | to_pattern), maybe: []}]
+   elif ($matrix | is_static_matrix) then
+     [$matrix | combinations_in_order[] as $combo |
+      (if ($name | has_expr) then ($name | subst_matrix($combo))
+       else $name + " (" + ([$combo[].value] | join(", ")) + ")" end) as $n |
+      {label: $n, runner: ($runner | subst_matrix($combo)), own: ($n | to_pattern),
+       # A skipped job reports its name without the values.  GitHub shortens
+       # long matrix names.
+       maybe: ([$name] +
+               (if ($n | length) > 100 then [($n | .[0:90] | to_pattern) + "\u0002"] else [] end))}]
+   elif ($name | has_expr) then
+     [{label: $name, runner: $runner, own: ($name | to_pattern), maybe: []}]
+   else
+     # Without any value to show, the name stays as it is.  A long name is
+     # shortened, so the closing bracket may be missing.
+     [{label: $name, runner: $runner, own: ($name + " (\u0002)"),
+       maybe: [$name, $name + " (\u0002"]}]
+   end) |
+  map(if $reusable then
+        # A skipped caller reports only its own name.
+        .maybe += [.own] | .sure = [.own + " / \u0002"]
+      else .sure = [.own] end);
+
 def process_workflow:
   if .error then
     { file, rel, name: .file,
       triggers: "unknown (parse error)",
       jobs: [], secrets: [], error: .error }
-  elif .data == null or (.data | type) != "object" or (.data | has("jobs") | not) then
+  elif .data == null or (.data | type) != "object" or (.data.jobs | type) != "object" then
     { file, rel,
       name: (if .data and (.data | type) == "object" then (.data.name // .file | tostring)
              else .file end),
@@ -751,167 +778,100 @@ def process_workflow:
   else
     .data as $d | .file as $file | .rel as $rel |
     ($d.name // $file | tostring) as $wf_name |
-    ($d.on | trigger_desc) as $triggers |
+    ($d.on | trigger_names) as $on |
 
     [($d.jobs // {}) | to_entries[] |
-     .key as $jid | .value as $j |
-     ($j.name // $jid | tostring) as $jname |
+     .key as $jid | (.value | if type == "object" then . else {} end) as $j |
+     ($j.name // "" | matrix_value | if . == "" then $jid else . end) as $jname |
      ($j."runs-on" // "unknown" | tostring) as $runner |
-     ($j."timeout-minutes" // "unknown" | tostring) as $timeout |
-     ($j.environment | env_name) as $env |
-     ($j.uses // null) as $uses |
-     ($j.secrets // null) as $scfg |
-     ($j.strategy.matrix // null) as $matrix |
-
-     if $uses != null then
-       { id: $jid, name: $jname, runner: $runner, timeout: $timeout,
-         environment: $env, type: "reusable",
-         caller_job_name: $jname,
-         check_names: [], secrets_inherit: ($scfg == "inherit") }
-     elif $matrix != null then
-       if ($matrix | type) != "object" or ($matrix | tostring | has_expr) then
-         # Dynamic matrix
-         { id: $jid, name: $jname, runner: $runner, timeout: $timeout,
-           environment: $env,
-           type: (if ($jname | is_pure_expr) then "pure-expression"
-                  elif ($jname | has_expr) then "template"
-                  else "dynamic-plain" end),
-           check_names: [], secrets_inherit: ($scfg == "inherit") }
-       elif ($matrix | has("include")) or ($matrix | has("exclude")) then
-         # include/exclude present
-         { id: $jid, name: $jname, runner: $runner, timeout: $timeout,
-           environment: $env,
-           type: (if ($jname | is_pure_expr) then "pure-expression"
-                  elif ($jname | has_expr) then "template"
-                  else "dynamic-plain" end),
-           check_names: [], secrets_inherit: ($scfg == "inherit") }
-       elif ($matrix | to_entries | map(select(.key != "include" and .key != "exclude")) |
-             any(.value | type == "array" and any(type == "object" or type == "array"))) then
-         # Dimension values contain objects or lists -> dynamic.
-         { id: $jid, name: $jname, runner: $runner, timeout: $timeout,
-           environment: $env,
-           type: (if ($jname | is_pure_expr) then "pure-expression"
-                  elif ($jname | has_expr) then "template"
-                  else "dynamic-plain" end),
-           check_names: [], secrets_inherit: ($scfg == "inherit") }
-       else
-         # Static matrix
-         ($matrix | cross_product) as $combos |
-         { id: $jid, name: $jname, runner: $runner, timeout: $timeout,
-           environment: $env, type: "static-matrix",
-           check_names: [$combos[] | . as $combo |
-             if ($jname | has_expr) then
-               if ($jname | has_nonmatrix_expr) then
-                 { name: ($jname | subst_matrix($combo)),
-                   type: "template",
-                   runner: ($runner | subst_matrix($combo)),
-                   timeout: $timeout }
-               else
-                 { name: ($jname | subst_matrix($combo)),
-                   type: "exact",
-                   runner: ($runner | subst_matrix($combo)),
-                   timeout: $timeout }
-               end
-             else
-               { name: ($jname + " (" + ([$combo | to_entries[] | .value] | join(", ")) + ")"),
-                 type: "exact",
-                 runner: ($runner | subst_matrix($combo)),
-                 timeout: $timeout }
-             end
-           ],
-           secrets_inherit: ($scfg == "inherit") }
-       end
-     else
-       # No matrix
-       if ($jname | has_expr) then
-         { id: $jid, name: $jname, runner: $runner, timeout: $timeout,
-           environment: $env,
-           type: (if ($jname | is_pure_expr) then "pure-expression"
-                  else "template" end),
-           check_names: [], secrets_inherit: ($scfg == "inherit") }
-       else
-         { id: $jid, name: $jname, runner: $runner, timeout: $timeout,
-           environment: $env, type: "exact",
-           check_names: [{ name: $jname, type: "exact",
-                           runner: $runner, timeout: $timeout }],
-           secrets_inherit: ($scfg == "inherit") }
-       end
-     end
+     ($j.uses != null) as $reusable |
+     ($j.strategy | if type == "object" then .matrix
+                    elif . == null then null
+                    else "unreadable" end) as $matrix |
+     { id: $jid, name: $jname, uses: $j.uses, reusable: $reusable,
+       timeout: ($j."timeout-minutes" // "unknown" | tostring),
+       environment: ($j.environment | env_name),
+       secrets_inherit: ($j.secrets == "inherit"),
+       checks: job_checks($jname; $runner; $matrix; $reusable) }
     ] as $jobs |
-    ($d | extract_secrets) as $secrets |
     { file: $file, rel: $rel, name: $wf_name,
-      triggers: $triggers,
-      jobs: $jobs, secrets: $secrets }
+      triggers: ($d.on | trigger_desc),
+      called: ($on | any(. == "workflow_call")),
+      direct: ($on == [] or ($on | any(. != "workflow_call"))),
+      jobs: $jobs, secrets: ($d | extract_secrets),
+      secrets_computed: ($d | has_computed_secret) }
   end;
 
-# ---- Two-pass required-check classification ---------------------------------
+# ---- Workflows that other workflows call ------------------------------------
 
-# Collect all exact check names from all workflows (pass 1).
-def all_exact_names($wfs):
-  [$wfs[] | .jobs[] |
-   if .type == "static-matrix" then .check_names[] | select(.type == "exact") | .name
-   elif .type == "exact" then .check_names[] | .name
-   else empty end];
+# Name patterns of the jobs in this repository that call workflow $rel.  A
+# caller in a called workflow has its own callers in front.  Deeper chains than
+# $depth are left to the "any caller" pattern in with_callers.
+def caller_patterns($wfs; $rel; $depth):
+  [$wfs[] as $w | $w.jobs[] | select(.uses == "./" + $rel) | .checks[].own as $own |
+   (if $w.direct then $own else empty end),
+   (if $w.called and $depth > 0 then
+      caller_patterns($wfs; $w.rel; $depth - 1)[] + " / " + $own
+    else empty end)
+  ] | unique;
 
-# Classify a single check name against required checks.
-# consumed: array of names already matched by exact jobs.
-# Classify a job against required checks.  Returns {status, matched_names}.
-# matched_names: names consumed by this job (for the unmatched-checks filter).
-def classify($name; $type; $rcs; $consumed; $caller_job_name):
-  if ($rcs | length) == 0 then {status: "unknown", matched_names: []}
+# In a workflow started by workflow_call, a job reports as "<caller> / <job>".
+# Then settle for each check whether a missing match proves anything:
+#   open   a part of the name is an unresolved expression
+def with_callers($wfs):
+  . as $w |
+  (if .called then caller_patterns($wfs; .rel; 4) else [] end) as $callers |
+  .jobs |= map(.checks |= map(
+    .sure as $s | .maybe as $m |
+    .sure = ((if $w.direct then $s else [] end) + [$callers[] + " / " + $s[]]) |
+    .maybe = ((if $w.direct then $m else [] end) + [$callers[] + " / " + $m[]] +
+              (if $w.called then ["\u0002 / " + ($s + $m)[]] else [] end)) |
+    .open = any(.sure[], .own; test("\u0001")) |
+    # A name that is nothing but expressions fits every check.
+    if .own | test("\\p{L}|\\p{N}") then . else .maybe += .sure | .sure = [] end |
+    .suffix = ((if $s[0] != .own then " (inner names unknown)"
+                elif .own | is_literal then ""
+                else " (check names unknown until run)" end) +
+               (if $w.direct then "" else " (reported under the calling job)" end))));
+
+# ---- Required-check classification -------------------------------------------
+
+# Classify one check of a job against the required checks.
+# $consumed: required names that some job reports under exactly that name.
+# Returns {status, matched, possible}: the required names this check accounts
+# for, and those it may account for.
+# "non-blocking" is written only when no required name can belong to the check.
+def classify($check; $reusable; $rcs; $consumed):
+  if ($rcs | length) == 0 then {status: "unknown", matched: [], possible: []}
   else
     reduce $rcs[] as $rc (
-      { result: [], unknown_branches: [], matched: [] };
+      { result: [], unknown_branches: [], matched: [], possible: [] };
 
       if $rc.state == "none" then
         .result += ["non-blocking (" + $rc.branch + ")"]
       elif $rc.state == "unknown" then
         .unknown_branches += [$rc.branch]
       else
-        if $type == "exact" then
-          if ($rc.names | any(. == $name)) then
-            .result += ["blocking (" + $rc.branch + ")"] |
-            .matched += [$name]
-          else
-            .result += ["non-blocking (" + $rc.branch + ")"]
-          end
-        elif $type == "reusable" then
-          ($rc.names | map(select(startswith($caller_job_name + " / ")))) as $rm |
-          if ($rm | length) > 0 then
-            .result += ["blocking (" + $rc.branch + ", name-pattern match)"] |
-            .matched += $rm
-          else
-            .result += ["non-blocking (" + $rc.branch + ")"]
-          end
-        elif $type == "pure-expression" then
-          if ($rc.names | all(. as $n | $consumed | any(. == $n))) then
-            .result += ["non-blocking (" + $rc.branch + ")"]
-          else
-            .unknown_branches += [$rc.branch]
-          end
-        elif $type == "template" then
-          ($rc.names - $consumed) as $remaining |
-          ($remaining | map(. as $check | select($name | template_match($check)))) as $tm |
-          if ($tm | length) > 0 then
-            .result += ["blocking (" + $rc.branch + ", name-pattern match: " + $tm[0] + ")"] |
-            .matched += $tm
-          else
-            .result += ["non-blocking (" + $rc.branch + ")"]
-          end
-        elif $type == "dynamic-plain" then
-          # Match required names with prefix "name (" and suffix ")".
-          ($rc.names - $consumed) as $remaining |
-          ($remaining | map(. as $check |
-            select(($check | startswith($name + " (")) and
-                   ($check | endswith(")"))))) as $dm |
-          if ($dm | length) > 0 then
-            .result += ["blocking (" + $rc.branch + ", name-pattern match: " + $dm[0] + ")"] |
-            .matched += $dm
-          else
-            .result += ["non-blocking (" + $rc.branch + ")"]
-          end
-        else
+        ($rc.names - $consumed) as $remaining |
+        [$rc.names[] | select(squash as $n | $check.sure | any(is_literal and squash == $n))] as $exact |
+        [(if $reusable then $rc.names else $remaining end)[] |
+         select(. as $n | any($check.sure[]; . as $p | $n | matches_pattern($p)))] as $fit |
+        # The "any caller" pattern is only for names that no job explains.
+        [$rc.names[] | . as $n | ($consumed | any(. == $n)) as $explained |
+         select(any($check.maybe[];
+                    (($explained and startswith("\u0002")) | not) and
+                    (. as $p | $n | matches_pattern($p))))] as $possible |
+        .possible += $possible |
+        if ($exact | length) > 0 then
+          .result += ["blocking (" + $rc.branch + ")"] | .matched += $exact
+        elif ($fit | length) > 0 then
+          .result += ["blocking (" + $rc.branch + ", name-pattern match" +
+                      (if $reusable then "" else ": " + $fit[0] end) + ")"] |
+          .matched += $fit
+        elif $check.open or ($possible | length) > 0 then
           .unknown_branches += [$rc.branch]
+        else
+          .result += ["non-blocking (" + $rc.branch + ")"]
         end
       end
     ) |
@@ -939,73 +899,39 @@ def classify($name; $type; $rcs; $consumed; $caller_job_name):
        if (.result | all(startswith("non-blocking"))) then "non-blocking"
        else .result | join(", ") end
      else "unknown" end) as $status |
-    {status: $status, matched_names: (.matched | unique)}
+    {status: $status, matched: .matched, possible: .possible}
   end;
 
-# ---- Build rows + collect matched names for a workflow section ---------------
-# Returns {rows: "...", matched: [...]}.
+# ---- Rows of a workflow section ---------------------------------------------
+# Returns {rows, matched, possible}.
 def job_data($wf; $rcs; $consumed):
-  reduce ($wf.jobs[]) as $job ({rows: [], matched: []};
-    if $job.type == "static-matrix" then
-      reduce ($job.check_names[]) as $cn (.;
-        classify($cn.name; $cn.type; $rcs; $consumed; "") as $c |
-        .rows += ["| " + ($cn.name | esc) + " | " + ($job.id | esc) + " | " +
-                  ($c.status | esc) + " | " + ($cn.runner | esc) + " | " +
-                  ($cn.timeout | esc) + " |"] |
-        .matched += $c.matched_names
-      )
-    elif $job.type == "reusable" then
-      classify($job.name; "reusable"; $rcs; $consumed; $job.caller_job_name) as $c |
-      .rows += ["| " + ($job.name | esc) + " (inner names unknown) | " + ($job.id | esc) +
-                " | " + ($c.status | esc) + " | " + ($job.runner | esc) + " | " +
-                ($job.timeout | esc) + " |"] |
-      .matched += $c.matched_names
-    elif $job.type == "exact" then
-      $job.check_names[0] as $cn |
-      classify($cn.name; "exact"; $rcs; $consumed; "") as $c |
-      .rows += ["| " + ($cn.name | esc) + " | " + ($job.id | esc) + " | " +
-                ($c.status | esc) + " | " + ($cn.runner | esc) + " | " +
-                ($cn.timeout | esc) + " |"] |
-      .matched += $c.matched_names
-    elif $job.type == "dynamic-plain" then
-      classify($job.name; "dynamic-plain"; $rcs; $consumed; "") as $c |
-      .rows += ["| " + ($job.name | esc) + " (check names unknown until run) | " +
-                ($job.id | esc) + " | " + ($c.status | esc) + " | " +
-                ($job.runner | esc) + " | " + ($job.timeout | esc) + " |"] |
-      .matched += $c.matched_names
-    else
-      classify($job.name; $job.type; $rcs; $consumed; "") as $c |
-      (if $job.type == "template" or $job.type == "pure-expression" then
-         " (check names unknown until run)" else "" end) as $suffix |
-      .rows += ["| " + ($job.name | esc) + $suffix + " | " + ($job.id | esc) +
-                " | " + ($c.status | esc) + " | " + ($job.runner | esc) + " | " +
-                ($job.timeout | esc) + " |"] |
-      .matched += $c.matched_names
-    end
-  ) | {rows: (.rows | join("\n")), matched: (.matched | unique)};
+  reduce ($wf.jobs[] | . as $job | .checks[] | {job: $job, check: .}) as $r (
+    {rows: [], matched: [], possible: []};
+    classify($r.check; $r.job.reusable; $rcs; $consumed) as $c |
+    .rows += ["| " + ($r.check.label | esc) + $r.check.suffix + " | " + ($r.job.id | esc) +
+              " | " + ($c.status | esc) + " | " + ($r.check.runner | esc) + " | " +
+              ($r.job.timeout | esc) + " |"] |
+    .matched += $c.matched | .possible += $c.possible
+  ) | .rows |= join("\n");
 
 # ---- Stage-kind matching (whole words on name and id) -----------------------
 def stage_jobs($wfs; $word):
-  [$wfs[] | .jobs[] | . as $j |
-   if $j.type == "static-matrix" then
-     if ($j.id | word_match($word)) or ($j.name | word_match($word)) then
-       $j.check_names[] | .name
-     else empty end
-   else
-     if ($j.id | word_match($word)) or ($j.name | word_match($word)) then
-       $j.name
-     else empty end
-   end
+  [$wfs[] | .jobs[] |
+   select((.id | word_match($word)) or (.name | word_match($word))) | .checks[].label
   ] | unique | if length == 0 then ["unknown"] else . end |
   map(esc) | join(", ");
 
-# Unmatched required checks — a name is unmatched only if no job
-# of any type (exact, template, reusable, dynamic-plain) matches it.
-def unmatched_checks($rcs; $all_matched):
+# Unmatched required checks -- names that no job accounts for.  "no matching
+# job" is certain only when every file was read and no job may report the name.
+def unmatched_checks($rcs; $matched; $possible; $unread):
   [$rcs[] | select(.state == "known") |
-   .branch as $br | .names[] |
-   select(. as $n | $all_matched | any(. == $n) | not) |
-   "| " + (. | esc) + " | " + $br + " | no matching job |"
+   .branch as $br | .names[] | . as $n |
+   select($matched | any(. == $n) | not) |
+   "| " + esc + " | " + $br + " | " +
+   (if $possible | any(. == $n) then "unknown (a job whose check name is not certain may report it)"
+    elif $unread then "unknown (a workflow file could not be read)"
+    elif length >= 100 and endswith("...") then "unknown (shortened name)"
+    else "no matching job" end) + " |"
   ];
 
 # ---- Promotion chain -------------------------------------------------------
@@ -1039,12 +965,12 @@ def promo_section($pc):
 .promo_chain as $pc |
 .wf_list as $wl |
 
-[.workflows[] | process_workflow] as $wfs |
-all_exact_names($wfs) as $exact_names |
+[.workflows[] | process_workflow] as $read |
+[$read[] | if .error then . else with_callers($read) end] as $wfs |
 
-# Pass 1: find consumed names (exact matches against required checks).
-[($rcs[] | select(.state == "known") | .names[]) as $n |
- select($exact_names | any(. == $n)) | $n] | unique as $consumed |
+# Required names that some job reports under exactly that name.
+([$wfs[].jobs[].checks[].sure[] | select(is_literal) | squash] | unique) as $exact_names |
+([$rcs[].names[] | select(squash as $n | $exact_names | any(. == $n))] | unique) as $consumed |
 
 # Pipeline summary table.
 ([$wfs[] |
@@ -1053,7 +979,7 @@ all_exact_names($wfs) as $exact_names |
  ] | join("\n")) as $pipeline_summary |
 
 # Per-workflow sections + collect all matched names.
-(reduce ($wfs[]) as $wf ({sections: [], all_matched: $consumed};
+(reduce ($wfs[]) as $wf ({sections: [], matched: $consumed, possible: []};
   if $wf.error then
     .sections += ["\n### " + ($wf.name | esc) + " (" + ($wf.rel | esc) +
                   ")\n\nunknown (" + $wf.error + ")\n"]
@@ -1063,14 +989,13 @@ all_exact_names($wfs) as $exact_names |
                   ")\n\n| Check Name | Job ID | Status | Runner | Timeout |\n" +
                   "|------------|--------|--------|--------|--------|\n" +
                   $jd.rows + "\n"] |
-    .all_matched += $jd.matched
+    .matched += $jd.matched | .possible += $jd.possible
   end
 )) as $wf_result |
 ($wf_result.sections | join("\n")) as $wf_sections |
-($wf_result.all_matched | unique) as $all_matched |
 
-# Unmatched required checks (D: uses all_matched, not just exact).
-unmatched_checks($rcs; $all_matched) as $unmatched |
+unmatched_checks($rcs; $wf_result.matched; $wf_result.possible;
+                 ($wfs | any(.error != null))) as $unmatched |
 (if ($unmatched | length) > 0 then
   "\n### Required checks with no matching job\n\n" +
   "| Required Check | Branch | Status |\n" +
@@ -1089,6 +1014,12 @@ stage_jobs($wfs; "coverage") as $cov_jobs |
   (.secrets[] | "| " + (. | esc) + " | " + ($wf.rel | esc) + " |"),
   (if (.jobs | any(.secrets_inherit)) then
      "| (unknown) | " + ($wf.rel | esc) + " (inherited) |"
+   else empty end),
+  (if .secrets_computed then
+     "| (unknown) | " + ($wf.rel | esc) + " (computed name) |"
+   else empty end),
+  (if .error == "parse error" then
+     "| (unknown) | " + ($wf.rel | esc) + " (file could not be read) |"
    else empty end)
  ] | unique | join("\n")) as $secrets_rows |
 
