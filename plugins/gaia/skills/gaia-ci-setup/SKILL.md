@@ -88,9 +88,11 @@ When the checkout is a subdirectory of a non-git project root, `--project-root` 
 2. Extracts job names, check names (with static matrix expansion), triggers, runners, timeouts, secret references (by name only), and environment declarations.
 3. Classifies each job as blocking, non-blocking, or unknown per branch based on the required-checks input.
    - Matrix values keep the order written in the workflow, as in GitHub's check names.
-   - A name with an expression that only the run can resolve is matched as a pattern. Without a match its status is unknown, never non-blocking.
-   - A job that calls a reusable workflow matches required checks that start with its name (`<job> / `). Jobs in a workflow started by `workflow_call` are matched under the name of the calling job.
+   - Blocking is written only when a required check has exactly a name that the job reports.
+   - A name with an expression that only the run can resolve is unknown, never blocking or non-blocking. When a required check fits it as a pattern, the status names that check: `unknown (main, could be: deploy docs)`.
+   - A job that calls a reusable workflow of this repository reports one check per job of that workflow (`<job> / <inner job>`), and is compared with those names. When the called workflow cannot be read, such as one in another repository, a required check that starts with `<job> / ` makes the status unknown. Jobs in a workflow started by `workflow_call` are matched under the name of the calling job.
    - Non-blocking is written only when no required check on that branch can belong to the job.
+   - A required check that no job reports is listed as "no matching job". When a job with an uncertain name may report it, the list says unknown instead.
 4. Writes a single ci-setup.md that passes the existing finalize.sh checklist.
 
 ### Outputs
