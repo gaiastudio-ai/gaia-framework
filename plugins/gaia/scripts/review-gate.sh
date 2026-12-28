@@ -1334,8 +1334,8 @@ _assert_evidence_ran_tests() {
 
 # Refuse a PASSED when a listed .bats file has no executed test in the evidence,
 # unless a valid macOS CI record covers it. Called for all three test-execution
-# gates. When the story has no File List section or no .bats files in it, this
-# check does not fire (nothing to check). When the .bats file list cannot be
+# gates. When the story has no .bats files in its File List, this check does not
+# fire (nothing to check); without a File List section it prints a notice. When the .bats file list cannot be
 # determined (call fails), PASSED is refused.
 # Usage: _assert_listed_bats_files_executed <gate> <evidence> <story_file> <repo_path> <row_sha>
 # Sets _lbf_had_mac_records=true when a macOS record was used.
@@ -1386,6 +1386,9 @@ _assert_listed_bats_files_executed() {
       DELETED:*)
         # Proven: absent in the reviewed commit, present in its history.
         printf 'NOTICE: %s was deleted and was not checked\n' "${_lbf_line#DELETED:"$_lbf_tree"/}" >&2
+        continue ;;
+      NOTICE:*)
+        printf 'NOTICE: %s\n' "${_lbf_line#NOTICE:}" >&2
         continue ;;
       REFUSED:*)
         refused="${refused}${_lbf_line#REFUSED:}"$'\n'

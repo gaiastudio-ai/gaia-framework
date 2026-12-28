@@ -1256,6 +1256,262 @@ _qa_refused() {
   _err_has "NOTICE: tests/old.bats was deleted"
 }
 
+@test "path only in italics, as link text or in a sub-heading: skipped file refused" {
+  _make_project
+  _good_and_skipped
+  _config
+  for FILELIST_TEXT in \
+    '- _tests/skipped.bats_' '- *tests/skipped.bats*' '- _see tests/skipped.bats_, new' \
+    '- **_tests/skipped.bats_**' '- _tests/skipped.bats._' '- New:**tests/skipped.bats**' \
+    '- [tests/skipped.bats](#note)' '- [`tests/skipped.bats`](#note)' '- [tests/skipped.bats][1]' \
+    '- [_tests/skipped.bats_](#note)' '#### tests/skipped.bats' '#### New: `tests/skipped.bats`'; do
+    FILELIST_TEXT="- tests/good.bats
+$FILELIST_TEXT"
+    _story_line
+    _run_qa
+    [ "$status" -eq 0 ] || { echo "run failed for: $FILELIST_TEXT"; false; }
+    _qa_refused || { echo "not refused: $FILELIST_TEXT"; false; }
+    _err_has "tests/skipped.bats" || { echo "not named: $FILELIST_TEXT"; false; }
+  done
+}
+
+@test "link text and link target name one file once (control)" {
+  _make_project
+  _good_and_skipped
+  _config
+  FILELIST_TEXT='- [good.bats](tests/good.bats) and _tests/good.bats_'
+  _story_line
+  _list
+  [ "$output" = "$TREE/tests/good.bats" ]
+  _run_qa
+  _gate_update "QA Tests" "$(_qa_evidence)"
+  [ "$status" -eq 0 ]
+}
+
+@test "blanks before the File List heading: section is read, an indented heading does not end it" {
+  _make_project
+  _good_and_skipped
+  _config
+  _story tests/good.bats tests/skipped.bats
+  local pad
+  for pad in ' ' '  ' '   '; do
+    awk -v p="$pad" '/^ *### File List/ { sub(/^ */, p) } { print }' "$STORY" > "$STORY.new"
+    mv "$STORY.new" "$STORY"
+    grep -q "^$pad### File List" "$STORY"
+    _run_qa
+    _qa_refused
+    _err_has "tests/skipped.bats: all its tests were skipped"
+    _err_lacks "no File List section"
+  done
+  FILELIST_TEXT="$(printf -- '- tests/good.bats\n ## Later\n- tests/skipped.bats')"
+  _story_line
+  _list
+  _line_has 1 "$TREE/tests/skipped.bats"
+}
+
+@test "story without a File List section: gate prints a notice and does not refuse" {
+  _make_project
+  _good_and_skipped
+  _config
+  _story tests/good.bats
+  _run_qa
+  sed 's/^### File List/### Files Affected/' "$STORY" > "$STORY.new"
+  mv "$STORY.new" "$STORY"
+  _gate_update "QA Tests" "$(_qa_evidence)"
+  [ "$status" -eq 0 ]
+  _err_has "NOTICE: the story has no File List section"
+  [ "$(_row_status "QA Tests")" = "PASSED" ]
+}
+
+@test "bare file name in a remark: settled by exactly one listed path" {
+  _make_project
+  _good_and_skipped
+  _config
+  FILELIST_TEXT='- tests/good.bats (good.bats has one new test)'
+  _story_line
+  _run_qa
+  _gate_update "QA Tests" "$(_qa_evidence)"
+  [ "$status" -eq 0 ]
+  # The name before its path, and in a command.
+  FILELIST_TEXT="$(printf -- '- `scripts/a.sh`, see good.bats\n- `cd tests && bats good.bats`\n- tests/good.bats')"
+  _story_line
+  _list
+  [ "$output" = "$TREE/tests/good.bats" ]
+}
+
+@test "bare file name in a remark: the skipped file it names still refuses" {
+  _make_project
+  _good_and_skipped
+  _config
+  FILELIST_TEXT="$(printf -- '- tests/good.bats\n- tests/skipped.bats (skipped.bats needs docker)')"
+  _story_line
+  _run_qa
+  _qa_refused
+  _err_has "tests/skipped.bats: all its tests were skipped"
+}
+
+@test "bare file name of no listed path is refused" {
+  _make_project
+  _good_and_skipped
+  _config
+  FILELIST_TEXT='- tests/good.bats (see also skipped.bats)'
+  _story_line
+  _run_qa
+  _qa_refused
+  _err_has "skipped.bats: not found in the reviewed commit"
+}
+
+@test "bare file name that several files have is refused, listed or not" {
+  _make_project
+  mkdir -p "$TREE/tests/b"
+  _bats_file "$TREE/tests" "x" "  true"
+  _bats_file "$TREE/tests/b" "x" "  true"
+  _bats_file "$TREE/tests" "y" "  true"
+  cp "$TREE/tests/y.bats" "$TREE/tests/b/my y.bats"
+  _commit base
+  _config
+  # Two listed paths have the name.
+  FILELIST_TEXT="$(printf -- '- tests/x.bats\n- tests/b/x.bats\n- see x.bats')"
+  _story_line
+  _list
+  _line_has 2 "REFUSED:x.bats: the file name alone does not say which file"
+  # One listed path has it, but so has a file that is not listed.
+  FILELIST_TEXT="$(printf -- '- tests/x.bats\n- x.bats')"
+  _story_line
+  _list
+  _line_has 1 "REFUSED:x.bats: the file name alone does not say which file"
+  FILELIST_TEXT="$(printf -- '- tests/y.bats\n- tests/b/my y.bats')"
+  _story_line
+  _list
+  _line_has 1 "REFUSED:y.bats: the file name alone does not say which file"
+}
+
+@test "bare file name of a proven deleted file is settled, of a moved one refused" {
+  _make_project
+  _good_and_skipped
+  _bats_file "$TREE/tests" "old" "  true"
+  _commit add
+  git -C "$TREE" rm -q tests/old.bats
+  _commit remove
+  _config
+  FILELIST_TEXT='- tests/old.bats (old.bats is obsolete)'
+  _story_line
+  _list
+  [ "$output" = "DELETED:$TREE/tests/old.bats" ]
+  mkdir -p "$TREE/moved"
+  _bats_file "$TREE/moved" "old" '  skip "no docker"'
+  _commit moved
+  _list
+  _line_has 1 "REFUSED:old.bats: the file name alone does not say which file"
+  # Old and new path listed: still two files have the name.
+  FILELIST_TEXT='- tests/old.bats -> moved/old.bats (old.bats moved)'
+  _story_line
+  _list
+  _line_has 2 "REFUSED:old.bats: the file name alone does not say which file"
+}
+
+@test "the word .bats and a pattern in a remark: passed over with a notice" {
+  _make_project
+  _good_and_skipped
+  _config
+  FILELIST_TEXT="$(printf -- '- tests/good.bats (runs with `tests/*.bats`)\n- `scripts/a.sh`: all .bats files, also "*.bats"')"
+  _story_line
+  _run_qa
+  _gate_update "QA Tests" "$(_qa_evidence)"
+  [ "$status" -eq 0 ]
+  _err_has "NOTICE: tests/*.bats in the File List is a pattern"
+  _err_has "NOTICE: the word .bats in the File List names no file"
+}
+
+@test "the word .bats and a pattern in a remark: a skipped file still refuses" {
+  _make_project
+  _good_and_skipped
+  _config
+  FILELIST_TEXT="$(printf -- '- tests/good.bats\n- tests/skipped.bats (a .bats file, runs with `tests/*.bats`)')"
+  _story_line
+  _run_qa
+  _qa_refused
+  _err_has "tests/skipped.bats: all its tests were skipped"
+}
+
+@test "a pattern as the entry itself is refused, it could hide a skipped file" {
+  _make_project
+  _good_and_skipped
+  _config
+  local entry
+  for entry in '- `tests/skip*.bats`' '- tests/*.bats' '- New: `tests/skip*.bats` (new)' '- [x] `tests/skip*.bats`' \
+    '| `tests/skip*.bats` | new |' '- tests/good.bats, `tests/skip*.bats`' '- tests/good.bats and `tests/skip*.bats`' \
+    '- `bats tests/skip*.bats`' 'tests/s*.bats' '- skip*ed.bats' '- *ped.bats'; do
+    FILELIST_TEXT="- tests/good.bats
+$entry"
+    _story_line
+    _list
+    case "$output" in *REFUSED:*) ;; *) echo "not refused: $entry"; echo "$output"; false ;; esac
+  done
+}
+
+@test "file name with brackets: accepted when it ran, refused when skipped" {
+  _make_project
+  _bats_file "$TREE/tests" "a[1]" "  true"
+  _bats_file "$TREE/tests" "[id]" "  true"
+  _bats_file "$TREE/tests" "s[1]" '  skip "no docker"'
+  _bats_file "$TREE/tests" "p(1)" '  skip "no docker"'
+  _commit base
+  _config
+  FILELIST_TEXT="$(printf -- '- tests/a[1].bats\n- `tests/[id].bats`\n- [a](tests/a[1].bats)')"
+  _story_line
+  _run_qa
+  [ "$status" -eq 0 ]
+  _gate_update "QA Tests" "$(_qa_evidence)"
+  [ "$status" -eq 0 ]
+  local bad
+  for bad in 'tests/s[1].bats' 'tests/p(1).bats'; do
+    FILELIST_TEXT="- tests/a[1].bats
+- $bad"
+    _story_line
+    _run_qa
+    _qa_refused
+    _err_has "$bad: all its tests were skipped"
+  done
+  # Not there: refused with its whole name, never read as the word .bats.
+  FILELIST_TEXT="$(printf -- '- tests/a[1].bats\n- tests/n[1].bats\n- tests/n(2).bats\n- tests/n .bats')"
+  _story_line
+  _list
+  _line_has 1 "REFUSED:tests/n[1].bats: "
+  _line_has 2 "REFUSED:tests/n(2).bats: "
+  _line_has 3 "REFUSED:.bats: "
+}
+
+@test "listed file of another folder of the repository: the message says so" {
+  _sub_project
+  mkdir -p "$TEST_TMP/repo/lib/tests"
+  _bats_file "$TEST_TMP/repo/lib/tests" "other" "  true"
+  _good_and_skipped
+  git -C "$TEST_TMP/repo" add -A
+  _commit lib
+  _config
+  local form
+  for form in lib/tests/other.bats ../lib/tests/other.bats "$TEST_TMP/repo/lib/tests/other.bats"; do
+    _story tests/good.bats
+    _run_qa
+    _story tests/good.bats "$form"
+    _qa_refused
+    _err_has "$form: this file lies in another folder of the repository (lib/tests/other.bats), outside the project folder app"
+    _err_has "keep the entry and review from the top of the repository"
+    _err_lacks "remove the mention"
+  done
+  # The way out it names works, and checks the other folder's file too.
+  TREE="$TEST_TMP/repo"
+  _story app/tests/good.bats lib/tests/other.bats
+  _run_qa
+  _gate_update "QA Tests" "$(_qa_evidence)"
+  [ "$status" -eq 0 ]
+  _story app/tests/good.bats lib/tests/other.bats app/tests/skipped.bats
+  _run_qa
+  _qa_refused
+  _err_has "app/tests/skipped.bats: all its tests were skipped"
+}
+
 @test "deletion on a merged side branch is proven, in a shallow clone it is not" {
   _make_project
   _good_and_skipped

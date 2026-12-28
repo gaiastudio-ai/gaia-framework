@@ -379,10 +379,10 @@ extract_story_file_list() {
   [ -r "$story" ] || return 1
   awk '
     BEGIN { lvl = 0 }
-    /^#+[[:space:]]/ {
-      match($0, /^#+/); h = RLENGTH
-      if (lvl > 0 && h <= lvl) { lvl = 0 }
-      if (lvl == 0 && h >= 2 && $0 ~ /^#+[[:space:]]+[Ff]ile [Ll]ist/) { lvl = h }
+    /^ ? ? ?#+[[:space:]]/ {
+      match($0, /#+/); h = RLENGTH
+      if (lvl > 0 && h <= lvl && RSTART == 1) { lvl = 0 }
+      if (lvl == 0 && h >= 2 && $0 ~ /^ *#+[[:space:]]+[Ff]ile [Ll]ist/) { lvl = h }
       next
     }
     lvl > 0 { print }
@@ -785,58 +785,119 @@ run_bridge() {
 
 # ---------- listed .bats files: one resolver for the run and for the gate ----------
 
-# Print every mention of a .bats path in the File List section, one per line.
+# Print every mention of a .bats path in the File List section, one per line:
+#   PATH<tab>path          a path or a bare file name
+#   SPAN<tab>e|r<tab>text  a backticked text with spaces: a name or a command
+#   GLOB<tab>e|r<tab>text  a pattern with "*"; "e" when it is the entry itself,
+#                          "r" when it stands in a remark
+#   WORD                   the word ".bats" alone
+#   NONE                   the story has no File List section
 # Every line of the section counts, in any form: bullet, checkbox, arrow, table
-# row, link or plain text. A backticked name with spaces is printed as
-# "SPAN<tab>text". A "#" line inside a code block does not end the section.
+# row, link, sub-heading or plain text. A "#" line inside a code block does not
+# end the section.
 _bats_mentions() {
   LC_ALL=C awk '
-    function mentions(text,    n, i, k, c, base, t, part) {
-      gsub(/[][ \t|<>(),;"`\047]+/, " ", text)
-      n = split(text, part, " ")
+    # Is what follows the text s the entry of its line, not part of a remark?
+    function entry(s) {
+      gsub(/→/, ">", s)
+      sub(/^.*[|>,;]/, "", s)
+      gsub(/[`*_#"\047]/, "", s)
+      sub(/^[ \t]*([-+]|[0-9]+[.)])?[ \t(]*/, "", s)
+      sub(/[ \t(]+$/, "", s)
+      if (s == "" || s ~ /\.bats$/ || s ~ /^[A-Za-z ]*:$/ || s ~ /(^|[ \t])(and|or|[+&])$/) return "e"
+      if (tolower(s) ~ /^(new|added|modified|changed|updated|edited|created|deleted|removed|tests?)$/) return "e"
+      return "r"
+    }
+    # The part of s behind its last bracket without a partner, so that
+    # "[tests/x.bats" names tests/x.bats and "a[1].bats" stays whole.
+    function unbracket(s,    i, c, depth, open, cut) {
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (c == "[") open[++depth] = i
+        else if (c == "]") { if (depth > 0) depth--; else cut = i }
+      }
+      if (depth > 0 && open[depth] > cut) cut = open[depth]
+      return substr(s, cut + 1)
+    }
+    # One mention: base ends at .bats, after is the text behind it.
+    function mention(base, after, word, code, alone,    k, tail, lead) {
+      if (index(base, "*") > 0) {
+        tail = base; sub(/^.*\*/, "", tail)
+        if (code || tail == ".bats") { print "GLOB\t" entry(before) "\t" base; return }
+        # Outside backticks "*" can also be bold or italic text.
+        lead = base; sub(/\*.*$/, "", lead)
+        if (lead ~ /[A-Za-z0-9_.\/-]$/ || (after !~ /^[._-]*\*/ && index(tail, "/") == 0)) {
+          print "PATH\t" base; return
+        }
+        base = tail
+      }
+      base = unbracket(base)
+      if (!code && after ~ /^[.-]*_/) sub(/^_+/, "", base)
+      if (base != ".bats") { print "PATH\t" base; return }
+      if (alone) { print "WORD"; return }
+      # The rest of a name such as "x(1).bats": the whole word is the name.
+      sub(/[^A-Za-z0-9]+$/, "", word)
+      print "PATH\t" word
+    }
+    function mentions(text, code,    n, m, i, j, k, c, base, t, w, part, piece, alone) {
+      if (!code) gsub(/\]\(/, " ", text)     # link: its text and its target
+      n = split(text, part, /[ \t]+/)
       for (i = 1; i <= n; i++) {
-        t = part[i]; base = ""
-        sub(/^\*\*/, "", t)
-        # A path ends at .bats: "x.bats:" and "x.bats." name x.bats, while
-        # "x.bats.orig" and "x.bats/y" are other names. Text after the end can
-        # hold the next path, as in "a.bats=>b.bats".
-        while ((k = index(t, ".bats")) > 0) {
-          base = base substr(t, 1, k + 4)
-          t = substr(t, k + 5)
-          c = substr(t, 1, 1)
-          if (c == "" || c !~ /[A-Za-z0-9_.\/-]/ || t ~ /^[.-]+$/) {
-            print base
-            base = ""
-            sub(/^[^A-Za-z0-9_.\/]+/, "", t)
+        w = part[i]
+        if (w == "") continue
+        if (index(w, ".bats") > 0) {
+          t = w; sub(/^[("\047|]+/, "", t)
+          alone = (t ~ /^\.bats/ && last !~ /\//)
+          m = split(w, piece, /[|<>(),;"`\047]+/)
+          for (j = 1; j <= m; j++) {
+            t = piece[j]; base = ""
+            # A path ends at .bats: "x.bats:" and "x.bats." name x.bats, while
+            # "x.bats.orig" and "x.bats/y" are other names. Text after the end
+            # can hold the next path, as in "a.bats=>b.bats".
+            while ((k = index(t, ".bats")) > 0) {
+              base = base substr(t, 1, k + 4)
+              t = substr(t, k + 5)
+              c = substr(t, 1, 1)
+              if (c == "" || c !~ /[A-Za-z0-9_.\/-]/ || t ~ /^[.-]+$/ ||
+                  (!code && t ~ /^[._-]+([^A-Za-z0-9_.\/-]|$)/)) {
+                mention(base, t, w, code, alone)
+                alone = 0; base = ""
+                sub(/^[^A-Za-z0-9_.\/]+/, "", t)
+              }
+            }
           }
         }
+        before = before " " w
+        last = w
       }
     }
     { sub(/\r$/, "") }
     lvl > 0 && /^[ \t]*(```|~~~)/ { fence = !fence }
-    !fence && /^#+[ \t]/ {
-      match($0, /^#+/); h = RLENGTH
-      if (lvl > 0 && h <= lvl) lvl = 0
-      if (lvl == 0 && tolower($0) ~ /file[ \t]+list/) lvl = h
-      next
+    # Up to three blanks may stand before a heading. Such a heading opens the
+    # section but does not end it: what follows is still checked.
+    !fence && /^ ? ? ?#+[ \t]/ {
+      match($0, /#+/); h = RLENGTH
+      if (lvl > 0 && h <= lvl && RSTART == 1) lvl = 0
+      if (lvl == 0 && tolower($0) ~ /file[ \t]+list/) { lvl = h; found = 1 }
     }
     lvl > 0 && index($0, ".bats") > 0 {
-      rest = $0; plain = ""
+      rest = $0; before = ""; last = ""
+      sub(/^[ \t>]*([-*+]|[0-9]+[.)])?[ \t]*\[[ xX]\]/, "- ", rest)
       while ((i = index(rest, "`")) > 0) {
-        plain = plain substr(rest, 1, i - 1) " "
+        mentions(substr(rest, 1, i - 1), 0)
         rest = substr(rest, i + 1)
         j = index(rest, "`")
         if (j == 0) break
         span = substr(rest, 1, j - 1)
         rest = substr(rest, j + 1)
-        if (span ~ /[^ \t][ \t]+[^ \t].*\.bats[ \t]*$/) print "SPAN\t" span
-        else plain = plain span " "
+        if (span ~ /[^ \t][ \t]+[^ \t].*\.bats[ \t]*$/) {
+          print "SPAN\t" entry(before) "\t" span
+          before = before " " span; last = span
+        } else mentions(span, 1)
       }
-      # A link names its target; the text of the link is not a path.
-      plain = plain rest
-      gsub(/\[[^]]*\]\(/, " ", plain)
-      mentions(plain)
+      mentions(rest, 0)
     }
+    END { if (!found) print "NONE" }
   ' "$1"
 }
 
@@ -928,48 +989,154 @@ $candidates
 EOF
 }
 
+# _elsewhere_in_repository PATH — print where a listed path lies when it is a
+# file of the reviewed commit in another folder than the project. Fails
+# otherwise. Reads the same variables as _resolve_bats_path.
+_elsewhere_in_repository() {
+  local raw="$1" top cand
+  [ -n "$_rb_commit" ] && [ -n "$_rb_inner" ] || return 1
+  case "$raw" in
+    /*)
+      top="$(git -C "$_rb_tree" rev-parse --show-toplevel 2>/dev/null)" || return 1
+      case "$raw" in "$top"/*) raw="${raw#"$top"/}" ;; *) return 1 ;; esac
+      set -- "$raw" ;;
+    *) set -- "$raw" "$_rb_inner/$raw" ;;
+  esac
+  for raw in "$@"; do
+    cand="$(_canonical_rel "$raw")" || continue
+    if [ "$(git -C "$_rb_tree" cat-file -t "$_rb_commit:$cand" 2>/dev/null)" = "blob" ]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# _count_bats_named NAME — how many files of the reviewed commit, in the whole
+# repository, have this file name or a longer one that ends with it as a word of
+# its own ("my x.bats" for "x.bats"). Outside git: files on disk in the project.
+_count_bats_named() {
+  { if [ -n "$_rb_commit" ]; then
+      git -C "$_rb_tree" ls-tree -r -z --full-tree --name-only "$_rb_commit" | tr '\0' '\n'
+    else
+      find "$_rb_tree" -name '*.bats'
+    fi; } 2>/dev/null | _RB_NAME="$1" LC_ALL=C awk '
+      BEGIN { name = ENVIRON["_RB_NAME"] }
+      { sub(/^.*\//, ""); at = length($0) - length(name) }
+      at >= 0 && substr($0, at + 1) == name \
+        && (at == 0 || substr($0, at, 1) !~ /[A-Za-z0-9_.-]/) { n++ }
+      END { print n + 0 }'
+}
+
+# _emit_listed LINE — print a line of the listing once. Uses _rb_seen.
+_emit_listed() {
+  case "$_RB_NL$_rb_seen" in *"$_RB_NL$1$_RB_NL"*) return 0 ;; esac
+  _rb_seen="$_rb_seen$1$_RB_NL"
+  printf '%s\n' "$1"
+}
+
+# _refuse_listed PATH — print the refusal of a path that _resolve_bats_path did
+# not find, with the reason and an honest way out.
+_refuse_listed() {
+  local where
+  if where="$(_elsewhere_in_repository "$1")"; then
+    _emit_listed "REFUSED:$1: this file lies in another folder of the repository ($where), outside the project folder $_rb_inner, and the check covers only the project folder; when the story changed it, keep the entry and review from the top of the repository (evidence with --code-tree and gate with --repo set to it, File List paths written from there), or record verdict=UNVERIFIED"
+    return 0
+  fi
+  _emit_listed "REFUSED:$1: $_RB_WHY; correct the path in the File List (relative to the project folder), or remove the mention when it names no file of this story"
+}
+
+# _list_mention PATH e|r — resolve one mention and print its line. A bare file
+# name that is no file itself is kept in _rb_bare until all paths are known.
+_list_mention() {
+  _resolve_bats_path "$1"
+  case "$_RB_STATE" in
+    present) _emit_listed "$_rb_tree/$_RB_REL"; return 0 ;;
+    deleted) _emit_listed "DELETED:$_rb_tree/$_RB_REL"; return 0 ;;
+  esac
+  case "$1" in
+    *'*'*)
+      if [ "$2" = "r" ]; then
+        _emit_listed "NOTICE:$1 in the File List is a pattern, not a file name, and was passed over"
+        return 0
+      fi
+      _RB_WHY="a pattern is not a file name; list every file it stands for" ;;
+    */*) ;;
+    *) _rb_bare="$_rb_bare$1$_RB_NL"; return 0 ;;
+  esac
+  _refuse_listed "$1"
+}
+
+# _settle_bare_name NAME — a bare file name is settled when exactly one listed
+# path has it, and no other file of the commit could be meant: the listed file
+# is checked itself. Everything else is refused.
+_settle_bare_name() {
+  local name="$1" line listed=0 want=0 have
+  while IFS= read -r line; do
+    case "$line" in
+      REFUSED:*|NOTICE:*) continue ;;
+      */"$name") listed=$((listed + 1)) ;;
+      *) continue ;;
+    esac
+    case "$line" in DELETED:*) want=0 ;; *) want=1 ;; esac
+  done <<EOF
+$_rb_seen
+EOF
+  _resolve_bats_path "$name"
+  if [ "$listed" -gt 0 ]; then
+    have="$(_count_bats_named "$name")" || have=""
+    if [ "$listed" -eq 1 ] && [ "$have" = "$want" ]; then
+      return 0
+    fi
+    _RB_WHY="the file name alone does not say which file is meant, more than one has it"
+  fi
+  _refuse_listed "$name"
+}
+
 # resolve_listed_bats STORY TREE COMMIT PREFIX — print one line per listed
 # .bats file: its path in TREE, "DELETED:<path>", or
-# "REFUSED:<path as written>: <reason and way out>". COMMIT is empty outside git.
+# "REFUSED:<path as written>: <reason and way out>". "NOTICE:<text>" is for the
+# reader only. COMMIT is empty outside git.
 resolve_listed_bats() {
   local _rb_story="$1" _rb_tree="$2" _rb_commit="$3" _rb_prefix="$4" _rb_inner=""
-  local mentions line words word way seen="" nl=$'\n' tab=$'\t'
+  local _RB_NL=$'\n' _rb_seen="" _rb_bare="" mentions kind flag text words word tab=$'\t'
   mentions="$(_bats_mentions "$_rb_story")" || return 1
   [ -n "$mentions" ] || return 0
   if [ -n "$_rb_commit" ]; then
     _rb_inner="$(git -C "$_rb_tree" rev-parse --show-prefix 2>/dev/null)" || return 1
     _rb_inner="${_rb_inner%/}"
   fi
-  way="correct the path in the File List (relative to the project folder), or remove the mention when it names no file of this story"
-  while IFS= read -r line; do
-    [ -n "$line" ] || continue
-    words="$line"
-    case "$line" in
-      "SPAN$tab"*)
+  while IFS= read -r text; do
+    kind="${text%%"$tab"*}"
+    text="${text#*"$tab"}"
+    flag=e
+    case "$kind" in SPAN|GLOB) flag="${text%%"$tab"*}"; text="${text#*"$tab"}" ;; esac
+    case "$kind" in
+      NONE) _emit_listed "NOTICE:the story has no File List section (a heading with the words File List), so no .bats file was checked for an executed test" ;;
+      WORD) _emit_listed "NOTICE:the word .bats in the File List names no file and was passed over" ;;
+      SPAN)
         # A name with spaces, or a command: the whole text first, then its words.
-        words="${line#*"$tab"}"
-        _resolve_bats_path "$words"
-        if [ "$_RB_STATE" = "unknown" ]; then
-          words="$(printf '%s\n' "$words" | tr -s ' \t' '\n\n' | awk '/\.bats$/')" || return 1
+        _resolve_bats_path "$text"
+        if [ "$_RB_STATE" != "unknown" ]; then
+          _list_mention "$text" "$flag"
+          continue
         fi
-        ;;
-    esac
-    while IFS= read -r word; do
-      [ -n "$word" ] || continue
-      _resolve_bats_path "$word"
-      case "$_RB_STATE" in
-        present) line="$_rb_tree/$_RB_REL" ;;
-        deleted) line="DELETED:$_rb_tree/$_RB_REL" ;;
-        *) line="REFUSED:$word: $_RB_WHY; $way" ;;
-      esac
-      case "$nl$seen" in *"$nl$line$nl"*) continue ;; esac
-      seen="$seen$line$nl"
-      printf '%s\n' "$line"
-    done <<EOF
+        words="$(printf '%s\n' "$text" | tr -s ' \t' '\n\n' | awk '/\.bats$/')" || return 1
+        while IFS= read -r word; do
+          [ -z "$word" ] || _list_mention "$word" "$flag"
+        done <<EOF
 $words
 EOF
+        ;;
+      *) _list_mention "$text" "$flag" ;;
+    esac
   done <<EOF
 $mentions
+EOF
+  while IFS= read -r word; do
+    [ -z "$word" ] || _settle_bare_name "$word"
+  done <<EOF
+$_rb_bare
 EOF
 }
 
@@ -1393,6 +1560,10 @@ if [ -n "$STORY_FILE" ] && [ "$CONTEXT" = "local" ]; then
     _run_commit="$(_reviewed_commit "$_project_path")" || _run_commit=""
     _listed_bats="$(resolve_listed_bats "$STORY_FILE" "$_project_path" "$_run_commit" "$_product_prefix")" \
       || die "the File List of $STORY_FILE could not be resolved"
+    # A notice is for the reader; only the other lines name files.
+    _listed_notices="$(printf '%s\n' "$_listed_bats" | sed -n 's/^NOTICE://p')"
+    _listed_bats="$(printf '%s\n' "$_listed_bats" | sed '/^NOTICE:/d')"
+    [ -z "$_listed_notices" ] || info "$_listed_notices"
     if [ -n "$(printf '%s' "$_file_list$_listed_bats" | tr -d '[:space:]')" ]; then
       # Convert newline-separated list to positional args for discover_story_tests.
       _files=()
