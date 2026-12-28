@@ -222,6 +222,41 @@ Exit semantics: exit 0 always writes `analysis-results.json` (even with an error
      - Each counted entry is listed in `ac_results[]` under its AC, in `evidence[]`, with `source: "evidence"`, its id, its kind and the recorded values. In every other case the entry covers nothing and gives a blocking `ac-coverage-map` finding with the reason. A criterion with no test and no accepted evidence stays NOT MET.
      - **Read the evidence again.** The analyzer reads the record, not the platform, so during Phase 3B the reviewer MUST run `record-ac-evidence.sh --verify --story-file {story_file_path}` for the entries listed in `ac_results[].evidence[]` (`--entry {id}` limits it to one entry). It hashes each reproduction file again, and reads each CI run, its job and its pull request again from the platform. Each entry prints its recorded and current values and `match`, `MISMATCH` or `CANNOT BE READ`; exit 1 when any entry does not match. A mismatch, or a run or pull request that cannot be read, is a Critical finding. The report gives both results for each entry.
 
+   - **Recording a macOS CI run of a single .bats file (`--kind ci-bats-file`).** Some test files run only on macOS, in a CI job on a macOS runner. Record a run of one file with:
+
+     ```bash
+     ${CLAUDE_PLUGIN_ROOT}/skills/gaia-qa-tests/scripts/record-ac-evidence.sh \
+       --story-file {story_file_path} --ac {AC} --kind ci-bats-file --platform github \
+       --pull-request {n} --run-id {run id} --attempt 1 --job "{job name}" \
+       --file "{repository-relative path}" --repository {owner/name}
+     ```
+
+     Without a pull request (the CI run was triggered by a push to the branch):
+
+     ```bash
+     ${CLAUDE_PLUGIN_ROOT}/skills/gaia-qa-tests/scripts/record-ac-evidence.sh \
+       --story-file {story_file_path} --ac {AC} --kind ci-bats-file --platform github \
+       --run-id {run id} --attempt 1 --job "{job name}" \
+       --file "{repository-relative path}" --repository {owner/name}
+     ```
+
+     The `--file` value must be the full repository-relative path of the `.bats` file (for example `plugins/gaia/tests/listed-bats-file-executed.bats`). The group label in the CI job log must be this same full path; a short name or any other label means the section cannot be found. The runner label of the CI job must start with `macos`. The script reads the job log from the platform and parses the TAP output of the named section. It refuses when the section is missing (a file that runs inside a component partition has no individual section and cannot be recorded this way), when the section has no executed test, when the job failed, when the log is expired, when the runner is not macOS, or when the section holds a failed test. The record counts for the run's head commit and, with a pull request, also for its merge commit; for no other commit. Only GitHub can be read.
+
+     Read the CI run again and compare it with the record with `--verify`; ask whether a record counts for a commit with `--check-record`:
+
+     ```bash
+     ${CLAUDE_PLUGIN_ROOT}/skills/gaia-qa-tests/scripts/record-ac-evidence.sh \
+       --verify --story-file {story_file_path}
+     ${CLAUDE_PLUGIN_ROOT}/skills/gaia-qa-tests/scripts/record-ac-evidence.sh \
+       --check-record --story-file {story_file_path} --file "{repository-relative path}" --commit {full commit id}
+     ```
+
+     `--check-record` prints the record as one line of JSON and exits 0 when one counts for this file and commit; otherwise it prints the reason and exits 1. It reads only the local record, not the platform. `review-gate.sh` asks the same question for every listed file without an executed test.
+
+     `jq` is required by this skill as soon as an existing `.bats` file appears in the story's File List.
+
+   - **Per-file execution check.** A PASSED verdict for QA Tests, Test Automation and Test Review is refused when a `.bats` file of the story's File List has no executed test in the execution evidence. Skipped tests are not counted as passed; a test whose own name contains `# skip` counts as skipped too, because the test output does not tell the two apart. The evidence must contain per-file entries (`suites[].files[]` with `file`, `exit_code`, `pass_count`, `fail_count`, `skip_count`, `skipped_tests` with `name` and `reason`, `timeout`) and a top-level `code_tree`. A listed file that the story's commit deleted is named in a notice but not refused; a file that is in the commit but absent on disk is refused. Evidence from an older version that has none of these fields must be captured again before a PASSED can be recorded. The per-file section of the report and the list of criteria whose only mapped tests were skipped use the same evidence.
+
 4. **Primary vs edge-case differential weighting.** Primary AC gap → blocking finding. Edge-case AC gap → non-blocking finding (Warning). An edge-case NOT MET AC is ALWAYS Warning (NEVER Critical).
 
 5. **Per-AC coverage reporting.** Each AC in `ac_results[]` carries `{ac_id, matched, test_count, status}`, and `evidence[]` when recorded evidence counted for it. Status values: MET (primary match or map entry), PARTIALLY MET (fallback match only), NOT MET (neither), skipped (malformed AC with `skip_reason`). `test_count` = number of distinct (file, identifier) pairs matching the rule that set the status, plus the counted evidence entries. MET and PARTIALLY MET are syntactic: they show that a named test exists for the AC, not that its assertions verify the criterion. Assertion strength is judged by the Phase 3B review and by execution evidence.

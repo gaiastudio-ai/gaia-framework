@@ -1284,133 +1284,137 @@ jobs:
           bash plugins/gaia/scripts/run-component-tests.sh scripts-sprint
           echo "::endgroup::"
 
-          echo "::group::sprint-progress-snapshot-bash32.bats"
+          echo "::group::plugins/gaia/tests/sprint-progress-snapshot-bash32.bats"
           bats plugins/gaia/tests/sprint-progress-snapshot-bash32.bats
           echo "::endgroup::"
 
-          echo "::group::issue-1129-1304-portability-version.bats"
+          echo "::group::plugins/gaia/tests/issue-1129-1304-portability-version.bats"
           bats plugins/gaia/tests/issue-1129-1304-portability-version.bats
           echo "::endgroup::"
 
-          echo "::group::bash32-portability-lint.bats"
+          echo "::group::tests/skills/bash32-portability-lint.bats"
           bats tests/skills/bash32-portability-lint.bats
           echo "::endgroup::"
 
-          echo "::group::qa-tests-phase3a-collect.bats"
+          echo "::group::plugins/gaia/tests/qa-tests-phase3a-collect.bats"
           bats plugins/gaia/tests/qa-tests-phase3a-collect.bats
           echo "::endgroup::"
 
-          echo "::group::qa-tests-test-ac-map.bats"
+          echo "::group::plugins/gaia/tests/qa-tests-test-ac-map.bats"
           bats plugins/gaia/tests/qa-tests-test-ac-map.bats
           echo "::endgroup::"
 
-          echo "::group::qa-tests-map-integration-ref.bats"
+          echo "::group::plugins/gaia/tests/qa-tests-map-integration-ref.bats"
           bats plugins/gaia/tests/qa-tests-map-integration-ref.bats
           echo "::endgroup::"
 
-          echo "::group::ac-coverage-evidence.bats"
+          echo "::group::plugins/gaia/tests/ac-coverage-evidence.bats"
           bats plugins/gaia/tests/ac-coverage-evidence.bats
           echo "::endgroup::"
 
-          echo "::group::no-leaked-ids-in-changed-files.bats"
+          echo "::group::plugins/gaia/tests/no-leaked-ids-in-changed-files.bats"
           bats plugins/gaia/tests/no-leaked-ids-in-changed-files.bats
           echo "::endgroup::"
 
-          echo "::group::review-gate-proof-of-execution.bats"
+          echo "::group::plugins/gaia/tests/review-gate-proof-of-execution.bats"
           bats plugins/gaia/tests/review-gate-proof-of-execution.bats
           echo "::endgroup::"
 
-          echo "::group::test-review-evidence-contract.bats"
+          echo "::group::plugins/gaia/tests/test-review-evidence-contract.bats"
           bats plugins/gaia/tests/test-review-evidence-contract.bats
           echo "::endgroup::"
 
-          echo "::group::test-automate-check-merged.bats"
+          echo "::group::plugins/gaia/tests/test-automate-check-merged.bats"
           bats plugins/gaia/tests/test-automate-check-merged.bats
           echo "::endgroup::"
 
-          echo "::group::test-automate-check-worktree.bats"
+          echo "::group::plugins/gaia/tests/test-automate-check-worktree.bats"
           bats plugins/gaia/tests/test-automate-check-worktree.bats
           echo "::endgroup::"
 
-          echo "::group::qa-runner-direct-parity.bats"
+          echo "::group::plugins/gaia/tests/qa-runner-direct-parity.bats"
           bats plugins/gaia/tests/qa-runner-direct-parity.bats
           echo "::endgroup::"
 
-          echo "::group::test-automate-phase2.bats"
+          echo "::group::plugins/gaia/tests/test-automate-phase2.bats"
           bats plugins/gaia/tests/test-automate-phase2.bats
           echo "::endgroup::"
 
-          echo "::group::cluster-7/generate-frontmatter.bats"
+          echo "::group::plugins/gaia/tests/listed-bats-file-executed.bats"
+          bats plugins/gaia/tests/listed-bats-file-executed.bats
+          echo "::endgroup::"
+
+          echo "::group::plugins/gaia/tests/cluster-7/generate-frontmatter.bats"
           bats plugins/gaia/tests/cluster-7/generate-frontmatter.bats
           echo "::endgroup::"
 
-          echo "::group::cluster-7/next-story-id.bats"
+          echo "::group::plugins/gaia/tests/cluster-7/next-story-id.bats"
           bats plugins/gaia/tests/cluster-7/next-story-id.bats
           echo "::endgroup::"
 
-          echo "::group::cluster-7/scaffold-story.bats"
+          echo "::group::plugins/gaia/tests/cluster-7/scaffold-story.bats"
           bats plugins/gaia/tests/cluster-7/scaffold-story.bats
           echo "::endgroup::"
 
-          echo "::group::cluster-7/slugify.bats"
+          echo "::group::plugins/gaia/tests/cluster-7/slugify.bats"
           bats plugins/gaia/tests/cluster-7/slugify.bats
           echo "::endgroup::"
 
-          echo "::group::cluster-7/validate-ac-format.bats"
+          echo "::group::plugins/gaia/tests/cluster-7/validate-ac-format.bats"
           bats plugins/gaia/tests/cluster-7/validate-ac-format.bats
           echo "::endgroup::"
 
-          echo "::group::cluster-7/validate-canonical-filename.bats"
+          echo "::group::plugins/gaia/tests/cluster-7/validate-canonical-filename.bats"
           bats plugins/gaia/tests/cluster-7/validate-canonical-filename.bats
           echo "::endgroup::"
 
-          echo "::group::cluster-7/validate-frontmatter.bats"
+          echo "::group::plugins/gaia/tests/cluster-7/validate-frontmatter.bats"
           bats plugins/gaia/tests/cluster-7/validate-frontmatter.bats
           echo "::endgroup::"
 
-          echo "::group::cluster-1/resolve-config-batch-cache.bats"
+          echo "::group::plugins/gaia/tests/cluster-1/resolve-config-batch-cache.bats"
           # Wall-clock benchmark excluded; --filter-tags is explicit because
           # bats does not read BATS_FILTER_TAGS from the environment.
           bats --filter-tags '!hardware-dependent' plugins/gaia/tests/cluster-1/resolve-config-batch-cache.bats
           echo "::endgroup::"
 
-          echo "::group::review-packet-builder.bats"
+          echo "::group::plugins/gaia/tests/review-packet-builder.bats"
           bats plugins/gaia/tests/review-packet-builder.bats
           echo "::endgroup::"
 
-          echo "::group::scanner-evidence.bats"
+          echo "::group::plugins/gaia/tests/scanner-evidence.bats"
           bats plugins/gaia/tests/scanner-evidence.bats
           echo "::endgroup::"
 
-          echo "::group::scanner-report-check.bats"
+          echo "::group::plugins/gaia/tests/scanner-report-check.bats"
           bats plugins/gaia/tests/scanner-report-check.bats
           echo "::endgroup::"
 
-          echo "::group::e28-s126-dead-reference-scan.bats"
+          echo "::group::plugins/gaia/test/scripts/e28-s126-dead-reference-scan.bats"
           bats plugins/gaia/test/scripts/e28-s126-dead-reference-scan.bats
           echo "::endgroup::"
 
-          echo "::group::ci-setup-docs-only.bats"
+          echo "::group::plugins/gaia/tests/ci-setup-docs-only.bats"
           bats plugins/gaia/tests/ci-setup-docs-only.bats
           echo "::endgroup::"
 
-          echo "::group::register-carry-gate.bats"
+          echo "::group::plugins/gaia/tests/register-carry-gate.bats"
           bats plugins/gaia/tests/register-carry-gate.bats
           echo "::endgroup::"
 
-          echo "::group::review-report-rounds.bats"
+          echo "::group::plugins/gaia/tests/review-report-rounds.bats"
           bats plugins/gaia/tests/review-report-rounds.bats
           echo "::endgroup::"
 
-          echo "::group::skill-argument-placeholders.bats"
+          echo "::group::plugins/gaia/tests/skill-argument-placeholders.bats"
           bats plugins/gaia/tests/skill-argument-placeholders.bats
           echo "::endgroup::"
 
-          echo "::group::macos-bash32-job.bats"
+          echo "::group::plugins/gaia/tests/macos-bash32-job.bats"
           bats plugins/gaia/tests/macos-bash32-job.bats
           echo "::endgroup::"
 
-          echo "::group::sprint-review-changed-suites.bats"
+          echo "::group::plugins/gaia/tests/sprint-review-changed-suites.bats"
           bats plugins/gaia/tests/sprint-review-changed-suites.bats
           echo "::endgroup::"
 
