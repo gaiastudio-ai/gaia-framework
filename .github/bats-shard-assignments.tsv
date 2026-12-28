@@ -879,6 +879,7 @@
 6	concurrent-sprint-state.bats	35
 6	design-gate.bats	140
 6	design-record.bats	72
+6	listed-bats-file-executed.bats	145
 6	lock-helper.bats	80
 6	path-split-resolution.bats	28
 6	review-report-rounds.bats	10

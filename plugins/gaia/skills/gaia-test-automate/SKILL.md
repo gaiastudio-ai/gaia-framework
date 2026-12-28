@@ -134,6 +134,8 @@ PROJECT_ROOT="${PROJECT_ROOT:?PROJECT_ROOT must be set to the project root}" ${C
 
 **Commit rule for a Test Automation PASSED.** `review-gate.sh` records it only when the evidence's `head_sha` is the full commit the row is bound to and a required suite executed at least one test. Evidence for another commit, evidence naming no commit, and any evidence on a host without `jq` are refused, and the row is left unchanged. FAILED and the other gates keep their own rules. This evidence also backs the Test Review row: a PASSED Test Review uses the Test Automation evidence of the same commit, so record this row first and pass the same file to the Test Review gate write. Approving a plan is not a PASSED: it only approves the plan. `--report-missing-reason` records UNVERIFIED, never PASSED. The only bypass is `REVIEW_GATE_PROOF_OF_EXECUTION=off`, which turns off every proof check and exists for test fixtures.
 
+**Per-file execution check.** A PASSED is also refused when a `.bats` file of the story's File List has no executed test in the evidence. Skipped tests are not counted as passed. A listed file that is not found is refused as well, unless its deletion is proven by the history of the reviewed commit; see the per-file execution check in `/gaia-review-qa`. Evidence from an older version without per-file entries or `code_tree` must be captured again. A file that only runs on macOS can be covered by a valid macOS CI record; see the recording instructions in `/gaia-review-qa` (the `--kind ci-bats-file` section of `record-ac-evidence.sh`).
+
 ### `--check-worktree` sub-command
 
 ```

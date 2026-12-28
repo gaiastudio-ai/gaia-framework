@@ -218,9 +218,44 @@ Exit semantics: exit 0 always writes `analysis-results.json` (even with an error
      ```
 
      - The project is the nearest directory above the story folder that holds a `.gaia` directory. A reproduction records the file's path relative to it and its sha256. A CI run records the run's conclusion and head commit, the job's conclusion, and the pull request's merged state, final head commit and `merge_commit_sha`, as read from the platform. The script refuses and writes nothing when the file is missing, outside the project or a link; when the run, its jobs or the pull request cannot be read; when the run's conclusion is not success; when the named job is not in the run or its conclusion is not success (a skipped or cancelled job is refused); when the pull request is not merged; or when the run's head commit is not the pull request's final head commit. A project with no CI platform that the script can read has no CI-run evidence.
-     - The entry counts as a primary match for the AC it names when `ac-evidence.json` is in the script's format (each entry carries a digest of its values, so a hand-written or hand-edited entry is refused), the evidence entry exists and was recorded for that AC, and the criterion's own text names that kind of check: a reproduction record, or a CI or macOS job run. A reproduction file must still have the recorded sha256. A CI run must be bound to the commit under review: its head commit is the pull request's final head commit, and the pull request's `merge_commit_sha` is the reviewed commit. CI runs on the pull request, so a run never ran on the merged commit itself; a CI-run entry therefore counts only in a review of the merged commit (`--commit`), never in a review of a worktree before the merge.
+     - The entry counts as a primary match for the AC it names when `ac-evidence.json` is in the script's format (each entry carries a digest of its values, so an entry that was changed by mistake is refused; the digest has no key and is no protection against somebody who can write the file and computes it again, which only `--verify` or a look at the CI run shows), the evidence entry exists and was recorded for that AC, and the criterion's own text names that kind of check: a reproduction record, or a CI or macOS job run. A reproduction file must still have the recorded sha256. A CI run must be bound to the commit under review: its head commit is the pull request's final head commit, and the pull request's `merge_commit_sha` is the reviewed commit. CI runs on the pull request, so a run never ran on the merged commit itself; a CI-run entry therefore counts only in a review of the merged commit (`--commit`), never in a review of a worktree before the merge.
      - Each counted entry is listed in `ac_results[]` under its AC, in `evidence[]`, with `source: "evidence"`, its id, its kind and the recorded values. In every other case the entry covers nothing and gives a blocking `ac-coverage-map` finding with the reason. A criterion with no test and no accepted evidence stays NOT MET.
      - **Read the evidence again.** The analyzer reads the record, not the platform, so during Phase 3B the reviewer MUST run `record-ac-evidence.sh --verify --story-file {story_file_path}` for the entries listed in `ac_results[].evidence[]` (`--entry {id}` limits it to one entry). It hashes each reproduction file again, and reads each CI run, its job and its pull request again from the platform. Each entry prints its recorded and current values and `match`, `MISMATCH` or `CANNOT BE READ`; exit 1 when any entry does not match. A mismatch, or a run or pull request that cannot be read, is a Critical finding. The report gives both results for each entry.
+
+   - **Recording a macOS CI run of a single .bats file (`--kind ci-bats-file`).** Some test files run only on macOS, in a CI job on a macOS runner. Record a run of one file with:
+
+     ```bash
+     ${CLAUDE_PLUGIN_ROOT}/skills/gaia-qa-tests/scripts/record-ac-evidence.sh \
+       --story-file {story_file_path} --ac {AC} --kind ci-bats-file --platform github \
+       --pull-request {n} --run-id {run id} --attempt 1 --job "{job name}" \
+       --file "{repository-relative path}" --repository {owner/name}
+     ```
+
+     Without a pull request (the CI run was triggered by a push to the branch):
+
+     ```bash
+     ${CLAUDE_PLUGIN_ROOT}/skills/gaia-qa-tests/scripts/record-ac-evidence.sh \
+       --story-file {story_file_path} --ac {AC} --kind ci-bats-file --platform github \
+       --run-id {run id} --attempt 1 --job "{job name}" \
+       --file "{repository-relative path}" --repository {owner/name}
+     ```
+
+     The `--file` value must be the full repository-relative path of the `.bats` file (for example `plugins/gaia/tests/listed-bats-file-executed.bats`). The group label in the CI job log must be this same full path; a short name or any other label means the section cannot be found. The runner label of the CI job must start with `macos`. The script reads the job log from the platform and parses the TAP output of the named section. It refuses when the section is missing (a file that runs inside a component partition has no individual section and cannot be recorded this way), when the section has no executed test, when the job failed, when the log is expired, when the runner is not macOS, or when the section holds a failed test. The record counts for the run's head commit and, with a pull request, also for its merge commit; for no other commit. Only GitHub can be read.
+
+     Read the CI run again and compare it with the record with `--verify`; ask whether a record counts for a commit with `--check-record`:
+
+     ```bash
+     ${CLAUDE_PLUGIN_ROOT}/skills/gaia-qa-tests/scripts/record-ac-evidence.sh \
+       --verify --story-file {story_file_path}
+     ${CLAUDE_PLUGIN_ROOT}/skills/gaia-qa-tests/scripts/record-ac-evidence.sh \
+       --check-record --story-file {story_file_path} --file "{repository-relative path}" --commit {full commit id}
+     ```
+
+     `--check-record` prints the record as one line of JSON and exits 0 when one counts for this file and commit; otherwise it prints the reason and exits 1. It reads only the local record, not the platform. `review-gate.sh` asks the same question for every listed file without an executed test.
+
+     `jq` is required by this skill as soon as an existing `.bats` file appears in the story's File List.
+
+   - **Per-file execution check.** A PASSED verdict for QA Tests, Test Automation and Test Review is refused when a `.bats` file of the story's File List has no executed test in the execution evidence. Skipped tests are not counted as passed; a test whose own name contains `# skip` counts as skipped too, because the test output does not tell the two apart. The evidence must contain per-file entries (`suites[].files[]` with `file`, `exit_code`, `pass_count`, `fail_count`, `skip_count`, `skipped_tests` with `name` and `reason`, `timeout`) and a top-level `code_tree`. Every line of the File List that mentions a `.bats` path counts, in any form (bullet, checkbox, arrow, table row, link, italics, sub-heading, plain text). A bare file name in a remark is settled when exactly one listed path has this name and no other file of the repository could be meant. The word `.bats` alone, or a pattern such as `tests/*.bats` in a remark, is passed over with a notice; a pattern as the entry itself is refused. Without a File List section (a heading with the words File List) nothing is checked, and the gate prints a notice. The path is relative to the project folder; `//`, `./` and `..` are resolved, and a leading product folder or, for a project inside a larger repository, the path from the top of the repository is understood. A listed file that is not in the reviewed commit is let through only when its deletion is proven: an earlier commit in the history of the reviewed commit has it. It is then named in a notice. Limit: a proven deletion does not follow a rename, so list the new name too; when only the old name is listed, the new file is not checked. Everything else is refused with the path, the reason and what to do: a file that is not found, a bare file name that is not settled, a path outside the project (for a file in another folder of the same repository, review from the top of the repository), a shallow clone without the history, an error of git. A file that is in the commit but absent on disk is refused too. The evidence must name the reviewed commit in a top-level `head_sha`, for QA Tests as for the other two gates: the runner writes it when it is called with `--code-tree`. A recorded macOS run must belong to a GitHub remote of the code tree; a code tree without one gets a notice instead. Evidence from an older version that has none of these fields must be captured again before a PASSED can be recorded. The per-file section of the report and the list of criteria whose only mapped tests were skipped use the same evidence.
 
 4. **Primary vs edge-case differential weighting.** Primary AC gap → blocking finding. Edge-case AC gap → non-blocking finding (Warning). An edge-case NOT MET AC is ALWAYS Warning (NEVER Critical).
 
@@ -246,7 +281,7 @@ After the test-discovery / AC-coverage analyzer completes, the skill tries CI JU
    - Exit 0: evidence fetched. Proceed to validation.
    - Exit 2: unavailable (reason on stdout). Record the reason and fall through to the local-tier path below. Reasons include: no CI platform configured, unsupported provider, `gh` not installed or not authenticated, no completed runs for HEAD, no JUnit artifacts on the runs.
 2. Run `${CLAUDE_PLUGIN_ROOT}/scripts/validate-junit-sha.sh --repo {code_tree} --evidence {private_tmp}`.
-   - Exit 0 (accepted): build `execution-evidence.json` from the JUnit results (per-suite pass/fail counts, `context: "ci_pre_merge"`, `tier: "ci"`, `wall_clock_seconds` set to the CI run duration summed over the cited runs, and a `ci_source` block with provider, run URLs, head SHA, and attempt). Do NOT run local tiers. The QA report cites each run link and the SHA.
+   - Exit 0 (accepted): build `execution-evidence.json` from the JUnit results (per-suite pass/fail counts, `context: "ci_pre_merge"`, `tier: "ci"`, `wall_clock_seconds` set to the CI run duration summed over the cited runs, and a `ci_source` block with provider, run URLs, head SHA, and attempt, and the same full head SHA as top-level `head_sha`, without which review-gate.sh refuses a PASSED). Do NOT run local tiers. The QA report cites each run link and the SHA.
      After building `execution-evidence.json`, store the evidence in the story folder:
      ```bash
      ${CLAUDE_PLUGIN_ROOT}/scripts/store-ci-evidence.sh \
@@ -265,8 +300,11 @@ ${CLAUDE_PLUGIN_ROOT}/scripts/review-common/qa-test-runner.sh \
   --workdir .gaia/state/review/qa-tests/{story_key} \
   --config .gaia/config/project-config.yaml \
   --story-file {story_file_path} \
+  --code-tree {code_tree} \
   --require-story-scope
 ```
+
+`--code-tree` is needed for a PASSED: with it the evidence names the code tree and the commit that was tested, and review-gate.sh refuses a PASSED without them.
 
 The runner emits `.gaia/state/review/qa-tests/{story_key}/execution-evidence.json` validating against `plugins/gaia/schemas/execution-evidence.schema.json`. The QA report states which unavailability reason applied.
 

@@ -97,6 +97,12 @@ done
 [ -n "$TEST_ENV_PATH" ] || die "missing required --test-env"
 [ -n "$PROJECT_ROOT" ] || die "missing required --project-root"
 
+# Resolve REPO_PATH physically once so paths from the evidence (which may come
+# through a symlink or a worktree) compare correctly.
+if [ -n "$REPO_PATH" ]; then
+  REPO_PATH="$(cd "$REPO_PATH" 2>/dev/null && pwd -P)" || true
+fi
+
 # Resolve script directory for sibling script access.
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PLUGIN_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
@@ -838,6 +844,7 @@ else
           _suite_pass=0
           _suite_fail=0
           _suite_skip=0
+          _suite_skipped_tests=""
 
           # Parse TAP output for test names and results.
           # Each entry is built directly via _jq_str to handle names
@@ -853,6 +860,19 @@ else
                   *"# skip"*|*"# SKIP"*|*"# Skip"*)
                     TESTS_SKIPPED=$((TESTS_SKIPPED + 1))
                     _suite_skip=$((_suite_skip + 1))
+                    # Extract skip reason: everything after "# skip" (case-insensitive match).
+                    _skip_reason=""
+                    _skip_tmp="${name#*\# skip}"
+                    case "$name" in *"# SKIP"*) _skip_tmp="${name#*\# SKIP}" ;; esac
+                    case "$name" in *"# Skip"*) _skip_tmp="${name#*\# Skip}" ;; esac
+                    _skip_reason="${_skip_tmp# }"
+                    # Extract display name: everything before "# skip".
+                    _skip_display="${name%%\# [sS][kK][iI][pP]*}"
+                    _skip_display="${_skip_display% }"
+                    _safe_skip_name="$(_jq_str "$_skip_display")"
+                    _safe_skip_reason="$(_jq_str "$_skip_reason")"
+                    [ -z "$_suite_skipped_tests" ] || _suite_skipped_tests="${_suite_skipped_tests},"
+                    _suite_skipped_tests="${_suite_skipped_tests}{\"name\":${_safe_skip_name},\"reason\":${_safe_skip_reason}}"
                     [ -n "$TEST_ENTRIES" ] && TEST_ENTRIES="${TEST_ENTRIES},"
                     TEST_ENTRIES="${TEST_ENTRIES}{\"name\":${_safe_name},\"status\":\"SKIPPED\",\"duration_ms\":0}"
                     ;;
@@ -882,7 +902,7 @@ else
           _suite_name="$(_jq_str "$(basename "$test_path")")"
           _suite_file="$(_jq_str "$test_path")"
           [ -n "$SUITES_JSON" ] && SUITES_JSON="${SUITES_JSON},"
-          SUITES_JSON="${SUITES_JSON}{\"name\":${_suite_name},\"file\":${_suite_file},\"required\":true,\"exit_code\":${bats_exit},\"pass_count\":${_suite_pass},\"fail_count\":${_suite_fail},\"skip_count\":${_suite_skip}}"
+          SUITES_JSON="${SUITES_JSON}{\"name\":${_suite_name},\"file\":${_suite_file},\"required\":true,\"exit_code\":${bats_exit},\"pass_count\":${_suite_pass},\"fail_count\":${_suite_fail},\"skip_count\":${_suite_skip},\"skipped_tests\":[${_suite_skipped_tests}]}"
         else
           BRIDGE_STATUS="bridge_unavailable"
           log "WARN: bats not found on PATH — bridge unavailable"
@@ -898,6 +918,8 @@ else
   END_TIME="$(date +%s)"
   DURATION=$((END_TIME - START_TIME))
 
+  # code_tree for the evidence — REPO_PATH is already resolved physically.
+  _p2_code_tree="${REPO_PATH:-}"
   cat > "$EVIDENCE_PATH" <<EVIDENCE
 {
   "schema_version": "1.0.0",
@@ -910,6 +932,7 @@ else
   "test_count": $((TESTS_RUN + TESTS_SKIPPED)),
   "duration_seconds": $DURATION,
   "bridge_status": "$BRIDGE_STATUS",
+  "code_tree": $(_jq_str "$_p2_code_tree"),
   "summary": {
     "total": $((TESTS_RUN + TESTS_SKIPPED)),
     "passed": $TESTS_PASSED,
@@ -1100,12 +1123,27 @@ if [ "$SCAFFOLD_MODE" -eq 1 ]; then
   RG_VERDICT="UNVERIFIED"
 fi
 
+# Per-file execution report: printed once, after the evidence is final.
+_p2_qa_runner="$PLUGIN_ROOT/scripts/review-common/qa-test-runner.sh"
+if [ -f "$_p2_qa_runner" ] && [ -f "$EVIDENCE_PATH" ] && [ -n "${STORY_FILE:-}" ]; then
+  _p2_pf_report="$(bash "$_p2_qa_runner" --format-per-file-report \
+    --evidence "$EVIDENCE_PATH" --story-file "$STORY_FILE" --code-tree "$REPO_PATH" \
+    --commit "$FULL_SHA" 2>/dev/null)" || true
+  if [ -n "$_p2_pf_report" ]; then
+    printf '\n%s\n' "$_p2_pf_report"
+    if [ -n "$REPORT_PATH" ] && [ -f "$REPORT_PATH" ]; then
+      printf '\n%s\n' "$_p2_pf_report" >> "$REPORT_PATH" 2>/dev/null || true
+    fi
+  fi
+fi
+
 # Test-file provenance re-check for PASSED verdicts.
 # Every listed test file must be in the commit with the same content, must
 # not have been written by this run, must not carry the generator line, and
 # must have a result in the evidence. A single bad file is enough to refuse.
 if [ "$RG_VERDICT" = "PASSED" ] && [ -n "$TEST_PATHS" ]; then
   _p2_prov_bad=""
+  _p2_any_ran=false _p2_any_record=false _p2_skip_only_bad=""
   while IFS= read -r _pf; do
     [ -z "$_pf" ] && continue
     _pf_reason=""
@@ -1131,18 +1169,57 @@ if [ "$RG_VERDICT" = "PASSED" ] && [ -n "$TEST_PATHS" ]; then
       fi
     fi
     # Did it run? Compare full paths: two listed files can share a base name.
-    # A skipped test is a result; a file that reported no test at all has none.
-    if [ -z "$_pf_reason" ] \
-       && ! jq -e --arg f "$_pf" \
-            'any(.suites[]; .file == $f and .pass_count + .fail_count + .skip_count > 0)' \
-            "$EVIDENCE_PATH" >/dev/null 2>&1; then
-      _pf_reason="has no test result in the evidence"
+    # A file with only skipped tests (pass=0, fail=0, skip>0) is not executed.
+    if [ -z "$_pf_reason" ]; then
+      _pf_ran="$(jq -r --arg f "$_pf" '
+        [.suites[] | select(.file == $f)] | if length == 0 then "no_entry"
+        elif .[0].pass_count + .[0].fail_count > 0 then "ran"
+        elif (.[0].skip_count // 0) > 0 then "all_skipped"
+        else "no_entry" end
+      ' "$EVIDENCE_PATH" 2>/dev/null)" || _pf_ran="no_entry"
+      case "$_pf_ran" in
+        ran) _p2_any_ran=true ;;
+        all_skipped)
+          # Check for a macOS record that covers this file.
+          _pf_recorder="$PLUGIN_ROOT/skills/gaia-qa-tests/scripts/record-ac-evidence.sh"
+          _pf_mac_ok=false
+          if [ -f "$_pf_recorder" ] && [ -n "${STORY_FILE:-}" ]; then
+            _pf_rel2="${_pf#"$REPO_PATH"/}"
+            _pf_rel2="${_pf_rel2#./}"
+            # Records name a file from the top of its repository.
+            _pf_rel2="$(git -C "$REPO_PATH" rev-parse --show-prefix 2>/dev/null)$_pf_rel2"
+            if bash "$_pf_recorder" --check-record --file "$_pf_rel2" --commit "$FULL_SHA" --story-file "$STORY_FILE" >/dev/null 2>/dev/null; then
+              _pf_mac_ok=true
+              _p2_any_record=true
+            fi
+          fi
+          if [ "$_pf_mac_ok" = "false" ]; then
+            # Defer: refuse only when another file ran or has a record.
+            _p2_skip_only_bad="${_p2_skip_only_bad}${_pf}"$'\n'
+            _pf_reason=""  # cleared; handled after the loop
+          fi
+          ;;
+        *) _pf_reason="has no test result in the evidence" ;;
+      esac
     fi
     if [ -n "$_pf_reason" ]; then
       log "provenance refusal: '$_pf' — $_pf_reason"
       _p2_prov_bad="${_p2_prov_bad}${_pf}"$'\n'
     fi
   done <<< "$TEST_PATHS"
+  # Refuse skipped-only files when at least one other file has executed
+  # tests or a macOS record. When no file ran and none has a record,
+  # leave the refusal to review-gate.sh (which says "no executed test
+  # in a required suite").
+  if [ "$_p2_any_ran" = "true" ] || [ "$_p2_any_record" = "true" ]; then
+    if [ -n "$_p2_skip_only_bad" ]; then
+      while IFS= read -r _pf; do
+        [ -z "$_pf" ] && continue
+        log "provenance refusal: '$_pf' — all its tests were skipped"
+        _p2_prov_bad="${_p2_prov_bad}${_pf}"$'\n'
+      done <<< "$_p2_skip_only_bad"
+    fi
+  fi
   if [ -n "$_p2_prov_bad" ]; then
     _p2_refuse "PASSED verdict refused: test file(s) cannot back the row"
   fi
