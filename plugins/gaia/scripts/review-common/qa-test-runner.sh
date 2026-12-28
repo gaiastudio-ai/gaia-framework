@@ -7,6 +7,7 @@
 # Public API:
 #   qa-test-runner.sh --story-key <key> --workdir <dir> --config <yaml> [--context <ctx>] [--story-file <path> [--require-story-scope [--listed-tests-only]]] [--code-tree <path>]
 #   qa-test-runner.sh --check-evidence --workdir <dir> [--code-tree <path>]
+#   qa-test-runner.sh --pick-runner <path> --code-tree <dir> --config <yaml>
 #   qa-test-runner.sh --help
 #
 # Output:
@@ -47,6 +48,7 @@ $SCRIPT_NAME — project-config-driven test execution for /gaia-review-qa.
 Usage:
   $SCRIPT_NAME --story-key <key> --workdir <dir> --config <yaml> [--context <ctx>] [--story-file <path> [--require-story-scope [--listed-tests-only]]] [--code-tree <path>]
   $SCRIPT_NAME --check-evidence --workdir <dir> [--code-tree <path>]
+  $SCRIPT_NAME --pick-runner <path> --code-tree <dir> --config <yaml>
   $SCRIPT_NAME --help
 
 Required (run mode):
@@ -82,13 +84,23 @@ Optional:
                       and the local context.
   --listed-tests-only Run only the File List entries that are themselves test
                       files; tests are not discovered from listed sources.
-                      Every listed test must be a .bats file that is part of
-                      the code tree's current commit, otherwise nothing runs
-                      and the runner exits 3. The files are run directly, so
+                      Every listed test must be part of the code tree's current
+                      commit and have a runner (see --pick-runner), otherwise
+                      nothing runs and the runner exits 3. When a file of
+                      another runner than bats is listed, the evidence has one
+                      suite per runner. The files are run directly, so
                       an enabled Test Execution Bridge is not used. Skipped
                       tests are not counted as passed, and a run that prints
                       no test results counts zero tests. Requires
                       --require-story-scope and --code-tree.
+  --pick-runner <path>
+                      Print which runner runs this test file, as one line:
+                      runner, folder to run in, time limit in seconds and
+                      source of the choice, separated by tabs. Runs nothing.
+                      The file name says which runners fit; the test command of
+                      the stack that owns the file decides, then the commands
+                      of test_execution tier 1, 2 and 3. Exits 3 with file,
+                      reason and way out when no runner can be used.
   --code-tree <path>  Working directory for tier commands (the story worktree).
                       When absent, tier commands run in the caller's cwd.
                       When given and inside a git repository, the evidence of
@@ -123,6 +135,7 @@ LIST_BATS_FILES=false
 FORMAT_REPORT=false
 EVIDENCE_ARG=""
 COMMIT_ARG=""
+PICK_ARG=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -155,6 +168,9 @@ while [ $# -gt 0 ]; do
       LIST_BATS_FILES=true; shift ;;
     --format-per-file-report)
       FORMAT_REPORT=true; shift ;;
+    --pick-runner)
+      { [ $# -ge 2 ] && [ -n "$2" ]; } || die "--pick-runner requires a path"
+      PICK_ARG="$2"; shift 2 ;;
     --evidence)
       [ $# -ge 2 ] || die "--evidence requires a path"
       EVIDENCE_ARG="$2"; shift 2 ;;
@@ -236,7 +252,7 @@ fi
 
 # ---------- run-mode validation ----------
 # Modes with their own dispatch skip the run-mode requirements.
-if [ "$LIST_BATS_FILES" = "false" ] && [ "$FORMAT_REPORT" = "false" ]; then
+if [ "$LIST_BATS_FILES" = "false" ] && [ "$FORMAT_REPORT" = "false" ] && [ -z "$PICK_ARG" ]; then
 [ -n "$STORY_KEY" ] || die "missing --story-key"
 [ -n "$WORKDIR" ] || die "missing --workdir"
 [ -n "$CONFIG" ] || die "missing --config"
@@ -783,20 +799,27 @@ run_bridge() {
   return 0
 }
 
-# ---------- listed .bats files: one resolver for the run and for the gate ----------
+# ---------- listed test files: one resolver for the run and for the gate ----------
 
-# Print every mention of a .bats path in the File List section, one per line:
+# _listed_mentions STORY [ENDING] — print every mention of a path that ends with
+# ENDING (default .bats) in the File List section, one per line:
 #   PATH<tab>path          a path or a bare file name
 #   SPAN<tab>e|r<tab>text  a backticked text with spaces: a name or a command
 #   GLOB<tab>e|r<tab>text  a pattern with "*"; "e" when it is the entry itself,
 #                          "r" when it stands in a remark
-#   WORD                   the word ".bats" alone
+#   WORD                   the ending alone, such as the word ".bats"
 #   NONE                   the story has no File List section
 # Every line of the section counts, in any form: bullet, checkbox, arrow, table
 # row, link, sub-heading or plain text. A "#" line inside a code block does not
 # end the section.
-_bats_mentions() {
-  LC_ALL=C awk '
+_listed_mentions() {
+  LC_ALL=C awk -v E="${2:-.bats}" '
+    function ends(s) { return length(s) >= length(E) && substr(s, length(s) - length(E) + 1) == E }
+    # Is s a text of several words that ends with a name?
+    function phrase(s) {
+      sub(/[ \t]+$/, "", s)
+      return match(s, /[^ \t][ \t]+[^ \t]/) && length(s) - (RSTART + RLENGTH - 1) >= length(E) && ends(s)
+    }
     # Is what follows the text s the entry of its line, not part of a remark?
     function entry(s) {
       gsub(/→/, ">", s)
@@ -804,7 +827,7 @@ _bats_mentions() {
       gsub(/[`*_#"\047]/, "", s)
       sub(/^[ \t]*([-+]|[0-9]+[.)])?[ \t(]*/, "", s)
       sub(/[ \t(]+$/, "", s)
-      if (s == "" || s ~ /\.bats$/ || s ~ /^[A-Za-z ]*:$/ || s ~ /(^|[ \t])(and|or|[+&])$/) return "e"
+      if (s == "" || ends(s) || s ~ /^[A-Za-z ]*:$/ || s ~ /(^|[ \t])(and|or|[+&])$/) return "e"
       if (tolower(s) ~ /^(new|added|modified|changed|updated|edited|created|deleted|removed|tests?)$/) return "e"
       return "r"
     }
@@ -819,11 +842,11 @@ _bats_mentions() {
       if (depth > 0 && open[depth] > cut) cut = open[depth]
       return substr(s, cut + 1)
     }
-    # One mention: base ends at .bats, after is the text behind it.
+    # One mention: base ends with E, after is the text behind it.
     function mention(base, after, word, code, alone,    k, tail, lead) {
       if (index(base, "*") > 0) {
         tail = base; sub(/^.*\*/, "", tail)
-        if (code || tail == ".bats") { print "GLOB\t" entry(before) "\t" base; return }
+        if (code || tail == E) { print "GLOB\t" entry(before) "\t" base; return }
         # Outside backticks "*" can also be bold or italic text.
         lead = base; sub(/\*.*$/, "", lead)
         if (lead ~ /[A-Za-z0-9_.\/-]$/ || (after !~ /^[._-]*\*/ && index(tail, "/") == 0)) {
@@ -833,7 +856,7 @@ _bats_mentions() {
       }
       base = unbracket(base)
       if (!code && after ~ /^[.-]*_/) sub(/^_+/, "", base)
-      if (base != ".bats") { print "PATH\t" base; return }
+      if (base != E) { print "PATH\t" base; return }
       if (alone) { print "WORD"; return }
       # The rest of a name such as "x(1).bats": the whole word is the name.
       sub(/[^A-Za-z0-9]+$/, "", word)
@@ -845,18 +868,18 @@ _bats_mentions() {
       for (i = 1; i <= n; i++) {
         w = part[i]
         if (w == "") continue
-        if (index(w, ".bats") > 0) {
+        if (index(w, E) > 0) {
           t = w; sub(/^[("\047|]+/, "", t)
-          alone = (t ~ /^\.bats/ && last !~ /\//)
+          alone = (index(t, E) == 1 && last !~ /\//)
           m = split(w, piece, /[|<>(),;"`\047]+/)
           for (j = 1; j <= m; j++) {
             t = piece[j]; base = ""
-            # A path ends at .bats: "x.bats:" and "x.bats." name x.bats, while
+            # A path ends with E: "x.bats:" and "x.bats." name x.bats, while
             # "x.bats.orig" and "x.bats/y" are other names. Text after the end
             # can hold the next path, as in "a.bats=>b.bats".
-            while ((k = index(t, ".bats")) > 0) {
-              base = base substr(t, 1, k + 4)
-              t = substr(t, k + 5)
+            while ((k = index(t, E)) > 0) {
+              base = base substr(t, 1, k + length(E) - 1)
+              t = substr(t, k + length(E))
               c = substr(t, 1, 1)
               if (c == "" || c !~ /[A-Za-z0-9_.\/-]/ || t ~ /^[.-]+$/ ||
                   (!code && t ~ /^[._-]+([^A-Za-z0-9_.\/-]|$)/)) {
@@ -880,7 +903,7 @@ _bats_mentions() {
       if (lvl > 0 && h <= lvl && RSTART == 1) lvl = 0
       if (lvl == 0 && tolower($0) ~ /file[ \t]+list/) { lvl = h; found = 1 }
     }
-    lvl > 0 && index($0, ".bats") > 0 {
+    lvl > 0 && index($0, E) > 0 {
       rest = $0; before = ""; last = ""
       sub(/^[ \t>]*([-*+]|[0-9]+[.)])?[ \t]*\[[ xX]\]/, "- ", rest)
       while ((i = index(rest, "`")) > 0) {
@@ -890,7 +913,7 @@ _bats_mentions() {
         if (j == 0) break
         span = substr(rest, 1, j - 1)
         rest = substr(rest, j + 1)
-        if (span ~ /[^ \t][ \t]+[^ \t].*\.bats[ \t]*$/) {
+        if (phrase(span)) {
           print "SPAN\t" entry(before) "\t" span
           before = before " " span; last = span
         } else mentions(span, 1)
@@ -921,13 +944,13 @@ _canonical_rel() {
   printf '%s\n' "$out"
 }
 
-# _resolve_bats_path PATH — find one listed path in the reviewed commit. Reads
+# _resolve_listed_path PATH — find one listed path in the reviewed commit. Reads
 # _rb_tree, _rb_commit (empty outside git), _rb_prefix and _rb_inner. Sets
 # _RB_REL and _RB_STATE:
 #   present  a file of the reviewed commit
 #   deleted  absent there, and an earlier commit of its history has it
 #   unknown  everything else; _RB_WHY says what
-_resolve_bats_path() {
+_resolve_listed_path() {
   local raw="$1" cand rel out candidates phys nl=$'\n'
   _RB_REL="$raw" _RB_STATE=unknown
   _RB_WHY="not found in the reviewed commit or its history"
@@ -991,7 +1014,7 @@ EOF
 
 # _elsewhere_in_repository PATH — print where a listed path lies when it is a
 # file of the reviewed commit in another folder than the project. Fails
-# otherwise. Reads the same variables as _resolve_bats_path.
+# otherwise. Reads the same variables as _resolve_listed_path.
 _elsewhere_in_repository() {
   local raw="$1" top cand
   [ -n "$_rb_commit" ] && [ -n "$_rb_inner" ] || return 1
@@ -1012,14 +1035,14 @@ _elsewhere_in_repository() {
   return 1
 }
 
-# _count_bats_named NAME — how many files of the reviewed commit, in the whole
+# _count_files_named NAME — how many files of the reviewed commit, in the whole
 # repository, have this file name or a longer one that ends with it as a word of
 # its own ("my x.bats" for "x.bats"). Outside git: files on disk in the project.
-_count_bats_named() {
+_count_files_named() {
   { if [ -n "$_rb_commit" ]; then
       git -C "$_rb_tree" ls-tree -r -z --full-tree --name-only "$_rb_commit" | tr '\0' '\n'
     else
-      find "$_rb_tree" -name '*.bats'
+      find "$_rb_tree" -name "*$_rb_ending"
     fi; } 2>/dev/null | _RB_NAME="$1" LC_ALL=C awk '
       BEGIN { name = ENVIRON["_RB_NAME"] }
       { sub(/^.*\//, ""); at = length($0) - length(name) }
@@ -1035,7 +1058,7 @@ _emit_listed() {
   printf '%s\n' "$1"
 }
 
-# _refuse_listed PATH — print the refusal of a path that _resolve_bats_path did
+# _refuse_listed PATH — print the refusal of a path that _resolve_listed_path did
 # not find, with the reason and an honest way out.
 _refuse_listed() {
   local where
@@ -1049,7 +1072,7 @@ _refuse_listed() {
 # _list_mention PATH e|r — resolve one mention and print its line. A bare file
 # name that is no file itself is kept in _rb_bare until all paths are known.
 _list_mention() {
-  _resolve_bats_path "$1"
+  _resolve_listed_path "$1"
   case "$_RB_STATE" in
     present) _emit_listed "$_rb_tree/$_RB_REL"; return 0 ;;
     deleted) _emit_listed "DELETED:$_rb_tree/$_RB_REL"; return 0 ;;
@@ -1082,9 +1105,9 @@ _settle_bare_name() {
   done <<EOF
 $_rb_seen
 EOF
-  _resolve_bats_path "$name"
+  _resolve_listed_path "$name"
   if [ "$listed" -gt 0 ]; then
-    have="$(_count_bats_named "$name")" || have=""
+    have="$(_count_files_named "$name")" || have=""
     if [ "$listed" -eq 1 ] && [ "$have" = "$want" ]; then
       return 0
     fi
@@ -1093,14 +1116,14 @@ EOF
   _refuse_listed "$name"
 }
 
-# resolve_listed_bats STORY TREE COMMIT PREFIX — print one line per listed
-# .bats file: its path in TREE, "DELETED:<path>", or
+# resolve_listed_files STORY TREE COMMIT PREFIX [ENDING] — print one line per
+# listed file with this ending (default .bats): its path in TREE, "DELETED:<path>", or
 # "REFUSED:<path as written>: <reason and way out>". "NOTICE:<text>" is for the
 # reader only. COMMIT is empty outside git.
-resolve_listed_bats() {
-  local _rb_story="$1" _rb_tree="$2" _rb_commit="$3" _rb_prefix="$4" _rb_inner=""
+resolve_listed_files() {
+  local _rb_story="$1" _rb_tree="$2" _rb_commit="$3" _rb_prefix="$4" _rb_ending="${5:-.bats}" _rb_inner=""
   local _RB_NL=$'\n' _rb_seen="" _rb_bare="" mentions kind flag text words word tab=$'\t'
-  mentions="$(_bats_mentions "$_rb_story")" || return 1
+  mentions="$(_listed_mentions "$_rb_story" "$_rb_ending")" || return 1
   [ -n "$mentions" ] || return 0
   if [ -n "$_rb_commit" ]; then
     _rb_inner="$(git -C "$_rb_tree" rev-parse --show-prefix 2>/dev/null)" || return 1
@@ -1112,16 +1135,17 @@ resolve_listed_bats() {
     flag=e
     case "$kind" in SPAN|GLOB) flag="${text%%"$tab"*}"; text="${text#*"$tab"}" ;; esac
     case "$kind" in
-      NONE) _emit_listed "NOTICE:the story has no File List section (a heading with the words File List), so no .bats file was checked for an executed test" ;;
-      WORD) _emit_listed "NOTICE:the word .bats in the File List names no file and was passed over" ;;
+      NONE) [ "$_rb_ending" != .bats ] || _emit_listed "NOTICE:the story has no File List section (a heading with the words File List), so no .bats file was checked for an executed test" ;;
+      WORD) _emit_listed "NOTICE:the word $_rb_ending in the File List names no file and was passed over" ;;
       SPAN)
         # A name with spaces, or a command: the whole text first, then its words.
-        _resolve_bats_path "$text"
+        _resolve_listed_path "$text"
         if [ "$_RB_STATE" != "unknown" ]; then
           _list_mention "$text" "$flag"
           continue
         fi
-        words="$(printf '%s\n' "$text" | tr -s ' \t' '\n\n' | awk '/\.bats$/')" || return 1
+        words="$(printf '%s\n' "$text" | tr -s ' \t' '\n\n' \
+          | awk -v E="$_rb_ending" 'length($0) >= length(E) && substr($0, length($0) - length(E) + 1) == E')" || return 1
         while IFS= read -r word; do
           [ -z "$word" ] || _list_mention "$word" "$flag"
         done <<EOF
@@ -1183,13 +1207,394 @@ list_bats_files() {
   # A commit that does not resolve must fail: nothing can be looked up in it.
   commit="$(_reviewed_commit "$tree" "$COMMIT_ARG")" \
     || die "the commit ${COMMIT_ARG:-HEAD} does not resolve in the code tree $tree"
-  resolve_listed_bats "$STORY_FILE" "$tree" "$commit" "$(_last_folder "$project")" \
+  resolve_listed_files "$STORY_FILE" "$tree" "$commit" "$(_last_folder "$project")" \
     || die "the File List of $STORY_FILE could not be resolved"
   exit 0
 }
 
 if [ "$LIST_BATS_FILES" = "true" ]; then
   list_bats_files
+fi
+
+# ---------- which runner runs a test file ----------
+# One rule for every script that runs single test files. The file name says
+# which runners fit, the project's configuration says which of them is used, and
+# a file without exactly one usable runner is refused, never guessed.
+
+_JS_TEST_ENDINGS=".test.ts .test.tsx .test.js .test.jsx .test.mts .test.cts .test.mjs .test.cjs"
+_JS_TEST_ENDINGS="$_JS_TEST_ENDINGS .spec.ts .spec.tsx .spec.js .spec.jsx .spec.mts .spec.cts .spec.mjs .spec.cjs"
+
+# _fitting_runners PATH — the runners that can run a file with this name.
+# Prints nothing when none is known.
+_fitting_runners() {
+  local name="${1##*/}" ending
+  case "$name" in
+    *.bats) printf 'bats' ;;
+    *_test.go) printf 'go' ;;
+    test_*.py|*_test.py) printf 'pytest' ;;
+    *)
+      for ending in $_JS_TEST_ENDINGS; do
+        case "$name" in *"$ending") printf 'vitest jest'; return 0 ;; esac
+      done ;;
+  esac
+}
+
+# _package_script FOLDER NAME — print the script NAME of the nearest package.json
+# at or above FOLDER (relative to the code tree) that has it. Returns 1 when
+# none has it, 2 when a package.json cannot be read, with its path printed.
+_package_script() {
+  local folder="$1" file text
+  while :; do
+    file="${folder:+$folder/}package.json"
+    if [ -f "$CODE_TREE/$file" ]; then
+      text="$(jq -r --arg name "$2" '.scripts[$name]? // empty' "$CODE_TREE/$file" 2>/dev/null)" \
+        || { printf '%s' "$file"; return 2; }
+      [ -z "$text" ] || { printf '%s' "$text"; return 0; }
+    fi
+    [ -n "$folder" ] || return 1
+    case "$folder" in */*) folder="${folder%/*}" ;; *) folder="" ;; esac
+  done
+}
+
+# _named_runners COMMAND FOLDER [DEPTH] — print every runner a command names, one
+# per line. A script of npm, pnpm, yarn or bun is followed into package.json.
+# "!<path>" stands for a package.json that cannot be read.
+_named_runners() {
+  local folder="$2" depth="${3:-0}" segments segment word text rc manager before words
+  # A chain of scripts this long calls itself.
+  [ "$depth" -lt 8 ] || return 0
+  ! _runs_same_runner "$1" || printf 'bats\n'
+  segments="$(printf '%s\n' "$1" | tr '&|;()' '[\n*]' | tr -d '"' | tr -d "'")"
+  while IFS= read -r segment; do
+    read -r -a words <<<"$segment"
+    [ "${#words[@]}" -gt 0 ] || continue
+    [ "${words[0]}" != "cd" ] || continue
+    manager=false before=""
+    for word in "${words[@]}"; do
+      case "$word" in
+        */bin/*|*/.bin/*) word="${word##*/}" ;;
+      esac
+      if [ "$manager" = "true" ]; then
+        case "$word" in
+          -*|run|run-script|exec) continue ;;
+          t) word="test" ;;
+        esac
+        rc=0
+        text="$(_package_script "$folder" "$word")" || rc=$?
+        [ "$rc" -ne 2 ] || { printf '!%s\n' "$text"; return 0; }
+        if [ "$rc" -eq 0 ]; then
+          _named_runners "$text" "$folder" $((depth + 1))
+          manager=false
+          continue
+        fi
+      fi
+      case "${word%%@*}" in
+        npm|pnpm|yarn|bun) manager=true ;;
+        vitest|jest|pytest) printf '%s\n' "${word%%@*}" ;;
+        test) [ "$before" != "go" ] || printf 'go\n' ;;
+      esac
+      before="$word"
+    done
+  done <<EOF
+$segments
+EOF
+}
+
+# _owning_stack PATH — print the name of the stack that owns a file, or nothing.
+# The paths of a stack may be written from the top of the repository, from the
+# code tree, or from the folder above it.
+_owning_stack() {
+  local scripts inner prefix table path stack=""
+  scripts="$(cd "$(dirname "$0")/.." && pwd -P)" || return 1
+  inner="$(git -C "$CODE_TREE" rev-parse --show-prefix 2>/dev/null)" || inner=""
+  prefix="$(_last_folder "$(_config_project_path)")"
+  table="$(mktemp 2>/dev/null || mktemp -t qastacks)"
+  # shellcheck source=../detect-affected.sh
+  if ! ( . "$scripts/detect-affected.sh" && parse_stacks "$CONFIG" ) > "$table"; then
+    rm -f "$table"
+    return 1
+  fi
+  for path in "$inner$1" "$1" "${prefix:+$prefix/}$1"; do
+    # shellcheck source=../lib/resolve-file-to-stack.sh
+    stack="$( . "$scripts/lib/resolve-file-to-stack.sh" && resolve_file_to_stack "$path" "$table" )" || stack=""
+    [ -z "$stack" ] || break
+  done
+  rm -f "$table"
+  printf '%s' "$stack"
+}
+
+# _tier_limit RUNNER FOLDER — the time limit for a runner: timeout_seconds of the
+# first tier that names it, else of the first local tier, else 300.
+_tier_limit() {
+  local tier command named limit="" found=false
+  for tier in tier_1 tier_2 tier_3; do
+    command="$(yaml_get_tier_field "$tier" command)" || return 1
+    named="$(_named_runners "$command" "$2")"
+    if grep -qx "$1" <<<"$named"; then
+      limit="$(yaml_get_tier_field "$tier" timeout_seconds)" || return 1
+      found=true
+      break
+    fi
+  done
+  if [ "$found" = "false" ]; then
+    for tier in tier_1 tier_2 tier_3; do
+      [ "$(yaml_get_tier_field "$tier" placement)" = "local" ] || continue
+      limit="$(yaml_get_tier_field "$tier" timeout_seconds)" || return 1
+      break
+    done
+  fi
+  printf '%s' "${limit:-300}"
+}
+
+# pick_runner PATH — decide which runner runs a test file. PATH is absolute or
+# relative to CODE_TREE; the file itself need not exist. Sets PICK_RUNNER,
+# PICK_FOLDER (relative to CODE_TREE, "." for its top), PICK_PROGRAM, PICK_LIMIT
+# and PICK_SOURCE. Returns 1 with file, reason and way out in PICK_WHY.
+pick_runner() {
+  local path="$1" folder fitting stack scripts tier label command named runner matches phys
+  PICK_RUNNER="" PICK_FOLDER="." PICK_PROGRAM="" PICK_LIMIT="" PICK_SOURCE="" PICK_WHY=""
+  phys="$(cd "$CODE_TREE" && pwd -P)" || phys="$CODE_TREE"
+  path="${path#"$CODE_TREE"/}"
+  path="${path#"$phys"/}"
+  case "$path" in /*) path="" ;; *) path="$(_canonical_rel "$path")" || path="" ;; esac
+  if [ -z "$path" ]; then
+    PICK_WHY="listed test $1 lies outside the code tree; correct the path"
+    return 1
+  fi
+  fitting="$(_fitting_runners "$path")"
+  if [ -z "$fitting" ]; then
+    PICK_WHY="no test runner is known for $path; this check runs .bats, TypeScript and JavaScript tests"
+    return 1
+  fi
+  case "$path" in */*) folder="${path%/*}" ;; *) folder="" ;; esac
+  if [ "$fitting" = "vitest jest" ] && ! command -v jq >/dev/null 2>&1; then
+    PICK_WHY="jq is required to choose the runner of $path; install jq"
+    return 1
+  fi
+  if ! stack="$(_owning_stack "$path")"; then
+    PICK_WHY="the stacks of the project config could not be read for $path; check $CONFIG"
+    return 1
+  fi
+  scripts="$(cd "$(dirname "$0")/.." && pwd -P)"
+  for tier in stack tier_1 tier_2 tier_3; do
+    if [ "$tier" = "stack" ]; then
+      [ -n "$stack" ] || continue
+      label="stack $stack"
+      # A language without a default command names no runner; the tiers decide.
+      # shellcheck source=../run-stack-tests.sh
+      command="$( . "$scripts/run-stack-tests.sh" && resolve_test_command "$stack" "$CONFIG" 2>/dev/null )" || continue
+    else
+      label="test_execution.$tier.command"
+      command="$(yaml_get_tier_field "$tier" command)" || command=""
+    fi
+    named="$(_named_runners "$command" "$folder")"
+    case "$named" in
+      *'!'*)
+        named="${named#*!}"
+        PICK_WHY="${named%%$'\n'*} is not valid JSON, so the runner of $path cannot be chosen; repair it"
+        return 1 ;;
+    esac
+    matches=0
+    for runner in $fitting; do
+      if grep -qx "$runner" <<<"$named"; then
+        matches=$((matches + 1)) PICK_RUNNER="$runner"
+      fi
+    done
+    [ "$matches" -eq 0 ] || PICK_SOURCE="$label"
+    [ "$matches" -eq 0 ] || break
+  done
+  if [ -z "$PICK_RUNNER" ]; then
+    PICK_WHY="no test runner is configured for listed test $path (it needs ${fitting/ / or }); name the runner in test_cmd of the stack that owns the file, or in the command of a test_execution tier"
+    return 1
+  fi
+  if [ "$matches" -gt 1 ]; then
+    PICK_WHY="$PICK_SOURCE names both ${fitting/ / and }, so the runner of $path is not certain; set test_cmd of the stack that owns the file to one of them"
+    return 1
+  fi
+  PICK_LIMIT="$(_tier_limit "$PICK_RUNNER" "$folder")" || PICK_LIMIT=""
+  if ! [[ "$PICK_LIMIT" =~ ^[1-9][0-9]*$ ]]; then
+    PICK_WHY="timeout_seconds for $PICK_RUNNER is not a whole number of seconds (got '$PICK_LIMIT'), so $path cannot be run; correct it in test_execution"
+    return 1
+  fi
+  case "$PICK_RUNNER" in
+    bats) return 0 ;;
+    go) PICK_WHY="listed test $path: Go tests cannot be run by this check yet; record verdict=UNVERIFIED"; return 1 ;;
+    pytest) PICK_WHY="listed test $path: pytest tests cannot be run by this check yet; record verdict=UNVERIFIED"; return 1 ;;
+  esac
+  # A JavaScript runner reads its settings from the folder of the package.
+  while [ ! -f "$CODE_TREE/${folder:+$folder/}package.json" ]; do
+    if [ -z "$folder" ]; then
+      PICK_WHY="listed test $path has no package.json above it in the code tree, so $PICK_RUNNER cannot run it; add one, or correct the path"
+      return 1
+    fi
+    case "$folder" in */*) folder="${folder%/*}" ;; *) folder="" ;; esac
+  done
+  PICK_FOLDER="${folder:-.}"
+  # Only a program installed in the checkout is used; nothing is downloaded.
+  while :; do
+    PICK_PROGRAM="$CODE_TREE/${folder:+$folder/}node_modules/.bin/$PICK_RUNNER"
+    [ ! -x "$PICK_PROGRAM" ] || return 0
+    if [ -z "$folder" ]; then
+      PICK_WHY="$PICK_RUNNER is not installed for listed test $path: there is no node_modules/.bin/$PICK_RUNNER in $PICK_FOLDER or above it in the code tree; install the packages of the project in this checkout"
+      return 1
+    fi
+    case "$folder" in */*) folder="${folder%/*}" ;; *) folder="" ;; esac
+  done
+}
+
+# collect_other_tests — the listed test files of every runner but bats, one
+# absolute path per line in OTHER_TESTS, found in the same way as the .bats
+# files. Returns 1 with the reason in OTHER_TESTS_ERROR when one cannot be run
+# as part of the reviewed commit. Reads _project_path, _run_commit and
+# _product_prefix.
+collect_other_tests() {
+  local ending lines line word words
+  OTHER_TESTS="" OTHER_TESTS_ERROR=""
+  for ending in _test.go $_JS_TEST_ENDINGS; do
+    grep -qF -- "$ending" "$STORY_FILE" || continue
+    if ! lines="$(resolve_listed_files "$STORY_FILE" "$_project_path" "$_run_commit" "$_product_prefix" "$ending")"; then
+      OTHER_TESTS_ERROR="the File List of $STORY_FILE could not be resolved for files that end with $ending"
+      return 1
+    fi
+    while IFS= read -r line; do
+      case "$line" in
+        '') ;;
+        NOTICE:*) info "${line#NOTICE:}" ;;
+        DELETED:*) info "listed test was deleted, not run: ${line#DELETED:}" ;;
+        REFUSED:*) OTHER_TESTS_ERROR="listed test ${line#REFUSED:}"; return 1 ;;
+        *)
+          if [ -z "$_run_commit" ] || [ ! -f "$line" ] || [ -L "$line" ]; then
+            OTHER_TESTS_ERROR="listed test $line is not a file of the code tree's current commit"
+            return 1
+          fi
+          OTHER_TESTS="$OTHER_TESTS$line"$'\n' ;;
+      esac
+    done <<EOF
+$lines
+EOF
+  done
+  # Python tests cannot be run yet: naming one is enough to be refused.
+  if ! lines="$(_listed_mentions "$STORY_FILE" .py)"; then
+    OTHER_TESTS_ERROR="the File List of $STORY_FILE could not be read"
+    return 1
+  fi
+  while IFS= read -r line; do
+    # A quoted text can name several files: every word of it counts.
+    read -r -a words <<<"${line##*$'\t'}"
+    [ "${#words[@]}" -gt 0 ] || continue
+    for word in "${words[@]}"; do
+      [ "$(_fitting_runners "$word")" != "pytest" ] || OTHER_TESTS="$OTHER_TESTS$word"$'\n'
+    done
+  done <<EOF
+$lines
+EOF
+}
+
+# plan_runners PATHS — pick the runner of every file. RUNNER_PLAN gets one line
+# per file: runner, time limit, folder, program and path, separated by tabs.
+# Returns 1 with PICK_WHY for the first file that has none.
+plan_runners() {
+  local path
+  RUNNER_PLAN=""
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    pick_runner "$path" || return 1
+    RUNNER_PLAN="$RUNNER_PLAN$PICK_RUNNER"$'\t'"$PICK_LIMIT"$'\t'"$PICK_FOLDER"$'\t'"${PICK_PROGRAM:--}"$'\t'"$path"$'\n'
+  done <<EOF
+$1
+EOF
+}
+
+# planned_suite RUNNER — set the files (_SCOPED_FILE_PATHS), the time limit
+# (SUITE_LIMIT, the smallest of its files) and the command (SUITE_CMD) of a suite.
+planned_suite() {
+  local runner limit folder program path
+  _SCOPED_FILE_PATHS="" SUITE_LIMIT="" SUITE_CMD="$1"
+  [ "$1" != "vitest" ] || SUITE_CMD="vitest run"
+  while IFS=$'\t' read -r runner limit folder program path; do
+    [ "$runner" = "$1" ] || continue
+    _SCOPED_FILE_PATHS="$_SCOPED_FILE_PATHS$path"$'\n'
+    SUITE_CMD="$SUITE_CMD $(_sh_quote "$path")"
+    if [ -z "$SUITE_LIMIT" ] || [ "$limit" -lt "$SUITE_LIMIT" ]; then SUITE_LIMIT="$limit"; fi
+  done <<EOF
+$RUNNER_PLAN
+EOF
+}
+
+# _sh_quote TEXT — TEXT as one word for sh.
+_sh_quote() {
+  case "$1" in
+    *[!A-Za-z0-9_./+@%=:,-]*) printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+# _physical_file PATH — a file of the code tree with the links of its folder
+# resolved, which is how vitest and jest name it in their report.
+_physical_file() { printf '%s/%s' "$(cd "$(dirname "$1")" && pwd -P)" "${1##*/}"; }
+
+# planned_command PATH REPORT — the sh command that runs one planned file of
+# vitest or jest and lets it write its results to REPORT. CI=true and --ci keep
+# the runner from writing snapshots, --cache=false from writing below
+# node_modules: the check must not change the checkout.
+planned_command() {
+  local runner limit folder program path
+  while IFS=$'\t' read -r runner limit folder program path; do
+    [ "$path" = "$1" ] || continue
+    printf 'cd %s && CI=true %s' "$(_sh_quote "$CODE_TREE/$folder")" "$(_sh_quote "$program")"
+    case "$runner" in
+      vitest) printf ' run --reporter=json --outputFile=%s --cache=false %s' "$(_sh_quote "$2")" "$(_sh_quote "$(_physical_file "$path")")" ;;
+      jest) printf ' --ci --json --outputFile=%s --runTestsByPath %s' "$(_sh_quote "$2")" "$(_sh_quote "$(_physical_file "$path")")" ;;
+    esac
+    return 0
+  done <<EOF
+$RUNNER_PLAN
+EOF
+  # Never an empty command: it would end with 0.
+  printf 'exit 1'
+}
+
+# report_to_result_lines PATH REPORT OUTPUT — replace OUTPUT, the text the runner
+# printed, by the same text as comment lines and one bats-like result line per
+# test of this file in REPORT. Only names in the report count, so a printed text
+# that looks like a result does not. Prints what is wrong with the report.
+report_to_result_lines() {
+  local lines problem="" physical
+  physical="$(_physical_file "$1")"
+  if [ ! -s "$2" ]; then
+    problem="no result report was written for $1"
+  elif ! lines="$(jq -r --arg file "$1" --arg physical "$physical" '
+      def line: (. // "") | tostring | split("\n") | join(" ") | split("#") | join("(#)");
+      [.testResults[] | select(.name == $file or .name == $physical)] as $found
+      | if ($found | length) == 0 then "none" else
+          [ $found[] | (.assertionResults // []) as $tests
+            | if ($tests | length) == 0 and .status == "failed"
+              then {name: "the file could not be run: \(.message | line)", status: "failed"}
+              else $tests[] | {name: (.fullName // .title | line), status} end ]
+          | to_entries[] | "\(.key + 1) \(.value.name)" as $text
+          | if .value.status == "passed" then "ok \($text)"
+            elif (.value.status as $s | ["skipped", "pending", "todo", "disabled"] | index($s) != null) then "ok \($text) # skip \(.value.status)"
+            else "not ok \($text)" end
+        end' "$2" 2>/dev/null)"; then
+    problem="the result report for $1 cannot be read"
+    lines=""
+  elif [ "$lines" = "none" ]; then
+    problem="the result report has no entry for $1"
+    lines=""
+  fi
+  # awk ends every line, also a last one the runner left open.
+  { awk '{ print "# " $0 }' "$3"
+    [ -z "${lines:-}" ] || printf '%s\n' "$lines"; } > "$3.lines"
+  mv -f "$3.lines" "$3"
+  printf '%s' "$problem"
+}
+
+if [ -n "$PICK_ARG" ]; then
+  [ -n "$CODE_TREE" ] || die "--pick-runner requires --code-tree"
+  { [ -n "$CONFIG" ] && [ -r "$CONFIG" ]; } || die "--pick-runner requires a readable --config"
+  pick_runner "$PICK_ARG" || { err "$PICK_WHY"; exit 3; }
+  printf '%s\t%s\t%s\t%s\n' "$PICK_RUNNER" "$PICK_FOLDER" "$PICK_LIMIT" "$PICK_SOURCE"
+  exit 0
 fi
 
 # ---------- --format-per-file-report mode ----------
@@ -1534,6 +1939,8 @@ fi
 
 SCOPED_TEST_CMD=""
 _SCOPED_FILE_PATHS=""
+OTHER_TESTS=""
+RUNNER_PLAN=""
 if [ -n "$STORY_FILE" ] && [ "$CONTEXT" = "local" ]; then
   # Resolve the discovery root for story-scoped test files. When --code-tree
   # is set, tests live there (the story worktree); otherwise fall back to the
@@ -1558,19 +1965,24 @@ if [ -n "$STORY_FILE" ] && [ "$CONTEXT" = "local" ]; then
     # them: what the gate asks for is also run. A file that is not in the
     # commit yet is kept as written and runs when it is on disk.
     _run_commit="$(_reviewed_commit "$_project_path")" || _run_commit=""
-    _listed_bats="$(resolve_listed_bats "$STORY_FILE" "$_project_path" "$_run_commit" "$_product_prefix")" \
+    _listed_bats="$(resolve_listed_files "$STORY_FILE" "$_project_path" "$_run_commit" "$_product_prefix")" \
       || die "the File List of $STORY_FILE could not be resolved"
     # A notice is for the reader; only the other lines name files.
     _listed_notices="$(printf '%s\n' "$_listed_bats" | sed -n 's/^NOTICE://p')"
     _listed_bats="$(printf '%s\n' "$_listed_bats" | sed '/^NOTICE:/d')"
     [ -z "$_listed_notices" ] || info "$_listed_notices"
-    if [ -n "$(printf '%s' "$_file_list$_listed_bats" | tr -d '[:space:]')" ]; then
+    if [ "$LISTED_ONLY" = "true" ]; then
+      collect_other_tests || refuse_unscoped "$OTHER_TESTS_ERROR"
+    fi
+    if [ -n "$(printf '%s' "$_file_list$_listed_bats$OTHER_TESTS" | tr -d '[:space:]')" ]; then
       # Convert newline-separated list to positional args for discover_story_tests.
       _files=()
       while IFS= read -r _line; do
         [ -n "$_line" ] || continue
         # The .bats files come from the resolver below.
         case "$_line" in *.bats) continue ;; esac
+        # So do, in this mode, the files of every other known runner.
+        if [ "$LISTED_ONLY" = "true" ] && [ -n "$(_fitting_runners "$_line")" ]; then continue; fi
         # Drop a leading product-folder segment only when the entry does not
         # exist as written under the discovery root.
         if [ -n "$_product_prefix" ]; then
@@ -1600,7 +2012,7 @@ EOF
           listed_story_tests "$_project_path" "${_files[@]}" \
             || refuse_unscoped "$LISTED_TESTS_ERROR"
           _test_paths="$LISTED_TESTS"
-          [ -n "$_test_paths" ] || refuse_unscoped "the File List names no test file"
+          [ -n "$_test_paths$OTHER_TESTS" ] || refuse_unscoped "the File List names no test file"
         else
           _test_paths="$(discover_story_tests "$_project_path" "${_files[@]}" || true)"
         fi
@@ -1630,7 +2042,7 @@ EOF
           # No announcement here — whether a scoped command is actually used
           # is a per-tier decision made below. Announcing it at discovery time
           # stated an intent that a fallback tier never honored.
-        else
+        elif [ -z "$OTHER_TESTS" ]; then
           [ "$REQUIRE_SCOPE" = "false" ] \
             || refuse_unscoped "no story-scoped tests discovered from the File List"
           info "no story-scoped tests discovered from File List; falling back to full-suite tier command"
@@ -1648,13 +2060,19 @@ EOF
   fi
 fi
 
+# A story that lists a test of another runner than bats: every listed file gets
+# its runner now, so that one file without a runner stops the whole run.
+if [ -n "$OTHER_TESTS" ]; then
+  plan_runners "$_SCOPED_FILE_PATHS$OTHER_TESTS" || refuse_unscoped "$PICK_WHY"
+fi
+
 # Under required scope, check every active tier before anything runs. A
 # required tier (the default unless the tier sets `required: false`) that
 # declares no command, or whose runner cannot be narrowed, refuses the whole
 # run: skipping it would let the verdict pass without the suite the project
 # requires. An optional tier in either state is skipped, with the reason
 # recorded, in the loop below. At least one tier must be narrowable.
-if [ "$REQUIRE_SCOPE" = "true" ]; then
+if [ "$REQUIRE_SCOPE" = "true" ] && [ -z "$RUNNER_PLAN" ]; then
   _narrowable=0
   for _t in "${ACTIVE_TIERS[@]}"; do
     _r="$(yaml_get_tier_field "$_t" required || true)"
@@ -1690,11 +2108,13 @@ _record_diagnostic() {
 }
 
 # ---------- per-file execution function ----------
-# Runs each scoped bats file individually with a shared time budget.
+# Runs each scoped file individually with a shared time budget. The fifth
+# argument is the runner, bats by default; the results of another runner are
+# turned into the result lines of bats first, so there is one way to count.
 # Sets _PF_SUITE_JSON for the caller.
 # Reads globals: _SCOPED_FILE_PATHS, CODE_TREE, TIER_LOG.
 run_per_file() {
-  local _rpf_tier="$1" _rpf_cmd="$2" _rpf_to="$3" _rpf_required="$4"
+  local _rpf_tier="$1" _rpf_cmd="$2" _rpf_to="$3" _rpf_required="$4" _rpf_runner="${5:-bats}"
   # Per-file execution with shared time budget.
   _pf_budget="$_rpf_to"
   _pf_total_pass=0 _pf_total_fail=0 _pf_total_skip=0 _pf_total_exit=0
@@ -1714,18 +2134,28 @@ run_per_file() {
       _pf_files_json="${_pf_files_json}{\"file\":$(json_str "$_pf_path"),\"exit_code\":124,\"pass_count\":0,\"fail_count\":0,\"skip_count\":0,\"skipped_tests\":[],\"timeout\":true,\"duration_seconds\":0}"
       continue
     fi
-    # Shell-quote the single file path for the bats command.
-    _pf_bats_arg="$_pf_path"
-    case "$_pf_bats_arg" in
-      *[!A-Za-z0-9_./+@%=:,-]*)
-        _pf_bats_arg="'$(printf '%s' "$_pf_bats_arg" | sed "s/'/'\\\\''/g")'"
-        ;;
-    esac
-    _pf_cmd="bats --tap $_pf_bats_arg"
-    if [ -n "$CODE_TREE" ]; then
-      _pf_cmd="cd $(printf '%q' "$CODE_TREE") && $_pf_cmd"
+    if [ "$_rpf_runner" = "bats" ]; then
+      # Shell-quote the single file path for the bats command.
+      _pf_bats_arg="$_pf_path"
+      case "$_pf_bats_arg" in
+        *[!A-Za-z0-9_./+@%=:,-]*)
+          _pf_bats_arg="'$(printf '%s' "$_pf_bats_arg" | sed "s/'/'\\\\''/g")'"
+          ;;
+      esac
+      _pf_cmd="bats --tap $_pf_bats_arg"
+      if [ -n "$CODE_TREE" ]; then
+        _pf_cmd="cd $(printf '%q' "$CODE_TREE") && $_pf_cmd"
+      fi
+    else
+      _pf_report="$(mktemp 2>/dev/null || mktemp -t qareport)"
+      _pf_cmd="$(planned_command "$_pf_path" "$_pf_report")"
     fi
     run_with_timeout "$_pf_cmd" "$_pf_remain" </dev/null
+    if [ "$_rpf_runner" != "bats" ]; then
+      _pf_problem="$(report_to_result_lines "$_pf_path" "$_pf_report" "$RT_OUTPUT_FILE")"
+      rm -f "$_pf_report"
+      [ -z "$_pf_problem" ] || _record_diagnostic "$_rpf_runner: $_pf_problem"
+    fi
     # Parse TAP output per file.
     _pf_pass=0 _pf_fail=0 _pf_skip=0 _pf_empty_plan=false
     _pf_skipped_json=""
@@ -1807,7 +2237,17 @@ EOF
 
 # Direct execution path — run each active tier with its own timeout.
 SUITES_JSON_PARTS=()
+# With a runner plan: one suite per runner, and the tiers are not run.
+if [ -n "$RUNNER_PLAN" ]; then
+  for _runner in $(printf '%s' "$RUNNER_PLAN" | cut -f1 | sort -u); do
+    planned_suite "$_runner"
+    info "listed tests run with $_runner: $SUITE_CMD"
+    run_per_file "$_runner" "$SUITE_CMD" "$SUITE_LIMIT" true "$_runner"
+    SUITES_JSON_PARTS+=("$_PF_SUITE_JSON")
+  done
+fi
 for i in $(seq 0 $((${#ACTIVE_TIERS[@]} - 1))); do
+  [ -z "$RUNNER_PLAN" ] || break
   tier="${ACTIVE_TIERS[$i]}"
   cmd="$(yaml_get_tier_field "$tier" command || true)"
   to="$(yaml_get_tier_field "$tier" timeout_seconds || true)"

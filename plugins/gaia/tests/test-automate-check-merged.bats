@@ -510,6 +510,350 @@ _runner() { # _runner <code tree> [extra args]
   [ "$(jq -r '.suites[0].pass_count' "$TEST_TMP/w/execution-evidence.json")" = 0 ]
 }
 
+# ---------- tests of other runners ----------
+
+# _js_runner <vitest|jest> [folder]: a stand-in in node_modules/.bin that writes
+# the JSON report format vitest and jest share. The lines of a test file say
+# what happens: "// pass NAME", "// fail NAME", "// skip NAME", "// load-error",
+# "// no-entry", "// no-report".
+_js_runner() {
+  local bin="$TREE/${2:+$2/}node_modules/.bin"
+  mkdir -p "$bin"
+  cat > "$bin/$1" <<SH
+#!/bin/sh
+printf '%s|%s|%s\n' "$1" "\$(pwd -P)" "\$*" >> "$RAN/js.log"
+for a in "\$@"; do
+  case "\$a" in --outputFile=*) out="\${a#--outputFile=}" ;; esac
+  file="\$a"
+done
+awk -v file="\$file" '
+  /^\/\/ no-report/ { none = 1 }
+  /^\/\/ no-entry/ { file = file ".other" }
+  /^\/\/ load-error/ { msg = "Failed to load url ./nope"; bad = 1 }
+  /^\/\/ (pass|fail|skip) / {
+    st = \$2 == "pass" ? "passed" : \$2 == "fail" ? "failed" : "skipped"
+    if (\$2 == "fail") bad = 1
+    sub(/^\/\/ [a-z]+ /, "")
+    list = list (list == "" ? "" : ",") "{\"fullName\":\"" \$0 "\",\"title\":\"" \$0 "\",\"status\":\"" st "\"}"
+  }
+  END {
+    if (none) exit 9
+    printf "{\"success\":%s,\"testResults\":[{\"name\":\"%s\",\"status\":\"%s\",\"message\":\"%s\",\"assertionResults\":[%s]}]}\n", \
+      (bad ? "false" : "true"), file, (bad ? "failed" : "passed"), msg, list
+    exit bad
+  }' "\$file" > "\$out"
+rc=\$?
+[ "\$rc" -ne 9 ] || { rm -f "\$out"; exit 0; }
+# No line end: the first result must not be glued to this text.
+printf 'ok 1 a line that only looks like a result'
+exit "\$rc"
+SH
+  chmod +x "$bin/$1"
+}
+
+# _js_file <path> <line>...: a test file for the stand-in.
+_js_file() {
+  local path="$TREE/$1"; shift
+  mkdir -p "$(dirname "$path")"
+  printf '// %s\n' "$@" > "$path"
+}
+
+# _js_project [tier command]: a web folder with one passing test, vitest installed.
+_js_project() {
+  printf 'node_modules/\n' >> "$TREE/.gitignore"
+  _js_file web/src/add.test.ts 'pass adds' 'pass adds # skip nothing' 'skip later'
+  printf '{"name":"web","scripts":{"test":"vitest run"}}\n' > "$TREE/web/package.json"
+  _js_runner vitest web
+  _commit web
+  _story '- `web/src/add.test.ts`'
+  _config_js "${1:-bats tests && npx vitest run}"
+}
+
+_config_js() { # _config_js <tier_1 command> [line of a stack]...
+  local cmd="$1"; shift
+  { printf 'project_path: tree\ntest_execution:\n  tier_1:\n    placement: local\n'
+    printf '    command: "%s"\n    timeout_seconds: 60\n' "$cmd"
+    [ $# -eq 0 ] || { printf 'stacks:\n'; printf '%s\n' "$@"; }
+  } > "$CONFIG"
+}
+
+# _refuses <text>...: nothing ran, no usable evidence, and the report has the texts.
+_refuses() {
+  _check
+  _exit_is 3
+  [ ! -e "$RAN/listed" ]
+  [ ! -e "$RAN/js.log" ]
+  [ "$(jq -r .skipped "$(_evidence)")" = true ]
+  local text
+  for text in "$@"; do
+    grep -qF -- "$text" "$(_report)" || { printf 'missing: %s\n' "$text" >&2; cat "$(_report)" >&2; return 1; }
+  done
+  _not_eligible
+}
+
+_pick() { # _pick <path> [code tree]
+  run bash "$RUNNER" --pick-runner "$1" --code-tree "${2:-$TREE}" --config "$CONFIG"
+}
+
+@test "check-merged: a listed vitest test runs with vitest from its package folder and backs a PASSED" {
+  _js_project
+  _check
+  _exit_is 0
+  [ "$(wc -l < "$RAN/js.log" | tr -d ' ')" = 1 ]
+  grep -qF "vitest|$(cd "$TREE" && pwd -P)/web|" "$RAN/js.log"
+  grep -qF -- '--cache=false' "$RAN/js.log"
+  jq -e '.suites | length == 1' "$(_evidence)"
+  jq -e '.suites[0] | .name == "vitest" and .exit_code == 0 and .pass_count == 2 and .fail_count == 0 and .skip_count == 1' "$(_evidence)"
+  jq -e '.suites[0].command | startswith("vitest run ") and contains("web/src/add.test.ts")' "$(_evidence)"
+  jq -e '.suites[0].files | length == 1 and .[0].pass_count == 2 and .[0].skipped_tests[0].name == "later"' "$(_evidence)"
+  [ "$(jq -r .head_sha "$(_evidence)")" = "$HEAD_X" ]
+  _gate PASSED
+  _exit_is 0
+}
+
+@test "check-merged: the test command of the owning stack wins over a tier" {
+  _js_project
+  _js_runner jest
+  _config_js 'npx vitest run' '  - name: web' '    language: typescript' '    paths:' '      - "web/**"' '    test_cmd: "npx jest"'
+  _check
+  _exit_is 0
+  grep -q '^jest|' "$RAN/js.log"
+  ! grep -q '^vitest|' "$RAN/js.log" || return 1
+  grep -qF -- '--runTestsByPath' "$RAN/js.log"
+  grep -qF -- '--ci' "$RAN/js.log"
+  [ "$(jq -r '.suites[0].name' "$(_evidence)")" = jest ]
+}
+
+@test "check-merged: a package script is followed into the nearest package.json that has it" {
+  _js_project 'cd jest && pnpm -r test'
+  printf '{"name":"top","scripts":{"test":"npm run test:all","test:all":"jest"}}\n' > "$TREE/package.json"
+  printf '{"name":"web","scripts":{"test":"npm run unit","unit":"CI=1 vitest run"}}\n' > "$TREE/web/package.json"
+  _commit scripts
+  _check
+  _exit_is 0
+  [ "$(jq -r '.suites[0].name' "$(_evidence)")" = vitest ]
+}
+
+@test "check-merged: a package script that calls itself ends in a refusal" {
+  _js_project 'npm test'
+  printf '{"scripts":{"test":"npm test"}}\n' > "$TREE/web/package.json"
+  _commit loop
+  _refuses 'no test runner is configured' 'web/src/add.test.ts'
+}
+
+@test "check-merged: a listed test without a configured runner is refused with file, runner and way out" {
+  _js_project 'bats tests/'
+  _story '- `tests/listed.bats`' '- `web/src/add.test.ts`'
+  _refuses 'no test runner is configured' 'web/src/add.test.ts' 'vitest or jest' 'test_cmd'
+}
+
+@test "check-merged: a command that names vitest and jest is refused, not guessed" {
+  _js_project 'npx vitest run && npx jest'
+  _refuses 'names both vitest and jest' 'web/src/add.test.ts' 'test_cmd'
+}
+
+@test "check-merged: a runner that is not installed in the checkout is refused before anything runs" {
+  _js_project
+  mv "$TREE/web/node_modules" "$TEST_TMP/taken"
+  _story '- `tests/listed.bats`' '- `web/src/add.test.ts`'
+  _refuses 'vitest is not installed' 'web/src/add.test.ts' 'install the packages'
+}
+
+@test "check-merged: an unreadable package.json is refused, naming it" {
+  _js_project
+  printf '{ broken\n' > "$TREE/web/package.json"
+  _commit broken
+  _config_js 'npm test'
+  _refuses 'web/package.json' 'not valid JSON' 'web/src/add.test.ts'
+}
+
+@test "check-merged: a listed Go test is refused by name while Go tests cannot be proven to run" {
+  _js_project 'bats tests && npx vitest run && go test ./...'
+  printf 'package a\n' > "$TREE/src/a_test.go"
+  _commit go
+  _story '- `web/src/add.test.ts`' '- `src/a_test.go`'
+  _refuses 'src/a_test.go' 'Go tests cannot be run by this check yet'
+}
+
+@test "check-merged: three runners give one suite each and every file runs once" {
+  _js_project
+  _js_file app/one.spec.tsx 'pass one'
+  _js_file app/two.test.js 'pass two' 'pass three'
+  printf '{"scripts":{"test":"jest"}}\n' > "$TREE/app/package.json"
+  _js_runner jest app
+  _commit app
+  _config_js 'bats tests && npx vitest run' '  - name: app' '    language: javascript' '    paths:' '      - "app/**"'
+  _story '- `tests/listed.bats`' '- `web/src/add.test.ts`' '- `app/one.spec.tsx`' '- `app/two.test.js`' '- `app/one.spec.tsx` again'
+  _check
+  _exit_is 0
+  [ -e "$RAN/listed" ]
+  [ "$(wc -l < "$RAN/js.log" | tr -d ' ')" = 3 ]
+  [ "$(jq -r '[.suites[] | "\(.name):\(.pass_count):\(.exit_code):\(.files | length)"] | sort | join(" ")' "$(_evidence)")" \
+    = 'bats:1:0:1 jest:3:0:2 vitest:2:0:1' ]
+  jq -e '[.suites[].command] | unique | length == 3' "$(_evidence)"
+  _gate PASSED
+  _exit_is 0
+}
+
+@test "check-merged: one failing suite among several fails the check and names the test" {
+  _js_project
+  _js_file web/src/add.test.ts 'pass adds' 'fail subtracts'
+  _commit red
+  _story '- `tests/listed.bats`' '- `web/src/add.test.ts`'
+  _check
+  _exit_is 2
+  [ "$(jq -r '.suites[] | select(.name == "vitest") | .fail_count' "$(_evidence)")" = 1 ]
+  grep -qE '^not ok .*subtracts' "$(_report)"
+  _not_eligible
+}
+
+@test "check-merged: a listed file of which every test was skipped is not hidden by another suite" {
+  _js_project
+  _js_file web/src/add.test.ts 'skip later'
+  _commit skipped
+  _story '- `tests/listed.bats`' '- `web/src/add.test.ts`'
+  _check
+  _exit_is 3
+  grep -qF 'no test was executed of web/src/add.test.ts' "$(_report)"
+  _not_eligible
+}
+
+@test "check-merged: an empty .bats file next to a passing suite of another runner is not a pass" {
+  _js_project
+  printf '#!/usr/bin/env bats\n' > "$TREE/tests/listed.bats"
+  _commit empty
+  _story '- `tests/listed.bats`' '- `web/src/add.test.ts`'
+  _check
+  _exit_is 3
+  grep -qF 'no test was executed in suite bats' "$(_report)"
+  _not_eligible
+}
+
+@test "check-merged: a listed Python test is refused in every form of line" {
+  _js_project
+  local line
+  for line in '- `tests/test_a.py`' '| tests/test_a.py | new |' '- `tests/test_a.py tests/helper.py`' '- `pytest tests/test_a.py -q tests/conftest.py`'; do
+    _story '- `tests/listed.bats`' "$line"
+    _refuses 'tests/test_a.py' 'pytest'
+  done
+}
+
+@test "check-merged: the gate refuses an empty .bats file next to a passing one and a vitest suite" {
+  _js_project
+  printf '#!/usr/bin/env bats\n' > "$TREE/tests/empty.bats"
+  _commit empty
+  _story '- `tests/listed.bats`' '- `tests/empty.bats`' '- `web/src/add.test.ts`'
+  _check
+  _not_eligible
+  [[ "$output" == *"tests/empty.bats"* ]]
+}
+
+@test "check-merged: a report without the listed file, or no report at all, is not a pass" {
+  _js_project
+  local line
+  for line in no-entry no-report; do
+    _js_file web/src/add.test.ts 'pass adds' "$line"
+    _commit "$line"
+    _story '- `tests/listed.bats`' '- `web/src/add.test.ts`'
+    _check
+    _exit_is 3
+    grep -qF 'no test was executed of web/src/add.test.ts' "$(_report)"
+    _not_eligible
+  done
+}
+
+@test "check-merged: a test file that cannot be loaded fails the check with the reason" {
+  _js_project
+  _js_file web/src/add.test.ts load-error
+  _commit broken
+  _check
+  _exit_is 2
+  grep -qF 'Failed to load url ./nope' "$(_report)"
+  _not_eligible
+}
+
+@test "check-merged: a listed test is found in every form of line, and an unknown one is refused" {
+  _js_project
+  local line
+  for line in '| web/src/add.test.ts | new |' '- [x] web/src/add.test.ts' '1. **web/src/add.test.ts**: new' \
+    '- [add](./web//src/add.test.ts)' 'web/src/../src/add.test.ts'; do
+    _story '- `tests/listed.bats`' "$line"
+    _check
+    _exit_is 0
+    [ "$(jq -r '[.suites[].name] | join(" ")' "$(_evidence)")" = 'bats vitest' ]
+  done
+  mv "$RAN/listed" "$TEST_TMP/seen"
+  mv "$RAN/js.log" "$TEST_TMP/seen.log"
+  _story '- `tests/listed.bats`' '| web/src/gone.test.ts | new |'
+  _refuses 'web/src/gone.test.ts' 'not found in the reviewed commit' 'correct the path'
+}
+
+@test "check-merged: a listed test that the story deleted is passed over" {
+  _js_project
+  _js_file web/src/old.test.ts 'pass old'
+  _commit old
+  mv "$TREE/web/src/old.test.ts" "$TEST_TMP/old.test.ts"
+  _commit deleted
+  _story '- `web/src/add.test.ts`' '- `web/src/old.test.ts` (deleted)'
+  _check
+  _exit_is 0
+  [ "$(wc -l < "$RAN/js.log" | tr -d ' ')" = 1 ]
+}
+
+@test "check-merged: a test path with a blank and a quote reaches the runner as one argument" {
+  _js_project
+  _js_file "web/src/it's one.test.ts" 'pass odd'
+  _commit odd
+  _story "- \`web/src/it's one.test.ts\`"
+  _check
+  _exit_is 0
+  grep -qF "/web/src/it's one.test.ts" "$RAN/js.log"
+}
+
+@test "runner: --pick-runner names runner, folder, time limit and source" {
+  _js_project
+  _pick web/src/add.test.ts
+  _exit_is 0
+  [ "$output" = "$(printf 'vitest\tweb\t60\ttest_execution.tier_1.command')" ]
+  _pick tests/listed.bats
+  _exit_is 0
+  [ "$output" = "$(printf 'bats\t.\t60\ttest_execution.tier_1.command')" ]
+  # The tier that names the runner gives the limit, whatever its placement.
+  { printf 'test_execution:\n  tier_1:\n    placement: local\n    command: "bats tests/"\n    timeout_seconds: 60\n'
+    printf '  tier_2:\n    placement: ci-pre-merge\n    command: "npx vitest run"\n    timeout_seconds: 900\n'; } > "$CONFIG"
+  _pick web/src/add.test.ts
+  _exit_is 0
+  [ "$output" = "$(printf 'vitest\tweb\t900\ttest_execution.tier_2.command')" ]
+}
+
+@test "runner: --pick-runner works when the project is a folder of its repository" {
+  _js_project
+  _config_js 'bats tests/' '  - name: site' '    language: typescript' '    paths:' '      - "web/**"'
+  _pick src/add.test.ts "$TREE/web"
+  _exit_is 0
+  [ "$output" = "$(printf 'vitest\t.\t60\tstack site')" ]
+}
+
+@test "runner: --pick-runner refuses other test files, naming file and reason" {
+  _js_project
+  printf 'x\n' > "$TREE/tests/test_a.py"
+  printf 'x\n' > "$TREE/tests/a_spec.rb"
+  _commit other
+  _config_js 'pytest && rspec'
+  _pick tests/test_a.py
+  _exit_is 3
+  [[ "$output" == *"tests/test_a.py"*"pytest"* ]]
+  _pick tests/a_spec.rb
+  _exit_is 3
+  [[ "$output" == *"no test runner is known for tests/a_spec.rb"* ]]
+  _pick ../outside.test.ts
+  _exit_is 3
+  [[ "$output" == *"../outside.test.ts"*"outside"* ]]
+  run bash "$RUNNER" --pick-runner tests/listed.bats --config "$CONFIG"
+  _exit_is 1
+  [[ "$output" == *"--pick-runner requires --code-tree"* ]]
+}
+
 # ---------- documentation ----------
 
 @test "docs: the skill and the command page describe the mode and the commit rule" {

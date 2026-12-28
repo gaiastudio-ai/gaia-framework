@@ -200,6 +200,18 @@ if [ "$_cm_nonzero" = "true" ] && [ "$_cm_killed" = "false" ] && [ "$_cm_pass" -
   fi
 fi
 
+# A file or a suite of which no test was executed must not hide behind another
+# one that passed. For .bats files the gate itself asks per file, because a
+# record of a macOS run can stand in for them.
+_cm_idle="$(jq -r '
+  (.code_tree // "") as $tree
+  | [.suites[] | select(.required != false) | select(has("skip_reason") | not)] as $r
+  | ([$r[] | (.files // [])[] | select(.file | endswith(".bats") | not)
+      | select(.pass_count + .fail_count == 0) | " of \(.file | ltrimstr($tree + "/"))"]
+    + (if ([$r[].pass_count] | add // 0) == 0 then [] else
+        [$r[] | select(.pass_count + .fail_count == 0) | " in suite \(.name)"] end))
+  | first // ""' "$_cm_ran" 2>/dev/null)" || _cm_idle=" that the evidence shows"
+
 if [ -n "$_cm_changes" ]; then
   RESULT="NO EVIDENCE" REASON="the run changed the code tree"
 elif [ "$_cm_rc" -ne 0 ] || [ "$_cm_skipped" = "true" ]; then
@@ -212,6 +224,8 @@ elif [ "$_cm_none_ran" = "true" ]; then
   RESULT="NO EVIDENCE" REASON="no test was executed (the test command ended with exit code $_cm_exit)"
 elif [ "$_cm_nonzero" = "true" ] || [ "$_cm_fail" -gt 0 ]; then
   RESULT="TESTS FAILED" REASON="at least one listed test failed"
+elif [ -n "$_cm_idle" ]; then
+  RESULT="NO EVIDENCE" REASON="no test was executed$_cm_idle"
 elif [ "$_cm_pass" -eq 0 ]; then
   RESULT="NO EVIDENCE" REASON="no test was executed"
 else
