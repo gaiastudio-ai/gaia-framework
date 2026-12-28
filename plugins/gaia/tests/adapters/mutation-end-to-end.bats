@@ -492,7 +492,7 @@ _rg_status() {
   local _gate_report="$T/gate-report.md"
   local _gate_ev="$T/gate-evidence.json"
   printf '# Review report\n' > "$_gate_report"
-  printf '{"suites":[{"name":"unit","required":true,"exit_code":0,"pass_count":3,"fail_count":0,"timeout":false,"files":[{"file":"%s/tests/calc.bats","exit_code":0,"pass_count":3,"fail_count":0,"skip_count":0,"timeout":false}]}],"skipped":false,"code_tree":"%s"}\n' "$PROJ" "$PROJ" > "$_gate_ev"
+  printf '{"suites":[{"name":"unit","required":true,"exit_code":0,"pass_count":3,"fail_count":0,"timeout":false,"files":[{"file":"%s/tests/calc.bats","exit_code":0,"pass_count":3,"fail_count":0,"skip_count":0,"timeout":false}]}],"skipped":false,"code_tree":"%s","head_sha":"%s"}\n' "$PROJ" "$PROJ" "$(git -C "$PROJ" rev-parse HEAD)" > "$_gate_ev"
   run bash -c "cd '$PROJ' && '$SCRIPTS/review-gate.sh' update --story $_FK --gate 'QA Tests' --verdict PASSED --report '$_gate_report' --execution-evidence '$_gate_ev'" # lint-pack:allow leaked-identifiers — fixture story key in test
   printf '%s\n' "$output"
   [ "$status" -eq 0 ]

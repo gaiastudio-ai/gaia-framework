@@ -1357,10 +1357,11 @@ _assert_listed_bats_files_executed() {
   [ -z "$config_path" ] || list_args+=(--config "$config_path")
   # "none" is intentional (no git work tree) — list files from HEAD, no commit.
   [ -z "$row_sha" ] || [ "$row_sha" = "none" ] || list_args+=(--commit "$row_sha")
-  local listed_output listed_rc=0
+  local listed_output listed_rc=0 listed_err=""
   listed_output="$(bash "$qa_runner" "${list_args[@]}" 2>/dev/null)" || listed_rc=$?
   if [ "$listed_rc" -ne 0 ]; then
-    die "proof-of-execution: refusing PASSED verdict for '$gate' — the list of .bats files could not be determined from the story's File List. Fix the story or the code tree and retry."
+    listed_err="$(bash "$qa_runner" "${list_args[@]}" 2>&1 >/dev/null)" || true
+    die "proof-of-execution: refusing PASSED verdict for '$gate' — the list of .bats files could not be determined from the story's File List (${listed_err:-exit code $listed_rc}). Fix the story or the code tree and retry."
   fi
   # No listed .bats files: nothing to check.
   [ -n "$listed_output" ] || return 0
@@ -1372,28 +1373,25 @@ _assert_listed_bats_files_executed() {
   has_per_file="$(jq -r '
     [.suites[] | (.files // [.])[] | select(has("file"))] | length > 0
   ' "$evidence" 2>/dev/null)" || has_per_file="false"
-  # Resolve the repo root physically once for relative-path conversion.
-  local _lbf_phys_repo
-  _lbf_phys_repo="$(cd "${repo_path:-.}" 2>/dev/null && pwd -P)" 2>/dev/null || _lbf_phys_repo="${repo_path:-.}"
-  local refused="" _lbf_need_jq=false
+  # The listing prints paths below the code tree as this shell sees it.
+  local _lbf_tree _lbf_inner=""
+  _lbf_tree="$(cd "${repo_path:-.}" 2>/dev/null && pwd)" \
+    || die "proof-of-execution: refusing PASSED verdict for '$gate' — the code tree '${repo_path:-.}' is not readable."
+  # macOS records name a file from the top of its repository.
+  _lbf_inner="$(git -C "$_lbf_tree" rev-parse --show-prefix 2>/dev/null)" || _lbf_inner=""
+  local refused="" _lbf_need_jq=false _lbf_line _lbf_relpath
   while IFS= read -r _lbf_line; do
     [ -n "$_lbf_line" ] || continue
-    local _lbf_path _lbf_missing=false
     case "$_lbf_line" in
-      MISSING:*) _lbf_path="${_lbf_line#MISSING:}"; _lbf_missing=true ;;
-      *) _lbf_path="$_lbf_line" ;;
+      DELETED:*)
+        # Proven: absent in the reviewed commit, present in its history.
+        printf 'NOTICE: %s was deleted and was not checked\n' "${_lbf_line#DELETED:"$_lbf_tree"/}" >&2
+        continue ;;
+      REFUSED:*)
+        refused="${refused}${_lbf_line#REFUSED:}"$'\n'
+        continue ;;
     esac
-    # Determine repository-relative path for messages and comparison.
-    local _lbf_basename _lbf_relpath
-    _lbf_basename="${_lbf_path##*/}"
-    local _lbf_phys_path
-    _lbf_phys_path="$(cd "$(dirname "$_lbf_path")" 2>/dev/null && pwd -P)/${_lbf_basename}" 2>/dev/null || _lbf_phys_path="$_lbf_path"
-    _lbf_relpath="${_lbf_phys_path#"$_lbf_phys_repo"/}"
-    # A file not in the commit is noted but not refused.
-    if [ "$_lbf_missing" = "true" ]; then
-      printf 'NOTICE: %s is not in the commit and was not checked\n' "$_lbf_relpath" >&2
-      continue
-    fi
+    _lbf_relpath="${_lbf_line#"$_lbf_tree"/}"
     _lbf_need_jq=true
     # No per-file entries in the evidence: refuse with that reason.
     if [ "$has_per_file" != "true" ]; then
@@ -1406,18 +1404,36 @@ _assert_listed_bats_files_executed() {
       continue
     fi
     _check_one_listed_file "$gate" "$evidence" "$story_file" "$row_sha" \
-      "$ev_code_tree" "$_lbf_relpath" "$recorder" || true
+      "$ev_code_tree" "$_lbf_relpath" "$recorder" "$_lbf_tree" "$_lbf_inner" || true
   done <<EOF
 $listed_output
 EOF
-  # jq is needed only when there are existing (non-MISSING) files to check.
+  # jq is needed only when there are existing files to check.
   if [ "$_lbf_need_jq" = "true" ] && ! command -v jq >/dev/null 2>&1; then
     die "proof-of-execution: refusing PASSED verdict for '$gate' — jq is not on PATH, so the per-file execution evidence cannot be checked. Install jq and retry."
   fi
   if [ -n "$refused" ]; then
     printf '%s\n' "$refused" >&2
-    die "proof-of-execution: refusing PASSED verdict for '$gate' — listed .bats file(s) have no executed test. Run the tests and re-capture evidence, or record the macOS CI run, or record verdict=UNVERIFIED."
+    die "proof-of-execution: refusing PASSED verdict for '$gate' — listed .bats file(s) have no executed test, or could not be found. The lines above name each file, the reason and what to do. Run the tests and re-capture evidence, or record the macOS CI run, or record verdict=UNVERIFIED."
   fi
+}
+
+# Does a recorded CI run belong to the repository of the code tree? Compares
+# with every GitHub remote. A code tree without one gives nothing to compare
+# with; the record then counts, with a notice.
+# Usage: _record_is_of_repository <record JSON> <code tree>
+_record_is_of_repository() {
+  local recorded remotes
+  recorded="$(jq -r '.repository // "" | ascii_downcase' <<<"$1" 2>/dev/null)" || return 1
+  [ -n "$recorded" ] || return 1
+  remotes="$(git -C "$2" remote -v 2>/dev/null | awk '{ print tolower($2) }' \
+    | sed -nE 's#^.*github\.com[:/]+([^/]+/[^/]+)$#\1#p' | sed -e 's#\.git$##')" || return 1
+  if [ -z "$remotes" ]; then
+    printf 'NOTICE: the code tree has no GitHub remote; the repository %s of the recorded run was not compared\n' "$recorded" >&2
+    return 0
+  fi
+  case $'\n'"$remotes"$'\n' in *$'\n'"$recorded"$'\n'*) return 0 ;; esac
+  return 1
 }
 
 # Check one listed file against the evidence. Appends to $refused on failure.
@@ -1425,7 +1441,7 @@ EOF
 # Reads ALL entries for the file across tiers, not just the first.
 _check_one_listed_file() {
   local gate="$1" evidence="$2" story_file="$3" row_sha="$4"
-  local ev_code_tree="$5" relpath="$6" recorder="$7"
+  local ev_code_tree="$5" relpath="$6" recorder="$7" code_tree="$8" inner="$9"
   local executed
   executed="$(jq -r --arg rel "$relpath" --arg tree "$ev_code_tree" '
     [.suites[] | (.files // [.])[] | select(has("file"))
@@ -1458,9 +1474,13 @@ _check_one_listed_file() {
   # "none" is not a real commit — no macOS record can match it.
   if [ -f "$recorder" ] && [ -n "$row_sha" ] && [ "$row_sha" != "none" ]; then
     local mac_out="" mac_rc=0
-    mac_out="$(bash "$recorder" --check-record --file "$relpath" --commit "$row_sha" --story-file "$story_file" 2>&1)" || mac_rc=$?
+    mac_out="$(bash "$recorder" --check-record --file "$inner$relpath" --commit "$row_sha" --story-file "$story_file" 2>&1)" || mac_rc=$?
     if [ "$mac_rc" -eq 0 ]; then
-      _lbf_had_mac_records=true
+      if _record_is_of_repository "$mac_out" "$code_tree"; then
+        _lbf_had_mac_records=true
+      else
+        refused="${refused}$(printf '%s: the recorded macOS run belongs to another repository than the code tree; record a run of this repository' "$relpath")"$'\n'
+      fi
       return 0
     fi
     # Pass through digest errors so the caller can detect tampering.
@@ -1813,7 +1833,7 @@ main() {
                 fi
                 # QA Tests jq check for listed bats files is deferred to
                 # _assert_listed_bats_files_executed, which only requires jq
-                # when there are existing (non-MISSING) files to check.
+                # when there are files of the commit to check.
                 # Content check on the execution-evidence JSON. The prior
                 # implementation verified the file EXISTED but never inspected
                 # its contents, so a PASSED verdict against evidence with
@@ -1917,7 +1937,7 @@ main() {
                 # because the runner existence check and file listing are
                 # jq-free. jq is needed only when existing listed files
                 # must be checked against the evidence; the function defers
-                # that check until it encounters a non-MISSING file.
+                # that check until it encounters a file of the commit.
                 # Placed after the structural checks so that invalid JSON,
                 # zero required suites, non-zero exit codes and fail_count
                 # are reported as the real cause instead of "no per-file
@@ -2010,6 +2030,21 @@ main() {
           local pp="${repo_arg:-${PROJECT_PATH:-.}}"
           resolved_sha="$(_validate_sha_arg "--sha" "$resolved_sha" "$pp")"
         fi
+      fi
+
+      # A QA Tests PASSED too: a file can have run at an older commit and be
+      # skipped at this one. "--sha none" in a git tree is held to its HEAD,
+      # where the listed files were looked up; outside git there is no commit
+      # to compare. Without jq the evidence cannot be read, and a story that
+      # lists a .bats file was refused above for that reason.
+      if [ "$verdict" = "PASSED" ] && [ "$gate_name" = "QA Tests" ] && [ -z "$plan_id" ] \
+         && [ "${REVIEW_GATE_PROOF_OF_EXECUTION:-on}" != "off" ] \
+         && [ -n "$execution_evidence" ] && command -v jq >/dev/null 2>&1; then
+        local _qa_commit="$resolved_sha"
+        if [ "$_qa_commit" = "none" ]; then
+          _qa_commit="$(git -C "${repo_arg:-${PROJECT_PATH:-.}}" rev-parse HEAD 2>/dev/null)" || _qa_commit=""
+        fi
+        [ -z "$_qa_commit" ] || _assert_evidence_names_commit "$gate_name" "$execution_evidence" "$_qa_commit"
       fi
 
       # A Test Automation PASSED must be backed by evidence from the commit

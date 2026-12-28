@@ -174,29 +174,6 @@ if [ -n "$CODE_TREE" ]; then
   CODE_TREE="$(cd "$CODE_TREE" && pwd)"
 fi
 
-# ---------- _normalize_file_list_entries ----------
-# Apply product-prefix normalisation to a newline-separated file list.
-# Reads _product_prefix and _project_path from the caller's scope.
-# Prints the normalised entries, one per line.
-_normalize_file_list_entries() {
-  local _nfl_input="$1" _nfl_prefix="${2:-}" _nfl_project="${3:-}"
-  local _nfl_line
-  while IFS= read -r _nfl_line; do
-    [ -n "$_nfl_line" ] || continue
-    if [ -n "$_nfl_prefix" ]; then
-      case "$_nfl_line" in
-        "${_nfl_prefix}"/*)
-          [ -e "${_nfl_project}/${_nfl_line}" ] \
-            || _nfl_line="${_nfl_line#"${_nfl_prefix}"/}"
-          ;;
-      esac
-    fi
-    printf '%s\n' "$_nfl_line"
-  done <<EOF
-$_nfl_input
-EOF
-}
-
 # ---------- check-evidence mode (read-only, runs no tiers) ----------
 # Placed before mkdir so it never writes. Other flags are ignored.
 check_evidence_mode() {
@@ -806,81 +783,241 @@ run_bridge() {
   return 0
 }
 
+# ---------- listed .bats files: one resolver for the run and for the gate ----------
+
+# Print every mention of a .bats path in the File List section, one per line.
+# Every line of the section counts, in any form: bullet, checkbox, arrow, table
+# row, link or plain text. A backticked name with spaces is printed as
+# "SPAN<tab>text". A "#" line inside a code block does not end the section.
+_bats_mentions() {
+  LC_ALL=C awk '
+    function mentions(text,    n, i, k, c, base, t, part) {
+      gsub(/[][ \t|<>(),;"`\047]+/, " ", text)
+      n = split(text, part, " ")
+      for (i = 1; i <= n; i++) {
+        t = part[i]; base = ""
+        sub(/^\*\*/, "", t)
+        # A path ends at .bats: "x.bats:" and "x.bats." name x.bats, while
+        # "x.bats.orig" and "x.bats/y" are other names. Text after the end can
+        # hold the next path, as in "a.bats=>b.bats".
+        while ((k = index(t, ".bats")) > 0) {
+          base = base substr(t, 1, k + 4)
+          t = substr(t, k + 5)
+          c = substr(t, 1, 1)
+          if (c == "" || c !~ /[A-Za-z0-9_.\/-]/ || t ~ /^[.-]+$/) {
+            print base
+            base = ""
+            sub(/^[^A-Za-z0-9_.\/]+/, "", t)
+          }
+        }
+      }
+    }
+    { sub(/\r$/, "") }
+    lvl > 0 && /^[ \t]*(```|~~~)/ { fence = !fence }
+    !fence && /^#+[ \t]/ {
+      match($0, /^#+/); h = RLENGTH
+      if (lvl > 0 && h <= lvl) lvl = 0
+      if (lvl == 0 && tolower($0) ~ /file[ \t]+list/) lvl = h
+      next
+    }
+    lvl > 0 && index($0, ".bats") > 0 {
+      rest = $0; plain = ""
+      while ((i = index(rest, "`")) > 0) {
+        plain = plain substr(rest, 1, i - 1) " "
+        rest = substr(rest, i + 1)
+        j = index(rest, "`")
+        if (j == 0) break
+        span = substr(rest, 1, j - 1)
+        rest = substr(rest, j + 1)
+        if (span ~ /[^ \t][ \t]+[^ \t].*\.bats[ \t]*$/) print "SPAN\t" span
+        else plain = plain span " "
+      }
+      # A link names its target; the text of the link is not a path.
+      plain = plain rest
+      gsub(/\[[^]]*\]\(/, " ", plain)
+      mentions(plain)
+    }
+  ' "$1"
+}
+
+# _canonical_rel PATH — bring a relative path into one form: no "//", "." or
+# "..". Fails when the path leaves the folder it starts in.
+_canonical_rel() {
+  local rest="$1/" part out=""
+  while [ -n "$rest" ]; do
+    part="${rest%%/*}"
+    rest="${rest#*/}"
+    case "$part" in
+      ''|.) ;;
+      ..)
+        [ -n "$out" ] || return 1
+        case "$out" in */*) out="${out%/*}" ;; *) out="" ;; esac
+        ;;
+      *) out="${out:+$out/}$part" ;;
+    esac
+  done
+  [ -n "$out" ] || return 1
+  printf '%s\n' "$out"
+}
+
+# _resolve_bats_path PATH — find one listed path in the reviewed commit. Reads
+# _rb_tree, _rb_commit (empty outside git), _rb_prefix and _rb_inner. Sets
+# _RB_REL and _RB_STATE:
+#   present  a file of the reviewed commit
+#   deleted  absent there, and an earlier commit of its history has it
+#   unknown  everything else; _RB_WHY says what
+_resolve_bats_path() {
+  local raw="$1" cand rel out candidates phys nl=$'\n'
+  _RB_REL="$raw" _RB_STATE=unknown
+  _RB_WHY="not found in the reviewed commit or its history"
+  case "$raw" in
+    /*)
+      phys="$(cd "$_rb_tree" && pwd -P)" || phys="$_rb_tree"
+      case "$raw" in
+        "$_rb_tree"/*) candidates="${raw#"$_rb_tree"/}" ;;
+        "$phys"/*) candidates="${raw#"$phys"/}" ;;
+        *) _RB_WHY="outside the project folder"; return 0 ;;
+      esac
+      ;;
+    *)
+      raw="$(_canonical_rel "$raw")" || { _RB_WHY="outside the project folder"; return 0; }
+      candidates="$raw"
+      # The list may be written from the folder above the project, or from the
+      # top of the repository when the project is a folder inside it.
+      for cand in "$_rb_prefix" "$_rb_inner"; do
+        [ -n "$cand" ] || continue
+        case "$raw" in "$cand"/*) candidates="${candidates}${nl}${raw#"$cand"/}" ;; esac
+      done
+      ;;
+  esac
+  # A file of the commit wins over a deleted one of another reading.
+  while IFS= read -r cand; do
+    rel="$(_canonical_rel "$cand")" || { _RB_WHY="outside the project folder"; continue; }
+    if [ -z "$_rb_commit" ]; then
+      if [ -f "$_rb_tree/$rel" ]; then
+        _RB_REL="$rel" _RB_STATE=present
+        return 0
+      fi
+      _RB_WHY="not on disk, and without git its deletion cannot be proven"
+      continue
+    fi
+    if ! out="$(git -C "$_rb_tree" ls-tree "$_rb_commit" -- "$rel" 2>/dev/null)"; then
+      _RB_STATE=unknown _RB_WHY="git could not read the reviewed commit"
+      return 0
+    fi
+    # "<mode> <type> <id><tab><path>"
+    case "${out%%$'\t'*}" in
+      "") ;;
+      *" blob "*)
+        _RB_REL="$rel" _RB_STATE=present
+        return 0 ;;
+      *)
+        _RB_STATE=unknown _RB_WHY="not a file in the reviewed commit"
+        return 0 ;;
+    esac
+    [ "$_RB_STATE" = "unknown" ] || continue
+    if ! out="$(git -C "$_rb_tree" log -1 --full-history --format=%H "$_rb_commit" -- ":(literal)$rel" 2>/dev/null)"; then
+      _RB_WHY="git could not read the history of the reviewed commit"
+      return 0
+    fi
+    if [ -n "$out" ]; then
+      _RB_REL="$rel" _RB_STATE=deleted
+    fi
+  done <<EOF
+$candidates
+EOF
+}
+
+# resolve_listed_bats STORY TREE COMMIT PREFIX — print one line per listed
+# .bats file: its path in TREE, "DELETED:<path>", or
+# "REFUSED:<path as written>: <reason and way out>". COMMIT is empty outside git.
+resolve_listed_bats() {
+  local _rb_story="$1" _rb_tree="$2" _rb_commit="$3" _rb_prefix="$4" _rb_inner=""
+  local mentions line words word way seen="" nl=$'\n' tab=$'\t'
+  mentions="$(_bats_mentions "$_rb_story")" || return 1
+  [ -n "$mentions" ] || return 0
+  if [ -n "$_rb_commit" ]; then
+    _rb_inner="$(git -C "$_rb_tree" rev-parse --show-prefix 2>/dev/null)" || return 1
+    _rb_inner="${_rb_inner%/}"
+  fi
+  way="correct the path in the File List (relative to the project folder), or remove the mention when it names no file of this story"
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    words="$line"
+    case "$line" in
+      "SPAN$tab"*)
+        # A name with spaces, or a command: the whole text first, then its words.
+        words="${line#*"$tab"}"
+        _resolve_bats_path "$words"
+        if [ "$_RB_STATE" = "unknown" ]; then
+          words="$(printf '%s\n' "$words" | tr -s ' \t' '\n\n' | awk '/\.bats$/')" || return 1
+        fi
+        ;;
+    esac
+    while IFS= read -r word; do
+      [ -n "$word" ] || continue
+      _resolve_bats_path "$word"
+      case "$_RB_STATE" in
+        present) line="$_rb_tree/$_RB_REL" ;;
+        deleted) line="DELETED:$_rb_tree/$_RB_REL" ;;
+        *) line="REFUSED:$word: $_RB_WHY; $way" ;;
+      esac
+      case "$nl$seen" in *"$nl$line$nl"*) continue ;; esac
+      seen="$seen$line$nl"
+      printf '%s\n' "$line"
+    done <<EOF
+$words
+EOF
+  done <<EOF
+$mentions
+EOF
+}
+
+# _config_project_path — the project_path value of the config, or nothing.
+_config_project_path() {
+  { [ -n "$CONFIG" ] && [ -r "$CONFIG" ]; } || return 0
+  awk '
+    /^project_path[[:space:]]*:/ {
+      sub(/^project_path[[:space:]]*:[[:space:]]*/, "")
+      sub(/[[:space:]]*$/, "")
+      gsub(/"/, ""); gsub(/\047/, "")
+      print; exit
+    }' "$CONFIG"
+}
+
+# _last_folder PATH — its last folder name; nothing for "", "." and "..".
+_last_folder() {
+  local name="${1%/}"
+  name="${name##*/}"
+  case "$name" in ''|.|..) ;; *) printf '%s' "$name" ;; esac
+}
+
+# _reviewed_commit TREE [COMMIT] — the full commit to look files up in, HEAD
+# by default. Empty outside git; fails when git cannot say.
+_reviewed_commit() {
+  local inside
+  inside="$(git -C "$1" rev-parse --is-inside-work-tree 2>/dev/null)" || inside=false
+  if [ "$inside" = "true" ]; then
+    git -C "$1" rev-parse --verify "${2:-HEAD}^{commit}" 2>/dev/null
+  else
+    [ ! -e "$1/.git" ]
+  fi
+}
+
 # ---------- --list-bats-files mode ----------
 
 list_bats_files() {
   [ -n "$STORY_FILE" ] || die "--list-bats-files requires --story-file"
   [ -r "$STORY_FILE" ] || die "story file not readable: $STORY_FILE"
-  _lbf_tree="${CODE_TREE:-.}"
-  _lbf_commit="${COMMIT_ARG:-}"
-  _lbf_prefix="" _lbf_project="$_lbf_tree"
-  if [ -n "$CONFIG" ] && [ -r "$CONFIG" ]; then
-    _lbf_cfg_pp="$(awk '
-      /^project_path[[:space:]]*:/ {
-        sub(/^project_path[[:space:]]*:[[:space:]]*/, "")
-        sub(/[[:space:]]*$/, "")
-        gsub(/"/, ""); gsub(/'\''/, "")
-        print; exit
-      }' "$CONFIG")"
-    _lbf_prefix="${_lbf_cfg_pp%/}"; _lbf_prefix="${_lbf_prefix##*/}"
-    case "$_lbf_prefix" in ''|.|..) _lbf_prefix="" ;; esac
-    [ -n "$CODE_TREE" ] || _lbf_project="$_lbf_cfg_pp"
-  fi
-  # Guard: an empty _lbf_project would turn relative paths into absolute
-  # (e.g. /tests/calc.bats). Fall back to _lbf_tree which is at least ".".
-  [ -n "$_lbf_project" ] || _lbf_project="$_lbf_tree"
-  _lbf_raw="$(extract_story_file_list "$STORY_FILE" || true)"
-  if [ -z "$(printf '%s' "$_lbf_raw" | tr -d '[:space:]')" ]; then
-    exit 0
-  fi
-  # Validate the commit before listing files; a commit that does not resolve
-  # must fail, not silently make everything MISSING.
-  if [ -n "$_lbf_commit" ]; then
-    _lbf_is_git_tree=false
-    if [ "$(git -C "$_lbf_tree" rev-parse --is-inside-work-tree 2>/dev/null)" = "true" ]; then
-      _lbf_is_git_tree=true
-    fi
-    if [ "$_lbf_is_git_tree" = "true" ]; then
-      git -C "$_lbf_tree" rev-parse --verify "${_lbf_commit}^{commit}" >/dev/null 2>&1 \
-        || die "--commit ${_lbf_commit} does not resolve in the code tree"
-    fi
-  fi
-  _lbf_norm="$(_normalize_file_list_entries "$_lbf_raw" "$_lbf_prefix" "$_lbf_project")"
-  # Check the work tree and commit status once before the loop — these do not
-  # change between files and git rev-parse is not free.
-  _lbf_is_git=false
-  if [ "$(git -C "$_lbf_tree" rev-parse --is-inside-work-tree 2>/dev/null)" = "true" ]; then
-    _lbf_is_git=true
-  fi
-  while IFS= read -r _lbf_entry; do
-    [ -n "$_lbf_entry" ] || continue
-    case "$_lbf_entry" in *.bats) ;; *) continue ;; esac
-    case "$_lbf_entry" in
-      /*) _lbf_abs="$_lbf_entry" ;;
-      *)  _lbf_abs="${_lbf_project}/${_lbf_entry}" ;;
-    esac
-    _lbf_rel="${_lbf_entry#"${_lbf_project}"/}"
-    _lbf_rel="${_lbf_rel#./}"
-    _lbf_exists=false
-    if [ -n "$_lbf_commit" ] && [ "$_lbf_is_git" = "true" ]; then
-      if [ "$(git -C "$_lbf_tree" cat-file -t "${_lbf_commit}:${_lbf_rel}" 2>/dev/null)" = "blob" ]; then
-        _lbf_exists=true
-      fi
-    elif [ "$_lbf_is_git" = "true" ]; then
-      if [ "$(git -C "$_lbf_tree" cat-file -t "HEAD:${_lbf_rel}" 2>/dev/null)" = "blob" ]; then
-        _lbf_exists=true
-      fi
-    elif [ -f "$_lbf_abs" ]; then
-      _lbf_exists=true
-    fi
-    if [ "$_lbf_exists" = "true" ]; then
-      printf '%s\n' "$_lbf_abs"
-    else
-      printf 'MISSING:%s\n' "$_lbf_abs"
-    fi
-  done <<EOF
-$_lbf_norm
-EOF
+  local tree="$CODE_TREE" project commit
+  project="$(_config_project_path)" || die "config not readable: $CONFIG"
+  [ -n "$tree" ] || tree="${project:-.}"
+  tree="$(cd "$tree" 2>/dev/null && pwd)" || die "code tree not readable: $project"
+  # A commit that does not resolve must fail: nothing can be looked up in it.
+  commit="$(_reviewed_commit "$tree" "$COMMIT_ARG")" \
+    || die "the commit ${COMMIT_ARG:-HEAD} does not resolve in the code tree $tree"
+  resolve_listed_bats "$STORY_FILE" "$tree" "$commit" "$(_last_folder "$project")" \
+    || die "the File List of $STORY_FILE could not be resolved"
   exit 0
 }
 
@@ -905,11 +1042,14 @@ format_per_file_report() {
   fi
   printf '### Per-file execution\n\n'
   # Print per-file lines with relative path and "- " prefix.
+  # A file that several tiers ran gets one line per tier, with its name.
   jq -r --arg tree "$_fr_code_tree" '
-    .suites[] | (.files // [.])[] | select(has("file"))
+    [.suites[] | .name as $tier | (.files // [.])[] | select(has("file")) | . + {tier: $tier}] as $all
+    | $all[]
     | .file as $f
     | ($f | if $tree != "" and startswith($tree + "/") then ltrimstr($tree + "/") else . end) as $rel
-    | "- \($rel): \(.pass_count + .fail_count) executed, \(.skip_count // 0) skipped"
+    | (if ([$all[] | select(.file == $f)] | length) > 1 then " (\(.tier))" else "" end) as $in
+    | "- \($rel): \(.pass_count + .fail_count) executed, \(.skip_count // 0) skipped\($in)"
   ' "$EVIDENCE_ARG" || { printf '(error: could not read per-file data from evidence)\n'; printf 'error: could not read per-file data from evidence\n' >&2; }
   _fr_skipped="$(jq -r --arg tree "$_fr_code_tree" '
     [.suites[] | (.files // [.])[] | select(has("file")) | select(.skipped_tests != null)
@@ -926,9 +1066,14 @@ format_per_file_report() {
   if [ -f "$_fr_ac_map" ] && [ -f "$EVIDENCE_ARG" ]; then
     _fr_criteria="$(jq -r --slurpfile ev "$EVIDENCE_ARG" --arg tree "$_fr_code_tree" '
       # Build a lookup: for each file, the set of skipped test names.
-      [($ev[0].suites[] | (.files // [.])[] | select(has("file"))
+      # Several tiers can run the same file; a test counts as skipped only
+      # when no tier that ran the file executed it.
+      ([$ev[0].suites[] | (.files // [.])[] | select(has("file"))
         | {file: (.file | if $tree != "" and startswith($tree + "/") then ltrimstr($tree + "/") else . end),
-           skips: [(.skipped_tests // [])[] | .name]})] as $ev_files
+           skips: [(.skipped_tests // [])[] | .name]}]
+        | group_by(.file)
+        | map({file: .[0].file,
+               skips: (map(.skips) | .[0] as $first | reduce .[1:][] as $next ($first; . - (. - $next)) | unique)})) as $ev_files
       # Group map entries by AC.
       | [.entries[] | {ac, file, test}] | group_by(.ac)
       | .[]
@@ -967,12 +1112,15 @@ format_per_file_report() {
         printf '\n(error: could not identify files without executed tests: %s)\n' "$_fr_noexec"
         _fr_noexec=""
       }
+      _fr_inner=""
+      [ -z "$_fr_code_tree" ] \
+        || _fr_inner="$(git -C "$_fr_code_tree" rev-parse --show-prefix 2>/dev/null)" || _fr_inner=""
       _fr_printed_mac_header=false
       if [ -n "$_fr_noexec" ]; then
         while IFS= read -r _fr_nofile; do
           [ -n "$_fr_nofile" ] || continue
           _fr_mac_out="" _fr_mac_rc=0
-          _fr_mac_out="$(bash "$_fr_recorder" --check-record --file "$_fr_nofile" \
+          _fr_mac_out="$(bash "$_fr_recorder" --check-record --file "$_fr_inner$_fr_nofile" \
             --commit "$_fr_ev_sha" --story-file "$STORY_FILE" 2>/dev/null)" || _fr_mac_rc=$?
           [ "$_fr_mac_rc" -eq 0 ] || continue
           [ -n "$_fr_mac_out" ] || continue
@@ -1228,21 +1376,8 @@ if [ -n "$STORY_FILE" ] && [ "$CONTEXT" = "local" ]; then
   # with that folder's name (for example `product/src/foo.sh`); joined onto a
   # discovery root that already is the product folder, such an entry names
   # nothing. _product_prefix holds the folder's last path segment.
-  _cfg_project_path="$(awk '
-    /^project_path[[:space:]]*:/ {
-      sub(/^project_path[[:space:]]*:[[:space:]]*/, "")
-      sub(/[[:space:]]*$/, "")
-      gsub(/"/, "")
-      gsub(/'\''/, "")
-      print
-      exit
-    }
-  ' "$CONFIG")"
-  _product_prefix="${_cfg_project_path%/}"
-  _product_prefix="${_product_prefix##*/}"
-  case "$_product_prefix" in
-    ''|.|..) _product_prefix="" ;;
-  esac
+  _cfg_project_path="$(_config_project_path)"
+  _product_prefix="$(_last_folder "$_cfg_project_path")"
   if [ -n "$CODE_TREE" ]; then
     _project_path="$CODE_TREE"
   else
@@ -1252,11 +1387,19 @@ if [ -n "$STORY_FILE" ] && [ "$CONTEXT" = "local" ]; then
 
   if [ -r "$STORY_FILE" ]; then
     _file_list="$(extract_story_file_list "$STORY_FILE" || true)"
-    if [ -n "$(printf '%s' "$_file_list" | tr -d '[:space:]')" ]; then
+    # The listed .bats files, found in the same way as review-gate.sh finds
+    # them: what the gate asks for is also run. A file that is not in the
+    # commit yet is kept as written and runs when it is on disk.
+    _run_commit="$(_reviewed_commit "$_project_path")" || _run_commit=""
+    _listed_bats="$(resolve_listed_bats "$STORY_FILE" "$_project_path" "$_run_commit" "$_product_prefix")" \
+      || die "the File List of $STORY_FILE could not be resolved"
+    if [ -n "$(printf '%s' "$_file_list$_listed_bats" | tr -d '[:space:]')" ]; then
       # Convert newline-separated list to positional args for discover_story_tests.
       _files=()
       while IFS= read -r _line; do
         [ -n "$_line" ] || continue
+        # The .bats files come from the resolver below.
+        case "$_line" in *.bats) continue ;; esac
         # Drop a leading product-folder segment only when the entry does not
         # exist as written under the discovery root.
         if [ -n "$_product_prefix" ]; then
@@ -1270,6 +1413,16 @@ if [ -n "$STORY_FILE" ] && [ "$CONTEXT" = "local" ]; then
         _files+=("$_line")
       done <<EOF
 $_file_list
+EOF
+      while IFS= read -r _line; do
+        case "$_line" in
+          '') continue ;;
+          DELETED:*) info "listed test was deleted, not run: ${_line#DELETED:}"; continue ;;
+          REFUSED:*) _line="${_line#REFUSED:}"; _line="${_line%%: *}" ;;
+        esac
+        _files+=("$_line")
+      done <<EOF
+$_listed_bats
 EOF
       if [ "${#_files[@]}" -gt 0 ]; then
         if [ "$LISTED_ONLY" = "true" ]; then

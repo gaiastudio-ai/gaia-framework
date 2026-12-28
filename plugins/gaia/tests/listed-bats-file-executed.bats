@@ -871,6 +871,7 @@ PLAN
   _gate_update "QA Tests" "$ev"
   [ "$status" -ne 0 ]
   _assert_unchanged "QA Tests"
+  _err_has "non-zero exit_code"
 }
 
 # ===================================================================
@@ -971,6 +972,7 @@ _run_qa_no_timeout() {
   _gate_update "QA Tests" "$(_qa_evidence)"
   [ "$status" -ne 0 ]
   _assert_unchanged "QA Tests"
+  _err_has "non-zero exit_code"
 }
 
 @test "no timeout command: a late file is marked and its processes are ended" {
@@ -995,6 +997,24 @@ _run_qa_no_timeout() {
   _gate_update "QA Tests" "$ev"
   [ "$status" -ne 0 ]
   _assert_unchanged "QA Tests"
+  _err_has "non-zero exit_code"
+}
+
+@test "no timeout command: a late process that ignores the first signal is ended too" {
+  _make_project
+  _bats_file "$TREE/tests" "slow" "  (trap '' TERM; sh -c 'echo \$PPID' > '$TEST_TMP/slow.pid'; while :; do sleep 1; done) & wait"
+  _commit base
+  _story tests/slow.bats
+  _config_timeout 4
+  _run_qa_no_timeout
+  local pid
+  pid="$(cat "$TEST_TMP/slow.pid")"
+  [ -n "$pid" ]
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -9 "$pid"
+    echo "the process is still running"; false
+  fi
+  [ "$(jq -c '.suites[0].files[0] | [.exit_code, .timeout]' "$(_qa_evidence)")" = "[124,true]" ]
 }
 
 @test "no timeout command: the exit code of a failed file is kept (control)" {
@@ -1005,6 +1025,328 @@ _run_qa_no_timeout() {
   _config
   _run_qa_no_timeout
   [ "$(jq -r '.suites[0].files[0] | "\(.exit_code) \(.fail_count) \(.timeout)"' "$(_qa_evidence)")" = "1 1 false" ]
+}
+
+# ===================================================================
+# listed files: every path form, and proof of a deletion
+# ===================================================================
+
+# _record_mac FILE [JOB]: record the stubbed macOS run for FILE.
+_record_mac() {
+  run --separate-stderr bash "$RECORDER" --story-file "$STORY" --ac AC1 \
+    --kind ci-bats-file --platform github --pull-request "$MAC_PR_NO" \
+    --run-id "$MAC_RUN_ID" --attempt 1 --job "${2:-macos-bash32-suites}" \
+    --file "$1" --repository "$GH_STUB_REPO"
+}
+
+# _sub_project: the project is the folder app inside its git repository.
+_sub_project() {
+  _make_project
+  local repo="$TEST_TMP/repo"
+  mkdir -p "$repo/app/tests"
+  git -C "$repo" init -q 2>/dev/null
+  git -C "$repo" config user.email fixture@example.invalid
+  git -C "$repo" config user.name fixture
+  TREE="$repo/app"
+}
+
+# _good_and_skipped: one file that runs and one whose tests are all skipped.
+_good_and_skipped() {
+  _bats_file "$TREE/tests" "good" "  true"
+  _bats_file "$TREE/tests" "skipped" '  skip "no docker"'
+  _commit base
+}
+
+# _story_line LINE...: a story whose File List holds these lines as they are.
+_story_line() {
+  _story FILELIST
+  local line
+  { while IFS= read -r line; do
+      case "$line" in
+        '- `FILELIST`') printf '%s\n' "$FILELIST_TEXT" ;;
+        *) printf '%s\n' "$line" ;;
+      esac
+    done < "$STORY"; } > "$STORY.new"
+  mv "$STORY.new" "$STORY"
+}
+
+# _list: ask the listing alone.
+_list() {
+  run --separate-stderr env CLAUDE_PROJECT_ROOT="$ROOT" bash "$RUNNER" --list-bats-files \
+    --story-file "$STORY" --code-tree "$TREE" --config "$CONFIG"
+}
+
+_qa_refused() {
+  _snapshot_story
+  _gate_update "QA Tests" "$(_qa_evidence)"
+  [ "$status" -ne 0 ]
+  _assert_unchanged "QA Tests"
+  _assert_story_unchanged
+}
+
+@test "project in a sub-folder: only skipped file, QA refused in both path forms" {
+  _sub_project
+  _good_and_skipped
+  _config
+  local form
+  for form in tests/skipped.bats app/tests/skipped.bats; do
+    _story "$form"
+    _run_qa
+    [ "$status" -eq 0 ]
+    _qa_refused
+    _err_has "tests/skipped.bats: all its tests were skipped"
+  done
+}
+
+@test "project in a sub-folder: file that ran, QA PASSED in both path forms (control)" {
+  _sub_project
+  _good_and_skipped
+  _config
+  local form
+  for form in tests/good.bats app/tests/good.bats; do
+    _story "$form"
+    _run_qa
+    _gate_update "QA Tests" "$(_qa_evidence)"
+    [ "$status" -eq 0 ]
+    [ "$(_row_status "QA Tests")" = "PASSED" ]
+  done
+}
+
+@test "project in a sub-folder: passing and skipped file, Test Automation refused" {
+  _sub_project
+  _good_and_skipped
+  _config
+  _story tests/good.bats tests/skipped.bats
+  _run_qa
+  _gate_update "Test Automation" "$(_qa_evidence)"
+  [ "$status" -ne 0 ]
+  _assert_unchanged "Test Automation"
+  _err_has "tests/skipped.bats: all its tests were skipped"
+}
+
+@test "project in a sub-folder: macOS record with the path from the repository top counts" {
+  _sub_project
+  _good_and_skipped
+  _config
+  _story tests/skipped.bats
+  _run_qa
+  _install_mac_gh_stub
+  _mac_setup_success "app/tests/skipped.bats" "$(printf '1..1\nok 1 good')"
+  _record_mac "app/tests/skipped.bats"
+  [ "$status" -eq 0 ]
+  _gate_update "QA Tests" "$(_qa_evidence)"
+  [ "$status" -eq 0 ]
+  [ "$(_row_status "QA Tests")" = "PASSED" ]
+}
+
+@test "other spellings of a path: skipped file refused, file that ran accepted" {
+  _make_project
+  _good_and_skipped
+  _config
+  local form
+  for form in tests//F tests/./F tests/../tests/F ./tests/F "$TREE/tests/F"; do
+    _story tests/good.bats "${form%F}skipped.bats"
+    _run_qa
+    [ "$status" -eq 0 ]
+    _qa_refused
+    _err_has "tests/skipped.bats: all its tests were skipped"
+  done
+  _story tests//good.bats
+  _run_qa
+  _gate_update "QA Tests" "$(_qa_evidence)"
+  [ "$status" -eq 0 ]
+}
+
+@test "every form of a File List line names its bats file" {
+  _make_project
+  _good_and_skipped
+  _config
+  local want="$TREE/tests/skipped.bats"
+  for FILELIST_TEXT in \
+    '- tests/skipped.bats' '* tests/skipped.bats (new)' '1. tests/skipped.bats' \
+    '- [x] tests/skipped.bats' '- tests/skipped.bats: new tests' '- New: tests/skipped.bats, changed' \
+    '- tests/good.bats -> tests/skipped.bats' '- tests/good.bats->tests/skipped.bats' \
+    '- tests/good.bats→tests/skipped.bats' '| tests/skipped.bats | new |' 'tests/skipped.bats' \
+    '- [the test](tests/skipped.bats)' '- **tests/skipped.bats**' '- `bats tests/skipped.bats`' \
+    '- `scripts/a.sh` and tests/skipped.bats.' "$(printf '```\n# new\ntests/skipped.bats\n```')" \
+    "$(printf -- '- tests/skipped.bats\r')"; do
+    _story_line
+    _list
+    [ "$status" -eq 0 ] || { echo "listing failed for: $FILELIST_TEXT"; false; }
+    case $'\n'"$output"$'\n' in
+      *$'\n'"$want"$'\n'*) ;;
+      *) echo "not listed: $FILELIST_TEXT"; echo "output: $output"; false ;;
+    esac
+  done
+}
+
+@test "names that only contain .bats are not taken for a test file (control)" {
+  _make_project
+  _good_and_skipped
+  _config
+  FILELIST_TEXT="$(printf -- '- `.github/x.bats.tsv`\n- `tests/a.bats.orig`\n- `docs/bats.md`')"
+  _story_line
+  _list
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+@test "line forms: the run executes what the gate asks for" {
+  _make_project
+  _good_and_skipped
+  _config
+  FILELIST_TEXT='- [x] tests/good.bats: new tests'
+  _story_line
+  _run_qa
+  _gate_update "QA Tests" "$(_qa_evidence)"
+  [ "$status" -eq 0 ]
+  FILELIST_TEXT="$(printf -- '- tests/good.bats\n- [x] tests/skipped.bats: new tests')"
+  _story_line
+  _run_qa
+  _qa_refused
+  _err_has "tests/skipped.bats: all its tests were skipped"
+}
+
+@test "a listed file that was never there is refused with path, reason and way out" {
+  _make_project
+  _good_and_skipped
+  mkdir -p "$TREE/tests/folder.bats"
+  _bats_file "$TREE/tests/folder.bats" "inner" "  true"
+  _commit folder
+  _config
+  local bad
+  for bad in tests/skiped.bats 'tests/*.bats' ../elsewhere/x.bats /elsewhere/x.bats tests/folder.bats; do
+    _story tests/good.bats "$bad"
+    _run_qa
+    _qa_refused
+    _err_has "$bad: "
+    _err_has "correct the path in the File List"
+  done
+}
+
+@test "product folder in the path: refused without the config, accepted with it" {
+  _make_project
+  _good_and_skipped
+  _config
+  _story tree/tests/good.bats
+  _run_qa
+  _qa_refused
+  _err_has "tree/tests/good.bats: not found in the reviewed commit or its history"
+  cp "$CONFIG" "$ROOT/.gaia/config/project-config.yaml"
+  _gate_update "QA Tests" "$(_qa_evidence)"
+  [ "$status" -eq 0 ]
+  _story tree/tests/good.bats tree/tests/skipped.bats
+  _run_qa
+  _qa_refused
+  _err_has "tests/skipped.bats: all its tests were skipped"
+}
+
+@test "renamed file: the old name is proven deleted, the new one is checked" {
+  _make_project
+  _bats_file "$TREE/tests" "old" "  true"
+  _commit base
+  git -C "$TREE" mv tests/old.bats tests/new.bats
+  _commit rename
+  _config
+  FILELIST_TEXT='- tests/old.bats -> tests/new.bats'
+  _story_line
+  _run_qa
+  _gate_update "QA Tests" "$(_qa_evidence)"
+  [ "$status" -eq 0 ]
+  _err_has "NOTICE: tests/old.bats was deleted"
+}
+
+@test "deletion on a merged side branch is proven, in a shallow clone it is not" {
+  _make_project
+  _good_and_skipped
+  git -C "$TREE" checkout -q -b side
+  _bats_file "$TREE/tests" "gone" "  true"
+  _commit add
+  git -C "$TREE" rm -q tests/gone.bats
+  _commit remove
+  git -C "$TREE" checkout -q -
+  git -C "$TREE" merge -q --no-ff -m merge side
+  HEAD_SHA="$(git -C "$TREE" rev-parse HEAD)"
+  _config
+  _story tests/good.bats tests/gone.bats
+  _list
+  _line_has 1 "DELETED:$TREE/tests/gone.bats"
+  git clone -q --depth 1 "file://$TREE" "$TEST_TMP/shallow" 2>/dev/null
+  TREE="$TEST_TMP/shallow"
+  _list
+  [ "$status" -eq 0 ]
+  _line_has 1 "REFUSED:tests/gone.bats: not found"
+}
+
+@test "outside git a missing file is refused, its deletion cannot be proven" {
+  _make_project
+  _config
+  TREE="$TEST_TMP/plain"
+  mkdir -p "$TREE/tests"
+  _bats_file "$TREE/tests" "good" "  true"
+  _story tests/good.bats tests/gone.bats
+  run --separate-stderr env GIT_CEILING_DIRECTORIES="$TEST_TMP" bash "$RUNNER" --list-bats-files \
+    --story-file "$STORY" --code-tree "$TREE"
+  [ "$status" -eq 0 ]
+  _line_has 0 "$TREE/tests/good.bats"
+  _line_has 1 "REFUSED:tests/gone.bats: not on disk"
+}
+
+@test "QA evidence of an older commit is refused, also with sha none" {
+  _make_project
+  _bats_file "$TREE/tests" "a" "  true"
+  _commit base
+  _story tests/a.bats
+  _config
+  _run_qa
+  local old="$HEAD_SHA"
+  _bats_file "$TREE/tests" "a" "  skip x"
+  _commit two
+  _qa_refused
+  _err_has "the execution evidence is for commit $old"
+  HEAD_SHA=none
+  _qa_refused
+  _err_has "the execution evidence is for commit $old"
+}
+
+@test "macOS record of another repository is refused, of this one accepted" {
+  _make_project
+  _good_and_skipped
+  _config
+  _story tests/skipped.bats
+  _run_qa
+  git -C "$TREE" remote add origin https://github.com/someone/else.git
+  _install_mac_gh_stub
+  _mac_setup_success "tests/skipped.bats" "$(printf '1..1\nok 1 good')"
+  _record_mac "tests/skipped.bats"
+  [ "$status" -eq 0 ]
+  _qa_refused
+  _err_has "belongs to another repository"
+  git -C "$TREE" remote add upstream "git@github.com:$GH_STUB_REPO.git"
+  _gate_update "QA Tests" "$(_qa_evidence)"
+  [ "$status" -eq 0 ]
+}
+
+@test "report over two tiers: criterion named only when no tier ran its test" {
+  _make_project
+  _good_and_skipped
+  _story tests/good.bats tests/skipped.bats
+  printf '{"entries":[{"ac":"AC1","file":"tests/good.bats","test":"good"},{"ac":"AC2","file":"tests/skipped.bats","test":"skipped"}]}\n' > "$STORY_DIR/test-ac-map.json"
+  local ev="$TEST_TMP/evidence.json" ran
+  # AC1: skipped in the first tier, executed in the second. AC2: skipped in both.
+  jq -n --arg h "$HEAD_SHA" --arg tree "$TREE" '
+    def f($n; $p; $s): {file: "\($tree)/tests/\($n).bats", exit_code: 0, pass_count: $p, fail_count: 0,
+      skip_count: $s, skipped_tests: (if $s > 0 then [{name: $n, reason: "x"}] else [] end), timeout: false};
+    {suites: [
+      {name: "tier_1", command: "bats", exit_code: 0, pass_count: 0, fail_count: 0, files: [f("good"; 0; 1), f("skipped"; 0; 1)]},
+      {name: "tier_2", command: "bats", exit_code: 0, pass_count: 1, fail_count: 0, files: [f("good"; 1; 0), f("skipped"; 0; 1)]}],
+     code_tree: $tree, head_sha: $h}' > "$ev"
+  run --separate-stderr bash "$RUNNER" --format-per-file-report --evidence "$ev" --story-file "$STORY"
+  [ "$status" -eq 0 ]
+  _out_has "Criteria whose only mapped tests were skipped"
+  _out_has "- AC2"
+  _out_lacks "- AC1"
+  _out_has "tests/good.bats: 1 executed, 0 skipped (tier_2)"
 }
 
 # ===================================================================
@@ -1617,7 +1959,7 @@ _run_qa_no_timeout() {
   [ "$status" -eq 0 ]
   [ "${#lines[@]}" -eq 2 ]
   _line_has 0 "/tests/good.bats"
-  _line_has 1 "MISSING:"
+  _line_has 1 "DELETED:"
   _line_has 1 "gone.bats"
 }
 
@@ -1826,11 +2168,11 @@ _run_qa_no_timeout() {
     bash "$copy_root/scripts/review-gate.sh" update --story "$KEY" --gate "QA Tests" --verdict PASSED \
     --sha "$HEAD_SHA" --repo "$TREE" --report "$REPORT" \
     --execution-evidence "$ev"
-  # Bug: the gate accepts because [ -f "$qa_runner" ] || return 0.
-  # After fix: the gate must refuse (exit non-zero).
+  # Without the runner the files cannot be listed, so nothing is proven.
   [ "$status" -ne 0 ]
   _assert_unchanged "QA Tests"
   _assert_story_unchanged
+  _err_has "qa-test-runner.sh) is not installed"
 }
 
 # ===================================================================
@@ -1854,8 +2196,7 @@ _run_qa_no_timeout() {
     --file "tests/skipped.bats" --repository "$GH_STUB_REPO"
   [ "$status" -eq 0 ]
   # Call gate WITHOUT --sha.  The row will be bound to HEAD.
-  # Bug: the check-record call gets empty --commit, so it fails to find
-  # the macOS record and the gate refuses.
+  # Without --sha the record is looked up for HEAD.
   run --separate-stderr env PROJECT_ROOT="$ROOT" CLAUDE_PROJECT_ROOT="$ROOT" \
     bash "$GATE" update --story "$KEY" --gate "QA Tests" --verdict PASSED \
     --repo "$TREE" --report "$REPORT" \
@@ -1887,8 +2228,7 @@ _run_qa_no_timeout() {
         files:[{file:$f,exit_code:0,pass_count:1,fail_count:0,skip_count:0,timeout:false}]}
      ],code_tree:$tree,tier:"tier_1",context:"local",wall_clock_seconds:2,head_sha:$h}' > "$ev"
   _gate_update "QA Tests" "$ev"
-  # Bug: only .[0] read (the tier_1 entry with 0 executed). Gate refuses.
-  # After fix: the tier_2 entry with pass=1 counts, gate accepts.
+  # The entries of all tiers count, not only the first one.
   [ "$status" -eq 0 ]
   [ "$(_row_status "QA Tests")" = "PASSED" ]
 }
@@ -1917,7 +2257,7 @@ _run_qa_no_timeout() {
       pass_count:1,fail_count:0,required:true,
       files:[{file:$f,exit_code:0,pass_count:1,fail_count:0,skip_count:0,timeout:false}]}],
      code_tree:$tree,tier:"tier_1",context:"local",wall_clock_seconds:1,head_sha:$h}' > "$ev"
-  # Bug: unquoted $list_args splits "my repo" into two arguments.
+  # The path must reach the listing as one argument.
   run --separate-stderr env PROJECT_ROOT="$ROOT" CLAUDE_PROJECT_ROOT="$ROOT" \
     bash "$GATE" update --story "$KEY" --gate "QA Tests" --verdict PASSED \
     --sha "$space_sha" --repo "$TREE_SPACE" --report "$REPORT" \
@@ -2006,9 +2346,9 @@ _run_qa_no_timeout() {
   run --separate-stderr env CLAUDE_PROJECT_ROOT="$ROOT" \
     bash "$RUNNER" --list-bats-files --story-file "$STORY" --code-tree "$TREE" \
     --commit "$bad_sha" --config "$CONFIG"
-  # Bug: bad commit makes the file MISSING; exit 0. The gate sees only
-  # MISSING entries and accepts. After fix: must fail (exit non-zero).
+  # Nothing can be looked up in an unknown commit, so the listing fails.
   [ "$status" -ne 0 ]
+  _err_has "does not resolve in the code tree"
 }
 
 # ===================================================================
@@ -2032,9 +2372,7 @@ _run_qa_no_timeout() {
   run --separate-stderr bash "$RUNNER" --format-per-file-report \
     --evidence "$ev" --story-file "$STORY"
   [ "$status" -eq 0 ]
-  # Bug: AC1 is listed as "only mapped tests were skipped" because one
-  # of its tests was skipped. But AC1 also has a passing test, so it must
-  # NOT be listed.
+  # One test of AC1 was skipped and another one passed: AC1 is not listed.
   _out_nomatch 'AC1.*skipped'
 }
 
@@ -2054,8 +2392,6 @@ _run_qa_no_timeout() {
   run --separate-stderr bash "$RUNNER" --format-per-file-report \
     --evidence "$ev" --story-file "$STORY" --code-tree "$TREE"
   [ "$status" -eq 0 ]
-  # Bug: shows only base name "good.bats: 1 executed" with no "- " prefix.
-  # After fix: "- tests/good.bats: 1 executed, 0 skipped"
   _out_has "- tests/good.bats: 1 executed, 0 skipped"
 }
 
@@ -2095,7 +2431,7 @@ _run_qa_no_timeout() {
   run --separate-stderr bash "$RUNNER" --format-per-file-report \
     --evidence "$ev" --story-file "$STORY"
   [ "$status" -eq 0 ]
-  # Bug: the report shows all ci-bats-file entries regardless of commit.
+  # The record belongs to another commit.
   _out_lacks "macOS run"
 }
 
@@ -2117,8 +2453,7 @@ _run_qa_no_timeout() {
   _run_qa
   [ "$status" -eq 0 ]
   local ev="$(_qa_evidence)"
-  # Bug: reader.bats consumes stdin, so second.bats is never run.
-  # Both files must appear in the evidence.
+  # reader.bats reads its input; that must not swallow the list of files.
   jq -e '.suites[0].files | length == 2' "$ev" >/dev/null
   jq -e '.suites[0].files[] | select(.file | endswith("second.bats")) | .pass_count == 1' "$ev" >/dev/null
 }
@@ -2136,9 +2471,8 @@ _run_qa_no_timeout() {
   _story tests/good.bats
   # phase2 plans BOTH files.
   _phase2_run tests/good.bats tests/skipped.bats
-  # Bug: skipped.bats passes through ("for the gate to decide"), but the
-  # gate only checks the File List (which has only good.bats). PASSED recorded.
-  # After fix: phase2 itself refuses skipped.bats.
+  # The gate checks the File List, which has only good.bats, so phase2 itself
+  # refuses the planned skipped.bats.
   [ "$(_row_status "Test Automation")" != "PASSED" ]
   _either_has "skipped.bats"
   _either_has "skipped"
@@ -2183,8 +2517,7 @@ _run_qa_no_timeout() {
   [ "$status" -eq 0 ]
   # Now change the stub so the log has 2 tests instead of 1.
   _mac_setup_success "plugins/gaia/tests/good.bats" "$(printf '1..2\nok 1 good\nok 2 extra')"
-  # Bug: --verify only checks the digest and prints "match".
-  # After fix: --verify re-reads the CI platform and detects the count changed.
+  # --verify reads the CI platform again and sees that the count changed.
   run --separate-stderr bash "$RECORDER" --verify --story-file "$STORY"
   # Should exit 1 (MISMATCH) because the log now has different counts.
   [ "$status" -ne 0 ]
@@ -2232,17 +2565,14 @@ _run_qa_no_timeout() {
   _mac_stub_run "success" "$pr_head"
   _mac_stub_jobs "macos-bash32-suites:success:$MAC_JOB_ID:macos-14-arm64"
   _mac_stub_pr true "$pr_head" "$HEAD_SHA"
-  # Log with two IDENTICAL plan lines — counts would match the first plan.
-  # The defect is that duplicate plan lines must be explicitly refused.
+  # Two identical plan lines: a section holds exactly one.
   _make_job_log "$GH_STUB_DIR/logs" "macOS" \
     "plugins/gaia/tests/good.bats" "$(printf '1..2\n1..2\nok 1 good\nok 2 extra')"
   run --separate-stderr bash "$RECORDER" --story-file "$STORY" --ac AC1 \
     --kind ci-bats-file --platform github --pull-request "$MAC_PR_NO" \
     --run-id "$MAC_RUN_ID" --attempt 1 --job "macos-bash32-suites" \
     --file "plugins/gaia/tests/good.bats" --repository "$GH_STUB_REPO"
-  # two plan lines must be refused. Current code uses the first plan line
-  # and counts result_count=2 != plan_total=1, so it MAY fail. But if both
-  # plan lines had the same count, it would pass. Test the general refusal.
+  # Both plans have the same count, so only the duplicate is wrong.
   [ "$status" -ne 0 ]
   _err_has "plan"
   _nothing_recorded
@@ -2306,8 +2636,7 @@ _run_qa_no_timeout() {
     --kind ci-bats-file --platform github --pull-request "$MAC_PR_NO" \
     --run-id "$MAC_RUN_ID" --attempt 1 --job "macos-bash32-suites" \
     --file "plugins/gaia/tests/good.bats" --repository "$GH_STUB_REPO"
-  # Bug: /macOS/ matches "not macOS but something else".
-  # After fix: must be exact "macOS" line, not a substring.
+  # Only the exact line "macOS" counts, not a longer text that holds it.
   [ "$status" -ne 0 ]
   _err_has "macOS"
   _nothing_recorded
@@ -2335,6 +2664,8 @@ _run_qa_no_timeout() {
   [ "$status" -ne 0 ]
   _assert_unchanged "QA Tests"
   _assert_story_unchanged
+  _err_has "could not be determined"
+  _err_has "does not resolve in the code tree"
 }
 
 # ===================================================================
@@ -2363,6 +2694,7 @@ _run_qa_no_timeout() {
   [ "$status" -ne 0 ]
   _assert_unchanged "QA Tests"
   _assert_story_unchanged
+  _err_has "qa-test-runner.sh) is not installed"
 }
 
 # ===================================================================
@@ -2465,6 +2797,7 @@ _run_qa_no_timeout() {
   printf '\n## Notes\n\nsee tests/skipped.bats\n' >> "$STORY"
   _phase2_run tests/good.bats tests/skipped.bats
   [ "$(_row_status "Test Automation")" != "PASSED" ]
+  _err_has "skipped.bats"
 }
 
 # ===================================================================
@@ -2736,15 +3069,16 @@ _run_qa_no_timeout() {
   _commit base
   _story tests/good.bats
   _install_mac_gh_stub
-  _mac_setup_success "tests/good.bats" "$(printf '1..1\nok 1 good')"
   local bad_file
   bad_file="$(printf 'tests/go\tod.bats')"
+  _mac_setup_success "$bad_file" "$(printf '1..1\nok 1 good')"
   run --separate-stderr bash "$RECORDER" --story-file "$STORY" --ac AC1 \
     --kind ci-bats-file --platform github --pull-request "$MAC_PR_NO" \
     --run-id "$MAC_RUN_ID" --attempt 1 --job "macos-bash32-suites" \
     --file "$bad_file" --repository "$GH_STUB_REPO"
   [ "$status" -ne 0 ]
   _nothing_recorded
+  _err_has "has no valid file"
 }
 
 @test "recorder refuses --file with dot-dot segments" {
@@ -2753,13 +3087,14 @@ _run_qa_no_timeout() {
   _commit base
   _story tests/good.bats
   _install_mac_gh_stub
-  _mac_setup_success "tests/good.bats" "$(printf '1..1\nok 1 good')"
+  _mac_setup_success "tests/../tests/good.bats" "$(printf '1..1\nok 1 good')"
   run --separate-stderr bash "$RECORDER" --story-file "$STORY" --ac AC1 \
     --kind ci-bats-file --platform github --pull-request "$MAC_PR_NO" \
     --run-id "$MAC_RUN_ID" --attempt 1 --job "macos-bash32-suites" \
     --file "tests/../tests/good.bats" --repository "$GH_STUB_REPO"
   [ "$status" -ne 0 ]
   _nothing_recorded
+  _err_has "has no valid file"
 }
 
 @test "recorder refuses --job with control characters" {
@@ -2771,12 +3106,17 @@ _run_qa_no_timeout() {
   _mac_setup_success "tests/good.bats" "$(printf '1..1\nok 1 good')"
   local bad_job
   bad_job="$(printf 'macos\nbash32')"
+  # The run holds a job of that very name, so only the check refuses it.
+  local jobs="$GH_STUB_DIR/$(_stub_key "repos/$GH_STUB_REPO/actions/runs/$MAC_RUN_ID/attempts/1/jobs?per_page=100&page=1")"
+  jq --arg n "$bad_job" '.jobs[0].name = $n' "$jobs" > "$jobs.new"
+  mv "$jobs.new" "$jobs"
   run --separate-stderr bash "$RECORDER" --story-file "$STORY" --ac AC1 \
     --kind ci-bats-file --platform github --pull-request "$MAC_PR_NO" \
     --run-id "$MAC_RUN_ID" --attempt 1 --job "$bad_job" \
     --file "tests/good.bats" --repository "$GH_STUB_REPO"
   [ "$status" -ne 0 ]
   _nothing_recorded
+  _err_has "has no valid job"
 }
 
 # ===================================================================
@@ -2964,7 +3304,7 @@ _run_qa_no_timeout() {
 }
 
 # ===================================================================
-# jq failure visible in the per-file report output
+# no commit to match a macOS record with
 # ===================================================================
 
 @test "sha none refuses skipped file even with macOS record" {

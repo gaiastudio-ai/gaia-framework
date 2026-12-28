@@ -1186,6 +1186,8 @@ if [ "$RG_VERDICT" = "PASSED" ] && [ -n "$TEST_PATHS" ]; then
           if [ -f "$_pf_recorder" ] && [ -n "${STORY_FILE:-}" ]; then
             _pf_rel2="${_pf#"$REPO_PATH"/}"
             _pf_rel2="${_pf_rel2#./}"
+            # Records name a file from the top of its repository.
+            _pf_rel2="$(git -C "$REPO_PATH" rev-parse --show-prefix 2>/dev/null)$_pf_rel2"
             if bash "$_pf_recorder" --check-record --file "$_pf_rel2" --commit "$FULL_SHA" --story-file "$STORY_FILE" >/dev/null 2>/dev/null; then
               _pf_mac_ok=true
               _p2_any_record=true
