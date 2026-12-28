@@ -692,7 +692,10 @@ run_with_timeout() {
   local start_ns end_ns out_file
   out_file="$(mktemp 2>/dev/null || mktemp -t qatestrun)"
 
-  # Prefer GNU/BSD `timeout` when present; fall back to perl alarm.
+  # Prefer GNU/BSD `timeout` when present; fall back to perl. The perl process
+  # stays as the watcher: an alarm set before an exec loses its handler, so the
+  # shell would die alone and leave the tests running. The command gets its own
+  # process group, and the whole group is ended when the time is up.
   start_ns="$(perl -MTime::HiRes -e 'printf "%.6f", Time::HiRes::time()' 2>/dev/null \
               || awk 'BEGIN{srand(); print systime()}')"
 
@@ -716,9 +719,35 @@ run_with_timeout() {
     # shell string — its `$SIG` / `$ARGV` sigils must reach perl unexpanded.
     # shellcheck disable=SC2086,SC2016
     $_clean_env perl -e '
-      $SIG{ALRM}=sub{ kill(9, -$$); exit 124 };
+      my $pid = fork();
+      exit 125 unless defined $pid;
+      if ($pid == 0) {
+        setpgrp(0, 0);
+        exec("/bin/sh", "-c", $ARGV[1]);
+        exit 127;
+      }
+      setpgrp($pid, $pid);
+      # End the group: ask first, force after two seconds.
+      my $end = sub {
+        my $code = shift;
+        kill("TERM", -$pid);
+        for (1 .. 20) {
+          waitpid($pid, 1);
+          last unless kill(0, -$pid);
+          select(undef, undef, undef, 0.1);
+        }
+        kill("KILL", -$pid);
+        exit $code;
+      };
+      $SIG{ALRM} = sub { $end->(124) };
+      $SIG{HUP}  = sub { $end->(129) };
+      $SIG{INT}  = sub { $end->(130) };
+      $SIG{TERM} = sub { $end->(143) };
       alarm($ARGV[0]);
-      exec("/bin/sh","-c",$ARGV[1]);
+      waitpid($pid, 0);
+      my $status = $?;
+      alarm(0);
+      exit(($status & 127) ? 128 + ($status & 127) : $status >> 8);
     ' "$timeout_seconds" "$cmd" >"$out_file" 2>&1
     RT_EXIT=$?
   fi
@@ -729,7 +758,7 @@ run_with_timeout() {
             || awk 'BEGIN{srand(); print systime()}')"
   RT_DURATION="$(awk -v a="$start_ns" -v b="$end_ns" 'BEGIN{ d=b-a; if (d<0) d=0; printf "%.3f", d }')"
 
-  # `timeout` exits 124 on timeout; perl alarm path also returns 124.
+  # `timeout` exits 124 on timeout; the perl path also returns 124.
   if [ "$RT_EXIT" = "124" ] || [ "$RT_EXIT" = "137" ] || [ "$RT_EXIT" = "143" ]; then
     RT_TIMEOUT=true
   else
@@ -1374,7 +1403,7 @@ run_per_file() {
     fi
     run_with_timeout "$_pf_cmd" "$_pf_remain" </dev/null
     # Parse TAP output per file.
-    _pf_pass=0 _pf_fail=0 _pf_skip=0
+    _pf_pass=0 _pf_fail=0 _pf_skip=0 _pf_empty_plan=false
     _pf_skipped_json=""
     if [ -f "$RT_OUTPUT_FILE" ]; then
       while IFS= read -r _pf_line; do
@@ -1398,13 +1427,28 @@ run_per_file() {
             ;;
           "not ok "*)
             _pf_fail=$((_pf_fail + 1)) ;;
+          # Newer bats prints its message on the same line, before the plan.
+          "1..0"|"1..0 "*|"ERROR: Found no tests."*"1..0")
+            _pf_empty_plan=true ;;
         esac
       done < "$RT_OUTPUT_FILE"
       cat "$RT_OUTPUT_FILE" >> "$TIER_LOG" 2>/dev/null || true
       rm -f "$RT_OUTPUT_FILE" || true
     fi
+    # A file without a test: newer bats ends with 1 for it, older bats with 0.
+    # No test failed, so neither may count as a failure. The file has no
+    # executed test, and the gate refuses it by name for that reason. Under
+    # bash 3.2 bats reports a file it cannot parse in the same way, so a file
+    # that mentions @test is not taken for an empty one and stays a failure.
+    _pf_no_test=false
+    if [ "$_pf_empty_plan" = "true" ] && [ "$RT_EXIT" -eq 1 ] \
+       && [ $((_pf_pass + _pf_fail + _pf_skip)) -eq 0 ] \
+       && [ -r "$_pf_path" ] && ! grep -q '@test' "$_pf_path"; then
+      _pf_no_test=true
+      _record_diagnostic "$(basename "$_pf_path") holds no test (bats ended with exit code $RT_EXIT)"
+    fi
     # Tally/exit-code contradiction per file.
-    if [ "$RT_TIMEOUT" = "false" ]; then
+    if [ "$RT_TIMEOUT" = "false" ] && [ "$_pf_no_test" = "false" ]; then
       if [ "$_pf_fail" -eq 0 ] && [ "$RT_EXIT" -ne 0 ]; then
         _record_diagnostic "tally/exit-code discrepancy in $(basename "$_pf_path"): 0 failures but exit code $RT_EXIT"
         _pf_fail=1
@@ -1416,7 +1460,7 @@ run_per_file() {
     _pf_total_pass=$((_pf_total_pass + _pf_pass))
     _pf_total_fail=$((_pf_total_fail + _pf_fail))
     _pf_total_skip=$((_pf_total_skip + _pf_skip))
-    [ "$RT_EXIT" -eq 0 ] || _pf_total_exit="$RT_EXIT"
+    [ "$RT_EXIT" -eq 0 ] || [ "$_pf_no_test" = "true" ] || _pf_total_exit="$RT_EXIT"
     _pf_total_dur="$(awk -v a="$_pf_total_dur" -v b="$RT_DURATION" 'BEGIN{printf "%.3f",a+b}')"
     [ "$RT_TIMEOUT" = "false" ] || _pf_total_timeout=true
     [ -n "$_pf_files_json" ] && _pf_files_json="${_pf_files_json},"

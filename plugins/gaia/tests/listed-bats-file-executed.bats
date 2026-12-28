@@ -585,6 +585,7 @@ PLAN
   _story tests/good.bats tests/empty.bats
   _phase2_run tests/good.bats tests/empty.bats
   [ "$(_row_status "Test Automation")" = "UNVERIFIED" ]
+  _either_has "empty.bats"
 }
 
 @test "phase2: only all-skipped file, gate refuses" {
@@ -870,6 +871,140 @@ PLAN
   _gate_update "QA Tests" "$ev"
   [ "$status" -ne 0 ]
   _assert_unchanged "QA Tests"
+}
+
+# ===================================================================
+# hosts with a newer bats, or without a timeout command
+# ===================================================================
+
+# _bats_empty_exits_1: a bats that ends with 1 for a file without a test and
+# prints its message on the line of the plan, as bats 1.14 does.
+_bats_empty_exits_1() {
+  local real
+  real="$(PATH="${BATS_SAVED_PATH:-$PATH}" command -v bats)"
+  mkdir -p "$TEST_TMP/newer-bats"
+  cat > "$TEST_TMP/newer-bats/bats" <<STUB
+#!/bin/sh
+out="\$("$real" "\$@" 2>&1)"; rc=\$?
+case "\$out" in
+  *1..0) printf 'ERROR: Found no tests. (Try \`--allow-empty-suite\`?)1..0\n'; exit 1 ;;
+esac
+printf '%s\n' "\$out"
+exit \$rc
+STUB
+  chmod +x "$TEST_TMP/newer-bats/bats"
+  export BATS_SAVED_PATH="$TEST_TMP/newer-bats:${BATS_SAVED_PATH:-$PATH}"
+}
+
+# _run_qa_no_timeout: run the QA runner with a PATH that has every program of
+# this host but timeout. Only this call gets that PATH: the folder is removed
+# with the test, and bats still needs its own PATH afterwards.
+_run_qa_no_timeout() {
+  local from="${BATS_SAVED_PATH:-$PATH}" dir="$TEST_TMP/no-timeout" d old_ifs="$IFS"
+  mkdir -p "$dir"
+  IFS=:
+  for d in $from; do
+    IFS="$old_ifs"
+    [ -d "$d" ] || continue
+    # Earlier folders win: ln refuses a name that is there already.
+    ln -s "$d"/* "$dir/" 2>/dev/null || true
+  done
+  IFS="$old_ifs"
+  rm -f "$dir/timeout" "$dir/gtimeout"
+  if [ -e "$dir/timeout" ] || [ ! -e "$dir/perl" ]; then
+    echo "the PATH without timeout is not usable"; return 1
+  fi
+  PATH="$dir" BATS_SAVED_PATH="$dir" _run_qa
+}
+
+@test "newer bats: passing and empty file, QA gate names the empty file" {
+  _make_project
+  _bats_file "$TREE/tests" "good" "  true"
+  printf '#!/usr/bin/env bats\n# no test\n' > "$TREE/tests/empty.bats"
+  _commit base
+  _story tests/good.bats tests/empty.bats
+  _config
+  _bats_empty_exits_1
+  _run_qa
+  [ "$status" -eq 0 ]
+  local ev="$(_qa_evidence)"
+  # The real exit code stays with the file; no failure is made up.
+  [ "$(jq -r '.suites[0].files[] | select(.file | endswith("empty.bats")) | "\(.exit_code) \(.fail_count)"' "$ev")" = "1 0" ]
+  [ "$(jq -r '.suites[0] | "\(.exit_code) \(.pass_count) \(.fail_count)"' "$ev")" = "0 1 0" ]
+  jq -e '.diagnostics | any(contains("empty.bats holds no test"))' "$ev" >/dev/null
+  _snapshot_story
+  _gate_update "QA Tests" "$ev"
+  [ "$status" -ne 0 ]
+  _assert_unchanged "QA Tests"
+  _assert_story_unchanged
+  _err_has "tests/empty.bats: holds no test"
+}
+
+@test "newer bats: passing and empty file, check-merged evidence names the empty file" {
+  _make_project
+  _bats_file "$TREE/tests" "good" "  true"
+  printf '#!/usr/bin/env bats\n# no test\n' > "$TREE/tests/empty.bats"
+  _commit base
+  _story tests/good.bats tests/empty.bats
+  _config
+  _bats_empty_exits_1
+  local out_dir="$TEST_TMP/cm-out"
+  run --separate-stderr env PROJECT_ROOT="$ROOT" CLAUDE_PROJECT_ROOT="$ROOT" \
+    bash "$CHECK_MERGED" "$KEY" --commit "$HEAD_SHA" --code-tree "$TREE" \
+    --story-file "$STORY" --config "$CONFIG" --out-dir "$out_dir"
+  _gate_update "Test Automation" "$out_dir/$KEY-$HEAD_SHA-check-merged-evidence.json"
+  [ "$status" -ne 0 ]
+  _assert_unchanged "Test Automation"
+  _err_has "tests/empty.bats: holds no test"
+}
+
+@test "newer bats: a file that cannot be loaded stays a failure (control)" {
+  _make_project
+  _bats_file "$TREE/tests" "good" "  true"
+  printf '#!/usr/bin/env bats\n@test "a" {\n  if\n}\n' > "$TREE/tests/broken.bats"
+  _commit base
+  _story tests/good.bats tests/broken.bats
+  _config
+  _bats_empty_exits_1
+  _run_qa
+  jq -e '.suites[0] | .exit_code != 0 and .fail_count > 0' "$(_qa_evidence)" >/dev/null
+  _gate_update "QA Tests" "$(_qa_evidence)"
+  [ "$status" -ne 0 ]
+  _assert_unchanged "QA Tests"
+}
+
+@test "no timeout command: a late file is marked and its processes are ended" {
+  _make_project
+  _bats_file "$TREE/tests" "fast" "  true"
+  _bats_file "$TREE/tests" "slow" "  sleep 60 & echo \$! > '$TEST_TMP/slow.pid'; wait"
+  _bats_file "$TREE/tests" "third" "  true"
+  _commit base
+  _story tests/fast.bats tests/slow.bats tests/third.bats
+  _config_timeout 6
+  _run_qa_no_timeout
+  local ev="$(_qa_evidence)" pid
+  [ -s "$TEST_TMP/slow.pid" ]
+  pid="$(cat "$TEST_TMP/slow.pid")"
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -9 "$pid"
+    echo "the late test was still running after the end of the run"; false
+  fi
+  [ "$(jq -c '[.suites[0].files[].timeout]' "$ev")" = "[false,true,true]" ]
+  [ "$(jq -c '[.suites[0].files[].exit_code]' "$ev")" = "[0,124,124]" ]
+  jq -e '.suites[0].timeout == true and .suites[0].duration_seconds < 10' "$ev" >/dev/null
+  _gate_update "QA Tests" "$ev"
+  [ "$status" -ne 0 ]
+  _assert_unchanged "QA Tests"
+}
+
+@test "no timeout command: the exit code of a failed file is kept (control)" {
+  _make_project
+  _bats_file "$TREE/tests" "bad" "  false"
+  _commit base
+  _story tests/bad.bats
+  _config
+  _run_qa_no_timeout
+  [ "$(jq -r '.suites[0].files[0] | "\(.exit_code) \(.fail_count) \(.timeout)"' "$(_qa_evidence)")" = "1 1 false" ]
 }
 
 # ===================================================================
