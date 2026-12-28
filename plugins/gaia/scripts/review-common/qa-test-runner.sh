@@ -553,15 +553,16 @@ listed_story_tests() {
   LISTED_TESTS=""
   LISTED_TESTS_ERROR=""
   for src in "$@"; do
-    case "${src##*/}" in
-      *.bats|*.test.*|*_test.*|*.spec.*|*_spec.*|test_*.py) ;;
-      *) continue ;;
-    esac
     rel="${src#"${tree}"/}"
     rel="${rel#./}"
     case "$rel" in
       *.bats) ;;
-      *) LISTED_TESTS_ERROR="listed test $src is not a .bats file and cannot be run by this check"; return 1 ;;
+      *)
+        # collect_other_tests has settled the files with these endings.
+        case " $_PROGRAM_ENDINGS " in *" .${rel##*.} "*) continue ;; esac
+        [ "$(_unknown_test_kind "$rel" "$tree")" = "test" ] || continue
+        LISTED_TESTS_ERROR="$(_no_runner_known "$rel")"
+        return 1 ;;
     esac
     # A path outside the tree is never an object of its commit.
     if [ "$(git -C "$tree" cat-file -t "HEAD:$rel" 2>/dev/null)" != "blob" ] || [ ! -f "$tree/$rel" ] || [ -L "$tree/$rel" ]; then
@@ -679,16 +680,22 @@ _clean_env_prefix_args() {
 }
 
 # Run "$1" (full command string) with a wall-clock cap of "$2" seconds.
-# Records into globals: RT_EXIT, RT_DURATION, RT_TIMEOUT, RT_OUTPUT.
+# Records into globals: RT_EXIT, RT_DURATION, RT_TIMEOUT, RT_LIMIT,
+# RT_OUTPUT_FILE. RT_TIMEOUT is also true for a command that something else
+# killed; RT_LIMIT only when the time was used up.
 run_with_timeout() {
   local cmd="$1" timeout_seconds="$2"
-  local start_ns end_ns out_file
+  local start_ns end_ns out_file pid_file group
   out_file="$(mktemp 2>/dev/null || mktemp -t qatestrun)"
 
-  # Prefer GNU/BSD `timeout` when present; fall back to perl. The perl process
-  # stays as the watcher: an alarm set before an exec loses its handler, so the
-  # shell would die alone and leave the tests running. The command gets its own
-  # process group, and the whole group is ended when the time is up.
+  # The command gets its own process group, and at the limit the whole group is
+  # ended: asked first, forced after two seconds. A process that left the group,
+  # and a container, which belongs to the container service, are out of reach.
+  # perl does it where it exists. It stays as the watcher: an alarm set before
+  # an exec loses its handler, so the shell would die alone and leave the tests
+  # running. Without perl, `timeout` sends the first signal, but it ends with
+  # the command and forgets children that ignored the signal, so the rest of
+  # its group is ended here.
   start_ns="$(perl -MTime::HiRes -e 'printf "%.6f", Time::HiRes::time()' 2>/dev/null \
               || awk 'BEGIN{srand(); print systime()}')"
 
@@ -701,12 +708,20 @@ run_with_timeout() {
   local _clean_env
   _clean_env="$(_clean_env_prefix_args)"
   set +e
-  if command -v timeout >/dev/null 2>&1; then
-    # SC2086: _clean_env is a fixed, space-separated `env -u NAME` argv prefix
-    # built by _clean_env_prefix_args — word splitting is intended here.
-    # shellcheck disable=SC2086
-    $_clean_env timeout --preserve-status "${timeout_seconds}" sh -c "$cmd" >"$out_file" 2>&1
+  # SC2086: _clean_env is a fixed, space-separated `env -u NAME` argv prefix
+  # built by _clean_env_prefix_args — word splitting is intended here.
+  if ! command -v perl >/dev/null 2>&1; then
+    pid_file="$(mktemp 2>/dev/null || mktemp -t qatestpid)"
+    # `timeout` makes itself the leader of a new group: its pid names the group.
+    # shellcheck disable=SC2086,SC2016
+    $_clean_env sh -c 'echo "$$" > "$1"; shift; exec timeout "$@"' sh "$pid_file" \
+      -k 2 --preserve-status "${timeout_seconds}" sh -c "$cmd" >"$out_file" 2>&1
     RT_EXIT=$?
+    group="$(cat "$pid_file")"
+    rm -f "$pid_file"
+    case "$RT_EXIT" in
+      124|137|143) [ -z "$group" ] || kill -KILL -- "-$group" 2>/dev/null ;;
+    esac
   else
     # SC2086 as above. SC2016: the single-quoted block is perl source, not a
     # shell string — its `$SIG` / `$ARGV` sigils must reach perl unexpanded.
@@ -751,11 +766,16 @@ run_with_timeout() {
             || awk 'BEGIN{srand(); print systime()}')"
   RT_DURATION="$(awk -v a="$start_ns" -v b="$end_ns" 'BEGIN{ d=b-a; if (d<0) d=0; printf "%.3f", d }')"
 
-  # `timeout` exits 124 on timeout; the perl path also returns 124.
+  # The perl path returns 124 at the limit, `timeout` the signal's exit code.
   if [ "$RT_EXIT" = "124" ] || [ "$RT_EXIT" = "137" ] || [ "$RT_EXIT" = "143" ]; then
     RT_TIMEOUT=true
   else
     RT_TIMEOUT=false
+  fi
+  RT_LIMIT=false
+  if [ "$RT_TIMEOUT" = "true" ] \
+     && awk -v d="$RT_DURATION" -v l="$timeout_seconds" 'BEGIN { exit !(d >= l) }'; then
+    RT_LIMIT=true
   fi
   RT_OUTPUT_FILE="$out_file"
 }
@@ -1239,6 +1259,62 @@ _fitting_runners() {
   esac
 }
 
+# Endings of program files, for the tests of kinds that no runner here knows.
+_PROGRAM_ENDINGS=".ts .tsx .js .jsx .mts .cts .mjs .cjs .vue .svelte .java .kt .kts .scala .groovy .cs .fs .swift"
+_PROGRAM_ENDINGS="$_PROGRAM_ENDINGS .dart .rb .php .rs .ex .exs .lua .c .cc .cpp .m .sh .bash"
+
+# _unknown_test_kind PATH TREE — for a file no known runner fits: print "test"
+# when it is clearly a test, "unclear" when it could be one, nothing otherwise.
+# Clearly a test is a file
+#   - whose name says so before its ending: _test, _spec, .test, .spec, .e2e,
+#     .e2e-spec or .cy, and for Java and its like also Test, Tests, TestCase, IT
+#     or Spec; or
+#   - in a test folder, when its name starts with test_ or test-, or when its
+#     text defines tests.
+# Other program files of a test folder are unclear. Data files, type
+# declarations, fixtures, mocks and helpers are no tests.
+_unknown_test_kind() {
+  local name="${1##*/}" stem ending defines=""
+  ending=".${name##*.}" stem="${name%.*}"
+  case "$ending" in
+    .md|.txt|.json|.yaml|.yml|.toml|.xml|.csv|.tsv|.snap|.html|.css|.svg|.png|.lock|.log|.sql|.out|.orig) return 0 ;;
+  esac
+  case "/$1" in
+    */fixtures/*|*/__fixtures__/*|*/testdata/*|*/mocks/*|*/__mocks__/*|*/__snapshots__/*|*/helpers/*) return 0 ;;
+  esac
+  case "$name" in *.d.ts|*.d.mts|*.d.cts|*[Hh]elper.*|*[Hh]elpers.*) return 0 ;; esac
+  case "$stem" in
+    ?*_test|?*_spec|?*.test|?*.spec|?*.e2e|?*.e2e-spec|?*.cy) printf 'test'; return 0 ;;
+  esac
+  case "$ending" in
+    .java|.kt|.scala|.groovy|.cs|.fs|.swift|.php)
+      defines='@(Test|ParameterizedTest|RepeatedTest)([^A-Za-z]|$)|^[[:space:]]*\[(Test|TestMethod|Fact|Theory)[](]'
+      case "$stem" in
+        *[A-Za-z0-9]Test|*[A-Za-z0-9]Tests|*[A-Za-z0-9]TestCase|*[a-z0-9]IT|*[A-Za-z0-9]Spec) printf 'test'; return 0 ;;
+      esac ;;
+    .rs) defines='#\[([a-z_]+::)?test' ;;
+    .rb) defines='^(RSpec\.)?describe[[:space:](]' ;;
+    .ts|.tsx|.js|.jsx|.mts|.cts|.mjs|.cjs)
+      defines='^(describe|it|test|suite)(\.[A-Za-z]+)*[[:space:]]*\(' ;;
+  esac
+  case "/$1" in
+    */tests/*|*/test/*|*/__tests__/*|*/spec/*|*/specs/*|*/e2e/*) ;;
+    *) return 0 ;;
+  esac
+  case " $_PROGRAM_ENDINGS " in *" $ending "*) ;; *) return 0 ;; esac
+  case "$name" in test_*|test-*) printf 'test'; return 0 ;; esac
+  if [ -n "$defines" ] && grep -qE -- "$defines" "$2/$1" 2>/dev/null; then
+    printf 'test'
+  else
+    printf 'unclear'
+  fi
+}
+
+# _no_runner_known PATH — the refusal of a test that no known runner fits.
+_no_runner_known() {
+  printf '%s' "no test runner is known for $1, so it cannot be run by this check (it runs .bats files, and TypeScript and JavaScript files named .test or .spec); run it by hand and record verdict=UNVERIFIED, or remove the entry when the file is no test of this story"
+}
+
 # _package_script FOLDER NAME — print the script NAME of the nearest package.json
 # at or above FOLDER (relative to the code tree) that has it. Returns 1 when
 # none has it, 2 when a package.json cannot be read, with its path printed.
@@ -1323,16 +1399,17 @@ _owning_stack() {
   printf '%s' "$stack"
 }
 
-# _tier_limit RUNNER FOLDER — the time limit for a runner: timeout_seconds of the
-# first tier that names it, else of the first local tier, else 300.
+# _tier_limit RUNNER FOLDER — the time limit for a runner and, after a tab, the
+# setting that holds it: timeout_seconds of the first tier that names the
+# runner, else of the first local tier, else 300.
 _tier_limit() {
-  local tier command named limit="" found=false
+  local tier command named limit="" found=false setting=""
   for tier in tier_1 tier_2 tier_3; do
     command="$(yaml_get_tier_field "$tier" command)" || return 1
     named="$(_named_runners "$command" "$2")"
     if grep -qx "$1" <<<"$named"; then
       limit="$(yaml_get_tier_field "$tier" timeout_seconds)" || return 1
-      found=true
+      found=true setting="test_execution.$tier.timeout_seconds"
       break
     fi
   done
@@ -1340,19 +1417,22 @@ _tier_limit() {
     for tier in tier_1 tier_2 tier_3; do
       [ "$(yaml_get_tier_field "$tier" placement)" = "local" ] || continue
       limit="$(yaml_get_tier_field "$tier" timeout_seconds)" || return 1
+      setting="test_execution.$tier.timeout_seconds"
       break
     done
   fi
-  printf '%s' "${limit:-300}"
+  [ -n "$setting" ] || setting="timeout_seconds of a test_execution tier"
+  [ -n "$limit" ] || setting="the default, because $setting is not set"
+  printf '%s\t%s' "${limit:-300}" "$setting"
 }
 
 # pick_runner PATH — decide which runner runs a test file. PATH is absolute or
 # relative to CODE_TREE; the file itself need not exist. Sets PICK_RUNNER,
-# PICK_FOLDER (relative to CODE_TREE, "." for its top), PICK_PROGRAM, PICK_LIMIT
-# and PICK_SOURCE. Returns 1 with file, reason and way out in PICK_WHY.
+# PICK_FOLDER (relative to CODE_TREE, "." for its top), PICK_PROGRAM, PICK_LIMIT,
+# PICK_SETTING (what holds the limit) and PICK_SOURCE. Returns 1 with file, reason and way out in PICK_WHY.
 pick_runner() {
   local path="$1" folder fitting stack scripts tier label command named runner matches phys
-  PICK_RUNNER="" PICK_FOLDER="." PICK_PROGRAM="" PICK_LIMIT="" PICK_SOURCE="" PICK_WHY=""
+  PICK_RUNNER="" PICK_FOLDER="." PICK_PROGRAM="" PICK_LIMIT="" PICK_SETTING="" PICK_SOURCE="" PICK_WHY=""
   phys="$(cd "$CODE_TREE" && pwd -P)" || phys="$CODE_TREE"
   path="${path#"$CODE_TREE"/}"
   path="${path#"$phys"/}"
@@ -1363,7 +1443,7 @@ pick_runner() {
   fi
   fitting="$(_fitting_runners "$path")"
   if [ -z "$fitting" ]; then
-    PICK_WHY="no test runner is known for $path; this check runs .bats, TypeScript and JavaScript tests"
+    PICK_WHY="$(_no_runner_known "$path")"
     return 1
   fi
   case "$path" in */*) folder="${path%/*}" ;; *) folder="" ;; esac
@@ -1412,6 +1492,7 @@ pick_runner() {
     return 1
   fi
   PICK_LIMIT="$(_tier_limit "$PICK_RUNNER" "$folder")" || PICK_LIMIT=""
+  PICK_SETTING="${PICK_LIMIT#*$'\t'}" PICK_LIMIT="${PICK_LIMIT%%$'\t'*}"
   if ! [[ "$PICK_LIMIT" =~ ^[1-9][0-9]*$ ]]; then
     PICK_WHY="timeout_seconds for $PICK_RUNNER is not a whole number of seconds (got '$PICK_LIMIT'), so $path cannot be run; correct it in test_execution"
     return 1
@@ -1446,10 +1527,11 @@ pick_runner() {
 # absolute path per line in OTHER_TESTS, found in the same way as the .bats
 # files. Returns 1 with the reason in OTHER_TESTS_ERROR when one cannot be run
 # as part of the reviewed commit. Reads _project_path, _run_commit and
-# _product_prefix.
+# _product_prefix. Tests of an unknown kind are in the list too, so that
+# plan_runners refuses them; UNCLEAR_FILES gets the files that could be a test.
 collect_other_tests() {
-  local ending lines line word words
-  OTHER_TESTS="" OTHER_TESTS_ERROR=""
+  local ending lines line word words path
+  OTHER_TESTS="" OTHER_TESTS_ERROR="" UNCLEAR_FILES=""
   for ending in _test.go $_JS_TEST_ENDINGS; do
     grep -qF -- "$ending" "$STORY_FILE" || continue
     if ! lines="$(resolve_listed_files "$STORY_FILE" "$_project_path" "$_run_commit" "$_product_prefix" "$ending")"; then
@@ -1473,6 +1555,29 @@ collect_other_tests() {
 $lines
 EOF
   done
+  for ending in $_PROGRAM_ENDINGS; do
+    grep -qF -- "$ending" "$STORY_FILE" || continue
+    if ! lines="$(resolve_listed_files "$STORY_FILE" "$_project_path" "$_run_commit" "$_product_prefix" "$ending")"; then
+      OTHER_TESTS_ERROR="the File List of $STORY_FILE could not be resolved for files that end with $ending"
+      return 1
+    fi
+    while IFS= read -r line; do
+      case "$line" in ''|NOTICE:*|DELETED:*) continue ;; esac
+      path="${line#REFUSED:}"
+      [ "$path" = "$line" ] || path="${path%%: *}"
+      path="${path#"$_project_path"/}"
+      # The loop above has the files of known runners.
+      [ -z "$(_fitting_runners "$path")" ] || continue
+      case "$(_unknown_test_kind "$path" "$_project_path")" in
+        test)
+          case "$line" in REFUSED:*) OTHER_TESTS_ERROR="listed test ${line#REFUSED:}"; return 1 ;; esac
+          OTHER_TESTS="$OTHER_TESTS$line"$'\n' ;;
+        unclear) UNCLEAR_FILES="${UNCLEAR_FILES:+$UNCLEAR_FILES, }$path" ;;
+      esac
+    done <<EOF
+$lines
+EOF
+  done
   # Python tests cannot be run yet: naming one is enough to be refused.
   if ! lines="$(_listed_mentions "$STORY_FILE" .py)"; then
     OTHER_TESTS_ERROR="the File List of $STORY_FILE could not be read"
@@ -1491,7 +1596,8 @@ EOF
 }
 
 # plan_runners PATHS — pick the runner of every file. RUNNER_PLAN gets one line
-# per file: runner, time limit, folder, program and path, separated by tabs.
+# per file: runner, time limit, its setting, folder, program and path, separated
+# by tabs.
 # Returns 1 with PICK_WHY for the first file that has none.
 plan_runners() {
   local path
@@ -1499,23 +1605,26 @@ plan_runners() {
   while IFS= read -r path; do
     [ -n "$path" ] || continue
     pick_runner "$path" || return 1
-    RUNNER_PLAN="$RUNNER_PLAN$PICK_RUNNER"$'\t'"$PICK_LIMIT"$'\t'"$PICK_FOLDER"$'\t'"${PICK_PROGRAM:--}"$'\t'"$path"$'\n'
+    RUNNER_PLAN="$RUNNER_PLAN$PICK_RUNNER"$'\t'"$PICK_LIMIT"$'\t'"$PICK_SETTING"$'\t'"$PICK_FOLDER"$'\t'"${PICK_PROGRAM:--}"$'\t'"$path"$'\n'
   done <<EOF
 $1
 EOF
 }
 
 # planned_suite RUNNER — set the files (_SCOPED_FILE_PATHS), the time limit
-# (SUITE_LIMIT, the smallest of its files) and the command (SUITE_CMD) of a suite.
+# (SUITE_LIMIT, the smallest of its files, held by SUITE_SETTING) and the command
+# (SUITE_CMD) of a suite.
 planned_suite() {
-  local runner limit folder program path
-  _SCOPED_FILE_PATHS="" SUITE_LIMIT="" SUITE_CMD="$1"
+  local runner limit setting folder program path
+  _SCOPED_FILE_PATHS="" SUITE_LIMIT="" SUITE_SETTING="" SUITE_CMD="$1"
   [ "$1" != "vitest" ] || SUITE_CMD="vitest run"
-  while IFS=$'\t' read -r runner limit folder program path; do
+  while IFS=$'\t' read -r runner limit setting folder program path; do
     [ "$runner" = "$1" ] || continue
     _SCOPED_FILE_PATHS="$_SCOPED_FILE_PATHS$path"$'\n'
     SUITE_CMD="$SUITE_CMD $(_sh_quote "$path")"
-    if [ -z "$SUITE_LIMIT" ] || [ "$limit" -lt "$SUITE_LIMIT" ]; then SUITE_LIMIT="$limit"; fi
+    if [ -z "$SUITE_LIMIT" ] || [ "$limit" -lt "$SUITE_LIMIT" ]; then
+      SUITE_LIMIT="$limit" SUITE_SETTING="$setting"
+    fi
   done <<EOF
 $RUNNER_PLAN
 EOF
@@ -1538,8 +1647,8 @@ _physical_file() { printf '%s/%s' "$(cd "$(dirname "$1")" && pwd -P)" "${1##*/}"
 # the runner from writing snapshots, --cache=false from writing below
 # node_modules: the check must not change the checkout.
 planned_command() {
-  local runner limit folder program path
-  while IFS=$'\t' read -r runner limit folder program path; do
+  local runner limit setting folder program path
+  while IFS=$'\t' read -r runner limit setting folder program path; do
     [ "$path" = "$1" ] || continue
     printf 'cd %s && CI=true %s' "$(_sh_quote "$CODE_TREE/$folder")" "$(_sh_quote "$program")"
     case "$runner" in
@@ -1621,7 +1730,9 @@ format_per_file_report() {
     | .file as $f
     | ($f | if $tree != "" and startswith($tree + "/") then ltrimstr($tree + "/") else . end) as $rel
     | (if ([$all[] | select(.file == $f)] | length) > 1 then " (\(.tier))" else "" end) as $in
-    | "- \($rel): \(.pass_count + .fail_count) executed, \(.skip_count // 0) skipped\($in)"
+    | "- \($rel): \(.pass_count + .fail_count) executed, \(.skip_count // 0) skipped"
+      + (if has("part_of_run") then ", part of the run: " + (if .part_of_run then "yes" else "no" end) else "" end)
+      + $in
   ' "$EVIDENCE_ARG" || { printf '(error: could not read per-file data from evidence)\n'; printf 'error: could not read per-file data from evidence\n' >&2; }
   _fr_skipped="$(jq -r --arg tree "$_fr_code_tree" '
     [.suites[] | (.files // [.])[] | select(has("file")) | select(.skipped_tests != null)
@@ -1940,6 +2051,7 @@ fi
 SCOPED_TEST_CMD=""
 _SCOPED_FILE_PATHS=""
 OTHER_TESTS=""
+UNCLEAR_FILES=""
 RUNNER_PLAN=""
 if [ -n "$STORY_FILE" ] && [ "$CONTEXT" = "local" ]; then
   # Resolve the discovery root for story-scoped test files. When --code-tree
@@ -2107,10 +2219,18 @@ _record_diagnostic() {
   fi
 }
 
+if [ -n "$UNCLEAR_FILES" ]; then
+  _note="not run, because it is not clear whether they are tests: $UNCLEAR_FILES; a test needs a name that says so, such as add.test.ts"
+  info "$_note"
+  _DIAGNOSTICS="$(json_str "$_note")"
+fi
+
 # ---------- per-file execution function ----------
 # Runs each scoped file individually with a shared time budget. The fifth
 # argument is the runner, bats by default; the results of another runner are
 # turned into the result lines of bats first, so there is one way to count.
+# With a runner plan every file also says whether it was part of the run, and a
+# reached time limit is recorded with SUITE_SETTING and the unfinished files.
 # Sets _PF_SUITE_JSON for the caller.
 # Reads globals: _SCOPED_FILE_PATHS, CODE_TREE, TIER_LOG.
 run_per_file() {
@@ -2119,7 +2239,7 @@ run_per_file() {
   _pf_budget="$_rpf_to"
   _pf_total_pass=0 _pf_total_fail=0 _pf_total_skip=0 _pf_total_exit=0
   _pf_total_dur=0 _pf_total_timeout=false
-  _pf_files_json=""
+  _pf_files_json="" _pf_unfinished=""
   _pf_budget_start="$(perl -MTime::HiRes -e 'printf "%.6f", Time::HiRes::time()' 2>/dev/null || date +%s)"
   while IFS= read -r _pf_path; do
     [ -n "$_pf_path" ] || continue
@@ -2127,11 +2247,17 @@ run_per_file() {
     _pf_now="$(perl -MTime::HiRes -e 'printf "%.6f", Time::HiRes::time()' 2>/dev/null || date +%s)"
     _pf_elapsed="$(awk -v a="$_pf_budget_start" -v b="$_pf_now" 'BEGIN{ d=b-a; if(d<0)d=0; printf "%.0f",d }')"
     _pf_remain=$((_pf_budget - _pf_elapsed))
+    _pf_part="" _pf_shown="${_pf_path#"$CODE_TREE"/}"
     if [ "$_pf_remain" -le 0 ]; then
       # Budget exhausted: record as timed out without running.
       _pf_total_timeout=true
+      if [ -n "$RUNNER_PLAN" ]; then
+        # Without this, a last file that ended in time would leave exit code 0.
+        _pf_total_exit=124 _pf_part=',"part_of_run":false'
+        _pf_unfinished="${_pf_unfinished:+$_pf_unfinished, }$_pf_shown"
+      fi
       [ -n "$_pf_files_json" ] && _pf_files_json="${_pf_files_json},"
-      _pf_files_json="${_pf_files_json}{\"file\":$(json_str "$_pf_path"),\"exit_code\":124,\"pass_count\":0,\"fail_count\":0,\"skip_count\":0,\"skipped_tests\":[],\"timeout\":true,\"duration_seconds\":0}"
+      _pf_files_json="${_pf_files_json}{\"file\":$(json_str "$_pf_path"),\"exit_code\":124,\"pass_count\":0,\"fail_count\":0,\"skip_count\":0,\"skipped_tests\":[],\"timeout\":true,\"duration_seconds\":0$_pf_part}"
       continue
     fi
     if [ "$_rpf_runner" = "bats" ]; then
@@ -2151,10 +2277,19 @@ run_per_file() {
       _pf_cmd="$(planned_command "$_pf_path" "$_pf_report")"
     fi
     run_with_timeout "$_pf_cmd" "$_pf_remain" </dev/null
+    if [ -n "$RUNNER_PLAN" ]; then
+      _pf_part=',"part_of_run":true'
+      RT_TIMEOUT="$RT_LIMIT"
+      [ "$RT_LIMIT" = "false" ] || _pf_unfinished="${_pf_unfinished:+$_pf_unfinished, }$_pf_shown"
+    fi
     if [ "$_rpf_runner" != "bats" ]; then
       _pf_problem="$(report_to_result_lines "$_pf_path" "$_pf_report" "$RT_OUTPUT_FILE")"
       rm -f "$_pf_report"
-      [ -z "$_pf_problem" ] || _record_diagnostic "$_rpf_runner: $_pf_problem"
+      if [ -n "$_pf_problem" ]; then
+        _pf_part=',"part_of_run":false'
+        # At the limit a missing report has a known reason.
+        [ "$RT_LIMIT" = "true" ] || _record_diagnostic "$_rpf_runner: $_pf_problem"
+      fi
     fi
     # Parse TAP output per file.
     _pf_pass=0 _pf_fail=0 _pf_skip=0 _pf_empty_plan=false
@@ -2203,7 +2338,10 @@ run_per_file() {
     fi
     # Tally/exit-code contradiction per file.
     if [ "$RT_TIMEOUT" = "false" ] && [ "$_pf_no_test" = "false" ]; then
-      if [ "$_pf_fail" -eq 0 ] && [ "$RT_EXIT" -ne 0 ]; then
+      if [ "$_pf_fail" -eq 0 ] && [ "$RT_EXIT" -ne 0 ] && [ "$_rpf_runner" != "bats" ]; then
+        # Not a failed test: the exit code alone keeps the suite from passing.
+        _record_diagnostic "$_rpf_runner ended with exit code $RT_EXIT for $_pf_shown, but no test of it failed"
+      elif [ "$_pf_fail" -eq 0 ] && [ "$RT_EXIT" -ne 0 ]; then
         _record_diagnostic "tally/exit-code discrepancy in $(basename "$_pf_path"): 0 failures but exit code $RT_EXIT"
         _pf_fail=1
       elif [ "$_pf_fail" -gt 0 ] && [ "$RT_EXIT" -eq 0 ]; then
@@ -2218,10 +2356,12 @@ run_per_file() {
     _pf_total_dur="$(awk -v a="$_pf_total_dur" -v b="$RT_DURATION" 'BEGIN{printf "%.3f",a+b}')"
     [ "$RT_TIMEOUT" = "false" ] || _pf_total_timeout=true
     [ -n "$_pf_files_json" ] && _pf_files_json="${_pf_files_json},"
-    _pf_files_json="${_pf_files_json}{\"file\":$(json_str "$_pf_path"),\"exit_code\":$RT_EXIT,\"pass_count\":$_pf_pass,\"fail_count\":$_pf_fail,\"skip_count\":$_pf_skip,\"skipped_tests\":[$_pf_skipped_json],\"timeout\":$RT_TIMEOUT,\"duration_seconds\":$RT_DURATION}"
+    _pf_files_json="${_pf_files_json}{\"file\":$(json_str "$_pf_path"),\"exit_code\":$RT_EXIT,\"pass_count\":$_pf_pass,\"fail_count\":$_pf_fail,\"skip_count\":$_pf_skip,\"skipped_tests\":[$_pf_skipped_json],\"timeout\":$RT_TIMEOUT,\"duration_seconds\":$RT_DURATION$_pf_part}"
   done <<EOF
 $_SCOPED_FILE_PATHS
 EOF
+  [ -z "$_pf_unfinished" ] \
+    || _record_diagnostic "time limit reached: $_rpf_runner was stopped after $_rpf_to seconds ($SUITE_SETTING); not finished: $_pf_unfinished; when these tests need longer, raise timeout_seconds in the first test_execution tier whose command names $_rpf_runner, and run the check again"
   _PF_SUITE_JSON="$(printf '{"name":%s,"command":%s,"exit_code":%s,"duration_seconds":%s,"pass_count":%s,"fail_count":%s,"skip_count":%s,"timeout":%s,"required":%s,"files":[%s]}' \
     "$(json_str "$_rpf_tier")" \
     "$(json_str "$_rpf_cmd")" \
@@ -2241,7 +2381,7 @@ SUITES_JSON_PARTS=()
 if [ -n "$RUNNER_PLAN" ]; then
   for _runner in $(printf '%s' "$RUNNER_PLAN" | cut -f1 | sort -u); do
     planned_suite "$_runner"
-    info "listed tests run with $_runner: $SUITE_CMD"
+    info "listed tests run with $_runner (time limit $SUITE_LIMIT seconds, $SUITE_SETTING): $SUITE_CMD"
     run_per_file "$_runner" "$SUITE_CMD" "$SUITE_LIMIT" true "$_runner"
     SUITES_JSON_PARTS+=("$_PF_SUITE_JSON")
   done

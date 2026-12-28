@@ -8,7 +8,7 @@
   "required": ["suites", "tier", "context", "wall_clock_seconds"],
   "properties": {
     "suites": {
-      "description": "Per-suite execution evidence array. Empty when skipped=true.",
+      "description": "Per-suite execution evidence array. Empty when nothing ran.",
       "type": "array",
       "items": {
         "type": "object",
@@ -107,7 +107,11 @@
                   }
                 },
                 "timeout": { "type": "boolean" },
-                "duration_seconds": { "type": "number", "minimum": 0 }
+                "duration_seconds": { "type": "number", "minimum": 0 },
+                "part_of_run": {
+                  "description": "True when the runner reported a result for this listed file. Written for every file of a run that has listed tests of another runner than bats; absent otherwise.",
+                  "type": "boolean"
+                }
               }
             }
           }
@@ -139,7 +143,7 @@
       "minimum": 0
     },
     "skipped": {
-      "description": "True when test_execution was absent or no tier matched the active context.",
+      "description": "True when test_execution was absent or no tier matched the active context, and when a check of listed tests ended with exit code 0 although a listed file has no executed test. Such evidence never backs a PASSED.",
       "type": "boolean"
     },
     "bridge_used": {

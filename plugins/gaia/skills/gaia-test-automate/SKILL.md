@@ -108,7 +108,7 @@ ${CLAUDE_PLUGIN_ROOT}/skills/gaia-test-automate/scripts/subcmd-check-merged.sh {
 ```
 
 - `--code-tree` is the top directory of a clean git checkout whose HEAD is `--commit`; a separate worktree is the usual choice. `${CLAUDE_PLUGIN_ROOT}/skills/gaia-dev-story/scripts/review-order.sh commit-checkout --story-key {story_key} --commit <sha>` makes one: it refuses a commit that is not on the integration branch (the one exception is the temporary copy that `--check-worktree` uses) and prints a detached checkout of the commit; remove it with the same command and `--remove` once the row is recorded. Another HEAD, uncommitted or untracked files, or an output directory inside the checkout is refused (exit 1) and nothing is written.
-- Only the test files the File List itself names are run. Tests are not discovered from listed source files, and the Test Execution Bridge is not used. Every listed test must be a `.bats` file of that commit, and the project needs a local tier that runs bats; otherwise nothing runs.
+- Only the test files the File List itself names are run. Tests are not discovered from listed source files, and the Test Execution Bridge is not used. Every listed test must be a file of that commit. `.bats` files run with bats; TypeScript and JavaScript files named `.test` or `.spec` run with vitest or jest, whichever the test command of the stack that owns the file names, else the first `test_execution` tier that names one. The program must be installed in the checkout. A story that lists only `.bats` files needs a local tier that runs bats. Go and Python tests are still refused. One listed test without a usable runner stops the whole check before anything runs, with the file, the reason and the way out.
 - The evidence and the report are written to `--out-dir` (default: the project's review state directory for this story), named per story and per commit. Both carry the full commit; in the evidence it is `head_sha`.
 - `--run-id` and `--round` name the review round in the report. Reports of earlier rounds are kept: from round 2 on the report name ends in `-passN`. The evidence file keeps one name per commit and holds the latest run. Every report names the time of its run, so checking the same commit again gives a new report that `record-round-report` accepts; a copy of an earlier round's report is still refused.
 
@@ -117,9 +117,17 @@ ${CLAUDE_PLUGIN_ROOT}/skills/gaia-test-automate/scripts/subcmd-check-merged.sh {
 | 0 | Every executed listed test passed | The evidence can back a PASSED |
 | 1 | Refused before anything ran | Nothing to record |
 | 2 | At least one listed test failed | FAILED can be recorded with the report |
-| 3 | No test file listed, no test executed (skipped tests do not count), or the run changed the checkout | No PASSED is possible; the report gives the reason |
+| 3 | No test file listed, no test executed (skipped tests do not count), the time limit reached, or the run changed the checkout | No PASSED is possible; the report gives the reason |
 
 When a run changes the checkout, the report lists the changes. Nothing is deleted or restored.
+
+**Files of an unknown kind.** A program file without a known runner is refused by name when it is clearly a test: its name ends in `_test`, `_spec`, `.test`, `.spec`, `.e2e`, `.e2e-spec` or `.cy` before the file ending (for Java, Kotlin, C#, Swift and the like also in `Test`, `Tests`, `TestCase`, `IT` or `Spec`), or it lies in a test folder (`tests`, `test`, `__tests__`, `spec`, `specs`, `e2e`) and its name starts with `test_` or `test-` or its text defines tests. Other program files in a test folder are not run, and a note in the report names them. Data files, type declarations, fixtures, mocks and helpers are passed over.
+
+**Proof per file.** When a test of another runner than bats is listed, evidence and report say for every listed file whether it was part of the run, and how many of its tests were executed and skipped. A file that was not part of the run, or of which no test was executed, stops a PASSED, and the result names it with the reason. Skipped tests do not count as executed: look at the skipped tests in the report, because a test that skips itself when no container can be started is only counted there.
+
+**Time limit of the check.** The limit is `timeout_seconds` of the first `test_execution` tier whose command names the runner, for all listed files of that runner together. When no tier names it, the first local tier counts; when no value is set, it is 300 seconds. For long tests, or tests that start a container, raise `timeout_seconds` in that tier with `/gaia-config-test`. The check never raises the limit and never repeats a run. At the limit it ends the run with all its child processes, and the result is no PASSED: the message names the limit, the setting and the files that had not finished. A container that a test started belongs to the container service and can go on running: stop it by hand.
+
+**Tried with real programs.** The check was run with vitest 2.1.9. For jest it was tested only with a stand-in that writes the same report format, not with the real program.
 
 **Recording the verdict.** The sub-command never writes the Review Gate row. After reading the report, record it from the same checkout. Set `STORY_WORKTREE_PATH` to the `--code-tree` directory, `PROJECT_ROOT` to the project root that holds the story, and the two paths to the ones the sub-command printed:
 

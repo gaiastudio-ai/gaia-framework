@@ -515,7 +515,8 @@ _runner() { # _runner <code tree> [extra args]
 # _js_runner <vitest|jest> [folder]: a stand-in in node_modules/.bin that writes
 # the JSON report format vitest and jest share. The lines of a test file say
 # what happens: "// pass NAME", "// fail NAME", "// skip NAME", "// load-error",
-# "// no-entry", "// no-report".
+# "// no-entry", "// no-report", "// exit N" (after its results), "// killed"
+# (ends itself with KILL), "// hang" (goes on for 15 seconds, in a child that ignores TERM).
 _js_runner() {
   local bin="$TREE/${2:+$2/}node_modules/.bin"
   mkdir -p "$bin"
@@ -526,6 +527,11 @@ for a in "\$@"; do
   case "\$a" in --outputFile=*) out="\${a#--outputFile=}" ;; esac
   file="\$a"
 done
+if grep -q '^// killed' "\$file"; then kill -KILL \$\$; fi
+if grep -q '^// hang' "\$file"; then
+  (trap '' TERM; sh -c 'echo \$PPID' > "$RAN/child.pid"; for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do sleep 1; done) &
+  wait
+fi
 awk -v file="\$file" '
   /^\/\/ no-report/ { none = 1 }
   /^\/\/ no-entry/ { file = file ".other" }
@@ -546,7 +552,8 @@ rc=\$?
 [ "\$rc" -ne 9 ] || { rm -f "\$out"; exit 0; }
 # No line end: the first result must not be glued to this text.
 printf 'ok 1 a line that only looks like a result'
-exit "\$rc"
+want="\$(sed -n 's|^// exit ||p' "\$file")"
+exit "\${want:-\$rc}"
 SH
   chmod +x "$bin/$1"
 }
@@ -810,6 +817,229 @@ _pick() { # _pick <path> [code tree]
   grep -qF "/web/src/it's one.test.ts" "$RAN/js.log"
 }
 
+# ---------- tests of kinds without a known runner ----------
+
+# _text_file <path> <line>...
+_text_file() {
+  mkdir -p "$(dirname "$TREE/$1")"
+  printf '%s\n' "${@:2}" > "$TREE/$1"
+}
+
+@test "check-merged: a listed file that is clearly a test but has no known runner is refused by name" {
+  _js_project
+  local entry
+  local names='lib/foo_test.rb lib/foo_spec.rb src/FooTest.java src/FooIT.kt web/src/foo.e2e.ts app/foo_test.dart tests/shell/test-login.sh tests/test_login.sh'
+  for entry in $names; do _text_file "$entry" 'x'; done
+  _text_file web/src/__tests__/calc.ts "import { it } from 'vitest'" "it('adds', () => {})"
+  _text_file web/tests/flow.ts "test.describe('flow', () => {})"
+  _text_file tests/Login.java '  @Test' '  void login() {}'
+  _commit kinds
+  for entry in $names web/src/__tests__/calc.ts web/tests/flow.ts tests/Login.java; do
+    _story '- `tests/listed.bats`' "- \`$entry\`"
+    _refuses "$entry" 'no test runner is known' 'record verdict=UNVERIFIED'
+  done
+  _story '- `tests/listed.bats`' '| lib/foo_test.rb | new |'
+  _refuses 'lib/foo_test.rb'
+  _story '- `tests/listed.bats`' '- `lib/gone_test.rb`'
+  _refuses 'lib/gone_test.rb' 'not found in the reviewed commit'
+}
+
+@test "check-merged: helpers and fixtures are not refused, and what is unclear is named in the report" {
+  local entry
+  local unclear='tests/seed.ts src/__tests__/setup.ts tests/run-all.sh'
+  local quiet='tests/test_helper.bash tests/fixtures/foo_test.rb tests/types.d.ts tests/data_test.json scripts/test-env.sh scripts/load-spec.sh src/Latest.java'
+  for entry in $unclear $quiet; do _text_file "$entry" 'export const x = 1'; done
+  _commit helpers
+  local lines=()
+  for entry in $unclear $quiet; do lines+=("- \`$entry\`"); done
+  _story '- `tests/listed.bats`' "${lines[@]}"
+  _check
+  _exit_is 0
+  for entry in $unclear; do
+    grep -F 'not run' "$(_report)" | grep -qF "$entry" || { echo "no note for $entry"; cat "$(_report)"; return 1; }
+  done
+  for entry in $quiet; do
+    ! grep -qF "$entry" "$(_report)" || { echo "note for $entry"; return 1; }
+  done
+  _gate PASSED
+  _exit_is 0
+}
+
+@test "check-merged: a deleted test of an unknown kind is passed over" {
+  _text_file lib/foo_test.rb x
+  _commit ruby
+  mv "$TREE/lib/foo_test.rb" "$TEST_TMP/foo_test.rb"
+  _commit deleted
+  _story '- `tests/listed.bats`' '- `lib/foo_test.rb` (deleted)'
+  _check
+  _exit_is 0
+}
+
+# ---------- time limit and proof per file ----------
+
+# _limit_project <seconds> <lines of b.test.ts>...: a passes, b does what the
+# lines say, c would pass.
+_limit_project() {
+  local seconds="$1"; shift
+  _js_project
+  _js_file web/src/a.test.ts 'pass one'
+  _js_file web/src/b.test.ts "$@"
+  _js_file web/src/c.test.ts 'pass three'
+  _commit limit
+  _story '- `web/src/a.test.ts`' '- `web/src/b.test.ts`' '- `web/src/c.test.ts`'
+  sed "s/timeout_seconds: 60/timeout_seconds: $seconds/" "$CONFIG" > "$TEST_TMP/limit.yaml"
+  cp "$TEST_TMP/limit.yaml" "$CONFIG"
+}
+
+# _path_without <program>...: a folder with every program of this host but these.
+_path_without() {
+  local dir="$TEST_TMP/path" d old_ifs="$IFS" name
+  mkdir -p "$dir"
+  IFS=:
+  for d in ${BATS_SAVED_PATH:-$PATH}; do
+    IFS="$old_ifs"
+    [ -d "$d" ] || continue
+    ln -s "$d"/* "$dir/" 2>/dev/null || true
+  done
+  IFS="$old_ifs"
+  for name in "$@"; do
+    rm -f "${dir:?}/$name"
+    [ ! -e "$dir/$name" ] || return 1
+  done
+}
+
+# The run was stopped at the limit: message, evidence and gate say so, and no
+# process of it is left.
+_stopped_at_limit() {
+  _exit_is 3
+  local child
+  child="$(cat "$RAN/child.pid")"
+  [ -n "$child" ]
+  if kill -0 "$child" 2>/dev/null; then
+    kill -9 "$child"
+    echo 'a process of the run was still there after the limit'; return 1
+  fi
+  local result
+  result="$(grep -F '**Result:**' "$(_report)")"
+  [[ "$result" == *'time limit reached'*'vitest'*'3 seconds'*'test_execution.tier_1.timeout_seconds'* ]]
+  [[ "$result" == *'not finished: web/src/b.test.ts, web/src/c.test.ts'* ]]
+  [[ "$result" != *'web/src/a.test.ts'* ]]
+  [[ "$result" != *'failed'* ]]
+  # a and b were started once each, c never.
+  [ "$(wc -l < "$RAN/js.log" | tr -d ' ')" = 2 ]
+  jq -e '.suites[0] | .timeout == true and .exit_code != 0 and .fail_count == 0' "$(_evidence)"
+  [ "$(jq -c '[.suites[0].files[] | [.part_of_run, .pass_count, .timeout]]' "$(_evidence)")" = '[[true,1,false],[false,0,true],[false,0,true]]' ]
+  _not_eligible
+}
+
+@test "check-merged: at the time limit the run ends hard, and the message names setting and unfinished files" {
+  _limit_project 3 hang
+  _check
+  _stopped_at_limit
+}
+
+@test "check-merged: the hard end at the time limit holds without a timeout command" {
+  _limit_project 3 hang
+  _path_without timeout gtimeout
+  PATH="$TEST_TMP/path" BATS_SAVED_PATH="$TEST_TMP/path" _check
+  _stopped_at_limit
+}
+
+@test "check-merged: the hard end at the time limit holds without perl" {
+  if ! command -v timeout >/dev/null; then
+    [ "$(uname -s)" = Darwin ]   # neither program: such a host cannot run the check
+    return
+  fi
+  _limit_project 3 hang
+  _path_without perl
+  PATH="$TEST_TMP/path" BATS_SAVED_PATH="$TEST_TMP/path" _check
+  _stopped_at_limit
+}
+
+@test "check-merged: a failed test before the time limit is reported together with the limit" {
+  _limit_project 3 hang
+  _js_file web/src/a.test.ts 'fail one'
+  _commit red
+  _check
+  _exit_is 2
+  local result
+  result="$(grep -F '**Result:**' "$(_report)")"
+  [[ "$result" == *'at least one listed test failed'*'time limit reached'* ]]
+  _not_eligible
+}
+
+@test "check-merged: a run that is killed before its limit is not called a reached limit" {
+  _limit_project 60 killed
+  _check
+  _exit_is 3
+  ! grep -qF 'time limit reached' "$(_report)" || return 1
+  grep -F '**Result:**' "$(_report)" | grep -qF 'no test was executed of web/src/b.test.ts'
+  jq -e '.suites[0] | .timeout == false and .exit_code == 137 and .fail_count == 0' "$(_evidence)"
+  _not_eligible
+}
+
+@test "check-merged: an exit code without a failed test is not called a failed test, and is not a pass" {
+  _js_project
+  _js_file web/src/add.test.ts 'pass adds' 'exit 1'
+  _commit exits
+  _check
+  _exit_is 3
+  local result
+  result="$(grep -F '**Result:**' "$(_report)")"
+  [[ "$result" == *'vitest'*'exit code 1'*'no listed test failed'* ]]
+  grep -qF '1 passed, 0 failed' "$(_report)"
+  _not_eligible
+}
+
+@test "check-merged: evidence and report say for every listed file whether it was part of the run" {
+  _js_project
+  _js_file web/src/gone.test.ts 'pass gone' no-entry
+  _js_file web/src/off.test.ts 'skip off'
+  _commit files
+  _story '- `tests/listed.bats`' '- `web/src/add.test.ts`' '- `web/src/gone.test.ts`' '- `web/src/off.test.ts`'
+  _check
+  _exit_is 3
+  [ "$(jq -r --arg t "$(cd "$TREE" && pwd -P)/" '[.suites[].files[] | "\(.file | ltrimstr($t)):\(.part_of_run):\(.pass_count + .fail_count):\(.skip_count)"] | sort | join(" ")' "$(_evidence)")" \
+    = 'tests/listed.bats:true:1:0 web/src/add.test.ts:true:2:1 web/src/gone.test.ts:false:0:0 web/src/off.test.ts:true:0:1' ]
+  grep -qF 'web/src/add.test.ts: 2 executed, 1 skipped, part of the run: yes' "$(_report)"
+  grep -qF 'web/src/gone.test.ts: 0 executed, 0 skipped, part of the run: no' "$(_report)"
+  local result
+  result="$(grep -F '**Result:**' "$(_report)")"
+  [[ "$result" == *'web/src/gone.test.ts'*'not part of the run'* ]]
+  [[ "$result" == *'web/src/off.test.ts'*'skipped'* ]]
+  # Every exit code is 0 here, so only the evidence itself can stop a PASSED.
+  jq -e 'all(.suites[]; .exit_code == 0) and .skipped == true' "$(_evidence)"
+  _not_eligible
+}
+
+@test "check-merged: the evidence of other runners uses only fields the schema declares" {
+  _js_project
+  _check
+  _exit_is 0
+  local schema="$SCRIPTS_DIR/../schemas/execution-evidence.schema.json"
+  jq -e --slurpfile s "$schema" '$s[0].properties.suites.items.properties.files.items as $f
+    | all(.suites[].files[]; (keys - ($f.properties | keys)) == [] and (.part_of_run | type) == "boolean")
+      and $f.properties.part_of_run.type == "boolean"' "$(_evidence)"
+}
+
+@test "check-merged: a story with only .bats files keeps its evidence fields" {
+  _check
+  _exit_is 0
+  [ "$(jq -c '.suites[0].files[0] | keys' "$(_evidence)")" \
+    = '["duration_seconds","exit_code","fail_count","file","pass_count","skip_count","skipped_tests","timeout"]' ]
+  ! grep -qF 'part of the run' "$(_report)" || return 1
+}
+
+@test "check-merged: the run names its time limit and the setting, also when none is set" {
+  _js_project
+  _check
+  [[ "$output" == *'time limit 60 seconds, test_execution.tier_1.timeout_seconds'* ]]
+  sed '/timeout_seconds/d' "$CONFIG" > "$TEST_TMP/none.yaml"
+  _check --config "$TEST_TMP/none.yaml"
+  _exit_is 0
+  [[ "$output" == *'time limit 300 seconds, the default, because test_execution.tier_1.timeout_seconds is not set'* ]]
+}
+
 @test "runner: --pick-runner names runner, folder, time limit and source" {
   _js_project
   _pick web/src/add.test.ts
@@ -866,4 +1096,14 @@ _pick() { # _pick <path> [code tree]
   grep -qF 'Approving a plan is not a PASSED' <<<"$section"
   grep -qF 'REVIEW_GATE_PROOF_OF_EXECUTION=off' <<<"$section"
   grep -qF -- '--check-merged' "$page"
+}
+
+@test "docs: the skill and the command page say how to set the time limit and what a limit does not reach" {
+  local doc
+  for doc in "$SCRIPTS_DIR/../skills/gaia-test-automate/SKILL.md" "$SCRIPTS_DIR/../../../documentation/commands/gaia-test-automate.html"; do
+    grep -qF 'Time limit of the check.' "$doc"
+    grep -F 'Time limit of the check.' "$doc" | grep -F 'timeout_seconds' | grep -F '300' | grep -qF 'container'
+    grep -F 'Files of an unknown kind.' "$doc" | grep -F '_test' | grep -qF 'note'
+    grep -F 'Tried with real programs.' "$doc" | grep -F 'vitest 2.1.9' | grep -qF 'jest'
+  done
 }

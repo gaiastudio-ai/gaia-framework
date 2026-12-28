@@ -36,8 +36,9 @@
 #   0  The listed tests ran and passed; the evidence can back a PASSED
 #   1  Refused before anything ran; nothing was written
 #   2  The listed tests ran and at least one failed; the evidence records it
-#   3  No evidence that can back a PASSED: nothing to run, no test executed, or
-#      the run changed the checkout. The report gives the reason.
+#   3  No evidence that can back a PASSED: nothing to run, no test executed, the
+#      time limit reached without a failed test, or the run changed the checkout.
+#      The report gives the reason.
 #
 # POSIX discipline: bash 3.2 compatible.
 
@@ -200,17 +201,33 @@ if [ "$_cm_nonzero" = "true" ] && [ "$_cm_killed" = "false" ] && [ "$_cm_pass" -
   fi
 fi
 
+# With other runners than bats the evidence says per file whether it was part of
+# the run. Then only a result line of a test is a failed test: a reached time
+# limit or an exit code alone has its own message.
+_cm_planned="$(jq -r '[.suites[].files[]? | has("part_of_run")] | any' "$_cm_ran" 2>/dev/null)" || _cm_planned=false
+_cm_limit=""
+if [ "$_cm_planned" = "true" ]; then
+  _cm_none_ran=false
+  _cm_fail="$(grep -cE '^not ok [0-9]+' "$WORK/run/qa-tier-output-$HEAD_SHA.log")" || _cm_fail="${_cm_fail:-0}"
+  _cm_limit="$(jq -r '[.diagnostics[] | select(startswith("time limit reached"))] | join("; ")' "$_cm_ran")" \
+    || _cm_limit="the evidence cannot be read"
+fi
+
 # A file or a suite of which no test was executed must not hide behind another
 # one that passed. For .bats files the gate itself asks per file, because a
 # record of a macOS run can stand in for them.
 _cm_idle="$(jq -r '
   (.code_tree // "") as $tree
   | [.suites[] | select(.required != false) | select(has("skip_reason") | not)] as $r
-  | ([$r[] | (.files // [])[] | select(.file | endswith(".bats") | not)
-      | select(.pass_count + .fail_count == 0) | " of \(.file | ltrimstr($tree + "/"))"]
+  | ([$r[] | .name as $runner | (.files // [])[] | select(.file | endswith(".bats") | not)
+      | select(.pass_count + .fail_count == 0 or .part_of_run == false)
+      | " of \(.file | ltrimstr($tree + "/"))"
+        + (if .part_of_run == false then " (not part of the run: \($runner) reported no result for it and ended with exit code \(.exit_code))"
+           elif (.skip_count // 0) > 0 then " (all its tests were skipped)"
+           else " (it holds no test)" end)]
     + (if ([$r[].pass_count] | add // 0) == 0 then [] else
         [$r[] | select(.pass_count + .fail_count == 0) | " in suite \(.name)"] end))
-  | first // ""' "$_cm_ran" 2>/dev/null)" || _cm_idle=" that the evidence shows"
+  | join(",")' "$_cm_ran" 2>/dev/null)" || _cm_idle=" that the evidence shows"
 
 if [ -n "$_cm_changes" ]; then
   RESULT="NO EVIDENCE" REASON="the run changed the code tree"
@@ -222,10 +239,15 @@ elif [ "$_cm_named" != "$HEAD_SHA" ]; then
   RESULT="NO EVIDENCE" REASON="the test runner did not name commit $HEAD_SHA in its evidence"
 elif [ "$_cm_none_ran" = "true" ]; then
   RESULT="NO EVIDENCE" REASON="no test was executed (the test command ended with exit code $_cm_exit)"
-elif [ "$_cm_nonzero" = "true" ] || [ "$_cm_fail" -gt 0 ]; then
-  RESULT="TESTS FAILED" REASON="at least one listed test failed"
+elif [ "$_cm_fail" -gt 0 ] || { [ "$_cm_nonzero" = "true" ] && [ "$_cm_planned" != "true" ]; }; then
+  RESULT="TESTS FAILED" REASON="at least one listed test failed${_cm_limit:+; $_cm_limit}"
+elif [ -n "$_cm_limit" ]; then
+  RESULT="NO EVIDENCE" REASON="$_cm_limit"
 elif [ -n "$_cm_idle" ]; then
   RESULT="NO EVIDENCE" REASON="no test was executed$_cm_idle"
+elif [ "$_cm_nonzero" = "true" ]; then
+  RESULT="NO EVIDENCE"
+  REASON="$(jq -r '[.suites[] | select(.exit_code != 0) | "\(.name) ended with exit code \(.exit_code)"] | join(", ")' "$_cm_ran"), although no listed test failed"
 elif [ "$_cm_pass" -eq 0 ]; then
   RESULT="NO EVIDENCE" REASON="no test was executed"
 else
@@ -243,6 +265,11 @@ if [ "$RESULT" = "NO EVIDENCE" ]; then
   fi
   if [ "${_cm_has_skips:-0}" -gt 0 ] 2>/dev/null; then
     cp "$_cm_ran" "$WORK/evidence"
+  elif [ "$_cm_planned" = "true" ] && [ -z "$_cm_changes" ] && [ "$_cm_rc" -eq 0 ] && [ "$_cm_named" = "$HEAD_SHA" ]; then
+    # The results per file are kept. A non-zero exit code or a time limit in them
+    # stops a PASSED; without one, "skipped" does.
+    jq --arg reason "$REASON" --argjson nonzero "$_cm_nonzero" \
+      '.skipped = ($nonzero | not) | .diagnostics += [$reason]' "$_cm_ran" > "$WORK/evidence"
   else
     # A document that cannot back a PASSED: skipped, no suites, no commit.
     jq -n --arg reason "$REASON" '{tier:"none", context:"local", wall_clock_seconds:0,
@@ -281,6 +308,8 @@ REPORT="$OUT_DIR/$STORY_KEY-$HEAD_SHA-check-merged-report$_cm_pass_suffix.md"
       printf '\n%s\n' "$_cm_pf_report"
     fi
   fi
+  _cm_notes="$(jq -r '.diagnostics[] | select(startswith("not run, because"))' "$_cm_ran" 2>/dev/null)" || _cm_notes=""
+  [ -z "$_cm_notes" ] || printf '\n**Note:** %s\n' "$_cm_notes"
   if [ "$_cm_skipped" != "true" ]; then
     printf '\n## Command\n\n```\n%s\n```\n' "$(jq -r '.suites[].command' "$_cm_ran")"
   fi
