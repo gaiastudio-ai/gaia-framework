@@ -220,9 +220,20 @@ fi
 
 # ---------- Write ----------
 if [ "$RESULT" = "NO EVIDENCE" ]; then
-  # A document that cannot back a PASSED: skipped, no suites, no commit.
-  jq -n --arg reason "$REASON" '{tier:"none", context:"local", wall_clock_seconds:0,
-    skipped:true, bridge_used:false, suites:[], diagnostics:[$reason]}' > "$WORK/evidence"
+  # Keep per-file data when the only reason is skipped tests (a macOS record
+  # may cover them). Other reasons (changed checkout, runner failure, etc.)
+  # always use the skipped document.
+  _cm_has_skips=0
+  if [ "$REASON" = "no test was executed" ]; then
+    _cm_has_skips="$(jq -r '[.suites[] | (.files // [.])[] | select(has("file")) | .skip_count // 0] | add // 0' "$_cm_ran" 2>/dev/null)" || _cm_has_skips=0
+  fi
+  if [ "${_cm_has_skips:-0}" -gt 0 ] 2>/dev/null; then
+    cp "$_cm_ran" "$WORK/evidence"
+  else
+    # A document that cannot back a PASSED: skipped, no suites, no commit.
+    jq -n --arg reason "$REASON" '{tier:"none", context:"local", wall_clock_seconds:0,
+      skipped:true, bridge_used:false, suites:[], diagnostics:[$reason]}' > "$WORK/evidence"
+  fi
 else
   cp "$_cm_ran" "$WORK/evidence"
 fi
@@ -248,6 +259,14 @@ REPORT="$OUT_DIR/$STORY_KEY-$HEAD_SHA-check-merged-report$_cm_pass_suffix.md"
   printf -- '- **Evidence:** %s\n' "$EVIDENCE"
   printf -- '- **Tests executed:** %s passed, %s failed (skipped tests are not counted)\n' "$_cm_pass" "$_cm_fail"
   printf '\nOnly the test files named in the story File List were run. No test was generated or edited.\n'
+  # Per-file report when the evidence has per-file data.
+  if [ -f "$_cm_ran" ] && command -v jq >/dev/null 2>&1; then
+    _cm_pf_report="$("$PLUGIN_SCRIPTS/review-common/qa-test-runner.sh" --format-per-file-report \
+      --evidence "$_cm_ran" --story-file "$STORY_FILE" 2>/dev/null)" || _cm_pf_report=""
+    if [ -n "$_cm_pf_report" ]; then
+      printf '\n%s\n' "$_cm_pf_report"
+    fi
+  fi
   if [ "$_cm_skipped" != "true" ]; then
     printf '\n## Command\n\n```\n%s\n```\n' "$(jq -r '.suites[].command' "$_cm_ran")"
   fi

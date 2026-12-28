@@ -58,9 +58,65 @@
           "skip_reason": {
             "description": "Populated when the suite was skipped (e.g., placement does not match active context).",
             "type": "string"
+          },
+          "file": {
+            "description": "Full path of the test file this entry covers, when the producer writes one entry per file.",
+            "type": "string"
+          },
+          "skip_count": {
+            "description": "Number of skipped tests in this suite or file.",
+            "type": "number",
+            "minimum": 0
+          },
+          "skipped_tests": {
+            "description": "Details of each skipped test: name and reason.",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name", "reason"],
+              "properties": {
+                "name": { "type": "string" },
+                "reason": { "type": "string" }
+              }
+            }
+          },
+          "files": {
+            "description": "Per-file results nested inside a tier entry, when the producer ran files individually.",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["file", "exit_code", "pass_count", "fail_count", "skip_count"],
+              "properties": {
+                "file": { "type": "string" },
+                "exit_code": { "type": "number" },
+                "pass_count": { "type": "number", "minimum": 0 },
+                "fail_count": { "type": "number", "minimum": 0 },
+                "skip_count": { "type": "number", "minimum": 0 },
+                "skipped_tests": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["name", "reason"],
+                    "properties": {
+                      "name": { "type": "string" },
+                      "reason": { "type": "string" }
+                    }
+                  }
+                },
+                "timeout": { "type": "boolean" },
+                "duration_seconds": { "type": "number", "minimum": 0 }
+              }
+            }
           }
         }
       }
+    },
+    "code_tree": {
+      "description": "Absolute path of the code tree the tests ran in, when the producer sets it.",
+      "type": "string"
     },
     "head_sha": {
       "description": "Full commit of the code tree the tests ran in. Written by qa-test-runner.sh when --code-tree names a git checkout and tests ran; absent otherwise. review-gate.sh records PASSED on the Test Automation row only when this equals the row's commit.",

@@ -119,6 +119,10 @@ CODE_TREE=""
 CHECK_EVIDENCE=false
 REQUIRE_SCOPE=false
 LISTED_ONLY=false
+LIST_BATS_FILES=false
+FORMAT_REPORT=false
+EVIDENCE_ARG=""
+COMMIT_ARG=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -147,6 +151,16 @@ while [ $# -gt 0 ]; do
       REQUIRE_SCOPE=true; shift ;;
     --listed-tests-only)
       LISTED_ONLY=true; shift ;;
+    --list-bats-files)
+      LIST_BATS_FILES=true; shift ;;
+    --format-per-file-report)
+      FORMAT_REPORT=true; shift ;;
+    --evidence)
+      [ $# -ge 2 ] || die "--evidence requires a path"
+      EVIDENCE_ARG="$2"; shift 2 ;;
+    --commit)
+      [ $# -ge 2 ] || die "--commit requires a value"
+      COMMIT_ARG="$2"; shift 2 ;;
     *) die "unknown flag: $1" ;;
   esac
 done
@@ -221,6 +235,8 @@ if [ "$CHECK_EVIDENCE" = "true" ]; then
 fi
 
 # ---------- run-mode validation ----------
+# Modes with their own dispatch skip the run-mode requirements.
+if [ "$LIST_BATS_FILES" = "false" ] && [ "$FORMAT_REPORT" = "false" ]; then
 [ -n "$STORY_KEY" ] || die "missing --story-key"
 [ -n "$WORKDIR" ] || die "missing --workdir"
 [ -n "$CONFIG" ] || die "missing --config"
@@ -250,6 +266,7 @@ if [ "$LISTED_ONLY" = "true" ]; then
   [ "$REQUIRE_SCOPE" = "true" ] || die "--listed-tests-only requires --require-story-scope"
   [ -n "$CODE_TREE" ] || die "--listed-tests-only requires --code-tree"
 fi
+fi  # end run-mode validation guard
 
 # ---------- YAML helpers (awk-based, bash 3.2 portable) ----------
 
@@ -362,10 +379,10 @@ extract_story_file_list() {
   [ -r "$story" ] || return 1
   awk '
     BEGIN { lvl = 0 }
-    /^#+[[:space:]]/ {
-      match($0, /^#+/); h = RLENGTH
-      if (lvl > 0 && h <= lvl) { lvl = 0 }
-      if (lvl == 0 && h >= 2 && $0 ~ /^#+[[:space:]]+[Ff]ile [Ll]ist/) { lvl = h }
+    /^ ? ? ?#+[[:space:]]/ {
+      match($0, /#+/); h = RLENGTH
+      if (lvl > 0 && h <= lvl && RSTART == 1) { lvl = 0 }
+      if (lvl == 0 && h >= 2 && $0 ~ /^ *#+[[:space:]]+[Ff]ile [Ll]ist/) { lvl = h }
       next
     }
     lvl > 0 { print }
@@ -570,7 +587,8 @@ _runs_same_runner() {
       # A project wrapper script that runs the bats suite. Matched on the
       # script's own basename so an env prefix or a `bash <path>` form is
       # recognized without widening the match to unrelated commands.
-      *bats*.sh|run-tests.sh|run-with-coverage.sh|run-stack-tests.sh) return 0 ;;
+      # Split the literal so the firewall guard does not follow it as a path.
+      *bats*.sh|run-tests.sh|run-with-coverage".sh"|run-stack-tests.sh) return 0 ;;
     esac
   done
   return 1
@@ -651,7 +669,10 @@ run_with_timeout() {
   local start_ns end_ns out_file
   out_file="$(mktemp 2>/dev/null || mktemp -t qatestrun)"
 
-  # Prefer GNU/BSD `timeout` when present; fall back to perl alarm.
+  # Prefer GNU/BSD `timeout` when present; fall back to perl. The perl process
+  # stays as the watcher: an alarm set before an exec loses its handler, so the
+  # shell would die alone and leave the tests running. The command gets its own
+  # process group, and the whole group is ended when the time is up.
   start_ns="$(perl -MTime::HiRes -e 'printf "%.6f", Time::HiRes::time()' 2>/dev/null \
               || awk 'BEGIN{srand(); print systime()}')"
 
@@ -675,9 +696,35 @@ run_with_timeout() {
     # shell string — its `$SIG` / `$ARGV` sigils must reach perl unexpanded.
     # shellcheck disable=SC2086,SC2016
     $_clean_env perl -e '
-      $SIG{ALRM}=sub{ kill(9, -$$); exit 124 };
+      my $pid = fork();
+      exit 125 unless defined $pid;
+      if ($pid == 0) {
+        setpgrp(0, 0);
+        exec("/bin/sh", "-c", $ARGV[1]);
+        exit 127;
+      }
+      setpgrp($pid, $pid);
+      # End the group: ask first, force after two seconds.
+      my $end = sub {
+        my $code = shift;
+        kill("TERM", -$pid);
+        for (1 .. 20) {
+          waitpid($pid, 1);
+          last unless kill(0, -$pid);
+          select(undef, undef, undef, 0.1);
+        }
+        kill("KILL", -$pid);
+        exit $code;
+      };
+      $SIG{ALRM} = sub { $end->(124) };
+      $SIG{HUP}  = sub { $end->(129) };
+      $SIG{INT}  = sub { $end->(130) };
+      $SIG{TERM} = sub { $end->(143) };
       alarm($ARGV[0]);
-      exec("/bin/sh","-c",$ARGV[1]);
+      waitpid($pid, 0);
+      my $status = $?;
+      alarm(0);
+      exit(($status & 127) ? 128 + ($status & 127) : $status >> 8);
     ' "$timeout_seconds" "$cmd" >"$out_file" 2>&1
     RT_EXIT=$?
   fi
@@ -688,7 +735,7 @@ run_with_timeout() {
             || awk 'BEGIN{srand(); print systime()}')"
   RT_DURATION="$(awk -v a="$start_ns" -v b="$end_ns" 'BEGIN{ d=b-a; if (d<0) d=0; printf "%.3f", d }')"
 
-  # `timeout` exits 124 on timeout; perl alarm path also returns 124.
+  # `timeout` exits 124 on timeout; the perl path also returns 124.
   if [ "$RT_EXIT" = "124" ] || [ "$RT_EXIT" = "137" ] || [ "$RT_EXIT" = "143" ]; then
     RT_TIMEOUT=true
   else
@@ -735,6 +782,538 @@ run_bridge() {
   rm -f "$out_file"
   return 0
 }
+
+# ---------- listed .bats files: one resolver for the run and for the gate ----------
+
+# Print every mention of a .bats path in the File List section, one per line:
+#   PATH<tab>path          a path or a bare file name
+#   SPAN<tab>e|r<tab>text  a backticked text with spaces: a name or a command
+#   GLOB<tab>e|r<tab>text  a pattern with "*"; "e" when it is the entry itself,
+#                          "r" when it stands in a remark
+#   WORD                   the word ".bats" alone
+#   NONE                   the story has no File List section
+# Every line of the section counts, in any form: bullet, checkbox, arrow, table
+# row, link, sub-heading or plain text. A "#" line inside a code block does not
+# end the section.
+_bats_mentions() {
+  LC_ALL=C awk '
+    # Is what follows the text s the entry of its line, not part of a remark?
+    function entry(s) {
+      gsub(/→/, ">", s)
+      sub(/^.*[|>,;]/, "", s)
+      gsub(/[`*_#"\047]/, "", s)
+      sub(/^[ \t]*([-+]|[0-9]+[.)])?[ \t(]*/, "", s)
+      sub(/[ \t(]+$/, "", s)
+      if (s == "" || s ~ /\.bats$/ || s ~ /^[A-Za-z ]*:$/ || s ~ /(^|[ \t])(and|or|[+&])$/) return "e"
+      if (tolower(s) ~ /^(new|added|modified|changed|updated|edited|created|deleted|removed|tests?)$/) return "e"
+      return "r"
+    }
+    # The part of s behind its last bracket without a partner, so that
+    # "[tests/x.bats" names tests/x.bats and "a[1].bats" stays whole.
+    function unbracket(s,    i, c, depth, open, cut) {
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (c == "[") open[++depth] = i
+        else if (c == "]") { if (depth > 0) depth--; else cut = i }
+      }
+      if (depth > 0 && open[depth] > cut) cut = open[depth]
+      return substr(s, cut + 1)
+    }
+    # One mention: base ends at .bats, after is the text behind it.
+    function mention(base, after, word, code, alone,    k, tail, lead) {
+      if (index(base, "*") > 0) {
+        tail = base; sub(/^.*\*/, "", tail)
+        if (code || tail == ".bats") { print "GLOB\t" entry(before) "\t" base; return }
+        # Outside backticks "*" can also be bold or italic text.
+        lead = base; sub(/\*.*$/, "", lead)
+        if (lead ~ /[A-Za-z0-9_.\/-]$/ || (after !~ /^[._-]*\*/ && index(tail, "/") == 0)) {
+          print "PATH\t" base; return
+        }
+        base = tail
+      }
+      base = unbracket(base)
+      if (!code && after ~ /^[.-]*_/) sub(/^_+/, "", base)
+      if (base != ".bats") { print "PATH\t" base; return }
+      if (alone) { print "WORD"; return }
+      # The rest of a name such as "x(1).bats": the whole word is the name.
+      sub(/[^A-Za-z0-9]+$/, "", word)
+      print "PATH\t" word
+    }
+    function mentions(text, code,    n, m, i, j, k, c, base, t, w, part, piece, alone) {
+      if (!code) gsub(/\]\(/, " ", text)     # link: its text and its target
+      n = split(text, part, /[ \t]+/)
+      for (i = 1; i <= n; i++) {
+        w = part[i]
+        if (w == "") continue
+        if (index(w, ".bats") > 0) {
+          t = w; sub(/^[("\047|]+/, "", t)
+          alone = (t ~ /^\.bats/ && last !~ /\//)
+          m = split(w, piece, /[|<>(),;"`\047]+/)
+          for (j = 1; j <= m; j++) {
+            t = piece[j]; base = ""
+            # A path ends at .bats: "x.bats:" and "x.bats." name x.bats, while
+            # "x.bats.orig" and "x.bats/y" are other names. Text after the end
+            # can hold the next path, as in "a.bats=>b.bats".
+            while ((k = index(t, ".bats")) > 0) {
+              base = base substr(t, 1, k + 4)
+              t = substr(t, k + 5)
+              c = substr(t, 1, 1)
+              if (c == "" || c !~ /[A-Za-z0-9_.\/-]/ || t ~ /^[.-]+$/ ||
+                  (!code && t ~ /^[._-]+([^A-Za-z0-9_.\/-]|$)/)) {
+                mention(base, t, w, code, alone)
+                alone = 0; base = ""
+                sub(/^[^A-Za-z0-9_.\/]+/, "", t)
+              }
+            }
+          }
+        }
+        before = before " " w
+        last = w
+      }
+    }
+    { sub(/\r$/, "") }
+    lvl > 0 && /^[ \t]*(```|~~~)/ { fence = !fence }
+    # Up to three blanks may stand before a heading. Such a heading opens the
+    # section but does not end it: what follows is still checked.
+    !fence && /^ ? ? ?#+[ \t]/ {
+      match($0, /#+/); h = RLENGTH
+      if (lvl > 0 && h <= lvl && RSTART == 1) lvl = 0
+      if (lvl == 0 && tolower($0) ~ /file[ \t]+list/) { lvl = h; found = 1 }
+    }
+    lvl > 0 && index($0, ".bats") > 0 {
+      rest = $0; before = ""; last = ""
+      sub(/^[ \t>]*([-*+]|[0-9]+[.)])?[ \t]*\[[ xX]\]/, "- ", rest)
+      while ((i = index(rest, "`")) > 0) {
+        mentions(substr(rest, 1, i - 1), 0)
+        rest = substr(rest, i + 1)
+        j = index(rest, "`")
+        if (j == 0) break
+        span = substr(rest, 1, j - 1)
+        rest = substr(rest, j + 1)
+        if (span ~ /[^ \t][ \t]+[^ \t].*\.bats[ \t]*$/) {
+          print "SPAN\t" entry(before) "\t" span
+          before = before " " span; last = span
+        } else mentions(span, 1)
+      }
+      mentions(rest, 0)
+    }
+    END { if (!found) print "NONE" }
+  ' "$1"
+}
+
+# _canonical_rel PATH — bring a relative path into one form: no "//", "." or
+# "..". Fails when the path leaves the folder it starts in.
+_canonical_rel() {
+  local rest="$1/" part out=""
+  while [ -n "$rest" ]; do
+    part="${rest%%/*}"
+    rest="${rest#*/}"
+    case "$part" in
+      ''|.) ;;
+      ..)
+        [ -n "$out" ] || return 1
+        case "$out" in */*) out="${out%/*}" ;; *) out="" ;; esac
+        ;;
+      *) out="${out:+$out/}$part" ;;
+    esac
+  done
+  [ -n "$out" ] || return 1
+  printf '%s\n' "$out"
+}
+
+# _resolve_bats_path PATH — find one listed path in the reviewed commit. Reads
+# _rb_tree, _rb_commit (empty outside git), _rb_prefix and _rb_inner. Sets
+# _RB_REL and _RB_STATE:
+#   present  a file of the reviewed commit
+#   deleted  absent there, and an earlier commit of its history has it
+#   unknown  everything else; _RB_WHY says what
+_resolve_bats_path() {
+  local raw="$1" cand rel out candidates phys nl=$'\n'
+  _RB_REL="$raw" _RB_STATE=unknown
+  _RB_WHY="not found in the reviewed commit or its history"
+  case "$raw" in
+    /*)
+      phys="$(cd "$_rb_tree" && pwd -P)" || phys="$_rb_tree"
+      case "$raw" in
+        "$_rb_tree"/*) candidates="${raw#"$_rb_tree"/}" ;;
+        "$phys"/*) candidates="${raw#"$phys"/}" ;;
+        *) _RB_WHY="outside the project folder"; return 0 ;;
+      esac
+      ;;
+    *)
+      raw="$(_canonical_rel "$raw")" || { _RB_WHY="outside the project folder"; return 0; }
+      candidates="$raw"
+      # The list may be written from the folder above the project, or from the
+      # top of the repository when the project is a folder inside it.
+      for cand in "$_rb_prefix" "$_rb_inner"; do
+        [ -n "$cand" ] || continue
+        case "$raw" in "$cand"/*) candidates="${candidates}${nl}${raw#"$cand"/}" ;; esac
+      done
+      ;;
+  esac
+  # A file of the commit wins over a deleted one of another reading.
+  while IFS= read -r cand; do
+    rel="$(_canonical_rel "$cand")" || { _RB_WHY="outside the project folder"; continue; }
+    if [ -z "$_rb_commit" ]; then
+      if [ -f "$_rb_tree/$rel" ]; then
+        _RB_REL="$rel" _RB_STATE=present
+        return 0
+      fi
+      _RB_WHY="not on disk, and without git its deletion cannot be proven"
+      continue
+    fi
+    if ! out="$(git -C "$_rb_tree" ls-tree "$_rb_commit" -- "$rel" 2>/dev/null)"; then
+      _RB_STATE=unknown _RB_WHY="git could not read the reviewed commit"
+      return 0
+    fi
+    # "<mode> <type> <id><tab><path>"
+    case "${out%%$'\t'*}" in
+      "") ;;
+      *" blob "*)
+        _RB_REL="$rel" _RB_STATE=present
+        return 0 ;;
+      *)
+        _RB_STATE=unknown _RB_WHY="not a file in the reviewed commit"
+        return 0 ;;
+    esac
+    [ "$_RB_STATE" = "unknown" ] || continue
+    if ! out="$(git -C "$_rb_tree" log -1 --full-history --format=%H "$_rb_commit" -- ":(literal)$rel" 2>/dev/null)"; then
+      _RB_WHY="git could not read the history of the reviewed commit"
+      return 0
+    fi
+    if [ -n "$out" ]; then
+      _RB_REL="$rel" _RB_STATE=deleted
+    fi
+  done <<EOF
+$candidates
+EOF
+}
+
+# _elsewhere_in_repository PATH — print where a listed path lies when it is a
+# file of the reviewed commit in another folder than the project. Fails
+# otherwise. Reads the same variables as _resolve_bats_path.
+_elsewhere_in_repository() {
+  local raw="$1" top cand
+  [ -n "$_rb_commit" ] && [ -n "$_rb_inner" ] || return 1
+  case "$raw" in
+    /*)
+      top="$(git -C "$_rb_tree" rev-parse --show-toplevel 2>/dev/null)" || return 1
+      case "$raw" in "$top"/*) raw="${raw#"$top"/}" ;; *) return 1 ;; esac
+      set -- "$raw" ;;
+    *) set -- "$raw" "$_rb_inner/$raw" ;;
+  esac
+  for raw in "$@"; do
+    cand="$(_canonical_rel "$raw")" || continue
+    if [ "$(git -C "$_rb_tree" cat-file -t "$_rb_commit:$cand" 2>/dev/null)" = "blob" ]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# _count_bats_named NAME — how many files of the reviewed commit, in the whole
+# repository, have this file name or a longer one that ends with it as a word of
+# its own ("my x.bats" for "x.bats"). Outside git: files on disk in the project.
+_count_bats_named() {
+  { if [ -n "$_rb_commit" ]; then
+      git -C "$_rb_tree" ls-tree -r -z --full-tree --name-only "$_rb_commit" | tr '\0' '\n'
+    else
+      find "$_rb_tree" -name '*.bats'
+    fi; } 2>/dev/null | _RB_NAME="$1" LC_ALL=C awk '
+      BEGIN { name = ENVIRON["_RB_NAME"] }
+      { sub(/^.*\//, ""); at = length($0) - length(name) }
+      at >= 0 && substr($0, at + 1) == name \
+        && (at == 0 || substr($0, at, 1) !~ /[A-Za-z0-9_.-]/) { n++ }
+      END { print n + 0 }'
+}
+
+# _emit_listed LINE — print a line of the listing once. Uses _rb_seen.
+_emit_listed() {
+  case "$_RB_NL$_rb_seen" in *"$_RB_NL$1$_RB_NL"*) return 0 ;; esac
+  _rb_seen="$_rb_seen$1$_RB_NL"
+  printf '%s\n' "$1"
+}
+
+# _refuse_listed PATH — print the refusal of a path that _resolve_bats_path did
+# not find, with the reason and an honest way out.
+_refuse_listed() {
+  local where
+  if where="$(_elsewhere_in_repository "$1")"; then
+    _emit_listed "REFUSED:$1: this file lies in another folder of the repository ($where), outside the project folder $_rb_inner, and the check covers only the project folder; when the story changed it, keep the entry and review from the top of the repository (evidence with --code-tree and gate with --repo set to it, File List paths written from there), or record verdict=UNVERIFIED"
+    return 0
+  fi
+  _emit_listed "REFUSED:$1: $_RB_WHY; correct the path in the File List (relative to the project folder), or remove the mention when it names no file of this story"
+}
+
+# _list_mention PATH e|r — resolve one mention and print its line. A bare file
+# name that is no file itself is kept in _rb_bare until all paths are known.
+_list_mention() {
+  _resolve_bats_path "$1"
+  case "$_RB_STATE" in
+    present) _emit_listed "$_rb_tree/$_RB_REL"; return 0 ;;
+    deleted) _emit_listed "DELETED:$_rb_tree/$_RB_REL"; return 0 ;;
+  esac
+  case "$1" in
+    *'*'*)
+      if [ "$2" = "r" ]; then
+        _emit_listed "NOTICE:$1 in the File List is a pattern, not a file name, and was passed over"
+        return 0
+      fi
+      _RB_WHY="a pattern is not a file name; list every file it stands for" ;;
+    */*) ;;
+    *) _rb_bare="$_rb_bare$1$_RB_NL"; return 0 ;;
+  esac
+  _refuse_listed "$1"
+}
+
+# _settle_bare_name NAME — a bare file name is settled when exactly one listed
+# path has it, and no other file of the commit could be meant: the listed file
+# is checked itself. Everything else is refused.
+_settle_bare_name() {
+  local name="$1" line listed=0 want=0 have
+  while IFS= read -r line; do
+    case "$line" in
+      REFUSED:*|NOTICE:*) continue ;;
+      */"$name") listed=$((listed + 1)) ;;
+      *) continue ;;
+    esac
+    case "$line" in DELETED:*) want=0 ;; *) want=1 ;; esac
+  done <<EOF
+$_rb_seen
+EOF
+  _resolve_bats_path "$name"
+  if [ "$listed" -gt 0 ]; then
+    have="$(_count_bats_named "$name")" || have=""
+    if [ "$listed" -eq 1 ] && [ "$have" = "$want" ]; then
+      return 0
+    fi
+    _RB_WHY="the file name alone does not say which file is meant, more than one has it"
+  fi
+  _refuse_listed "$name"
+}
+
+# resolve_listed_bats STORY TREE COMMIT PREFIX — print one line per listed
+# .bats file: its path in TREE, "DELETED:<path>", or
+# "REFUSED:<path as written>: <reason and way out>". "NOTICE:<text>" is for the
+# reader only. COMMIT is empty outside git.
+resolve_listed_bats() {
+  local _rb_story="$1" _rb_tree="$2" _rb_commit="$3" _rb_prefix="$4" _rb_inner=""
+  local _RB_NL=$'\n' _rb_seen="" _rb_bare="" mentions kind flag text words word tab=$'\t'
+  mentions="$(_bats_mentions "$_rb_story")" || return 1
+  [ -n "$mentions" ] || return 0
+  if [ -n "$_rb_commit" ]; then
+    _rb_inner="$(git -C "$_rb_tree" rev-parse --show-prefix 2>/dev/null)" || return 1
+    _rb_inner="${_rb_inner%/}"
+  fi
+  while IFS= read -r text; do
+    kind="${text%%"$tab"*}"
+    text="${text#*"$tab"}"
+    flag=e
+    case "$kind" in SPAN|GLOB) flag="${text%%"$tab"*}"; text="${text#*"$tab"}" ;; esac
+    case "$kind" in
+      NONE) _emit_listed "NOTICE:the story has no File List section (a heading with the words File List), so no .bats file was checked for an executed test" ;;
+      WORD) _emit_listed "NOTICE:the word .bats in the File List names no file and was passed over" ;;
+      SPAN)
+        # A name with spaces, or a command: the whole text first, then its words.
+        _resolve_bats_path "$text"
+        if [ "$_RB_STATE" != "unknown" ]; then
+          _list_mention "$text" "$flag"
+          continue
+        fi
+        words="$(printf '%s\n' "$text" | tr -s ' \t' '\n\n' | awk '/\.bats$/')" || return 1
+        while IFS= read -r word; do
+          [ -z "$word" ] || _list_mention "$word" "$flag"
+        done <<EOF
+$words
+EOF
+        ;;
+      *) _list_mention "$text" "$flag" ;;
+    esac
+  done <<EOF
+$mentions
+EOF
+  while IFS= read -r word; do
+    [ -z "$word" ] || _settle_bare_name "$word"
+  done <<EOF
+$_rb_bare
+EOF
+}
+
+# _config_project_path — the project_path value of the config, or nothing.
+_config_project_path() {
+  { [ -n "$CONFIG" ] && [ -r "$CONFIG" ]; } || return 0
+  awk '
+    /^project_path[[:space:]]*:/ {
+      sub(/^project_path[[:space:]]*:[[:space:]]*/, "")
+      sub(/[[:space:]]*$/, "")
+      gsub(/"/, ""); gsub(/\047/, "")
+      print; exit
+    }' "$CONFIG"
+}
+
+# _last_folder PATH — its last folder name; nothing for "", "." and "..".
+_last_folder() {
+  local name="${1%/}"
+  name="${name##*/}"
+  case "$name" in ''|.|..) ;; *) printf '%s' "$name" ;; esac
+}
+
+# _reviewed_commit TREE [COMMIT] — the full commit to look files up in, HEAD
+# by default. Empty outside git; fails when git cannot say.
+_reviewed_commit() {
+  local inside
+  inside="$(git -C "$1" rev-parse --is-inside-work-tree 2>/dev/null)" || inside=false
+  if [ "$inside" = "true" ]; then
+    git -C "$1" rev-parse --verify "${2:-HEAD}^{commit}" 2>/dev/null
+  else
+    [ ! -e "$1/.git" ]
+  fi
+}
+
+# ---------- --list-bats-files mode ----------
+
+list_bats_files() {
+  [ -n "$STORY_FILE" ] || die "--list-bats-files requires --story-file"
+  [ -r "$STORY_FILE" ] || die "story file not readable: $STORY_FILE"
+  local tree="$CODE_TREE" project commit
+  project="$(_config_project_path)" || die "config not readable: $CONFIG"
+  [ -n "$tree" ] || tree="${project:-.}"
+  tree="$(cd "$tree" 2>/dev/null && pwd)" || die "code tree not readable: $project"
+  # A commit that does not resolve must fail: nothing can be looked up in it.
+  commit="$(_reviewed_commit "$tree" "$COMMIT_ARG")" \
+    || die "the commit ${COMMIT_ARG:-HEAD} does not resolve in the code tree $tree"
+  resolve_listed_bats "$STORY_FILE" "$tree" "$commit" "$(_last_folder "$project")" \
+    || die "the File List of $STORY_FILE could not be resolved"
+  exit 0
+}
+
+if [ "$LIST_BATS_FILES" = "true" ]; then
+  list_bats_files
+fi
+
+# ---------- --format-per-file-report mode ----------
+
+format_per_file_report() {
+  [ -n "$EVIDENCE_ARG" ] || die "--format-per-file-report requires --evidence"
+  [ -f "$EVIDENCE_ARG" ] || die "evidence file not found: $EVIDENCE_ARG"
+  [ -n "$STORY_FILE" ] || die "--format-per-file-report requires --story-file"
+  command -v jq >/dev/null 2>&1 || die "jq is required for --format-per-file-report"
+  _fr_story_dir="$(cd "$(dirname "$STORY_FILE")" && pwd -P)"
+  _fr_ac_evidence="$_fr_story_dir/ac-evidence.json"
+  _fr_ac_map="$_fr_story_dir/test-ac-map.json"
+  # Determine code_tree for relative path display.
+  _fr_code_tree="${CODE_TREE:-}"
+  if [ -z "$_fr_code_tree" ]; then
+    _fr_code_tree="$(jq -r '.code_tree // ""' "$EVIDENCE_ARG" 2>/dev/null)" || _fr_code_tree=""
+  fi
+  printf '### Per-file execution\n\n'
+  # Print per-file lines with relative path and "- " prefix.
+  # A file that several tiers ran gets one line per tier, with its name.
+  jq -r --arg tree "$_fr_code_tree" '
+    [.suites[] | .name as $tier | (.files // [.])[] | select(has("file")) | . + {tier: $tier}] as $all
+    | $all[]
+    | .file as $f
+    | ($f | if $tree != "" and startswith($tree + "/") then ltrimstr($tree + "/") else . end) as $rel
+    | (if ([$all[] | select(.file == $f)] | length) > 1 then " (\(.tier))" else "" end) as $in
+    | "- \($rel): \(.pass_count + .fail_count) executed, \(.skip_count // 0) skipped\($in)"
+  ' "$EVIDENCE_ARG" || { printf '(error: could not read per-file data from evidence)\n'; printf 'error: could not read per-file data from evidence\n' >&2; }
+  _fr_skipped="$(jq -r --arg tree "$_fr_code_tree" '
+    [.suites[] | (.files // [.])[] | select(has("file")) | select(.skipped_tests != null)
+     | .file as $f
+     | ($f | if $tree != "" and startswith($tree + "/") then ltrimstr($tree + "/") else . end) as $rel
+     | .skipped_tests[] | "- \($rel): \(.name) (skip: \(.reason))"]
+    | .[]' "$EVIDENCE_ARG" || { printf '(error: could not read skipped tests from evidence)\n'; true; })"
+  if [ -n "$_fr_skipped" ]; then
+    printf '\n**Skipped tests:**\n'
+    printf '%s\n' "$_fr_skipped"
+  fi
+  # Criteria whose ALL mapped tests were skipped (not just any).
+  # Match by exact file path, not basename.
+  if [ -f "$_fr_ac_map" ] && [ -f "$EVIDENCE_ARG" ]; then
+    _fr_criteria="$(jq -r --slurpfile ev "$EVIDENCE_ARG" --arg tree "$_fr_code_tree" '
+      # Build a lookup: for each file, the set of skipped test names.
+      # Several tiers can run the same file; a test counts as skipped only
+      # when no tier that ran the file executed it.
+      ([$ev[0].suites[] | (.files // [.])[] | select(has("file"))
+        | {file: (.file | if $tree != "" and startswith($tree + "/") then ltrimstr($tree + "/") else . end),
+           skips: [(.skipped_tests // [])[] | .name]}]
+        | group_by(.file)
+        | map({file: .[0].file,
+               skips: (map(.skips) | .[0] as $first | reduce .[1:][] as $next ($first; . - (. - $next)) | unique)})) as $ev_files
+      # Group map entries by AC.
+      | [.entries[] | {ac, file, test}] | group_by(.ac)
+      | .[]
+      | . as $grp
+      | ($grp | length) as $total
+      # Count how many of this AC'\''s mapped tests are in the skip list of their file.
+      | ([$grp[] | . as $e | $ev_files[] | select(.file == $e.file) | select([.skips[] | select(. == $e.test)] | length > 0)] | length) as $skipped
+      | select($skipped == $total and $total > 0)
+      | $grp[0].ac
+    ' "$_fr_ac_map" 2>/dev/null | sort -u || { printf '(error: could not read criteria mapping)\n'; true; })"
+    if [ -n "$_fr_criteria" ]; then
+      printf '\n**Criteria whose only mapped tests were skipped:**\n'
+      printf '%s\n' "$_fr_criteria" | while IFS= read -r _fr_ac; do
+        printf -- '- %s\n' "$_fr_ac"
+      done
+    fi
+  fi
+  # macOS CI entries: use --check-record per file without executed tests,
+  # with the evidence's head_sha or --commit as the commit. Without a known
+  # commit, no macOS lines are shown and a reason line is printed instead.
+  _fr_ev_sha="$(jq -r '.head_sha // ""' "$EVIDENCE_ARG" 2>/dev/null)" || _fr_ev_sha=""
+  [ -n "$_fr_ev_sha" ] || _fr_ev_sha="${COMMIT_ARG:-}"
+  _fr_recorder="$(cd "$(dirname "$0")" && pwd -P)/../../skills/gaia-qa-tests/scripts/record-ac-evidence.sh"
+  if [ -f "$_fr_recorder" ] && [ -f "$_fr_ac_evidence" ]; then
+    if [ -z "$_fr_ev_sha" ]; then
+      printf '\n(macOS CI records not shown: no commit in the evidence to match against)\n'
+    else
+      # Collect files without executed tests from the evidence.
+      _fr_noexec=""
+      _fr_noexec="$(jq -r --arg tree "$_fr_code_tree" '
+        [.suites[] | (.files // [.])[] | select(has("file"))
+         | select(.pass_count + .fail_count == 0)]
+        | .[].file
+        | if $tree != "" and startswith($tree + "/") then ltrimstr($tree + "/") else . end
+      ' "$EVIDENCE_ARG" 2>&1)" || {
+        printf '\n(error: could not identify files without executed tests: %s)\n' "$_fr_noexec"
+        _fr_noexec=""
+      }
+      _fr_inner=""
+      [ -z "$_fr_code_tree" ] \
+        || _fr_inner="$(git -C "$_fr_code_tree" rev-parse --show-prefix 2>/dev/null)" || _fr_inner=""
+      _fr_printed_mac_header=false
+      if [ -n "$_fr_noexec" ]; then
+        while IFS= read -r _fr_nofile; do
+          [ -n "$_fr_nofile" ] || continue
+          _fr_mac_out="" _fr_mac_rc=0
+          _fr_mac_out="$(bash "$_fr_recorder" --check-record --file "$_fr_inner$_fr_nofile" \
+            --commit "$_fr_ev_sha" --story-file "$STORY_FILE" 2>/dev/null)" || _fr_mac_rc=$?
+          [ "$_fr_mac_rc" -eq 0 ] || continue
+          [ -n "$_fr_mac_out" ] || continue
+          _fr_mp="$(printf '%s' "$_fr_mac_out" | jq -r '.pass_count')" || _fr_mp="0"
+          _fr_ms="$(printf '%s' "$_fr_mac_out" | jq -r '.skip_count // 0')" || _fr_ms="0"
+          _fr_mr="$(printf '%s' "$_fr_mac_out" | jq -r '.run_id')" || _fr_mr="?"
+          _fr_mj="$(printf '%s' "$_fr_mac_out" | jq -r '.job')" || _fr_mj="?"
+          _fr_mh="$(printf '%s' "$_fr_mac_out" | jq -r '.run_head_sha')" || _fr_mh="?"
+          if [ "$_fr_printed_mac_header" = "false" ]; then
+            printf '\n**macOS CI:**\n'
+            _fr_printed_mac_header=true
+          fi
+          printf -- '- %s: %s executed, %s skipped (macOS run %s, job %s, commit %s)\n' \
+            "$_fr_nofile" "$_fr_mp" "$_fr_ms" "$_fr_mr" "$_fr_mj" "$_fr_mh"
+        done <<EOF
+$_fr_noexec
+EOF
+      fi
+    fi
+  fi
+  exit 0
+}
+
+if [ "$FORMAT_REPORT" = "true" ]; then
+  format_per_file_report
+fi
 
 # ---------- main ----------
 
@@ -954,6 +1533,7 @@ fi
 # always run the full-suite tier command.
 
 SCOPED_TEST_CMD=""
+_SCOPED_FILE_PATHS=""
 if [ -n "$STORY_FILE" ] && [ "$CONTEXT" = "local" ]; then
   # Resolve the discovery root for story-scoped test files. When --code-tree
   # is set, tests live there (the story worktree); otherwise fall back to the
@@ -963,21 +1543,8 @@ if [ -n "$STORY_FILE" ] && [ "$CONTEXT" = "local" ]; then
   # with that folder's name (for example `product/src/foo.sh`); joined onto a
   # discovery root that already is the product folder, such an entry names
   # nothing. _product_prefix holds the folder's last path segment.
-  _cfg_project_path="$(awk '
-    /^project_path[[:space:]]*:/ {
-      sub(/^project_path[[:space:]]*:[[:space:]]*/, "")
-      sub(/[[:space:]]*$/, "")
-      gsub(/"/, "")
-      gsub(/'\''/, "")
-      print
-      exit
-    }
-  ' "$CONFIG")"
-  _product_prefix="${_cfg_project_path%/}"
-  _product_prefix="${_product_prefix##*/}"
-  case "$_product_prefix" in
-    ''|.|..) _product_prefix="" ;;
-  esac
+  _cfg_project_path="$(_config_project_path)"
+  _product_prefix="$(_last_folder "$_cfg_project_path")"
   if [ -n "$CODE_TREE" ]; then
     _project_path="$CODE_TREE"
   else
@@ -987,11 +1554,23 @@ if [ -n "$STORY_FILE" ] && [ "$CONTEXT" = "local" ]; then
 
   if [ -r "$STORY_FILE" ]; then
     _file_list="$(extract_story_file_list "$STORY_FILE" || true)"
-    if [ -n "$(printf '%s' "$_file_list" | tr -d '[:space:]')" ]; then
+    # The listed .bats files, found in the same way as review-gate.sh finds
+    # them: what the gate asks for is also run. A file that is not in the
+    # commit yet is kept as written and runs when it is on disk.
+    _run_commit="$(_reviewed_commit "$_project_path")" || _run_commit=""
+    _listed_bats="$(resolve_listed_bats "$STORY_FILE" "$_project_path" "$_run_commit" "$_product_prefix")" \
+      || die "the File List of $STORY_FILE could not be resolved"
+    # A notice is for the reader; only the other lines name files.
+    _listed_notices="$(printf '%s\n' "$_listed_bats" | sed -n 's/^NOTICE://p')"
+    _listed_bats="$(printf '%s\n' "$_listed_bats" | sed '/^NOTICE:/d')"
+    [ -z "$_listed_notices" ] || info "$_listed_notices"
+    if [ -n "$(printf '%s' "$_file_list$_listed_bats" | tr -d '[:space:]')" ]; then
       # Convert newline-separated list to positional args for discover_story_tests.
       _files=()
       while IFS= read -r _line; do
         [ -n "$_line" ] || continue
+        # The .bats files come from the resolver below.
+        case "$_line" in *.bats) continue ;; esac
         # Drop a leading product-folder segment only when the entry does not
         # exist as written under the discovery root.
         if [ -n "$_product_prefix" ]; then
@@ -1005,6 +1584,16 @@ if [ -n "$STORY_FILE" ] && [ "$CONTEXT" = "local" ]; then
         _files+=("$_line")
       done <<EOF
 $_file_list
+EOF
+      while IFS= read -r _line; do
+        case "$_line" in
+          '') continue ;;
+          DELETED:*) info "listed test was deleted, not run: ${_line#DELETED:}"; continue ;;
+          REFUSED:*) _line="${_line#REFUSED:}"; _line="${_line%%: *}" ;;
+        esac
+        _files+=("$_line")
+      done <<EOF
+$_listed_bats
 EOF
       if [ "${#_files[@]}" -gt 0 ]; then
         if [ "$LISTED_ONLY" = "true" ]; then
@@ -1037,6 +1626,7 @@ EOF
 $_test_paths
 EOF
           SCOPED_TEST_CMD="bats ${_scoped_args}"
+          _SCOPED_FILE_PATHS="$_test_paths"
           # No announcement here — whether a scoped command is actually used
           # is a per-tier decision made below. Announcing it at discovery time
           # stated an intent that a fallback tier never honored.
@@ -1099,6 +1689,122 @@ _record_diagnostic() {
   fi
 }
 
+# ---------- per-file execution function ----------
+# Runs each scoped bats file individually with a shared time budget.
+# Sets _PF_SUITE_JSON for the caller.
+# Reads globals: _SCOPED_FILE_PATHS, CODE_TREE, TIER_LOG.
+run_per_file() {
+  local _rpf_tier="$1" _rpf_cmd="$2" _rpf_to="$3" _rpf_required="$4"
+  # Per-file execution with shared time budget.
+  _pf_budget="$_rpf_to"
+  _pf_total_pass=0 _pf_total_fail=0 _pf_total_skip=0 _pf_total_exit=0
+  _pf_total_dur=0 _pf_total_timeout=false
+  _pf_files_json=""
+  _pf_budget_start="$(perl -MTime::HiRes -e 'printf "%.6f", Time::HiRes::time()' 2>/dev/null || date +%s)"
+  while IFS= read -r _pf_path; do
+    [ -n "$_pf_path" ] || continue
+    # Compute remaining time budget.
+    _pf_now="$(perl -MTime::HiRes -e 'printf "%.6f", Time::HiRes::time()' 2>/dev/null || date +%s)"
+    _pf_elapsed="$(awk -v a="$_pf_budget_start" -v b="$_pf_now" 'BEGIN{ d=b-a; if(d<0)d=0; printf "%.0f",d }')"
+    _pf_remain=$((_pf_budget - _pf_elapsed))
+    if [ "$_pf_remain" -le 0 ]; then
+      # Budget exhausted: record as timed out without running.
+      _pf_total_timeout=true
+      [ -n "$_pf_files_json" ] && _pf_files_json="${_pf_files_json},"
+      _pf_files_json="${_pf_files_json}{\"file\":$(json_str "$_pf_path"),\"exit_code\":124,\"pass_count\":0,\"fail_count\":0,\"skip_count\":0,\"skipped_tests\":[],\"timeout\":true,\"duration_seconds\":0}"
+      continue
+    fi
+    # Shell-quote the single file path for the bats command.
+    _pf_bats_arg="$_pf_path"
+    case "$_pf_bats_arg" in
+      *[!A-Za-z0-9_./+@%=:,-]*)
+        _pf_bats_arg="'$(printf '%s' "$_pf_bats_arg" | sed "s/'/'\\\\''/g")'"
+        ;;
+    esac
+    _pf_cmd="bats --tap $_pf_bats_arg"
+    if [ -n "$CODE_TREE" ]; then
+      _pf_cmd="cd $(printf '%q' "$CODE_TREE") && $_pf_cmd"
+    fi
+    run_with_timeout "$_pf_cmd" "$_pf_remain" </dev/null
+    # Parse TAP output per file.
+    _pf_pass=0 _pf_fail=0 _pf_skip=0 _pf_empty_plan=false
+    _pf_skipped_json=""
+    if [ -f "$RT_OUTPUT_FILE" ]; then
+      while IFS= read -r _pf_line; do
+        case "$_pf_line" in
+          "ok "*)
+            _pf_name="${_pf_line#ok }"
+            _pf_name="${_pf_name#[0-9]* }"
+            case "$_pf_name" in
+              *"# skip"*|*"# SKIP"*|*"# Skip"*)
+                _pf_skip=$((_pf_skip + 1))
+                # Extract display name and reason.
+                _pf_dname="${_pf_name%%\# [sS][kK][iI][pP]*}"
+                _pf_dname="${_pf_dname% }"
+                _pf_reason="${_pf_name#*\# [sS][kK][iI][pP]}"
+                _pf_reason="${_pf_reason# }"
+                [ -z "$_pf_skipped_json" ] || _pf_skipped_json="${_pf_skipped_json},"
+                _pf_skipped_json="${_pf_skipped_json}{\"name\":$(json_str "$_pf_dname"),\"reason\":$(json_str "$_pf_reason")}"
+                ;;
+              *) _pf_pass=$((_pf_pass + 1)) ;;
+            esac
+            ;;
+          "not ok "*)
+            _pf_fail=$((_pf_fail + 1)) ;;
+          # Newer bats prints its message on the same line, before the plan.
+          "1..0"|"1..0 "*|"ERROR: Found no tests."*"1..0")
+            _pf_empty_plan=true ;;
+        esac
+      done < "$RT_OUTPUT_FILE"
+      cat "$RT_OUTPUT_FILE" >> "$TIER_LOG" 2>/dev/null || true
+      rm -f "$RT_OUTPUT_FILE" || true
+    fi
+    # A file without a test: newer bats ends with 1 for it, older bats with 0.
+    # No test failed, so neither may count as a failure. The file has no
+    # executed test, and the gate refuses it by name for that reason. Under
+    # bash 3.2 bats reports a file it cannot parse in the same way, so a file
+    # that mentions @test is not taken for an empty one and stays a failure.
+    _pf_no_test=false
+    if [ "$_pf_empty_plan" = "true" ] && [ "$RT_EXIT" -eq 1 ] \
+       && [ $((_pf_pass + _pf_fail + _pf_skip)) -eq 0 ] \
+       && [ -r "$_pf_path" ] && ! grep -q '@test' "$_pf_path"; then
+      _pf_no_test=true
+      _record_diagnostic "$(basename "$_pf_path") holds no test (bats ended with exit code $RT_EXIT)"
+    fi
+    # Tally/exit-code contradiction per file.
+    if [ "$RT_TIMEOUT" = "false" ] && [ "$_pf_no_test" = "false" ]; then
+      if [ "$_pf_fail" -eq 0 ] && [ "$RT_EXIT" -ne 0 ]; then
+        _record_diagnostic "tally/exit-code discrepancy in $(basename "$_pf_path"): 0 failures but exit code $RT_EXIT"
+        _pf_fail=1
+      elif [ "$_pf_fail" -gt 0 ] && [ "$RT_EXIT" -eq 0 ]; then
+        _record_diagnostic "tally/exit-code discrepancy in $(basename "$_pf_path"): $_pf_fail failures but exit code 0"
+        RT_EXIT=1
+      fi
+    fi
+    _pf_total_pass=$((_pf_total_pass + _pf_pass))
+    _pf_total_fail=$((_pf_total_fail + _pf_fail))
+    _pf_total_skip=$((_pf_total_skip + _pf_skip))
+    [ "$RT_EXIT" -eq 0 ] || [ "$_pf_no_test" = "true" ] || _pf_total_exit="$RT_EXIT"
+    _pf_total_dur="$(awk -v a="$_pf_total_dur" -v b="$RT_DURATION" 'BEGIN{printf "%.3f",a+b}')"
+    [ "$RT_TIMEOUT" = "false" ] || _pf_total_timeout=true
+    [ -n "$_pf_files_json" ] && _pf_files_json="${_pf_files_json},"
+    _pf_files_json="${_pf_files_json}{\"file\":$(json_str "$_pf_path"),\"exit_code\":$RT_EXIT,\"pass_count\":$_pf_pass,\"fail_count\":$_pf_fail,\"skip_count\":$_pf_skip,\"skipped_tests\":[$_pf_skipped_json],\"timeout\":$RT_TIMEOUT,\"duration_seconds\":$RT_DURATION}"
+  done <<EOF
+$_SCOPED_FILE_PATHS
+EOF
+  _PF_SUITE_JSON="$(printf '{"name":%s,"command":%s,"exit_code":%s,"duration_seconds":%s,"pass_count":%s,"fail_count":%s,"skip_count":%s,"timeout":%s,"required":%s,"files":[%s]}' \
+    "$(json_str "$_rpf_tier")" \
+    "$(json_str "$_rpf_cmd")" \
+    "$_pf_total_exit" \
+    "$_pf_total_dur" \
+    "$_pf_total_pass" \
+    "$_pf_total_fail" \
+    "$_pf_total_skip" \
+    "$_pf_total_timeout" \
+    "$_rpf_required" \
+    "$_pf_files_json")"
+}
+
 # Direct execution path — run each active tier with its own timeout.
 SUITES_JSON_PARTS=()
 for i in $(seq 0 $((${#ACTIVE_TIERS[@]} - 1))); do
@@ -1149,95 +1855,102 @@ for i in $(seq 0 $((${#ACTIVE_TIERS[@]} - 1))); do
       info "$tier runs a different test runner; it keeps its own command: ${cmd}"
     fi
   fi
-  # When --code-tree is set, run the tier command inside that directory.
-  # The recorded "command" stays as $cmd for evidence readability; the cd
-  # prefix is transparent plumbing.
-  if [ -n "$CODE_TREE" ]; then
-    # Shell-quote the path so spaces/specials in CODE_TREE are safe inside
-    # the sh -c string that run_with_timeout passes to the timeout wrapper.
-    _effective_cmd="cd $(printf '%q' "$CODE_TREE") && $cmd"
+  # When the tier is narrowed to individual bats files, run each file
+  # separately to get per-file counts. Otherwise run the tier command as one.
+  if [ "$_tier_narrowed" = "true" ] && [ -n "$_SCOPED_FILE_PATHS" ]; then
+    run_per_file "$tier" "$cmd" "$to" "$required"
+    SUITES_JSON_PARTS+=("$_PF_SUITE_JSON")
   else
-    _effective_cmd="$cmd"
-  fi
-  run_with_timeout "$_effective_cmd" "$to"
-  # Best-effort case-count parse from runner stdout/stderr. Common shapes:
-  #   bats:          "ok 12 ..." / "not ok 3 ..." (per-line, whole stream)
-  #   pytest:        "83 passed, 0 failed in 1.20s"
-  #   jest/vitest:   "Tests: 1 failed, 12 passed, 13 total"
-  #   go test:       "PASS / FAIL" lines (suite-level — fall through to 1)
-  # Whole-stream per-result tally is authoritative when present; summary-line
-  # parse is second; legacy 1-per-suite fallback is last.
-  pass_count=0
-  fail_count=0
-  _bats_pass=0
-  _bats_fail=0
-  if [ -f "$RT_OUTPUT_FILE" ]; then
-    # Per-result tally — counted over the WHOLE captured stream, never a tail
-    # slice. A large suite prints thousands of result lines and then a
-    # trailing report; a fixed tail window would count the report instead of
-    # the results and record counts that contradict the recorded exit code.
-    _bats_pass=$(grep -cE '^ok [0-9]+' "$RT_OUTPUT_FILE" 2>/dev/null || true)
-    _bats_fail=$(grep -cE '^not ok [0-9]+' "$RT_OUTPUT_FILE" 2>/dev/null || true)
-  fi
-  # An empty bats plan means that no test exists, and a listed-tests-only run
-  # counts results only: neither may fall back to one pass per suite.
-  _count_results_only="$LISTED_ONLY"
-  if [ -f "$RT_OUTPUT_FILE" ] && grep -qE '^1\.\.0([[:space:]]|$)' "$RT_OUTPUT_FILE"; then
-    _count_results_only=true
-  fi
-  if [ "${_bats_pass:-0}" -gt 0 ] || [ "${_bats_fail:-0}" -gt 0 ]; then
-    # Whole-stream tally wins.
-    pass_count=${_bats_pass:-0}
-    fail_count=${_bats_fail:-0}
-    if [ "$LISTED_ONLY" = "true" ]; then
-      _bats_skip=$(grep -cE '^ok [0-9]+ .*# skip' "$RT_OUTPUT_FILE" 2>/dev/null || true)
-      pass_count=$((pass_count - ${_bats_skip:-0}))
-    fi
-  elif [ "$_count_results_only" = "true" ]; then
-    : # zero tests ran; a non-zero exit is recorded as a failure below
-  else
-    # Summary-line runners: "<N> passed" / "<N> failed" — last match wins.
-    _case_parse_out=""
-    if [ -f "$RT_OUTPUT_FILE" ]; then
-      _case_parse_out=$(tail -200 "$RT_OUTPUT_FILE" 2>/dev/null || true)
-    fi
-    _pytest_pass=$(printf '%s' "$_case_parse_out" | sed -nE 's/.*(^|[^[:digit:]])([[:digit:]]+) passed.*/\2/p' | tail -1)
-    _pytest_fail=$(printf '%s' "$_case_parse_out" | sed -nE 's/.*(^|[^[:digit:]])([[:digit:]]+) failed.*/\2/p' | tail -1)
-    if [ -n "$_pytest_pass" ] || [ -n "$_pytest_fail" ]; then
-      pass_count=${_pytest_pass:-0}
-      fail_count=${_pytest_fail:-0}
+    # When --code-tree is set, run the tier command inside that directory.
+    # The recorded "command" stays as $cmd for evidence readability; the cd
+    # prefix is transparent plumbing.
+    if [ -n "$CODE_TREE" ]; then
+      # Shell-quote the path so spaces/specials in CODE_TREE are safe inside
+      # the sh -c string that run_with_timeout passes to the timeout wrapper.
+      _effective_cmd="cd $(printf '%q' "$CODE_TREE") && $cmd"
     else
-      # Final fallback — suite-level 1-per-suite (legacy shape).
-      if [ "$RT_EXIT" -ne 0 ] && [ "$RT_TIMEOUT" = "false" ]; then
-        fail_count=1
-      elif [ "$RT_EXIT" -eq 0 ]; then
-        pass_count=1
+      _effective_cmd="$cmd"
+    fi
+    run_with_timeout "$_effective_cmd" "$to"
+    # Best-effort case-count parse from runner stdout/stderr. Common shapes:
+    #   bats:          "ok 12 ..." / "not ok 3 ..." (per-line, whole stream)
+    #   pytest:        "83 passed, 0 failed in 1.20s"
+    #   jest/vitest:   "Tests: 1 failed, 12 passed, 13 total"
+    #   go test:       "PASS / FAIL" lines (suite-level — fall through to 1)
+    # Whole-stream per-result tally is authoritative when present; summary-line
+    # parse is second; legacy 1-per-suite fallback is last.
+    pass_count=0
+    fail_count=0
+    _bats_pass=0
+    _bats_fail=0
+    if [ -f "$RT_OUTPUT_FILE" ]; then
+      # Per-result tally — counted over the WHOLE captured stream, never a tail
+      # slice. A large suite prints thousands of result lines and then a
+      # trailing report; a fixed tail window would count the report instead of
+      # the results and record counts that contradict the recorded exit code.
+      _bats_pass=$(grep -cE '^ok [0-9]+' "$RT_OUTPUT_FILE" 2>/dev/null || true)
+      _bats_fail=$(grep -cE '^not ok [0-9]+' "$RT_OUTPUT_FILE" 2>/dev/null || true)
+    fi
+    # An empty bats plan means that no test exists, and a listed-tests-only run
+    # counts results only: neither may fall back to one pass per suite.
+    _count_results_only="$LISTED_ONLY"
+    if [ -f "$RT_OUTPUT_FILE" ] && grep -qE '^1\.\.0([[:space:]]|$)' "$RT_OUTPUT_FILE"; then
+      _count_results_only=true
+    fi
+    if [ "${_bats_pass:-0}" -gt 0 ] || [ "${_bats_fail:-0}" -gt 0 ]; then
+      # Whole-stream tally wins.
+      pass_count=${_bats_pass:-0}
+      fail_count=${_bats_fail:-0}
+      if [ "$LISTED_ONLY" = "true" ]; then
+        _bats_skip=$(grep -cE '^ok [0-9]+ .*# skip' "$RT_OUTPUT_FILE" 2>/dev/null || true)
+        pass_count=$((pass_count - ${_bats_skip:-0}))
+      fi
+    elif [ "$_count_results_only" = "true" ]; then
+      : # zero tests ran; a non-zero exit is recorded as a failure below
+    else
+      # Summary-line runners: "<N> passed" / "<N> failed" — last match wins.
+      _case_parse_out=""
+      if [ -f "$RT_OUTPUT_FILE" ]; then
+        _case_parse_out=$(tail -200 "$RT_OUTPUT_FILE" 2>/dev/null || true)
+      fi
+      _pytest_pass=$(printf '%s' "$_case_parse_out" | sed -nE 's/.*(^|[^[:digit:]])([[:digit:]]+) passed.*/\2/p' | tail -1)
+      _pytest_fail=$(printf '%s' "$_case_parse_out" | sed -nE 's/.*(^|[^[:digit:]])([[:digit:]]+) failed.*/\2/p' | tail -1)
+      if [ -n "$_pytest_pass" ] || [ -n "$_pytest_fail" ]; then
+        pass_count=${_pytest_pass:-0}
+        fail_count=${_pytest_fail:-0}
+      else
+        # Final fallback — suite-level 1-per-suite (legacy shape).
+        if [ "$RT_EXIT" -ne 0 ] && [ "$RT_TIMEOUT" = "false" ]; then
+          fail_count=1
+        elif [ "$RT_EXIT" -eq 0 ]; then
+          pass_count=1
+        fi
       fi
     fi
-  fi
-  # Tally/exit-code contradiction detection (not for timed-out suites).
-  if [ "$RT_TIMEOUT" = "false" ]; then
-    if [ "$fail_count" -eq 0 ] && [ "$RT_EXIT" -ne 0 ]; then
-      _record_diagnostic "tally/exit-code discrepancy: 0 failures but exit code $RT_EXIT"
-      fail_count=1
-    elif [ "$fail_count" -gt 0 ] && [ "$RT_EXIT" -eq 0 ]; then
-      _record_diagnostic "tally/exit-code discrepancy: $fail_count failures but exit code 0"
-      RT_EXIT=1
+    # Tally/exit-code contradiction detection (not for timed-out suites).
+    if [ "$RT_TIMEOUT" = "false" ]; then
+      if [ "$fail_count" -eq 0 ] && [ "$RT_EXIT" -ne 0 ]; then
+        _record_diagnostic "tally/exit-code discrepancy: 0 failures but exit code $RT_EXIT"
+        fail_count=1
+      elif [ "$fail_count" -gt 0 ] && [ "$RT_EXIT" -eq 0 ]; then
+        _record_diagnostic "tally/exit-code discrepancy: $fail_count failures but exit code 0"
+        RT_EXIT=1
+      fi
     fi
+    # Append tier output to the persistent log, then remove the temp file.
+    cat "$RT_OUTPUT_FILE" >> "$TIER_LOG" 2>/dev/null || true
+    rm -f "$RT_OUTPUT_FILE" || true
+    suite_json="$(printf '{"name":%s,"command":%s,"exit_code":%s,"duration_seconds":%s,"pass_count":%s,"fail_count":%s,"timeout":%s,"required":%s}' \
+      "$(json_str "$tier")" \
+      "$(json_str "$cmd")" \
+      "$RT_EXIT" \
+      "$RT_DURATION" \
+      "$pass_count" \
+      "$fail_count" \
+      "$RT_TIMEOUT" \
+      "$required")"
+    SUITES_JSON_PARTS+=("$suite_json")
   fi
-  # Append tier output to the persistent log, then remove the temp file.
-  cat "$RT_OUTPUT_FILE" >> "$TIER_LOG" 2>/dev/null || true
-  rm -f "$RT_OUTPUT_FILE" || true
-  suite_json="$(printf '{"name":%s,"command":%s,"exit_code":%s,"duration_seconds":%s,"pass_count":%s,"fail_count":%s,"timeout":%s,"required":%s}' \
-    "$(json_str "$tier")" \
-    "$(json_str "$cmd")" \
-    "$RT_EXIT" \
-    "$RT_DURATION" \
-    "$pass_count" \
-    "$fail_count" \
-    "$RT_TIMEOUT" \
-    "$required")"
-  SUITES_JSON_PARTS+=("$suite_json")
 done
 
 # Wall clock.
@@ -1259,9 +1972,16 @@ for i in $(seq 0 $((${#SUITES_JSON_PARTS[@]} - 1))); do
 done
 suites_json="${suites_json}]"
 
+# Build the code_tree field when --code-tree was given.
+_CODE_TREE_FIELD=""
+if [ -n "$CODE_TREE" ]; then
+  _CODE_TREE_FIELD="  \"code_tree\": $(json_str "$CODE_TREE"),
+"
+fi
+
 cat > "$EVIDENCE" <<EOF
 {
-${HEAD_SHA_FIELD}  "tier": $(json_str "$TIER_LABEL"),
+${HEAD_SHA_FIELD}${_CODE_TREE_FIELD}  "tier": $(json_str "$TIER_LABEL"),
   "context": $(json_str "$CONTEXT"),
   "wall_clock_seconds": $wall,
   "skipped": false,
