@@ -1332,6 +1332,38 @@ _assert_evidence_ran_tests() {
     || die "proof-of-execution: refusing PASSED verdict for '$gate' — the execution evidence reports no executed test in a required suite. Run the tests and re-capture evidence, or record verdict=UNVERIFIED."
 }
 
+# Does the File List of a story name a Go, Python, TypeScript or JavaScript test file?
+# Needs no jq.
+# Usage: _story_lists_other_tests <story file>
+_story_lists_other_tests() {
+  awk '/^#+[ \t]/ { match($0, /^#+/)
+      if (on && RLENGTH <= level) on = 0
+      if (!on && /[Ff]ile [Ll]ist/) { on = 1; level = RLENGTH } }
+    on' "$1" | grep -E '_test\.(go|py)|(^|[^A-Za-z0-9_])test_[^/ ]*\.py|\.(test|spec)\.[cm]?[jt]sx?' >/dev/null
+}
+
+# Refuse a PASSED on evidence of a run with a runner per file (its files say
+# "part_of_run") when a file of another runner than bats has no executed test, when a
+# test skipped itself in the run, or when no test ran at all. The runner has the rule,
+# so that everyone who reads such evidence decides alike. Other evidence is not looked at.
+# Usage: _assert_planned_tests_ran <gate row name> <evidence file>
+_assert_planned_tests_ran() {
+  local gate="$1" evidence="$2" qa_runner="${_RG_DIR}/review-common/qa-test-runner.sh" planned unproven
+  planned="$(jq -r '[.suites[].files[]? | has("part_of_run")] | any' "$evidence" 2>/dev/null)" || planned=true
+  [ "$planned" = "true" ] || return 0
+  unproven="$(bash "$qa_runner" --unproven-tests --evidence "$evidence" 2>/dev/null)" \
+    || die "proof-of-execution: refusing PASSED verdict for '$gate' — the per-file results of the execution evidence cannot be read. Capture the evidence again."
+  # A suite of .bats files is checked per file elsewhere, with its macOS records.
+  unproven="$(printf '%s\n' "$unproven" | sed -n 's/^of /no executed test of /p'
+    jq -r '(.diagnostics // [])[] | strings | select(startswith("skipped by the run"))' "$evidence" 2>/dev/null)" \
+    || die "proof-of-execution: refusing PASSED verdict for '$gate' — the notes (diagnostics) of the execution evidence cannot be read. Capture the evidence again."
+  if [ -n "$unproven" ]; then
+    printf '%s\n' "$unproven" | LC_ALL=C tr '\001-\010\013-\037\177' ' ' >&2
+    die "proof-of-execution: refusing PASSED verdict for '$gate' — listed test file(s) have no executed test, or a test skipped itself in the run. The lines above name each one. Run the tests and capture the evidence again, or record verdict=UNVERIFIED."
+  fi
+  [ "${_lbf_had_mac_records:-false}" = "true" ] || _assert_evidence_ran_tests "$gate" "$evidence"
+}
+
 # Refuse a PASSED when a listed .bats file has no executed test in the evidence,
 # unless a valid macOS CI record covers it. Called for all three test-execution
 # gates. When the story has no .bats files in its File List, this check does not
@@ -1969,6 +2001,14 @@ main() {
                   _assert_listed_bats_files_executed "$gate_name" "$execution_evidence" "$STORY_FILE" "$_lbf_repo" "$_lbf_row_sha"
                 fi
 
+                # Without jq the results of other runners than bats cannot be checked.
+                if [ "$verdict" = "PASSED" ] && [ -z "$plan_id" ] && [ "$gate_name" = "QA Tests" ] \
+                   && [ "${REVIEW_GATE_PROOF_OF_EXECUTION:-on}" != "off" ] && ! command -v jq >/dev/null 2>&1; then
+                  if grep -q '"part_of_run"' "$execution_evidence" 2>/dev/null || _story_lists_other_tests "$STORY_FILE"; then
+                    die "proof-of-execution: refusing PASSED verdict for '$gate_name' — jq is not on PATH, so the results of the story's Go, vitest, jest or pytest tests cannot be checked. Install jq and retry."
+                  fi
+                fi
+
                 # Ran-tests check comes after per-file: macOS records can
                 # relax it for Test Automation.
                 if [ "$verdict" = "PASSED" ] \
@@ -1977,6 +2017,9 @@ main() {
                    && command -v jq >/dev/null 2>&1; then
                   if [ "$gate_name" = "Test Automation" ] && [ "$_lbf_had_mac_records" = "false" ]; then
                     _assert_evidence_ran_tests "$gate_name" "$execution_evidence"
+                  fi
+                  if [ "$gate_name" = "QA Tests" ] && [ -z "$plan_id" ] && [ "${REVIEW_GATE_PROOF_OF_EXECUTION:-on}" != "off" ]; then
+                    _assert_planned_tests_ran "$gate_name" "$execution_evidence"
                   fi
                 fi
                 ;;

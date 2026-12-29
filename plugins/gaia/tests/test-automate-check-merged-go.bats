@@ -375,50 +375,6 @@ _no_module_note() {
 
 # ---------- Go tests, run with the real go command ----------
 
-# _go_file <path> <build line or -> <NAME|body, or =line>...: a Go test file.
-# "NAME|body" is a test function, "=line" is copied as it is.
-_go_file() {
-  local path="$TREE/$1" build="$2" package item; shift 2
-  mkdir -p "$(dirname "$path")"
-  package="$(basename "$(dirname "$path")")"
-  { [ "$build" = - ] || printf '%s\n\n' "$build"
-    printf 'package %s\n\nimport (\n\t"flag"\n\t"os"\n\t"os/exec"\n\t"testing"\n\t"time"\n)\n\n' "${GO_PACKAGE:-$package}"
-    printf 'var _, _, _, _, _ = flag.Lookup, os.Args, exec.Command, testing.Short, time.Now\n\n'
-    for item in "$@"; do
-      case "$item" in
-        =*) printf '%s\n' "${item#=}" ;;
-        *) printf 'func %s(t *testing.T) { os.WriteFile("%s/go-%s", nil, 0o644); %s }\n' "${item%%|*}" "$RAN" "${item%%|*}" "${item#*|}" ;;
-      esac
-    done; } > "$path"
-}
-
-# _go_module <folder>: its go.mod, written here because a committed one would be
-# taken for a module of this repository.
-_go_module() {
-  mkdir -p "$TREE/$1"
-  printf 'module example.com/%s\n\ngo 1.21\n' "$1" > "$TREE/$1/go.mod"
-}
-
-# _go_project: a module below the top of the repository. Its package calc has a
-# plain test and one behind a build tag. A missing go fails the test.
-_go_project() {
-  command -v go >/dev/null || { echo 'the go command is needed for this test'; return 1; }
-  # One build cache for all tests of this run, outside of the checkout.
-  export GOCACHE="$BATS_RUN_TMPDIR/gocache"
-  _go_module api
-  _go_file api/calc/plain_test.go - 'TestPlain|'
-  _go_file api/calc/store_test.go '//go:build integration' 'TestStore|'
-  _go_config
-  _commit go
-}
-
-_go_config() { # _go_config [limit of tier 1] [limit of tier 2]
-  { printf 'project_path: tree\ntest_execution:\n'
-    printf '  tier_1:\n    placement: local\n    command: "bats tests && go test ./..."\n    timeout_seconds: %s\n' "${1:-120}"
-    printf '  tier_2:\n    placement: ci-pre-merge\n    command: "cd api && go test -tags=integration ./..."\n    timeout_seconds: %s\n' "${2:-900}"
-  } > "$CONFIG"
-}
-
 # _go_refuses <text>...: refused before anything ran.
 _go_refuses() {
   _refuses "$@"
