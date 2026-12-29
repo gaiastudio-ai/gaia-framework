@@ -51,7 +51,11 @@ PLUGIN_SCRIPTS="$(CDPATH='' cd -- "$SCRIPT_DIR/../../.." >/dev/null && pwd)/scri
 # Looking at the checkout must not refresh its index file.
 GIT_OPTIONAL_LOCKS=0; export GIT_OPTIONAL_LOCKS
 
-_cm_die() { printf '%s: %s\n' "$SCRIPT_NAME" "$*" >&2; exit 1; }
+# Print stdin with a blank for every control character but tab and line end: test
+# names, skip texts and file names of the project must not steer the terminal.
+_cm_plain() { LC_ALL=C sed $'s/[\001-\010\013-\037\177]/ /g; s/\302[\200-\237]/ /g'; }
+
+_cm_die() { printf '%s: %s\n' "$SCRIPT_NAME" "$*" | _cm_plain >&2; exit 1; }
 
 _cm_usage() { awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]:-$0}"; }
 
@@ -69,13 +73,15 @@ _cm_physical() {
 }
 
 # Print the state of the checkout: its head, git's view, and every path with the
-# content of files and the target of links, ignored files included.
+# content of files and the target of links, ignored files included. The folder
+# node_modules/.vite-temp itself is left out: vite leaves it behind, empty, when it
+# reads a config file. A file in it still counts.
 _cm_snapshot() {
   (
     cd "$CODE_TREE" || exit 1
     printf 'HEAD %s\n' "$(git rev-parse HEAD)"
     git status --porcelain --untracked-files=all | sed 's/^/status /'
-    find . -path ./.git -prune -o ! -type f ! -type l -print | sed 's/^/path /'
+    find . -path ./.git -prune -o ! -type f ! -type l ! \( -type d -path '*/node_modules/.vite-temp' \) -print | sed 's/^/path /'
     find . -path ./.git -prune -o -type f -exec cksum {} + | sed 's/^/file /'
     # shellcheck disable=SC2016 # expanded by the inner shell
     find . -path ./.git -prune -o -type l -exec sh -c \
@@ -258,6 +264,8 @@ else
   RESULT="TESTS PASSED" REASON="every executed listed test passed"
 fi
 
+REASON="$(printf '%s\n' "$REASON" | _cm_plain)"
+
 # ---------- Write ----------
 if [ "$RESULT" = "NO EVIDENCE" ]; then
   # Keep per-file data when the only reason is skipped tests (a macOS record
@@ -313,7 +321,7 @@ REPORT="$OUT_DIR/$STORY_KEY-$HEAD_SHA-check-merged-report$_cm_pass_suffix.md"
     fi
   fi
   _cm_notes="$(jq -r '.diagnostics[] | select(startswith("not run, because"))' "$_cm_ran" 2>/dev/null)" || _cm_notes=""
-  [ -z "$_cm_notes" ] || printf '\n**Note:** %s\n' "$_cm_notes"
+  [ -z "$_cm_notes" ] || printf '%s\n' "$_cm_notes" | awk '{ print "\n**Note:** " $0 }'
   if [ "$_cm_skipped" != "true" ]; then
     printf '\n## Command\n\n```\n%s\n```\n' "$(jq -r '.suites[].command' "$_cm_ran")"
   fi
@@ -328,7 +336,7 @@ REPORT="$OUT_DIR/$STORY_KEY-$HEAD_SHA-check-merged-report$_cm_pass_suffix.md"
   if [ "$RESULT" = "NO EVIDENCE" ]; then
     printf '\nThis check cannot back a PASSED on the Test Automation row.\n'
   fi
-} > "$WORK/report"
+} | _cm_plain > "$WORK/report"
 
 mkdir -p "$OUT_DIR"
 # Each rename is atomic, and only the evidence decides a PASSED.
@@ -337,7 +345,7 @@ for _cm_pair in "evidence:$EVIDENCE" "report:$REPORT"; do
   mv -f "${_cm_pair#*:}.tmp.$$" "${_cm_pair#*:}"
 done
 
-printf 'result: %s: %s\ncommit: %s\nevidence: %s\nreport: %s\n' "$RESULT" "$REASON" "$HEAD_SHA" "$EVIDENCE" "$REPORT"
+printf 'result: %s: %s\ncommit: %s\nevidence: %s\nreport: %s\n' "$RESULT" "$REASON" "$HEAD_SHA" "$EVIDENCE" "$REPORT" | _cm_plain
 case "$RESULT" in
   "TESTS PASSED") exit 0 ;;
   "TESTS FAILED") exit 2 ;;
