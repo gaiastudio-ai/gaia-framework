@@ -1333,6 +1333,10 @@ jobs:
           bats plugins/gaia/tests/test-automate-check-merged.bats
           echo "::endgroup::"
 
+          echo "::group::plugins/gaia/tests/test-automate-check-merged-go.bats"
+          bats plugins/gaia/tests/test-automate-check-merged-go.bats
+          echo "::endgroup::"
+
           echo "::group::plugins/gaia/tests/test-automate-check-worktree.bats"
           bats plugins/gaia/tests/test-automate-check-worktree.bats
           echo "::endgroup::"

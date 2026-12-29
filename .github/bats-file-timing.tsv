@@ -752,7 +752,8 @@ tdd-reviewer-agent-contract.bats	1
 template-header.bats	1
 template-overrides.bats	2
 test-automate-adr-051-preservation.bats	1
-test-automate-check-merged.bats	220
+test-automate-check-merged-go.bats	116
+test-automate-check-merged.bats	166
 test-automate-phase2.bats	5
 test-env-allowlist.bats	1
 test-environment-manifest-generator.bats	2
