@@ -591,9 +591,9 @@ discover_other_tests() {
     esac
     # A Go test belongs to the folder of its package.
     for dir in "$folder" "$folder/tests" "$folder/__tests__" tests; do
-      case "$name:$dir" in *.go:"$folder") ;; *.go:*) continue ;; esac
-      for src in $names; do
-        [ ! -f "$root/$dir/$src" ] || printf '%s/%s\n' "$root" "$(_canonical_rel "$dir/$src")"
+      case "$src:$dir" in *.go:"$folder") ;; *.go:*) continue ;; esac
+      for name in $names; do
+        [ ! -f "$root/$dir/$name" ] || printf '%s/%s\n' "$root" "$(_canonical_rel "$dir/$name")"
       done
     done
   done | sort -u
@@ -2759,7 +2759,7 @@ _pick_pytest() {
     fi
     # These choose files in folders, not a file that is named.
     for word in python_files norecursedirs; do
-      ! grep -qE "^[[:space:]]*$word[[:space:]]*=" "$CODE_TREE/$found" || options="$options, $word in $found"
+      ! grep -qE "^[[:space:]]*${word}[[:space:]]*=" "$CODE_TREE/$found" || options="$options, $word in $found"
     done
     options="${options#-, }"
   fi
