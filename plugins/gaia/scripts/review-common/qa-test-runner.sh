@@ -713,9 +713,12 @@ run_with_timeout() {
   if ! command -v perl >/dev/null 2>&1; then
     pid_file="$(mktemp 2>/dev/null || mktemp -t qatestpid)"
     # `timeout` makes itself the leader of a new group: its pid names the group.
+    # Its own exit code says that the limit was reached (124, or 137 when it had
+    # to force the end). The status of the command would not: some versions
+    # report 15 there, and a command that catches the signal can end with 0.
     # shellcheck disable=SC2086,SC2016
     $_clean_env sh -c 'echo "$$" > "$1"; shift; exec timeout "$@"' sh "$pid_file" \
-      -k 2 --preserve-status "${timeout_seconds}" sh -c "$cmd" >"$out_file" 2>&1
+      -k 2 "${timeout_seconds}" sh -c "$cmd" >"$out_file" 2>&1
     RT_EXIT=$?
     group="$(cat "$pid_file")"
     rm -f "$pid_file"
@@ -766,7 +769,7 @@ run_with_timeout() {
             || awk 'BEGIN{srand(); print systime()}')"
   RT_DURATION="$(awk -v a="$start_ns" -v b="$end_ns" 'BEGIN{ d=b-a; if (d<0) d=0; printf "%.3f", d }')"
 
-  # The perl path returns 124 at the limit, `timeout` the signal's exit code.
+  # Both paths return 124 at the limit, `timeout` 137 when it forced the end.
   if [ "$RT_EXIT" = "124" ] || [ "$RT_EXIT" = "137" ] || [ "$RT_EXIT" = "143" ]; then
     RT_TIMEOUT=true
   else
