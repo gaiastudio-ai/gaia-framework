@@ -343,3 +343,192 @@ _private_outputs() {
   [ "$(grep -c . "$TEST_TMP/modes")" -ge 1 ] || return 1
   ! grep -v '^-rw-------' "$TEST_TMP/modes" || return 1
 }
+
+# _go_file <path> <build line or -> <NAME|body, or =line>...: a Go test file.
+# "NAME|body" is a test function, "=line" is copied as it is.
+_go_file() {
+  local path="$TREE/$1" build="$2" package item; shift 2
+  mkdir -p "$(dirname "$path")"
+  package="$(basename "$(dirname "$path")")"
+  { [ "$build" = - ] || printf '%s\n\n' "$build"
+    printf 'package %s\n\nimport (\n\t"flag"\n\t"os"\n\t"os/exec"\n\t"testing"\n\t"time"\n)\n\n' "${GO_PACKAGE:-$package}"
+    printf 'var _, _, _, _, _ = flag.Lookup, os.Args, exec.Command, testing.Short, time.Now\n\n'
+    for item in "$@"; do
+      case "$item" in
+        =*) printf '%s\n' "${item#=}" ;;
+        *) printf 'func %s(t *testing.T) { os.WriteFile("%s/go-%s", nil, 0o644); %s }\n' "${item%%|*}" "$RAN" "${item%%|*}" "${item#*|}" ;;
+      esac
+    done; } > "$path"
+}
+
+# _go_module <folder>: its go.mod, written here because a committed one would be
+# taken for a module of this repository.
+_go_module() {
+  mkdir -p "$TREE/$1"
+  printf 'module example.com/%s\n\ngo 1.21\n' "$1" > "$TREE/$1/go.mod"
+}
+
+# _go_project: a module below the top of the repository. Its package calc has a
+# plain test and one behind a build tag. A missing go fails the test.
+_go_project() {
+  command -v go >/dev/null || { echo 'the go command is needed for this test'; return 1; }
+  # One build cache for all tests of this run, outside of the checkout.
+  export GOCACHE="$BATS_RUN_TMPDIR/gocache"
+  _go_module api
+  _go_file api/calc/plain_test.go - 'TestPlain|'
+  _go_file api/calc/store_test.go '//go:build integration' 'TestStore|'
+  _go_config
+  _commit go
+}
+
+_go_config() { # _go_config [limit of tier 1] [limit of tier 2]
+  { printf 'project_path: tree\ntest_execution:\n'
+    printf '  tier_1:\n    placement: local\n    command: "bats tests && go test ./..."\n    timeout_seconds: %s\n' "${1:-120}"
+    printf '  tier_2:\n    placement: ci-pre-merge\n    command: "cd api && go test -tags=integration ./..."\n    timeout_seconds: %s\n' "${2:-900}"
+  } > "$CONFIG"
+}
+
+# ---------- Python tests, run with a stand-in for pytest ----------
+
+# _py_runner [folder]: a stand-in for a Python with pytest, in <folder>/bin: "pytest" and
+# "python3 -m pytest". It writes the JUnit report of pytest. The lines of a test file say
+# what happens: "# pass NAME", "# fail NAME", "# error" (cannot be loaded), "# skip NAME",
+# "# xfail NAME", "# no-report", "# other-file" (the results are those of another file),
+# "# cut" (the report ends in the middle), "# exit N", "# hang". Without a result line it
+# ends with 5, as pytest does without a test. Names in the report are written from the
+# folder that holds the settings file, else from the start folder. No real pytest is
+# needed or used.
+_py_runner() {
+  local bin="${1:-$TEST_TMP/py}/bin"
+  mkdir -p "$bin"
+  cat > "$bin/pytest" <<SH
+#!/bin/sh
+printf '%s|%s|%s|%s\n' "\${PY_AS:-pytest}" "\$(pwd -P)" "\$*" "\${PYTEST_ADDOPTS-unset}" >> "$RAN/py.log"
+out="" config="" before="" cache=""
+for a in "\$@"; do
+  case "\$a" in --junitxml=*) out="\${a#--junitxml=}" ;; cache_dir=*) cache="\${a#cache_dir=}" ;; esac
+  [ "\$before" != -c ] || config="\$a"
+  before="\$a" file="\$a"
+done
+[ -z "\$cache" ] || mkdir -p "\$cache/v"
+[ -n "\$cache" ] || mkdir -p .pytest_cache
+[ -n "\$PYTHONDONTWRITEBYTECODE" ] || mkdir -p __pycache__
+root="\$(pwd -P)"
+if [ -n "\$config" ]; then root="\$(cd "\$(dirname "\$config")" && pwd -P)"; fi
+if grep -q '^# hang' "\$file"; then sleep 15; fi
+if grep -q '^# no-report' "\$file"; then exit 0; fi
+up=""
+while [ "\${file#"\$root"/}" = "\$file" ] && [ "\$root" != / ]; do root="\$(dirname "\$root")" up="../\$up"; done
+name="\$up\${file#"\$root"/}"
+name="\$(printf '%s' "\${name%.py}" | tr / .)"
+if grep -q '^# other-file' "\$file"; then name="tests.test_else"; fi
+awk -v name="\$name" '
+  function esc(s) { gsub(/&/, "\\&amp;", s); gsub(/</, "\\&lt;", s); gsub(/>/, "\\&gt;", s); gsub(/"/, "\\&quot;", s); return s }
+  function one(n, inner) { n2++; list = list "<testcase classname=\"" name "\" name=\"" esc(n) "\" time=\"0.001\"" (inner == "" ? " />" : ">" inner "</testcase>") }
+  /^# cut/ { cut = 1 }
+  /^# error/ { bad = 2; n2++; list = list "<testcase classname=\"\" name=\"" name "\" time=\"0.000\"><error message=\"collection failure\">ImportError</error></testcase>" }
+  /^# (pass|fail|skip|xfail) / {
+    kind = \$2; sub(/^# [a-z]+ /, "")
+    if (kind == "pass") one(\$0, "")
+    if (kind == "fail") { if (!bad) bad = 1; one(\$0, "<failure message=\"assert 1 &gt; 2\">text</failure>") }
+    if (kind == "skip") one(\$0, "<skipped type=\"pytest.skip\" message=\"not &quot;now&quot;\">x.py:3: not now</skipped>")
+    if (kind == "xfail") one(\$0, "<skipped type=\"pytest.xfail\" message=\"known\" />")
+  }
+  END {
+    printf "<?xml version=\"1.0\" encoding=\"utf-8\"?><testsuites name=\"pytest tests\"><testsuite name=\"pytest\" errors=\"0\">%s", list
+    if (!cut) printf "</testsuite></testsuites>"
+    exit (n2 ? bad : 5)
+  }' "\$file" > "\$out"
+rc=\$?
+echo 'ok 1 a line that only looks like a result'
+want="\$(sed -n 's|^# exit ||p' "\$file")"
+exit "\${want:-\$rc}"
+SH
+  cat > "$bin/python3" <<SH
+#!/bin/sh
+case "\$1 \$2" in
+  '-c import pytest') [ ! -e "$TEST_TMP/no-pytest" ]; exit ;;
+  '-m pytest') shift 2; PY_AS=python3 exec "$bin/pytest" "\$@" ;;
+esac
+echo "unexpected call: \$*" >&2
+exit 97
+SH
+  chmod +x "$bin/pytest" "$bin/python3"
+}
+
+# _py_file <path> <line>...: a test file for the stand-in; "=line" is copied as it is. A
+# "skip NAME" and an "xfail NAME" get the mark that writes them into the file.
+_py_file() {
+  local path="$TREE/$1" line; shift
+  mkdir -p "$(dirname "$path")"
+  for line in "$@"; do
+    case "$line" in
+      =*) printf '%s\n' "${line#=}" ;;
+      skip\ *|xfail\ *) printf '# %s\n@pytest.mark.%s(reason="later")\ndef %s(): pass\n' "$line" "${line%% *}" "${line#* }" ;;
+      *) printf '# %s\n' "$line" ;;
+    esac
+  done > "$path"
+}
+
+# _py_project [tier command]: a passing Python test; pytest is found on the PATH.
+_py_project() {
+  _py_runner
+  export PATH="$TEST_TMP/py/bin:$PATH"
+  # The runner gives its tests the PATH from before bats, where bats has one.
+  [ -z "${BATS_SAVED_PATH:-}" ] || export BATS_SAVED_PATH="$TEST_TMP/py/bin:$BATS_SAVED_PATH"
+  _py_file tests/test_sum.py 'pass test_adds' 'pass test_big[1-2]'
+  _commit python
+  _story '- `tests/test_sum.py`'
+  _config_js "${1:-pytest}"
+}
+
+# ---------- The local test run of the QA review ----------
+
+# _qa [extra args]: the call that the QA Tests page publishes.
+_qa() {
+  run bash "$RUNNER" --story-key "$KEY" --workdir "$OUT/qa" --config "$CONFIG" --context local \
+    --story-file "$STORY" --code-tree "$TREE" --require-story-scope "$@"
+}
+
+_qa_evidence() { printf '%s' "$OUT/qa/execution-evidence.json"; }
+
+# _qa_is <jq condition>: what the evidence of the QA run says.
+_qa_is() {
+  jq -e "$1" "$(_qa_evidence)" >/dev/null || { jq . "$(_qa_evidence)" >&2; return 1; }
+}
+
+_qa_gate() { # _qa_gate <verdict>
+  printf 'report\n' > "$OUT/qa/report.md"
+  run bash "$GATE" update --story "$KEY" --gate "QA Tests" --verdict "$1" \
+    --sha "$HEAD_X" --repo "$TREE" --report "$OUT/qa/report.md" --execution-evidence "$(_qa_evidence)"
+}
+
+_qa_passes() {
+  _qa; _exit_is 0 || return 1
+  _qa_gate PASSED; _exit_is 0 || return 1
+  grep -q '^| QA Tests | PASSED' "$STORY"
+}
+
+# _qa_row_refused [text]...: no PASSED from this evidence, and the row stays as it is.
+_qa_row_refused() {
+  local text
+  cp "$STORY" "$TEST_TMP/story.before"
+  _qa_gate PASSED; _exit_is 1 || return 1
+  cmp "$STORY" "$TEST_TMP/story.before" || return 1
+  for text in "$@"; do
+    [[ "$output" == *"$text"* ]] || { printf 'missing: %s\n%s\n' "$text" "$output" >&2; return 1; }
+  done
+}
+
+# _qa_refuses <text>...: exit 3, nothing ran, and the row takes no PASSED.
+_qa_refuses() {
+  local text said
+  _qa; _exit_is 3 || return 1
+  said="$output"
+  [ -z "$(ls "$RAN")" ] || { echo "something ran: $(ls "$RAN")" >&2; return 1; }
+  _qa_is '.skipped == true and .suites == []' || return 1
+  for text in "$@"; do
+    [[ "$said" == *"$text"* ]] || { printf 'missing: %s\n%s\n' "$text" "$said" >&2; return 1; }
+  done
+  _qa_row_refused
+}
