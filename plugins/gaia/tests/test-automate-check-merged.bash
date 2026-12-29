@@ -416,6 +416,10 @@ done
 root="\$(pwd -P)"
 if [ -n "\$config" ]; then root="\$(cd "\$(dirname "\$config")" && pwd -P)"; fi
 if grep -q '^# hang' "\$file"; then sleep 15; fi
+# Coverage from the settings: a report in the start folder, and a limit that is missed.
+if [ -f pytest.ini ] && grep -q -- '^[^#]*--cov=' pytest.ini; then
+  case " \$* " in *' --no-cov '*) ;; *) echo report > coverage.xml; exit 1 ;; esac
+fi
 if grep -q '^# no-report' "\$file"; then exit 0; fi
 up=""
 while [ "\${file#"\$root"/}" = "\$file" ] && [ "\$root" != / ]; do root="\$(dirname "\$root")" up="../\$up"; done

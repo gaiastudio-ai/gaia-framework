@@ -185,6 +185,15 @@ _whole_project_tier() { # _whole_project_tier <tier command> [extra tier line]
   _qa_passes
 }
 
+@test "qa run: evidence whose notes cannot be read backs no PASSED, and the reason is said" {
+  _js_project
+  _story '- `web/src/add.test.ts`'
+  _qa; _exit_is 0
+  jq '.diagnostics = "text"' "$(_qa_evidence)" > "$OUT/broken.json"
+  mv "$OUT/broken.json" "$(_qa_evidence)"
+  _qa_row_refused 'cannot be read'
+}
+
 # ---------- Module folder, build tags, time limit ----------
 
 @test "qa run: a Go test behind a build tag runs with its tag, and one that fails is seen" {
@@ -343,6 +352,20 @@ _qa_later() { # _qa_later <file> <name of its test>
     _qa_row_refused 'skipped by the run' test_b || { cat "$TREE/tests/test_run$n.py"; return 1; }
     n=$((n - 1))
   done
+}
+
+@test "pytest: coverage in the settings is turned off for the run and said" {
+  _py_project
+  printf '[pytest]\naddopts =\n    -q\n    --cov=src --cov-report=xml --cov-fail-under=80\n' > "$TREE/pytest.ini"
+  _commit coverage
+  _qa_passes
+  [ ! -e "$TREE/coverage.xml" ]
+  _qa_is 'any(.diagnostics[]; contains("coverage in pytest.ini"))'
+  # Without coverage there, the option is not given: pytest knows it only with its plugin.
+  printf '[pytest]\naddopts = -q\n# --cov=src\n' > "$TREE/pytest.ini"
+  _commit plain
+  _qa_passes
+  [[ "$(tail -1 "$RAN/py.log")" != *--no-cov* ]]
 }
 
 @test "pytest: the forms of the command that are followed" {

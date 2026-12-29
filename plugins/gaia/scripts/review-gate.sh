@@ -1345,7 +1345,8 @@ _assert_planned_tests_ran() {
     || die "proof-of-execution: refusing PASSED verdict for '$gate' — the per-file results of the execution evidence cannot be read. Capture the evidence again."
   # A suite of .bats files is checked per file elsewhere, with its macOS records.
   unproven="$(printf '%s\n' "$unproven" | sed -n 's/^of /no executed test of /p'
-    jq -r '(.diagnostics // [])[] | strings | select(startswith("skipped by the run"))' "$evidence")"
+    jq -r '(.diagnostics // [])[] | strings | select(startswith("skipped by the run"))' "$evidence" 2>/dev/null)" \
+    || die "proof-of-execution: refusing PASSED verdict for '$gate' — the notes (diagnostics) of the execution evidence cannot be read. Capture the evidence again."
   if [ -n "$unproven" ]; then
     printf '%s\n' "$unproven" | LC_ALL=C tr '\001-\010\013-\037\177' ' ' >&2
     die "proof-of-execution: refusing PASSED verdict for '$gate' — listed test file(s) have no executed test, or a test skipped itself in the run. The lines above name each one. Run the tests and capture the evidence again, or record verdict=UNVERIFIED."

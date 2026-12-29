@@ -2489,7 +2489,7 @@ _js_folder() {
 pick_runner() {
   local path="$1" folder fitting stack tier label command runner matches phys
   PICK_RUNNER="" PICK_FOLDER="." PICK_PROGRAM="" PICK_LIMIT="" PICK_SETTING="" PICK_SOURCE="" PICK_WHY=""
-  PICK_PACKAGE="" PICK_TAGS="" PICK_TESTS="" PICK_CONFIG="" PICK_START="" PICK_OPTIONS="" PICK_CALLS="" PICK_STEPS="" PICK_PASSED="" PICK_UNOWNED="" PICK_BARE="" PICK_NO_MODULE="" PICK_TAG_TIER="" PICK_OWNER="" PICK_PY_OPTIONS=""
+  PICK_PACKAGE="" PICK_TAGS="" PICK_TESTS="" PICK_CONFIG="" PICK_START="" PICK_OPTIONS="" PICK_CALLS="" PICK_STEPS="" PICK_PASSED="" PICK_UNOWNED="" PICK_BARE="" PICK_NO_MODULE="" PICK_TAG_TIER="" PICK_OWNER="" PICK_PY_OPTIONS="" PICK_NO_COV=""
   phys="$(cd "$CODE_TREE" && pwd -P)" || phys="$CODE_TREE"
   path="${path#"$CODE_TREE"/}"
   path="${path#"$phys"/}"
@@ -2656,10 +2656,10 @@ _pytest_settings() {
   done
 }
 
-# _pytest_testpaths FILE — the words of testpaths in a settings file, one per line.
-_pytest_testpaths() {
-  awk '
-    !on && /^[ \t]*testpaths[ \t]*=/ { on = 1; sub(/^[^=]*=/, ""); list = /^[ \t]*\[/; first = 1 }
+# _pytest_setting NAME FILE — the words of one setting in a settings file, one per line.
+_pytest_setting() {
+  awk -v name="$1" '
+    !on && $0 ~ "^[ \t]*" name "[ \t]*=" { on = 1; sub(/^[^=]*=/, ""); list = /^[ \t]*\[/; first = 1 }
     on {
       if (!first && !list && !/^[ \t]+[^ \t]/) exit
       first = 0
@@ -2669,7 +2669,7 @@ _pytest_testpaths() {
       n = split($0, word, " ")
       for (i = 1; i <= n; i++) print word[i]
       if (end) exit
-    }' "$1"
+    }' "$2"
 }
 
 # _pytest_program START WORD — the program that a test command names: found on the PATH, or
@@ -2745,7 +2745,7 @@ _pick_pytest() {
   if [ -n "$found" ]; then
     case "$found" in */*) common="${found%/*}" ;; *) common="." ;; esac
     # testpaths counts only without folders behind pytest, in the folder of the settings.
-    if [ "$paths" = "-" ] && [ "$common" = "$start" ] && names="$(_pytest_testpaths "$CODE_TREE/$found")" && [ -n "$names" ]; then
+    if [ "$paths" = "-" ] && [ "$common" = "$start" ] && names="$(_pytest_setting testpaths "$CODE_TREE/$found")" && [ -n "$names" ]; then
       holds=false
       while IFS= read -r word; do
         case "$word" in *[!A-Za-z0-9_./@:+-]*) holds=false; break ;; esac
@@ -2761,6 +2761,11 @@ _pick_pytest() {
     for word in python_files norecursedirs; do
       ! grep -qE "^[[:space:]]*${word}[[:space:]]*=" "$CODE_TREE/$found" || options="$options, $word in $found"
     done
+    # A report would change the checkout, and a limit for the whole project does not fit
+    # some files. The option exists only with the coverage plugin, which --cov needs too.
+    if _pytest_setting addopts "$CODE_TREE/$found" | grep -E -- '^--cov(=|$)' >/dev/null; then
+      PICK_NO_COV=true options="$options, coverage in $found"
+    fi
     options="${options#-, }"
   fi
   if ! PICK_PROGRAM="$(_pytest_program "$start" "$program")"; then
@@ -2881,13 +2886,13 @@ EOF
 # none) and path, separated by tabs. GO_PLAN gets one more line per Go file: tags, package, tests, host and
 # path, "-" for nothing. The host is the listed test file into whose run a file
 # without a test is compiled. GO_LEFT_OUT gets the options of go test that are not
-# passed on, PY_LEFT_OUT the same for pytest, STEPS_LEFT_OUT the parts of the test commands that are not run, and
+# passed on, PY_LEFT_OUT the same for pytest, PY_NO_COV the files whose settings turn coverage on, STEPS_LEFT_OUT the parts of the test commands that are not run, and
 # PASSED_OVER the settings that were passed over, one per line. UNOWNED_FILES gets the
 # files that no stack of the config owns, each behind a comma. BARE_FOLDERS, GO_NO_MODULE and GO_TAG_TIERS
 # collect PICK_BARE, PICK_NO_MODULE and PICK_TAG_TIER. Returns 1 with PICK_WHY for the first file that has none.
 plan_runners() {
   local path tags package tests host other_tags other_package other_tests other plan="" folder benchmarks
-  RUNNER_PLAN="" GO_PLAN="" GO_LEFT_OUT="" STEPS_LEFT_OUT="" PASSED_OVER="" UNOWNED_FILES="" BARE_FOLDERS="" GO_NO_MODULE="" GO_TAG_TIERS="" PY_LEFT_OUT=""
+  RUNNER_PLAN="" GO_PLAN="" GO_LEFT_OUT="" STEPS_LEFT_OUT="" PASSED_OVER="" UNOWNED_FILES="" BARE_FOLDERS="" GO_NO_MODULE="" GO_TAG_TIERS="" PY_LEFT_OUT="" PY_NO_COV=$'\n'
   while IFS= read -r path; do
     [ -n "$path" ] || continue
     pick_runner "$path" || return 1
@@ -2898,6 +2903,7 @@ plan_runners() {
     GO_NO_MODULE="$GO_NO_MODULE$PICK_NO_MODULE"
     [ -z "$PICK_STEPS" ] || STEPS_LEFT_OUT="$STEPS_LEFT_OUT$PICK_STEPS"$'\n'
     [ -z "$PICK_OPTIONS" ] || GO_LEFT_OUT="$GO_LEFT_OUT$PICK_OPTIONS"
+    [ -z "$PICK_NO_COV" ] || PY_NO_COV="$PY_NO_COV$path"$'\n'
     [ -z "$PICK_PY_OPTIONS" ] || PY_LEFT_OUT="$PY_LEFT_OUT$PICK_PY_OPTIONS"$'\n'
     [ "$PICK_RUNNER" != "go" ] \
       || GO_PLAN="$GO_PLAN${PICK_TAGS:--}"$'\t'"$PICK_PACKAGE"$'\t'"${PICK_TESTS:--}"$'\t-\t'"$path"$'\n'
@@ -3038,6 +3044,7 @@ EOF
         "$(_sh_quote "$CODE_TREE/$folder")" "$(_sh_quote "$2.coverage")" "$(_sh_quote "$program")"
       case "${program##*/}" in python*) printf ' -m pytest' ;; esac
       [ "$config" = "-" ] || printf ' -c %s' "$(_sh_quote "$config")"
+      [[ "$PY_NO_COV" != *$'\n'"$path"$'\n'* ]] || printf ' --no-cov'
       printf ' --junitxml=%s -o %s %s' "$(_sh_quote "$2")" "$(_sh_quote "cache_dir=$2.cache")" "$(_sh_quote "$(_physical_file "$path")")"
       return 0
     fi
