@@ -97,6 +97,14 @@ _tree_state() {
   git -C "$TREE" rev-parse HEAD
 }
 
+# _has <text>: the input holds the text. "grep -q" would end at the first match,
+# and the command before it could then fail with a broken pipe.
+_has() {
+  local input
+  input="$(cat)"
+  [[ "$input" == *"$1"* ]]
+}
+
 _exit_is() {
   [ "$status" -eq "$1" ] || { printf 'exit %s, expected %s: %s\n' "$status" "$1" "$output" >&2; return 1; }
 }
@@ -515,6 +523,9 @@ _runner() { # _runner <code tree> [extra args]
 # _js_runner <vitest|jest> [folder]: a stand-in in node_modules/.bin that writes
 # the JSON report format vitest and jest share. The lines of a test file say
 # what happens: "// pass NAME", "// fail NAME", "// skip NAME", "// load-error",
+# "// coverage" (the project always measures coverage: unless the caller turns it
+# off, a coverage folder is written and the runner ends with 1),
+# "// needs FILE WORD" (fails unless the first line of FILE is WORD),
 # "// no-entry", "// no-report", "// exit N" (after its results), "// killed"
 # (ends itself with KILL), "// hang" (goes on for 15 seconds, in a child that ignores TERM).
 _js_runner() {
@@ -532,9 +543,13 @@ if grep -q '^// hang' "\$file"; then
   (trap '' TERM; sh -c 'echo \$PPID' > "$RAN/child.pid"; for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do sleep 1; done) &
   wait
 fi
-awk -v file="\$file" '
+awk -v file="\$file" -v root="\$(cd "\$(dirname "\$0")/../../.." && pwd)" '
   /^\/\/ no-report/ { none = 1 }
   /^\/\/ no-entry/ { file = file ".other" }
+  /^\/\/ needs / {
+    word = ""; getline word < (root "/" \$3)
+    if (word != \$4) { bad = 1; list = list (list == "" ? "" : ",") "{\"fullName\":\"needs\",\"title\":\"needs\",\"status\":\"failed\"}" }
+  }
   /^\/\/ load-error/ { msg = "Failed to load url ./nope"; bad = 1 }
   /^\/\/ (pass|fail|skip) / {
     st = \$2 == "pass" ? "passed" : \$2 == "fail" ? "failed" : "skipped"
@@ -550,6 +565,12 @@ awk -v file="\$file" '
   }' "\$file" > "\$out"
 rc=\$?
 [ "\$rc" -ne 9 ] || { rm -f "\$out"; exit 0; }
+if grep -q '^// coverage' "\$file"; then
+  case " \$* " in
+    *" --coverage.enabled=false "*|*" --coverage=false "*) ;;
+    *) mkdir -p coverage; echo report > coverage/lcov.info; rc=1 ;;
+  esac
+fi
 # No line end: the first result must not be glued to this text.
 printf 'ok 1 a line that only looks like a result'
 want="\$(sed -n 's|^// exit ||p' "\$file")"
@@ -624,6 +645,22 @@ _pick() { # _pick <path> [code tree]
   [ "$(jq -r .head_sha "$(_evidence)")" = "$HEAD_X" ]
   _gate PASSED
   _exit_is 0
+}
+
+@test "check-merged: a project that always measures coverage gets a pass and a clean checkout" {
+  _js_project
+  _js_runner jest web
+  _js_file web/src/add.test.ts 'pass adds' coverage
+  printf 'coverage/\n' >> "$TREE/.gitignore"
+  _commit coverage
+  local runner
+  for runner in vitest jest; do
+    _config_js "npx $runner"
+    _check
+    _exit_is 0
+    [ ! -e "$TREE/web/coverage" ]
+    [ "$(jq -r '.suites[0] | "\(.name) \(.exit_code)"' "$(_evidence)")" = "$runner 0" ]
+  done
 }
 
 @test "check-merged: the test command of the owning stack wins over a tier" {
@@ -856,7 +893,7 @@ _text_file() {
   _check
   _exit_is 0
   for entry in $unclear; do
-    grep -F 'not run' "$(_report)" | grep -qF "$entry" || { echo "no note for $entry"; cat "$(_report)"; return 1; }
+    grep -F 'not run' "$(_report)" | _has "$entry" || { echo "no note for $entry"; cat "$(_report)"; return 1; }
   done
   for entry in $quiet; do
     ! grep -qF "$entry" "$(_report)" || { echo "note for $entry"; return 1; }
@@ -973,7 +1010,7 @@ _stopped_at_limit() {
   _check
   _exit_is 3
   ! grep -qF 'time limit reached' "$(_report)" || return 1
-  grep -F '**Result:**' "$(_report)" | grep -qF 'no test was executed of web/src/b.test.ts'
+  grep -F '**Result:**' "$(_report)" | _has 'no test was executed of web/src/b.test.ts'
   jq -e '.suites[0] | .timeout == false and .exit_code == 137 and .fail_count == 0' "$(_evidence)"
   _not_eligible
 }
@@ -1171,7 +1208,7 @@ _go_files() {
   # Module folder, tags and time limit of every run.
   [ "$(jq -c '[.suites[] | select(.name == "go") | .files[] | [.module_folder, .build_tags, .time_limit_seconds > 110, .time_limit_seconds > 800]] | sort' "$(_evidence)")" \
     = '[["api",[],true,false],["api",["integration"],true,true],["tools",[],true,false]]' ]
-  grep -F 'api/calc/store_test.go' "$(_report)" | grep -F 'module api' | grep -F 'tags integration' | grep -qF 'time limit'
+  grep -F 'api/calc/store_test.go' "$(_report)" | grep -F 'module api' | grep -F 'tags integration' | _has 'time limit'
   _gate PASSED
   _exit_is 0
 }
@@ -1289,13 +1326,15 @@ _go_files() {
 @test "check-merged: a Go test that skips itself for want of a container stops the pass, another skip is listed" {
   _go_project
   local text
-  for text in 'Docker is not running' 'postgres: connection refused' 'STORE_DSN not set' 'testcontainers: no provider'; do
+  for text in 'Docker is not running' 'TEST_DATABASE_URL not set' 'postgres: connection refused' 'STORE_DSN not set' 'testcontainers: no provider'; do
     _go_file api/calc/store_test.go '//go:build integration' 'TestStore|' "TestSkips|t.Skip(\"$text\")"
     _commit skip
     _story '- `api/calc/store_test.go`'
     _check
     _exit_is 3
-    [[ "$(_result)" == *'TestSkips'*"$text"*'api/calc/store_test.go'*'start the service'*'UNVERIFIED'* ]] || { _result; return 1; }
+    [ "$text" != 'TEST_DATABASE_URL not set' ] || [[ "$(_result)" == *'stopped by "TEST_DATABASE_URL"'* ]]
+    [ "$text" != 'STORE_DSN not set' ] || [[ "$(_result)" == *'stopped by "STORE_DSN"'* ]]
+    [[ "$(_result)" == *'TestSkips'*"$text"*'stopped by "'*'api/calc/store_test.go'*'start the service'*'UNVERIFIED'* ]] || { _result; return 1; }
     _not_eligible
   done
   _go_file api/calc/store_test.go '//go:build integration' 'TestStore|' 'TestSkips|t.SkipNow()'
@@ -1309,7 +1348,7 @@ _go_files() {
   _commit other
   _check
   _exit_is 0
-  grep -F 'TestSkips' "$(_report)" | grep -qF 'rounding is not decided yet'
+  grep -F 'TestSkips' "$(_report)" | _has 'rounding is not decided yet'
   _gate PASSED
   _exit_is 0
 }
@@ -1335,6 +1374,19 @@ _go_files() {
     _check
     _exit_is 3
     [[ "$(_result)" == *'later'*'web/src/add.test.ts'*'start the service'*'UNVERIFIED'* ]] || { _result; return 1; }
+    _not_eligible
+  done
+  # Beside a skip that is written into the file, one that is decided in the run
+  # still stops: the report does not say which of them was skipped.
+  local word
+  for word in "skipIf|it.skipIf(!process.env.DB)('x', () => {})" "runIf|describe.runIf(process.env.DB)('x', () => {})" \
+    "skip()|it('x', (ctx) => { if (!process.env.DB) ctx.skip() })" "skip()|it('x', ({ skip }) => { skip('no database') })" \
+    "it.skip|const maybe = process.env.DB ? it : it.skip"; do
+    _js_file web/src/add.test.ts 'pass adds' 'skip later' "=${word#*|}"
+    _commit "beside $word"
+    _check
+    _exit_is 3
+    [[ "$(_result)" == *'later'*"stopped by \"${word%%|*}\""*'into their own file'*'UNVERIFIED'* ]] || { _result; return 1; }
     _not_eligible
   done
   for line in "  it.skip('later', () => {})" "describe.skip('x', () => {" "test.concurrent.skip.each([1])('later', () => {})" "it.todo('later')" "xit('later', () => {})"; do
@@ -1440,7 +1492,7 @@ _go_files() {
   _story '- `api/calc/plain_test.go`' '- `api/calc/store_test.go`'
   _check
   _exit_is 2
-  grep -E '^not ok .*could not be built' "$(_report)" | grep -qF 'undefined: nope'
+  grep -E '^not ok .*could not be built' "$(_report)" | _has 'undefined: nope'
   _not_eligible
   _go_file api/calc/store_test.go '//go:build integration' 'TestStore|panic("boom")' 'TestAfter|'
   _commit panic
@@ -1539,6 +1591,254 @@ _go_files() {
   [ "$output" = "$(printf 'go\tapi\t900\ttest_execution.tier_1.command')" ]
 }
 
+# ---------- time used up between two .bats files ----------
+
+# _clock_jump: the clock of the check is 100 seconds ahead as soon as
+# tests/listed.bats has run, so the time is used up between two files.
+_clock_jump() {
+  local perl; perl="$(command -v perl)"
+  mkdir -p "$TEST_TMP/clock"
+  { printf '#!/bin/sh\n'
+    printf 'case "$*" in *"printf \\"%%.6f\\", Time::HiRes::time()"*)\n'
+    printf '  [ ! -e "%s/listed" ] || exec "%s" -MTime::HiRes -e '"'"'printf "%%.6f", Time::HiRes::time() + 100'"'"' ;;\nesac\n' "$RAN" "$perl"
+    printf 'exec "%s" "$@"\n' "$perl"; } > "$TEST_TMP/clock/perl"
+  chmod +x "$TEST_TMP/clock/perl"
+}
+
+@test "check-merged: a .bats file that was never started because the time was used up is not a pass" {
+  _bats_file never "touch '$RAN/never'"
+  _commit never
+  _story '- `tests/listed.bats`' '- `tests/never.bats`'
+  _clock_jump
+  PATH="$TEST_TMP/clock:$PATH" _check
+  _exit_is 3
+  [ -e "$RAN/listed" ]
+  [ ! -e "$RAN/never" ]
+  [[ "$output" != *'TESTS PASSED'* ]]
+  local result; result="$(grep -F '**Result:**' "$(_report)")"
+  [[ "$result" == *'time limit reached'*'test_execution.tier_1.timeout_seconds'*'tests/never.bats'* ]]
+  [[ "$result" != *'tests/listed.bats'* ]]
+  [[ "$result" != *'failed'* ]]
+  _not_eligible
+}
+
+@test "check-merged: a failed .bats test stays a failed test when a later file was never started" {
+  _bats_file listed "touch '$RAN/listed'; false"
+  _bats_file never "touch '$RAN/never'"
+  _commit red
+  _story '- `tests/listed.bats`' '- `tests/never.bats`'
+  _clock_jump
+  PATH="$TEST_TMP/clock:$PATH" _check
+  _exit_is 2
+  [ ! -e "$RAN/never" ]
+  grep -qF 'TESTS FAILED: at least one listed test failed' "$(_report)"
+  _not_eligible
+}
+
+@test "check-merged: a .bats file that was stopped at the limit stays a failed check when a later file was never started" {
+  _bats_file listed 'sleep 5'
+  _bats_file never "touch '$RAN/never'"
+  _commit slow
+  _story '- `tests/listed.bats`' '- `tests/never.bats`'
+  sed 's/timeout_seconds: 60/timeout_seconds: 1/' "$CONFIG" > "$TEST_TMP/short.yaml"
+  _check --config "$TEST_TMP/short.yaml"
+  _exit_is 2
+  [ ! -e "$RAN/never" ]
+  grep -qF 'TESTS FAILED: at least one listed test failed' "$(_report)"
+  _not_eligible
+}
+
+# ---------- before and after merge, tests of other stories ----------
+
+# _checkout <commit>: a clean checkout of that commit in a folder of its own,
+# with the runner of the web folder installed, as a reviewer makes one.
+_checkout() {
+  local dir="$TEST_TMP/checkout-$1"
+  if [ ! -d "$dir" ]; then
+    git -C "$REPO" worktree add -q --detach "$dir" "$1"
+  fi
+  TREE="$dir"
+  HEAD_X="$(git -C "$TREE" rev-parse HEAD)"
+  [ ! -e "$TREE/web/package.json" ] || _js_runner vitest web
+}
+
+# _merge_story <branch>: a squash merge, so that the merged commit is another one.
+_merge_story() {
+  git -C "$REPO" checkout -q main
+  git -C "$REPO" merge -q --squash "$1" >/dev/null
+  git -C "$REPO" commit -qm "merge $1"
+}
+
+# _new_rows: the story file as it is before a review.
+_new_rows() { _story "${LISTED[@]}"; }
+
+_row_of() { awk -F'|' -v gate=" $1 " '$2 == gate { gsub(/ /, "", $3); print $3 }' "$STORY"; }
+
+_record() { # _record <gate>
+  run bash "$GATE" update --story "$KEY" --gate "$1" --verdict PASSED --sha "$HEAD_X" \
+    --repo "$TREE" --report "$(_report)" --execution-evidence "$(_evidence)"
+}
+
+# Both rows are recorded as PASSED for exactly the checked commit.
+_both_rows_pass() {
+  _new_rows
+  _check
+  _exit_is 0 || return 1
+  [ "$(jq -r .head_sha "$(_evidence)")" = "$HEAD_X" ] || return 1
+  local gate
+  for gate in 'Test Automation' 'Test Review'; do
+    _record "$gate"
+    _exit_is 0 || return 1
+    grep -F "| $gate | PASSED |" "$STORY" | _has "| $HEAD_X |" || return 1
+  done
+}
+
+# Neither row can be recorded as PASSED. For the last try the Test Automation row
+# is a PASSED of this commit, written by hand, so that Test Review is refused
+# because of the evidence.
+_both_rows_refused() { # _both_rows_refused <exit code of the check>
+  _new_rows
+  _check
+  _exit_is "$1" || return 1
+  _record 'Test Automation'
+  _exit_is 1 || return 1
+  [ "$(_row_of 'Test Automation')" = UNVERIFIED ] || return 1
+  sed -e 's/^| Review | Status | Report |.*/| Review | Status | Report | Reviewed SHA |/' -e 's/^|---|---|---|.*/|---|---|---|---|/' \
+    -e "s/^\(| [A-Z][A-Za-z ]* | UNVERIFIED | — |\).*/\1 absent |/" \
+    -e "s/^| Test Automation |.*/| Test Automation | PASSED | report.md | $HEAD_X |/" "$STORY" > "$TEST_TMP/by-hand"
+  cp "$TEST_TMP/by-hand" "$STORY"
+  _record 'Test Review'
+  _exit_is 1 || return 1
+  [[ "$output" == *evidence* ]] || { printf '%s\n' "$output" >&2; return 1; }
+  [ "$(_row_of 'Test Review')" = UNVERIFIED ]
+}
+
+# _repo: a repository with a Go module and a web folder, on branch main.
+_repo() {
+  _js_project
+  _go_project
+  printf 'package calc\n\nfunc Add(a, b int) int { return a + b }\n' > "$TREE/api/calc/calc.go"
+  _config_js 'bats tests && npx vitest run && go test -tags=integration ./...'
+  _commit project
+  REPO="$TREE"
+  git -C "$REPO" branch -M main
+}
+
+# _before_and_after <go|ts>: a story with a new test, checked at its branch
+# commit and at the merged commit; green, then red, then not run.
+_before_and_after() {
+  _repo
+  local state file commit branch
+  for state in green red skipped; do
+    git -C "$REPO" checkout -q -b "story-$1-$state" main
+    TREE="$REPO"
+    case "$1" in go) file="api/calc/${state}_test.go" ;; *) file="web/src/$state.test.ts" ;; esac
+    case "$1:$state" in
+      go:green)   _go_file "$file" '//go:build integration' 'TestNew|if Add(1, 2) != 3 { t.Fatal("sum") }' ;;
+      go:red)     _go_file "$file" '//go:build integration' 'TestRed|t.Fatal("broken")' ;;
+      go:skipped) _go_file "$file" '//go:build integration' 'TestSkipped|t.Skip("later")' ;;
+      ts:green)   _js_file "$file" 'pass new' ;;
+      ts:red)     _js_file "$file" 'pass new' 'fail broken' ;;
+      ts:skipped) _js_file "$file" 'skip later' ;;
+    esac
+    _commit "$state"
+    branch="$HEAD_X"
+    _merge_story "story-$1-$state"
+    LISTED=("- \`$file\`")
+    for commit in "$branch" "$(git -C "$REPO" rev-parse main)"; do
+      _checkout "$commit"
+      case "$state" in
+        green) _both_rows_pass ;;
+        red) _both_rows_refused 2 ;;
+        skipped) _both_rows_refused 3 ;;
+      esac || { echo "$state at $commit" >&2; return 1; }
+    done
+  done
+}
+
+@test "check-merged: a Go story can record both rows before and after its merge, and neither when a test failed or did not run" {
+  _before_and_after go
+}
+
+@test "check-merged: a TypeScript story can record both rows before and after its merge, and neither when a test failed or did not run" {
+  _before_and_after ts
+}
+
+@test "check-merged: a story whose only listed test is an unchanged file records both rows before and after its merge" {
+  _repo
+  git -C "$REPO" checkout -q -b story main
+  printf 'package calc\n\nfunc Add(a, b int) int { return b + a }\n' > "$TREE/api/calc/calc.go"
+  _commit story
+  local branch="$HEAD_X" file commit
+  _merge_story story
+  for file in tests/listed.bats web/src/add.test.ts api/calc/store_test.go; do
+    [ -z "$(git -C "$REPO" diff --name-only main~1 main -- "$file")" ]
+    LISTED=('- `api/calc/calc.go`' "- \`$file\` (run, not changed)")
+    for commit in "$branch" "$(git -C "$REPO" rev-parse main)"; do
+      _checkout "$commit"
+      _both_rows_pass || { echo "$file at $commit" >&2; return 1; }
+      jq -e --arg f "/$file" '[.suites[].files[].file] | length == 1 and (.[0] | endswith($f))' "$(_evidence)"
+    done
+  done
+}
+
+# _product <Go expression> <word>: the product code of both languages.
+_product() {
+  printf 'package calc\n\nfunc Add(a, b int) int { return %s }\n' "$1" > "$TREE/api/calc/calc.go"
+  printf '%s\n' "$2" > "$TREE/web/src/add.ts"
+}
+
+# The key of another story, put together here because it is made up.
+OTHER="E$((2))-S$((7))"
+
+# _later_test <file> <with-fix|alone>: the story of this test merges first, then
+# another story brings the missing test, whose name holds that story's key.
+_later_test() {
+  local own other="$OTHER" file="$1" name="TestE2S7_${2%%-*}"
+  TREE="$REPO"
+  if [ "$2" = with-fix ]; then _product 'a - b' broken; else _product '0 + a + b' fixed; fi
+  _commit "merge story"
+  own="$HEAD_X"
+  case "$file" in
+    *.go) _go_file "$file" - "$name|"'if Add(1, 2) != 3 { t.Fatal("sum") }' ;;
+    *) _js_file "$file" "pass $other adds" 'needs web/src/add.ts fixed' ;;
+  esac
+  LISTED=('- `api/calc/calc.go`' "- \`$file\` (run, not changed)")
+  if [ "$2" = with-fix ]; then
+    # Without the fix that comes with it the test fails.
+    _commit "test without the fix"
+    _checkout "$HEAD_X"
+    _both_rows_refused 2 || return 1
+    grep -qE "^not ok .*($name|needs)\$" "$(_report)" || { cat "$(_report)" >&2; return 1; }
+    TREE="$REPO"
+    git -C "$TREE" reset -q --soft "$own"
+    _product 'a + b' fixed
+  fi
+  _commit "merge $other"
+  _checkout "$HEAD_X"
+  _both_rows_pass || return 1
+  jq -e --arg f "/$file" '[.suites[].files[]] | length == 1 and (.[0].file | endswith($f))
+    and .[0].part_of_run == true and .[0].pass_count == 1 and .[0].fail_count == 0' "$(_evidence)" || return 1
+  # At the commit of the story itself the file does not exist.
+  mv "$RAN" "$TEST_TMP/ran-$own"; mkdir "$RAN"
+  _checkout "$own"
+  _new_rows
+  _refuses "$file" || return 1
+  [ -z "$(ls "$RAN")" ] || { echo "something ran: $(ls "$RAN")" >&2; return 1; }
+}
+
+@test "check-merged: a Go test that came in with another story counts at that commit and is refused at the story's own" {
+  _repo
+  _later_test api/calc/e2_s7_sum_test.go alone
+  _later_test api/calc/e2_s7_diff_test.go with-fix
+}
+
+@test "check-merged: a TypeScript test that came in with another story counts at that commit and is refused at the story's own" {
+  _repo
+  _later_test "web/src/$OTHER-sum.test.ts" alone
+  _later_test "web/src/$OTHER-diff.test.ts" with-fix
+}
+
 # ---------- documentation ----------
 
 @test "docs: the skill and the command page describe the mode and the commit rule" {
@@ -1557,10 +1857,12 @@ _go_files() {
   local doc
   for doc in "$SCRIPTS_DIR/../skills/gaia-test-automate/SKILL.md" "$SCRIPTS_DIR/../../../documentation/commands/gaia-test-automate.html"; do
     grep -qF 'Time limit of the check.' "$doc"
-    grep -F 'Time limit of the check.' "$doc" | grep -F 'timeout_seconds' | grep -F '300' | grep -qF 'container'
-    grep -F 'Files of an unknown kind.' "$doc" | grep -F '_test' | grep -qF 'note'
-    grep -F 'Tried with real programs.' "$doc" | grep -F 'vitest 2.1.9' | grep -qF 'jest'
-    grep -F 'Go tests.' "$doc" | grep -F 'go.mod' | grep -F 'build' | grep -F 'go mod download' | grep -qF 'Benchmarks'
-    grep -F 'Skipped tests.' "$doc" | grep -F '.skip' | grep -F 'container' | grep -qF 'UNVERIFIED'
+    grep -F 'Time limit of the check.' "$doc" | grep -F 'timeout_seconds' | grep -F '300' | _has 'container'
+    grep -F 'Files of an unknown kind.' "$doc" | grep -F '_test' | _has 'note'
+    grep -F 'Tried with real programs.' "$doc" | grep -F 'vitest 2.1.9' | _has 'jest'
+    grep -F 'Go tests.' "$doc" | grep -F 'go.mod' | grep -F 'build' | grep -F 'go mod download' | _has 'Benchmarks'
+    grep -F 'Skipped tests.' "$doc" | grep -F '.skip' | grep -F 'container' | grep -F 'their own file' | _has 'UNVERIFIED'
+    grep -F 'Any commit of the story.' "$doc" | grep -F 'before' | _has 'clean checkout'
+    grep -F 'Existing tests are enough.' "$doc" | grep -F '(run, not changed)' | grep -F 'another story' | _has 'refused'
   done
 }

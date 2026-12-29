@@ -1927,7 +1927,9 @@ _physical_file() { printf '%s/%s' "$(cd "$(dirname "$1")" && pwd -P)" "${1##*/}"
 # time that is left and ten seconds more: its own limit of 10 minutes must not end
 # a longer run, and the limit of this script comes first. CI=true and --ci keep
 # the runner from writing snapshots, --cache=false from writing below
-# node_modules: the check must not change the checkout.
+# node_modules: the check must not change the checkout. Coverage is off: its report
+# would be written into the checkout, and a limit for the whole project fails
+# when only the listed files run.
 planned_command() {
   local runner limit setting folder program path
   while IFS=$'\t' read -r runner limit setting folder program path; do
@@ -1944,8 +1946,8 @@ EOF
     fi
     printf 'cd %s && CI=true %s' "$(_sh_quote "$CODE_TREE/$folder")" "$(_sh_quote "$program")"
     case "$runner" in
-      vitest) printf ' run --reporter=json --outputFile=%s --cache=false %s' "$(_sh_quote "$2")" "$(_sh_quote "$(_physical_file "$path")")" ;;
-      jest) printf ' --ci --json --outputFile=%s --runTestsByPath %s' "$(_sh_quote "$2")" "$(_sh_quote "$(_physical_file "$path")")" ;;
+      vitest) printf ' run --reporter=json --outputFile=%s --cache=false --coverage.enabled=false %s' "$(_sh_quote "$2")" "$(_sh_quote "$(_physical_file "$path")")" ;;
+      jest) printf ' --ci --json --coverage=false --outputFile=%s --runTestsByPath %s' "$(_sh_quote "$2")" "$(_sh_quote "$(_physical_file "$path")")" ;;
     esac
     return 0
   done <<EOF
@@ -2057,15 +2059,37 @@ _VARIABLE_NAME='(^|[^A-Za-z0-9_])[A-Z][A-Z0-9]*_[A-Z0-9_]*[A-Z0-9]([^A-Za-z0-9_]
 # A skip that is written into a TypeScript or JavaScript file: the call stands at
 # the start of its line. "db ? it : it.skip" and skipIf are decided in the run.
 _WRITTEN_SKIP='^[[:space:]]*((it|test|describe|suite)(\.[A-Za-z]+)*\.(skip|todo)|xit|xtest|xdescribe)(\.[A-Za-z]+)*[[:space:]]*[(<`]'
+# The start of any skip of a test or a group, and what is left of a skip that is
+# decided in the run once those are taken out: skipIf, runIf, a skip() call inside
+# a test, or a skip that is handed on ("db ? it : it.skip").
+_SKIP_CALL='(it|test|describe|suite)(\.[A-Za-z]+)*\.(skip|todo)(\.[A-Za-z]+)*[[:space:]]*[(<`]'
+_RUN_SKIP='(it|test|describe|suite)(\.[A-Za-z]+)*\.(skip|todo)([^A-Za-z0-9_$]|$)|(^|[^A-Za-z0-9_$])(skipIf|runIf|skip[[:space:]]*\()'
 
 # _skip_from_run RUNNER PATH TEXT — whether a skipped test skipped itself in the
 # run, so that nothing is proven, and not because the file says so on purpose.
+# Sets _SKIP_WORD to the word that decided it. The report of vitest and jest does
+# not say which skip a test had, so one conditional skip in a file is enough.
 _skip_from_run() {
+  local found
   if [ "$1" = "go" ]; then
-    grep -qiE -- "$_MISSING_SERVICE" <<<"$3" || grep -qE -- "$_VARIABLE_NAME" <<<"$3"
-  elif grep -qE -- "$_WRITTEN_SKIP" "$2"; then
-    return 1
+    # The name of a variable first: it says more than a word inside it.
+    found="$(grep -oE -- "$_VARIABLE_NAME" <<<"$3" | sed 's/^[^A-Za-z0-9_]//; s/[^A-Za-z0-9_]$//')" || found=""
+    [ -n "$found" ] || found="$(grep -oiE -- "$_MISSING_SERVICE" <<<"$3")" || found=""
+    [ -n "$found" ] || return 1
+    _SKIP_WORD="${found%%$'\n'*}"
+    return 0
   fi
+  found="$(sed -E "s/$_SKIP_CALL/ /g" "$2" | grep -oE -- "$_RUN_SKIP")" || found=""
+  found="${found%%$'\n'*}"
+  case "$found" in
+    *skipIf) _SKIP_WORD="skipIf" ;;
+    *runIf)  _SKIP_WORD="runIf" ;;
+    *\()     _SKIP_WORD="skip()" ;;
+    ?*)      _SKIP_WORD="${found%[!A-Za-z0-9_$]}" ;;
+    *)
+      ! grep -qE -- "$_WRITTEN_SKIP" "$2" || return 1
+      _SKIP_WORD="no .skip or .todo at the start of a line" ;;
+  esac
 }
 
 if [ -n "$PICK_ARG" ]; then
@@ -2621,7 +2645,7 @@ run_per_file() {
   _pf_budget="$_rpf_to"
   _pf_total_pass=0 _pf_total_fail=0 _pf_total_skip=0 _pf_total_exit=0
   _pf_total_dur=0 _pf_total_timeout=false
-  _pf_files_json="" _pf_unfinished="" _pf_setting="${SUITE_SETTING:-}" _pf_go="" _pf_parts=""
+  _pf_files_json="" _pf_never="" _pf_unfinished="" _pf_setting="${SUITE_SETTING:-}" _pf_go="" _pf_parts=""
   [ "$_rpf_runner" != "go" ] || _pf_setting=""
   _pf_budget_start="$(perl -MTime::HiRes -e 'printf "%.6f", Time::HiRes::time()' 2>/dev/null || date +%s)"
   while IFS= read -r _pf_path; do
@@ -2654,6 +2678,7 @@ run_per_file() {
     if [ "$_pf_remain" -le 0 ]; then
       # Budget exhausted: record as timed out without running.
       _pf_total_timeout=true
+      _pf_never="${_pf_never:+$_pf_never, }$_pf_shown"
       if [ -n "$RUNNER_PLAN" ]; then
         # Without this, a last file that ended in time would leave exit code 0.
         _pf_total_exit=124 _pf_part=',"part_of_run":false'
@@ -2717,7 +2742,7 @@ run_per_file() {
                 _pf_reason="${_pf_name#*\# [sS][kK][iI][pP]}"
                 _pf_reason="${_pf_reason# }"
                 if [ "$_rpf_runner" != "bats" ] && _skip_from_run "$_rpf_runner" "$_pf_path" "$_pf_reason"; then
-                  _pf_self_skipped="${_pf_self_skipped:+$_pf_self_skipped, }$_pf_dname ($_pf_reason)"
+                  _pf_self_skipped="${_pf_self_skipped:+$_pf_self_skipped, }$_pf_dname ($_pf_reason), stopped by \"$_SKIP_WORD\""
                 fi
                 [ -z "$_pf_skipped_json" ] || _pf_skipped_json="${_pf_skipped_json},"
                 _pf_skipped_json="${_pf_skipped_json}{\"name\":$(json_str "$_pf_dname"),\"reason\":$(json_str "$_pf_reason")}"
@@ -2737,7 +2762,7 @@ run_per_file() {
     fi
     if [ -n "$_pf_self_skipped" ]; then
       _pf_hint="or record verdict=UNVERIFIED"
-      [ "$_rpf_runner" = "go" ] || _pf_hint="$_pf_hint; a skip on purpose is written into the file with .skip or .todo"
+      [ "$_rpf_runner" = "go" ] || _pf_hint="put the conditional tests into their own file, $_pf_hint; a skip on purpose is written into the file with .skip or .todo"
       _record_diagnostic "skipped by the run: $_pf_self_skipped of $_pf_shown; start the service it needs and run the check again, $_pf_hint"
     fi
     # A file without a test: newer bats ends with 1 for it, older bats with 0.
@@ -2778,6 +2803,13 @@ run_per_file() {
 $_SCOPED_FILE_PATHS
 EOF
   _note_limit "$_rpf_runner"
+  if [ -z "$RUNNER_PLAN" ] && [ -n "$_pf_never" ] && [ "$_pf_total_exit" -eq 0 ]; then
+    # Every .bats file that was started ended well, but the time was used up
+    # before the others: without this the suite would look like a pass.
+    _pf_total_exit=124
+    [ "$_rpf_required" = "false" ] \
+      || _record_diagnostic "time limit reached: the $_pf_budget seconds of test_execution.$_rpf_tier.timeout_seconds were used up; not started: $_pf_never; when these tests need longer, raise timeout_seconds in that tier, and run the check again"
+  fi
   _PF_SUITE_JSON="$(printf '{"name":%s,"command":%s,"exit_code":%s,"duration_seconds":%s,"pass_count":%s,"fail_count":%s,"skip_count":%s,"timeout":%s,"required":%s,"files":[%s]}' \
     "$(json_str "$_rpf_tier")" \
     "$(json_str "$_rpf_cmd")" \

@@ -205,12 +205,11 @@ fi
 # the run. Then only a result line of a test is a failed test: a reached time
 # limit or an exit code alone has its own message.
 _cm_planned="$(jq -r '[.suites[].files[]? | has("part_of_run")] | any' "$_cm_ran" 2>/dev/null)" || _cm_planned=false
-_cm_limit="" _cm_self_skipped=""
+_cm_self_skipped=""
+_cm_limit="$(jq -r '[(.diagnostics // [])[] | select(startswith("time limit reached"))] | join("; ")' "$_cm_ran" 2>/dev/null)" || _cm_limit=""
 if [ "$_cm_planned" = "true" ]; then
   _cm_none_ran=false
   _cm_fail="$(grep -cE '^not ok [0-9]+' "$WORK/run/qa-tier-output-$HEAD_SHA.log")" || _cm_fail="${_cm_fail:-0}"
-  _cm_limit="$(jq -r '[.diagnostics[] | select(startswith("time limit reached"))] | join("; ")' "$_cm_ran")" \
-    || _cm_limit="the evidence cannot be read"
   _cm_self_skipped="$(jq -r '[.diagnostics[] | select(startswith("skipped by the run"))] | join("; ")' "$_cm_ran")" \
     || _cm_self_skipped="the evidence cannot be read"
 fi
@@ -242,7 +241,7 @@ elif [ "$_cm_named" != "$HEAD_SHA" ]; then
   RESULT="NO EVIDENCE" REASON="the test runner did not name commit $HEAD_SHA in its evidence"
 elif [ "$_cm_none_ran" = "true" ]; then
   RESULT="NO EVIDENCE" REASON="no test was executed (the test command ended with exit code $_cm_exit)"
-elif [ "$_cm_fail" -gt 0 ] || { [ "$_cm_nonzero" = "true" ] && [ "$_cm_planned" != "true" ]; }; then
+elif [ "$_cm_fail" -gt 0 ] || { [ "$_cm_nonzero" = "true" ] && [ "$_cm_planned" != "true" ] && [ -z "$_cm_limit" ]; }; then
   RESULT="TESTS FAILED" REASON="at least one listed test failed${_cm_limit:+; $_cm_limit}"
 elif [ -n "$_cm_limit" ]; then
   RESULT="NO EVIDENCE" REASON="$_cm_limit"
