@@ -151,6 +151,7 @@ _whole_project_tier() { # _whole_project_tier <tier command> [extra tier line]
   _py_project
   printf 'x\n' | tee "$TREE/src/sum.py" > "$TREE/src/calc.py"
   _py_file tests/fixtures/app/test_sum.py 'pass test_fixture'
+  printf '[pytest]\naddopts = --ignore=tests/fixtures --import-mode=importlib\n' > "$TREE/pytest.ini"
   _commit one
   _story '- `src/sum.py`'
   _qa_passes
@@ -313,7 +314,7 @@ _qa_limit_go() {
 
 _qa_limit_py() {
   _py_project
-  _py_file tests/test_slow.py 'hang' 'pass test_slow'
+  _py_file tests/test_slow.py '=def test_slow(): time.sleep(15)'
   _commit slow
   sed 's/timeout_seconds: 60/timeout_seconds: 2/' "$CONFIG" > "$CONFIG.new"; mv "$CONFIG.new" "$CONFIG"
   _story '- `tests/test_slow.py`'
@@ -384,85 +385,111 @@ _qa_later() { # _qa_later <file> <name of its test>
   _gate PASSED; _exit_is 0
 }
 
-@test "pytest: failures, load errors, empty files and unusable reports back no PASSED" {
+@test "pytest: only the tests of the listed file run, in the project's own call" {
+  _py_project 'pytest tests'
+  _py_file tests/test_other.py "=def test_o(): open('$RAN/other', 'w')"
+  _py_file tests/test_red.py 'fail test_r'
+  _commit others
+  _qa_passes
+  [ ! -e "$RAN/other" ]
+  _qa_is '.suites[0].command == "(cd . && pytest tests)" and (.suites[0].files | length) == 1'
+  [[ "$(cat "$RAN/py.log")" == *' tests|'* && "$(cat "$RAN/py.log")" != *test_sum* ]]
+}
+
+@test "pytest: failures, load errors, empty files and runs without an end back no PASSED" {
   _py_project
-  _py_file tests/test_red.py 'pass test_a' 'fail test_b < & "c"'
-  _py_file tests/test_load.py 'error'
-  _py_file tests/test_empty.py '=x = 1'
-  _py_file tests/test_none.py 'no-report'
-  _py_file tests/test_cut.py 'pass test_a' 'pass test_b' 'cut'
-  _py_file tests/test_wrong.py 'pass test_a' 'other-file'
-  _py_file tests/test_exit.py 'pass test_a' 'exit 1'
-  _commit results
-  local name
-  for name in red load empty none cut wrong exit; do
-    _story '- `tests/test_sum.py`' "- \`tests/test_$name.py\`"
+  _py_file tests/more/test_a.py 'pass test_a'
+  _commit more
+  local name line want
+  while IFS='|' read -r name line want; do
+    rm -f "$TREE"/tests/test_x_*.py
+    _py_file "tests/test_x_$name.py" 'pass test_a' "$line"
+    [ "$name" != empty ] || _py_file tests/test_x_empty.py '=x = 1'
+    _commit "$name"
+    _story '- `tests/test_sum.py`' "- \`tests/test_x_$name.py\`"
     _qa; _exit_is 0 || return 1
-    case "$name" in
-      red) _qa_is '.suites[0].fail_count == 1 and .suites[0].pass_count == 3' ;;
-      load) _qa_is '.suites[0].fail_count == 1' ;;
-      exit) _qa_is 'any(.diagnostics[]; contains("ended with exit code 1") and contains("tests/test_exit.py"))' ;;
-      *) _qa_is '[.suites[0].files[].part_of_run] == [true, false]' ;;
-    esac || { echo "$name"; return 1; }
+    _qa_is "$want" || { echo "$name"; return 1; }
     _qa_row_refused || { echo "$name"; return 1; }
-  done
-  _story '- `tests/test_red.py`'
+  done <<'EOF'
+red|fail test_b[< & "c"]|.suites[0].fail_count == 1 and .suites[0].pass_count == 3
+load|=import not_there|.suites[0].fail_count == 4 and .suites[0].pass_count == 0
+empty||[.suites[0].files[].part_of_run] == [true, false] and any(.diagnostics[]; contains("collects no test from") and contains("test_x_empty.py"))
+gone|=def test_b(): os._exit(0)|[.suites[0].files[].part_of_run] == [true, false]
+exit|=import atexit; atexit.register(os._exit, 1)|any(.diagnostics[]; contains("ended with exit code 1") and contains("tests/test_x_exit.py"))
+EOF
+  _py_file tests/test_x_red.py 'fail test_b[< & "c"]'
+  _commit red
+  _story '- `tests/test_x_red.py`'
   _check; _exit_is 2
-  grep -qF 'test_b < & "c"' "$(_report)"
+  grep -qF 'test_b[< & "c"]' "$(_report)"
 }
 
 @test "pytest: a skip counts as intended only when a mark right above that test writes it into the file" {
   _py_project
-  _py_file tests/test_marks.py 'pass test_a' 'skip test_later' 'xfail test_known' '=@unittest.skip("later")' '=class TestLater:' \
-    '=    @staticmethod' '=    def test_one(): pass' '=    class Inner: pass' 'in TestLater' '=# skip test_one' 'in TestMixed' '=# skip test_two[a-b]' '=class TestMixed:' \
-    '=    @pytest.mark.skip(' '=        reason="later (see 7)",' '=    )' '=    @other' '=    # why' '=    def test_two(self): pass'
-  _py_file tests/test_short.py 'pass test_a' '=from pytest import fixture, mark' '=# skip test_b' '=@mark.skip(reason="later")' '=def test_b(): pass' '=def skip(n): return n'
+  _py_file tests/test_marks.py 'pass test_a[x # skip y]' 'skip test_later' 'xfail test_known' '=other = lambda f: f' '=@unittest.skip("later")' '=class TestLater(unittest.TestCase):' \
+    '=    def test_one(self): pass' '=    class Inner: pass' '=class TestMixed:' \
+    '=    @pytest.mark.skip(' '=        reason="later (see 7), not \"now\"",' '=    )  # until then' '=    @other' '=    # why' '=    @pytest.mark.parametrize("p", ["a-b"])' '=    def test_two(self, p): pass'
+  _py_file tests/test_short.py 'pass test_a' '=from pytest import fixture, mark' '=@mark.skip(reason="later :) if ever")' '=def test_b(): pass' \
+    '=@mark.skip  # later' '=def test_c(): pass' '=@mark.xfail(reason="bug", strict=False)' '=def test_d(): assert 0' '=def skip(n): return n'
   _commit marks
   _story '- `tests/test_marks.py`' '- `tests/test_short.py`'
   _qa_passes
   _qa_is '.suites[0].files[0].skip_count == 4 and any(.suites[0].files[0].skipped_tests[]; .name == "TestLater.test_one")
-    and .suites[0].files[0].skipped_tests[0].reason == "not \"now\""'
+    and any(.suites[0].files[0].skipped_tests[]; .name == "TestMixed.test_two[a-b]" and .reason == "later (see 7), not \"now\"")'
   # One for each other way: the file always holds a written skip of another test too.
-  local n=0 kind text
-  while IFS='|' read -r kind text; do
+  local n=0 text
+  while IFS= read -r text; do
     n=$((n + 1))
-    printf '# pass test_a\n# %b test_b\n@pytest.mark.skip\ndef test_c(): pass\n%b\n' "$kind" "$text" > "$TREE/tests/test_run$n.py"
+    { printf 'import pytest, unittest\nfrom pytest import skip as leave\nno_db = True\nkeep = lambda f: f\nneeds_db = pytest.mark.skipif(no_db, reason="x")\n'
+      printf '@pytest.fixture\ndef db(): pytest.skip("no db")\ndef test_a(): pass\n@pytest.mark.skip\ndef test_c(): pass\n%b\n' "$text"; } > "$TREE/tests/test_run$n.py"
   done <<'EOF'
-skip|def test_b(db): pass
-skip|@needs_db\ndef test_b(): pass
-skip|def test_b(): leave("no db")
-skip|if True:\n    @pytest.mark.skip\n    def test_b(): pass
-skip|@pytest.mark.skip\ndef test_b(): pass\ndef test_b(db): pass
-skip|@pytest.mark.skipif(no_db, reason="x")\ndef test_b(): pass
-skip|@pytest.mark.xfail(reason="bug")\ndef test_b(): pytest.skip("no db")
-skip|@pytest.mark.skip\nx = 1\ndef test_b(): pass
-skip|class TestB:\n    @pytest.mark.skip\n    def test_b(self): pass
-in TestB\n# skip|class TestB:\n    if True:\n        @pytest.mark.skip\n        def test_b(self): pass
-skip|"""\n@pytest.mark.skip(\n"""\ndef test_b(db): pass
-skip|@mark.skip\ndef test_b(): pass
-skip|pytestmark = pytest.mark.skip(reason="x") if no_db else []\ndef test_b(): pass
-xfail|@pytest.mark.xfail(no_db, reason="x")\ndef test_b(): pass
-xfail|@pytest.mark.xfail(reason="x", condition=no_db)\ndef test_b(): pass
-xfail|@pytest.mark.xfail(\n    no_db, reason="x")\ndef test_b(): pass
-xfail|def test_b(): pytest.xfail("x")
+def test_b(db): pass
+@needs_db\ndef test_b(): pass
+def test_b(): leave("no db")
+if True:\n    @pytest.mark.skip\n    def test_b(): pass
+@pytest.mark.skip\ndef test_b(): pass\ndef test_b(db): pass
+@pytest.mark.skipif(no_db, reason="x")\ndef test_b(): pass
+@pytest.mark.xfail(reason="bug")\ndef test_b(): pytest.skip("no db")
+@pytest.mark.skip\ndef other(): pass\ndef test_b(db): pass
+class TestB:\n    @pytest.mark.skip\n    def test_a(self): pass\n    def test_b(self): leave("no db")
+class TestB:\n    if True:\n        @pytest.mark.skip\n        def test_b(self): pass
+"""\n@pytest.mark.skip(\n"""\ndef test_b(db): pass
+"""\n@pytest.mark.skip\n"""\ndef test_b(db): pass
+class mark:\n    skip = needs_db\n@mark.skip\ndef test_b(): pass
+pytestmark = [pytest.mark.skip(reason="x")] if no_db else []\ndef test_b(): pass
+@pytest.mark.xfail(no_db, reason="x")\ndef test_b(): assert 0
+@pytest.mark.xfail(reason="x", condition=no_db)\ndef test_b(): assert 0
+@pytest.mark.xfail(\n    no_db, reason="x")\ndef test_b(): assert 0
+def test_b(): pytest.xfail("x")
+@pytest.mark.skip(reason="no db") if no_db else keep\ndef test_b(): pass
+@pytest.mark.skip(\n    reason="no (db"\n) if no_db else keep\ndef test_b(): pass
+@pytest.mark.skip if no_db else keep\ndef test_b(): pass
+@pytest.mark.xfail(reason="no db") if no_db else pytest.mark.usefixtures("x")\ndef test_b(): assert 0
+@unittest.skip("no db") if no_db else keep\ndef test_b(): pass
 EOF
-  [ "$n" -eq 17 ]
+  [ "$n" -eq 23 ]
+  # A file that leaves while it is loaded.
+  _py_file tests/test_whole.py '=pytest.skip("no driver", allow_module_level=True)' 'fail test_a'
   _commit skips
-  while [ "$n" -gt 0 ]; do
-    _story "- \`tests/test_run$n.py\`"
-    _qa; _exit_is 0 || return 1
-    _qa_row_refused 'skipped by the run' test_b || { cat "$TREE/tests/test_run$n.py"; return 1; }
-    n=$((n - 1))
+  # All in one run; each file must be named.
+  local listed=()
+  while [ "$n" -gt 0 ]; do listed+=("- \`tests/test_run$n.py\`"); n=$((n - 1)); done
+  _story "${listed[@]}" '- `tests/test_whole.py`'
+  _qa; _exit_is 0
+  _qa_row_refused || return 1
+  _qa_is 'any(.diagnostics[]; contains("the whole file (no driver)") and contains("tests/test_whole.py"))'
+  for n in $(seq "${#listed[@]}"); do
+    _qa_is "any(.diagnostics[]; startswith(\"skipped by the run\") and contains(\"test_b\") and contains(\"of tests/test_run$n.py;\") and (contains(\"test_c \") | not))" || { cat "$TREE/tests/test_run$n.py"; return 1; }
   done
 }
 
 @test "pytest: a conftest.py that the project's own call loads is loaded for the file too" {
   _py_project
   local with command want
-  printf '# breaks\n' > "$TREE/conftest.py"
+  printf 'raise RuntimeError("settings are missing")\n' > "$TREE/conftest.py"
   _py_file svc/tests/test_svc.py 'pass test_svc'
-  _story '- `svc/tests/test_svc.py`'
   while IFS='|' read -r with command want; do
+    _story '- `svc/tests/test_svc.py`'
     git -C "$TREE" rm -qf --ignore-unmatch svc/pyproject.toml svc/setup.py
     mkdir -p "$TREE/svc"
     [ "$with" = - ] || printf 'x = 1\n' > "$TREE/svc/$with"
@@ -474,7 +501,6 @@ EOF
     else
       _qa_gate PASSED; _exit_is 0
     fi || { echo "$with $command"; return 1; }
-    _story '- `svc/tests/test_svc.py`'
   done <<'EOF'
 -|pytest|red
 pyproject.toml|pytest|red
@@ -486,58 +512,189 @@ pyproject.toml|cd svc && pytest|green
 EOF
 }
 
-@test "pytest: a file that the project's own command leaves out is refused by name" {
+# _py_left_out <text>: the project's own call collects nothing from the listed file.
+_py_left_out() {
+  _commit left
+  _qa; _exit_is 0 || return 1
+  _qa_is 'any(.diagnostics[]; contains("collects no test from") and contains("tests/it/test_b.py"))' || return 1
+  _qa_row_refused
+}
+
+@test "pytest: a file that the project's own command leaves out backs no PASSED and is named" {
+  _py_project
+  _py_file tests/it/test_b.py 'pass test_b' 'pass test_c'
+  _story '- `tests/it/test_b.py`'
+  local text
+  while IFS= read -r text; do
+    printf '%b\n' "${text#*|}" > "$TREE/${text%%|*}"
+    _py_left_out || { echo "$text"; return 1; }
+    git -C "$TREE" rm -qf "${text%%|*}"
+  done <<'EOF'
+pytest.ini|[pytest]\naddopts = -q --ignore=tests/it
+pytest.ini|[pytest]\naddopts = --ignore tests/it/test_b.py
+pytest.ini|[pytest]\naddopts = --deselect=tests/it/test_b.py
+pytest.ini|[pytest]\naddopts = --ignore-glob=*/it/*
+pytest.ini|[pytest]\naddopts =\n    -q\n# slow ones\n    --ignore=tests/it
+pytest.ini|[pytest]\npython_files = check_*.py test_sum.py
+pytest.ini|[pytest]\ntestpaths = more tests/test_sum.py
+setup.cfg|[tool:pytest]\naddopts = --ignore=tests/it
+tests/conftest.py|collect_ignore = ["it", "x.py"]
+tests/conftest.py|import glob, os\ncollect_ignore = [os.path.basename(p) for p in glob.glob(os.path.dirname(__file__) + "/i*")]
+tests/conftest.py|collect_ignore_glob = ["i*"]
+EOF
+  # Some of its tests: a note names them.
+  _story '- `tests/it/test_b.py`'
+  printf '[pytest]\naddopts = --deselect=tests/it/test_b.py::test_c\n' > "$TREE/pytest.ini"
+  _commit one
+  _qa_passes
+  _qa_is 'any(.diagnostics[]; contains("tests/it/test_b.py") and contains("leave out test_c"))'
+}
+
+@test "pytest: a checkout behind a linked folder is run by its real files" {
+  _py_project
+  _py_file src/check_login.py 'pass test_c'
+  printf '[pytest]\npython_files = test_*.py check_*.py\n' > "$TREE/pytest.ini"
+  _commit names
+  mkdir "$TEST_TMP/real"
+  mv "$TREE" "$TEST_TMP/real/tree"
+  ln -s "$TEST_TMP/real" "$TEST_TMP/linked"
+  TREE="$TEST_TMP/linked/tree"
+  _story '- `tests/test_sum.py`' '- `src/check_login.py`'
+  _qa_passes
+  _qa_is '.suites[0].pass_count == 3 and ([.suites[0].files[].part_of_run] == [true, true])'
+  _check; _exit_is 0
+}
+
+@test "pytest: a call that does not load the plugin, or gets no whole result from it, backs no PASSED" {
+  _py_project
+  mkdir -p "$TEST_TMP/own"
+  mv "$TEST_TMP/py/bin/pytest" "$TEST_TMP/own/pytest"
+  local text
+  while IFS= read -r text; do
+    printf '#!/bin/sh\n%b\n' "${text//OWN/$TEST_TMP/own/pytest}" > "$TEST_TMP/py/bin/pytest"
+    chmod +x "$TEST_TMP/py/bin/pytest"
+    _qa; _exit_is 0 || { echo "$text"; return 1; }
+    _qa_is '.suites[0].files[0].part_of_run == false and any(.diagnostics[]; contains("no result report was written for") and contains("tests/test_sum.py"))' || { echo "$text"; return 1; }
+    _qa_row_refused || { echo "$text"; return 1; }
+    _check; _exit_is 3 || { echo "$text"; return 1; }
+  done <<'EOF'
+echo '2 passed'
+echo 'ImportError: Error importing plugin' >&2; exit 4
+OWN "$@"; : > "$GAIA_PYTEST_RESULT"
+OWN "$@"; echo 'ok 1 test_a' > "$GAIA_PYTEST_RESULT"
+OWN "$@"; rm "$GAIA_PYTEST_RESULT"
+GAIA_PYTEST_RESULT=/dev/null OWN "$@"
+EOF
+}
+
+@test "pytest: a list of settings in a text of pyproject.toml is read by pytest itself" {
   _py_project
   _py_file tests/it/test_b.py 'pass test_b'
   _story '- `tests/it/test_b.py`'
-  local text n=0
-  for text in '--ignore=tests/it' '--ignore tests/it/test_b.py' '--deselect=tests/it/test_b.py' '--confcutdir=tests' '--rootdir=tests'; do
-    printf '[pytest]\naddopts = -q %s\n' "$text" > "$TREE/pytest.ini"
-    _commit "$text"
-    _qa_refuses tests/it/test_b.py pytest.ini "${text%%[= ]*}" || { echo "$text"; return 1; }
-  done
-  git -C "$TREE" rm -q pytest.ini
-  printf 'collect_ignore = ["it", "x.py"]\n' > "$TREE/tests/conftest.py"
-  _commit ignore
-  _qa_refuses tests/it/test_b.py tests/conftest.py collect_ignore
-  # Not certain, or another file: a note.
-  printf 'collect_ignore_glob = ["i*"]\n' > "$TREE/tests/conftest.py"
-  printf '[pytest]\naddopts = --ignore-glob=*/it/* --ignore=tests/other --deselect=tests/it/test_b.py::test_c\n' > "$TREE/pytest.ini"
-  _commit notes
-  _qa; _exit_is 0
-  _qa_is 'any(.diagnostics[]; contains("--ignore-glob in pytest.ini") and contains("--deselect in pytest.ini") and contains("collect_ignore in tests/conftest.py"))'
+  printf '[tool.pytest.ini_options]\naddopts = """\n-q\n--ignore=tests/it\n"""\n' > "$TREE/pyproject.toml"
+  _py_left_out
+  printf '[tool.pytest.ini_options]\ntestpaths = ["t*"]\n' > "$TREE/pyproject.toml"
+  _commit glob
+  _story '- `tests/it/test_b.py`'
+  _qa_passes
 }
 
-@test "pytest: two listed files that pytest imports under one name are refused" {
+@test "pytest: two test files of one name stop the project's own call, also when only one is listed" {
   _py_project
   _py_file a/test_x.py 'pass test_a'
   _py_file b/test_x.py 'pass test_b'
   _commit same
-  _story '- `a/test_x.py`' '- `b/test_x.py`'
-  _qa_refuses a/test_x.py b/test_x.py __init__.py --import-mode=importlib
+  local lines
+  for lines in '- `b/test_x.py`' '- `a/test_x.py` and `b/test_x.py`'; do
+    _story "$lines"
+    _qa; _exit_is 0
+    _qa_is '.suites[0].exit_code == 2 and .suites[0].pass_count == 0'
+    _qa_row_refused || return 1
+  done
   printf '[pytest]\naddopts = --import-mode=importlib\n' > "$TREE/pytest.ini"
   _commit mode
   _qa_passes
   git -C "$TREE" rm -q pytest.ini
-  : > "$TREE/a/__init__.py"
-  _commit package
-  _qa; _exit_is 0
+  # In two calls of one command the names do not meet.
+  _config_js 'pytest a && pytest b tests'
+  _commit calls
+  _story '- `a/test_x.py`' '- `b/test_x.py`'
+  _qa_passes
 }
 
-@test "pytest: settings that not every pytest version reads the same are refused by name" {
-  _py_project
-  printf '[pytest]\n' > "$TREE/pytest.ini"
-  printf '[pytest]\n' > "$TREE/pytest.toml"
-  _commit two
-  _qa_refuses tests/test_sum.py pytest.toml pytest.ini
-  git -C "$TREE" rm -q pytest.ini
-  mkdir -p "$TREE/conf"
-  printf '[pytest]\ntestpaths = tests\n' > "$TREE/conf/own.ini"
-  _commit one
+@test "pytest: the root and the settings are those that pytest finds for the project's own call" {
+  _py_project 'pytest a b'
+  # Folders without shared settings: pytest takes those of the first one that has some.
+  _py_file a/test_a.py 'pass test_a'
+  _py_file b/test_b.py '=def test_b(db): assert db'
+  printf 'import pytest\n@pytest.fixture\ndef db(): return 1\n' > "$TREE/conftest.py"
+  printf '[pytest]\n' > "$TREE/a/pytest.ini"
+  _commit fixture
+  _story '- `b/test_b.py`'
   _qa; _exit_is 0
-  _config_js 'pytest -c conf/own.ini'
+  _qa_is '.suites[0].fail_count == 1'
+  _qa_row_refused
+  printf '[pytest]\npython_files = check_*.py\n' > "$TREE/a/pytest.ini"
+  _py_file b/test_b.py 'pass test_b'
+  _commit names
+  _qa; _exit_is 0
+  _qa_is 'any(.diagnostics[]; contains("collects no test from") and contains("b/test_b.py"))'
+  _qa_row_refused
+  # Where two versions of pytest differ, the one that is installed decides.
+  git -C "$TREE" rm -qf a/pytest.ini
+  mkdir -p "$TREE/svc"
+  printf 'x = 1\n' > "$TREE/setup.py"
+  printf '[project]\nname = "svc"\n' > "$TREE/svc/pyproject.toml"
+  printf 'raise RuntimeError("settings are missing")\n' > "$TREE/conftest.py"
+  _py_file svc/test_s.py 'pass test_s'
+  _commit versions
+  _config_js 'pytest svc'
+  _story '- `svc/test_s.py`'
+  _qa_passes
+  _story '- `svc/test_s.py`'
+  export STAND_IN_ROOT=7
+  _qa; _exit_is 0
+  _qa_row_refused
+}
+
+@test "pytest: a listed file that only the settings of the project call a test runs too" {
+  _py_project
+  _py_file polls/tests.py 'fail test_p'
+  _py_file src/check_login.py 'pass test_c'
+  printf 'x = 1\n' > "$TREE/src/views.py"
+  printf '[pytest]\npython_files = tests.py check_*.py test_*.py\n' > "$TREE/pytest.ini"
+  _commit names
+  _story '- `tests/test_sum.py`' '- `src/check_login.py`' '- `src/views.py`'
+  _qa_passes
+  _qa_is '[.suites[0].files[].file | sub(".*/"; "")] == ["test_sum.py", "check_login.py"]'
+  _story '- `tests/test_sum.py`' '- `polls/tests.py`'
+  _qa; _exit_is 0
+  _qa_is '.suites[0].fail_count == 1'
+  _qa_row_refused
+  # It is the only listed test.
+  _story '- `src/check_login.py`' '- `src/views.py`'
+  _qa_passes
+  # Another listed one that leaves while it is loaded.
+  _py_file src/check_gone.py '=pytest.skip("no driver", allow_module_level=True)'
+  _commit leaves
+  _story '- `src/check_login.py`' '- `src/check_gone.py`'
+  _qa; _exit_is 0
+  _qa_is 'any(.diagnostics[]; contains("the whole file (no driver)") and contains("src/check_gone.py"))'
+  _qa_row_refused
+  # Pytest gives no answer: it cannot load a file of the folder.
+  _py_file tests/test_broken.py '=import not_there'
+  _commit broken
+  _story '- `tests/listed.bats`' '- `src/check_login.py`'
+  _whole_project_tier 'bats tests/ && pytest'
   mv "$RAN" "$TEST_TMP/ran-1"; mkdir "$RAN"
-  _qa_refuses tests/test_sum.py testpaths conf/own.ini
+  _qa_refuses src/check_login.py 'does not say whether it holds tests'
+  git -C "$TREE" rm -q tests/test_broken.py
+  # Not called a test there: a note, as before.
+  git -C "$TREE" rm -q pytest.ini
+  _commit plain
+  _story '- `tests/test_sum.py`' '- `polls/tests.py`'
+  _qa_passes
+  _qa_is 'any(.diagnostics[]; contains("not clear whether they are tests") and contains("polls/tests.py"))'
 }
 
 @test "pytest: coverage in the settings is turned off for the run and said" {
@@ -546,12 +703,12 @@ EOF
   _commit coverage
   _qa_passes
   [ ! -e "$TREE/coverage.xml" ]
-  _qa_is 'any(.diagnostics[]; contains("coverage in pytest.ini"))'
-  # Without coverage there, the option is not given: pytest knows it only with its plugin.
+  _qa_is 'any(.diagnostics[]; contains("coverage is turned off"))'
   printf '[pytest]\naddopts = -q\n# --cov=src\n' > "$TREE/pytest.ini"
   _commit plain
+  _story '- `tests/test_sum.py`'
   _qa_passes
-  [[ "$(tail -1 "$RAN/py.log")" != *--no-cov* ]]
+  _qa_is 'all(.diagnostics[]; contains("coverage") | not)'
 }
 
 @test "pytest: the forms of the command that are followed" {
@@ -560,9 +717,10 @@ EOF
   printf '.venv/\n' >> "$TREE/.gitignore"
   mkdir -p "$TREE/svc/tests" "$TREE/conf"
   _py_file svc/tests/test_svc.py 'pass test_svc'
-  printf '[pytest]\n' > "$TREE/conf/own.ini"
+  printf '[pytest]\ntestpaths = nowhere\n' > "$TREE/conf/own.ini"
   _commit forms
-  local n=0 command want path
+  # Python sees the real folder, also where the temporary folder is a link (macOS).
+  local n=0 command want path real; real="$(cd "$TREE" && pwd -P)"
   while IFS='|' read -r command path want; do
     _config_js "$command"
     _story "- \`$path\`"
@@ -571,13 +729,15 @@ EOF
     [[ "$(cat "$RAN/py.log")" == *"$want"* ]] || { printf '%s\n' "$command"; cat "$RAN/py.log"; return 1; }
     _qa_is '.suites[0].exit_code == 0 and .suites[0].fail_count == 0 and .suites[0].files[0].part_of_run == true' || { echo "$command"; return 1; }
   done <<EOF
-pytest -q --tb=short --maxfail 2 -ra|tests/test_sum.py|pytest|$TREE|
-python3 -m pytest tests|tests/test_sum.py|python3|$TREE|
-.venv/bin/python3 -m pytest|tests/test_sum.py|python3|$TREE|
-cd svc && ../.venv/bin/pytest tests/|svc/tests/test_svc.py|pytest|$TREE/svc|
-pytest tests && cd svc && pytest|svc/tests/test_svc.py|pytest|$TREE/svc|
+pytest -q --tb=short --maxfail 2 -ra|tests/test_sum.py|pytest|$real|
+pytest -sv --disable-warnings -p no:cacheprovider --strict-markers|tests/test_sum.py| --strict-markers|
+python3 -m pytest tests|tests/test_sum.py|python3|$real|
+.venv/bin/python3 -m pytest|tests/test_sum.py|python3|$real|
+cd svc && ../.venv/bin/pytest tests/|svc/tests/test_svc.py|pytest|$real/svc|
+pytest tests && cd svc && pytest|svc/tests/test_svc.py|pytest|$real/svc|
 pytest -c conf/own.ini tests/test_sum.py|tests/test_sum.py|-c conf/own.ini
-npm ci && pytest --cov=src --cov-fail-under=80|tests/test_sum.py|pytest|$TREE|
+pytest -c conf/own.ini|tests/test_sum.py|-c conf/own.ini
+npm ci && pytest --cov=src --cov-fail-under=80|tests/test_sum.py|pytest|$real|
 EOF
   _qa_is 'any(.diagnostics[]; contains("--cov, --cov-fail-under"))'
 }
@@ -585,9 +745,10 @@ EOF
 @test "pytest: every other form is refused by name, without a value of the command" {
   _py_project
   _py_file tests/test_b.py 'pass test_b'
+  mkdir -p "$TREE/my tests"
   _commit second
   local command
-  for command in 'pytest -k s3cret' 'pytest -m s3cret' 'pytest --ignore=s3cret' 'pytest -p s3cret' 'pytest -o x=s3cret' 'pytest tests/test_b.py' \
+  for command in 'pytest -k s3cret' 'pytest -m s3cret' 'pytest --ignore=s3cret' 'pytest -p s3cret' 'pytest -W s3cret' 'pytest -o x=s3cret' 'pytest tests/test_b.py' \
     'pytest tests/test_sum.py::s3cret' 'pytest s3cret/' 'pytest -c s3cret.ini' 'PYTHONPATH=s3cret pytest' 'CI=true pytest' 'uv run --with s3cret pytest' \
     'poetry run pytest' 'coverage run --rcfile=s3cret -m pytest' 'python3 -W s3cret -m pytest' 'npx s3cret pytest' '/usr/bin/pytest' '../s3cret/bin/pytest' 'gone/bin/pytest' 'gone-python -m pytest' \
     'pytest && pytest tests' 'cd src && pytest'; do
@@ -615,38 +776,42 @@ EOF
   PATH="$TEST_TMP/path" BATS_SAVED_PATH="$TEST_TMP/path" _qa_refuses 'pytest is not installed'
 }
 
-@test "pytest: the settings that the project's command reads decide, not those near the file" {
-  _py_project
-  _py_file more/test_more.py 'pass test_more'
-  printf '[pytest]\ntestpaths =\n    tests\n    unit\n' > "$TREE/pytest.ini"
-  _commit settings
+# ---------- The File List grew after the run ----------
+
+@test "gate: a listed test of any runner that has no result in the evidence backs no PASSED" {
+  _js_project
+  _go_project
+  _whole_project_tier 'bats tests/'
+  _js_file web/src/later.test.ts 'fail breaks'
+  _py_file tests/test_later.py 'fail test_l'
+  _go_file api/calc/later_test.go - 'TestLater|t.Fatal("red")'
+  _commit later
+  local first path
+  for first in '- `tests/listed.bats`' '- `api/calc/plain_test.go`'; do
+    for path in web/src/later.test.ts tests/test_later.py api/calc/later_test.go; do
+      _story "$first"
+      _qa_passes || return 1
+      _story "$first" "- \`$path\`"
+      _qa_row_refused "$path" 'no result in this evidence' || { echo "$first $path"; return 1; }
+    done
+  done
+  # A listed file that is not in the commit cannot be compared.
+  _story '- `api/calc/plain_test.go`' '- `api/calc/gone_test.go`'
+  _qa_row_refused api/calc/gone_test.go
+  # Totals of a CI run at the commit know no files.
+  jq '.suites[].files = [] | .tier = "ci" | .ci_source = {provider: "github-actions"}' "$(_qa_evidence)" > "$TEST_TMP/ci.json"
+  cp "$TEST_TMP/ci.json" "$(_qa_evidence)"
+  _qa_gate PASSED; _exit_is 0
+  # The commit of the row decides, not a later one that deletes the file.
+  _story '- `api/calc/plain_test.go`'
   _qa_passes
-  _story '- `more/test_more.py`'
-  mv "$RAN" "$TEST_TMP/ran-1"; mkdir "$RAN"
-  _qa_refuses more/test_more.py testpaths
-  # Folders behind pytest take the place of testpaths.
-  _config_js 'pytest more tests'
-  _qa; _exit_is 0
-  # The same setting as a list in pyproject.toml, and one that cannot be read.
-  git -C "$TREE" rm -q pytest.ini
-  printf '[tool.pytest.ini_options]\ntestpaths = [\n  "tests",\n]\n' > "$TREE/pyproject.toml"
-  _commit toml
-  _config_js 'pytest'
-  mv "$RAN" "$TEST_TMP/ran-2"; mkdir "$RAN"
-  _qa_refuses more/test_more.py testpaths
-  _story '- `tests/test_sum.py`'
-  _qa; _exit_is 0
-  printf '[tool.pytest.ini_options]\ntestpaths = ["t*"]\n' > "$TREE/pyproject.toml"
-  _commit glob
-  mv "$RAN" "$TEST_TMP/ran-3"; mkdir "$RAN"
-  _qa_refuses tests/test_sum.py testpaths
-  # A settings file beside the test that the project's command does not read.
-  printf '[tool.pytest.ini_options]\npython_files = "check_*.py"\n' > "$TREE/pyproject.toml"
-  _commit names
-  _qa; _exit_is 0
-  _qa_is 'any(.diagnostics[]; contains("python_files"))'
-  printf '[pytest]\n' > "$TREE/tests/pytest.ini"
-  _commit inner
-  mv "$RAN" "$TEST_TMP/ran-4"; mkdir "$RAN"
-  _qa_refuses tests/test_sum.py 'settings'
+  _story '- `api/calc/plain_test.go`' '- `api/calc/later_test.go`'
+  git -C "$TREE" rm -q api/calc/later_test.go
+  git -C "$TREE" commit -q -m gone
+  _qa_row_refused api/calc/later_test.go
+  # A deleted one needs no result.
+  git -C "$TREE" rm -q web/src/later.test.ts
+  _commit deleted
+  _story '- `api/calc/plain_test.go`' '- `web/src/later.test.ts`'
+  _qa_passes
 }

@@ -20,7 +20,8 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
 - pytest is a known runner, also for `/gaia-test-automate --check-merged`. Simple
   forms of the command are followed (`pytest`, `python3 -m pytest`,
   `.venv/bin/pytest`, with folders and `-c`); every other form is refused with a
-  way out. Nothing is installed.
+  way out. Nothing is installed. The project's own call runs, with only the tests
+  of the listed file, so pytest itself decides about settings and collected files.
 
 #### Changed
 - **A listed test file that does not exist, or that no runner fits, now stops the
@@ -34,7 +35,8 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
   or `testdata` folder are not run, also by `--check-merged`; the run names them.
 - `review-gate.sh` refuses a PASSED for QA Tests when a listed Go, vitest, jest or
   pytest file was not part of the run, had all its tests skipped, or skipped a
-  test in the run, and when no test ran at all.
+  test in the run, and when no test ran at all. A test file that came into the
+  File List after the run is refused by name: run the tests again.
 
 ### Review reports of earlier rounds are kept
 

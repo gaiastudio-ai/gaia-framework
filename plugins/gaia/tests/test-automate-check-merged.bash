@@ -390,74 +390,18 @@ _go_config() { # _go_config [limit of tier 1] [limit of tier 2]
 
 # ---------- Python tests, run with a stand-in for pytest ----------
 
-# _py_runner [folder]: a stand-in for a Python with pytest, in <folder>/bin: "pytest" and
-# "python3 -m pytest". It writes the JUnit report of pytest. The lines of a test file say
-# what happens: "# pass NAME", "# fail NAME", "# error" (cannot be loaded), "# skip NAME",
-# "# xfail NAME", "# no-report", "# other-file" (the results are those of another file),
-# "# in CLASS" (the results after it are of that class), "# cut" (the report ends in the middle), "# exit N", "# hang". Without a result line it
-# ends with 5, as pytest does without a test. Names in the report are written from the
-# folder that holds the settings file, else from the start folder. No real pytest is
-# needed or used.
+# _py_runner [folder]: a Python with the stand-in for pytest (pytest-stand-in.py), in
+# <folder>/bin: "pytest" and "python3 -m pytest". It imports and runs the test files. No
+# real pytest is needed or used. Each call is noted in py.log.
 _py_runner() {
-  local bin="${1:-$TEST_TMP/py}/bin"
+  local bin="${1:-$TEST_TMP/py}/bin" python
+  python="${PY_REAL:=$(command -v python3)}" || { echo 'python3 is needed for this test'; return 1; }
   mkdir -p "$bin"
   cat > "$bin/pytest" <<SH
 #!/bin/sh
 printf '%s|%s|%s|%s\n' "\${PY_AS:-pytest}" "\$(pwd -P)" "\$*" "\${PYTEST_ADDOPTS-unset}" >> "$RAN/py.log"
-out="" config="" before="" cache=""
-for a in "\$@"; do
-  case "\$a" in --junitxml=*) out="\${a#--junitxml=}" ;; cache_dir=*) cache="\${a#cache_dir=}" ;; esac
-  [ "\$before" != -c ] || config="\$a"
-  before="\$a" file="\$a"
-done
-[ -z "\$cache" ] || mkdir -p "\$cache/v"
-[ -n "\$cache" ] || { mkdir -p .pytest_cache; echo x > .pytest_cache/x; }
 [ -n "\$PYTHONDONTWRITEBYTECODE" ] || { mkdir -p __pycache__; echo x > __pycache__/x; }
-root="\$(pwd -P)"
-if [ -n "\$config" ]; then root="\$(cd "\$(dirname "\$config")" && pwd -P)"; fi
-# A conftest.py with "# breaks" ends the run when pytest loads it: from the folder of the
-# file up to the border, which is given or the nearest folder with a project file.
-dir="\$(dirname "\$file")" cut=""
-for a in "\$@"; do case "\$a" in --confcutdir=*) cut="\$(cd "\${a#--confcutdir=}" && pwd -P)" ;; esac; done
-while :; do
-  if grep -qs '^# breaks' "\$dir/conftest.py"; then echo 'ImportError while loading conftest' >&2; exit 4; fi
-  if [ -z "\$cut" ] && { [ -f "\$dir/pyproject.toml" ] || [ -f "\$dir/setup.py" ] || [ -f "\$dir/pytest.ini" ]; }; then break; fi
-  if [ "\$dir" = "\${cut:-\$(pwd -P)}" ] || [ "\$dir" = / ]; then break; fi
-  dir="\$(dirname "\$dir")"
-done
-if grep -q '^# hang' "\$file"; then sleep 15; fi
-# Coverage from the settings: a report in the start folder, and a limit that is missed.
-if [ -f pytest.ini ] && grep -q -- '^[^#]*--cov=' pytest.ini; then
-  case " \$* " in *' --no-cov '*) ;; *) echo report > coverage.xml; exit 1 ;; esac
-fi
-if grep -q '^# no-report' "\$file"; then exit 0; fi
-up=""
-while [ "\${file#"\$root"/}" = "\$file" ] && [ "\$root" != / ]; do root="\$(dirname "\$root")" up="../\$up"; done
-name="\$up\${file#"\$root"/}"
-name="\$(printf '%s' "\${name%.py}" | tr / .)"
-if grep -q '^# other-file' "\$file"; then name="tests.test_else"; fi
-awk -v name="\$name" '
-  function esc(s) { gsub(/&/, "\\\\&amp;", s); gsub(/</, "\\\\&lt;", s); gsub(/>/, "\\\\&gt;", s); gsub(/"/, "\\\\&quot;", s); return s }
-  function one(n, inner) { n2++; list = list "<testcase classname=\"" name class "\" name=\"" esc(n) "\" time=\"0.001\"" (inner == "" ? " />" : ">" inner "</testcase>") }
-  /^# cut/ { cut = 1 }
-  /^# in / { class = "." \$3 }
-  /^# error/ { bad = 2; n2++; list = list "<testcase classname=\"\" name=\"" name "\" time=\"0.000\"><error message=\"collection failure\">ImportError</error></testcase>" }
-  /^# (pass|fail|skip|xfail) / {
-    kind = \$2; sub(/^# [a-z]+ /, "")
-    if (kind == "pass") one(\$0, "")
-    if (kind == "fail") { if (!bad) bad = 1; one(\$0, "<failure message=\"assert 1 &gt; 2\">text</failure>") }
-    if (kind == "skip") one(\$0, "<skipped type=\"pytest.skip\" message=\"not &quot;now&quot;\">x.py:3: not now</skipped>")
-    if (kind == "xfail") one(\$0, "<skipped type=\"pytest.xfail\" message=\"known\" />")
-  }
-  END {
-    printf "<?xml version=\"1.0\" encoding=\"utf-8\"?><testsuites name=\"pytest tests\"><testsuite name=\"pytest\" errors=\"0\">%s", list
-    if (!cut) printf "</testsuite></testsuites>"
-    exit (n2 ? bad : 5)
-  }' "\$file" > "\$out"
-rc=\$?
-echo 'ok 1 a line that only looks like a result'
-want="\$(sed -n 's|^# exit ||p' "\$file")"
-exit "\${want:-\$rc}"
+exec "$python" "$BATS_TEST_DIRNAME/pytest-stand-in.py" "\$@"
 SH
   cat > "$bin/python3" <<SH
 #!/bin/sh
@@ -465,24 +409,28 @@ case "\$1 \$2" in
   '-c import pytest') [ ! -e "$TEST_TMP/no-pytest" ]; exit ;;
   '-m pytest') shift 2; PY_AS=python3 exec "$bin/pytest" "\$@" ;;
 esac
-echo "unexpected call: \$*" >&2
-exit 97
+exec "$python" "\$@"
 SH
   chmod +x "$bin/pytest" "$bin/python3"
 }
 
-# _py_file <path> <line>...: a test file for the stand-in; "=line" is copied as it is. A
-# "skip NAME" and an "xfail NAME" get the mark that writes them into the file.
+# _py_file <path> <line>...: a test file. "pass NAME", "fail NAME", "skip NAME" and "xfail
+# NAME" are tests, the last two with a mark; "NAME[text]" has a parameter; "=line" is
+# copied as it is.
 _py_file() {
-  local path="$TREE/$1" line; shift
+  local path="$TREE/$1" line name; shift
   mkdir -p "$(dirname "$path")"
-  for line in "$@"; do
-    case "$line" in
-      =*) printf '%s\n' "${line#=}" ;;
-      skip\ *|xfail\ *) printf '# %s\n@pytest.mark.%s(reason="later")\ndef %s(): pass\n' "$line" "${line%% *}" "${line#* }" ;;
-      *) printf '# %s\n' "$line" ;;
-    esac
-  done > "$path"
+  { echo 'import os, time, unittest, pytest'
+    for line in "$@"; do
+      name="${line#* }"
+      case "$line" in =*) printf '%s\n' "${line#=}"; continue ;; esac
+      case "$name" in *'['*) printf '@pytest.mark.parametrize("p", ["%s"])\n' "$(printf '%s' "${name#*[}" | sed -e 's/]$//' -e 's/"/\\"/g')"; name="${name%%[*}(p)" ;; *) name="$name()" ;; esac
+      case "$line" in
+        pass\ *) printf 'def %s: assert True\n' "$name" ;;
+        fail\ *) printf 'def %s: assert False\n' "$name" ;;
+        *) printf '@pytest.mark.%s(reason="later")\ndef %s: assert False\n' "${line%% *}" "$name" ;;
+      esac
+    done; } > "$path"
 }
 
 # _py_project [tier command]: a passing Python test; pytest is found on the PATH.
@@ -535,12 +483,14 @@ _qa_row_refused() {
   done
 }
 
-# _qa_refuses <text>...: exit 3, nothing ran, and the row takes no PASSED.
+# _qa_refuses <text>...: exit 3, no test ran, and the row takes no PASSED. pytest may have
+# been asked which files it collects.
 _qa_refuses() {
   local text said
   _qa; _exit_is 3 || return 1
   said="$output"
-  [ -z "$(ls "$RAN")" ] || { echo "something ran: $(ls "$RAN")" >&2; return 1; }
+  [ -z "$(ls "$RAN" | grep -vx py.log)" ] && ! grep -v -- ' --collect-only' "$RAN/py.log" 2>/dev/null \
+    || { echo "something ran: $(ls "$RAN")" >&2; return 1; }
   _qa_is '.skipped == true and .suites == []' || return 1
   for text in "$@"; do
     [[ "$said" == *"$text"* ]] || { printf 'missing: %s\n%s\n' "$text" "$said" >&2; return 1; }
