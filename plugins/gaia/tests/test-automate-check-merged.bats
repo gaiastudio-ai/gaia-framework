@@ -533,7 +533,11 @@ _runner() { # _runner <code tree> [extra args]
 # The config file is found as the real programs do it: --config from the start
 # folder, else upwards from there; jest stops at the first package.json. With
 # "// include PREFIX" in it, only files below PREFIX, seen from the start folder,
-# are run. vitest leaves an empty .vite-temp behind when it reads a config file.
+# are run. With "// projects FOLDER..." in it, a file below one of these folders runs
+# from there with the config of that folder; with "// inline-projects" the config
+# holds the projects itself and applies as it is. "// needs-here FILE" (fails unless
+# FILE is in the folder the test runs in), "// needs-unset NAME" (fails when the
+# variable NAME is set). vitest leaves an empty .vite-temp behind when it reads a config file.
 _js_runner() {
   local bin="$TREE/${2:+$2/}node_modules/.bin"
   mkdir -p "$bin"
@@ -560,7 +564,16 @@ else
     dir="\$(dirname "\$dir")"
   done
 fi
-temp="\$(dirname "\$0")/../.vite-temp"
+temp="\$(cd "\$(dirname "\$0")/.." && pwd -P)/.vite-temp"
+if [ -n "\$config" ]; then
+  for f in \$(sed -n 's|^// projects ||p' "\$config"); do
+    case "\$file" in "\$(pwd -P)/\$f"/*) ;; *) continue ;; esac
+    cd "\$f" || exit 1
+    config=""
+    for f in jest.config.* vitest.config.* vite.config.*; do [ ! -f "\$f" ] || config="\$f"; done
+    break
+  done
+fi
 if [ -n "\$config" ]; then
   [ "$1" = jest ] || mkdir -p "\$temp"
   only="\$(sed -n 's|^// include ||p' "\$config")"
@@ -571,6 +584,10 @@ bad=""
 word="\$(sed -n 's|^// needs-config ||p' "\$file")"
 if [ -n "\$word" ]; then { [ -n "\$config" ] && grep -qx "// word \$word" "\$config"; } || bad=needs-config; fi
 if grep -q '^// needs-ci' "\$file" && [ "\$CI" != true ]; then bad=needs-ci; fi
+word="\$(sed -n 's|^// needs-here ||p' "\$file")"
+if [ -n "\$word" ] && [ ! -f "\$word" ]; then bad=needs-here; fi
+word="\$(sed -n 's|^// needs-unset ||p' "\$file")"
+if [ -n "\$word" ] && printenv "\$word" >/dev/null; then bad=needs-unset; fi
 if [ -n "\$bad" ]; then
   printf '{"testResults":[{"name":"%s","status":"failed","assertionResults":[{"fullName":"%s","status":"failed"}]}]}' "\$file" "\$bad" > "\$out"
   exit 1
@@ -639,7 +656,7 @@ _js_project() {
   _js_runner vitest web
   _commit web
   _story '- `web/src/add.test.ts`'
-  _config_js "${1:-bats tests && npx vitest run}"
+  _config_js "${1:-bats tests && cd web && npx vitest run}"
 }
 
 _config_js() { # _config_js <tier_1 command> [line of a stack]...
@@ -692,7 +709,7 @@ _pick() { # _pick <path> [code tree]
   _commit coverage
   local runner
   for runner in vitest jest; do
-    _config_js "npx $runner"
+    _config_js "cd web && npx $runner"
     _check
     _exit_is 0
     [ ! -e "$TREE/web/coverage" ]
@@ -746,6 +763,11 @@ _pick() { # _pick <path> [code tree]
   mv "$TREE/web/node_modules" "$TEST_TMP/taken"
   _story '- `tests/listed.bats`' '- `web/src/add.test.ts`'
   _refuses 'vitest is not installed' 'web/src/add.test.ts' 'install the packages'
+  # It is installed below the folder the command starts in.
+  mv "$TEST_TMP/taken" "$TREE/web/node_modules"
+  _config_js 'npx vitest run'
+  _story '- `web/src/add.test.ts`'
+  _refuses 'vitest is not installed' 'in . or above it' 'start in the folder that has them'
 }
 
 @test "check-merged: an unreadable package.json is refused, naming it" {
@@ -763,7 +785,7 @@ _pick() { # _pick <path> [code tree]
   printf '{"scripts":{"test":"jest"}}\n' > "$TREE/app/package.json"
   _js_runner jest app
   _commit app
-  _config_js 'bats tests && npx vitest run' '  - name: app' '    language: javascript' '    paths:' '      - "app/**"'
+  _config_js 'bats tests && cd web && npx vitest run' '  - name: app' '    language: javascript' '    paths:' '      - "app/**"'
   _story '- `tests/listed.bats`' '- `web/src/add.test.ts`' '- `app/one.spec.tsx`' '- `app/two.test.js`' '- `app/one.spec.tsx` again'
   _check
   _exit_is 0
@@ -920,12 +942,13 @@ _ran_in() {
   _not_eligible
 }
 
-@test "check-merged: a package without a config of its own runs from the folder that has it" {
+@test "check-merged: a file runs from the folder the command starts in, with the config found from there" {
   _js_project
   mv "$TREE/web/node_modules" "$TREE/node_modules"
   _settings vitest.config.ts 'include web/' 'word top'
   _js_file web/src/add.test.ts 'pass adds' 'needs-config top'
   _commit top
+  _config_js 'npx vitest run'
   _check
   _exit_is 0
   _ran_in .
@@ -946,35 +969,145 @@ _ran_in() {
   _ran_in web
 }
 
-@test "runner: the folder is the nearest one with a config of this runner, else the nearest package.json" {
+# _package_a <command> <line of the test>...: a config at the top only, and a package
+# whose script runs vitest without one.
+_package_a() {
+  local command="$1"; shift
+  _js_project "$command"
+  _js_runner vitest
+  _js_file packages/a/src/a.test.ts 'pass a' "$@"
+  printf '{"scripts":{"test":"vitest run"}}\n' > "$TREE/packages/a/package.json"
+  _story '- `packages/a/src/a.test.ts`'
+}
+
+@test "check-merged: started in a package, a shared config at the top selects the files as seen from the package" {
+  _package_a 'cd packages/a && npm test' 'needs-config top'
+  _settings vitest.config.ts 'include src/' 'word top'
+  _commit shared
+  _check
+  _exit_is 0
+  _ran_in packages/a
+}
+
+@test "check-merged: started in a package, a shared config at the top finds its setup file in the package" {
+  _package_a 'cd packages/a && npm test' 'needs-config top' 'needs-here test/setup.ts'
+  _settings vitest.config.ts 'word top'
+  _settings packages/a/test/setup.ts setup
+  _commit setup
+  _check
+  _exit_is 0
+  _ran_in packages/a
+}
+
+@test "check-merged: started in a package, a test reads the files of its package" {
+  _package_a 'cd packages/a && npx vitest run' 'needs-here data.txt'
+  _settings packages/a/data.txt data
+  _settings vitest.config.ts 'word top'
+  _commit data
+  _check
+  _exit_is 0
+  _ran_in packages/a
+  # Started at the top, the same test fails, as it does in the project.
+  _config_js 'npx vitest run'
+  _check
+  _exit_is 2
+  _ran_in .
+}
+
+# _inline_projects <word>: the config at the top holds its projects itself, and the
+# package has a vite.config for its build only.
+_inline_projects() {
+  _package_a 'npm test' 'needs-config top'
+  printf '{"scripts":{"test":"vitest run"}}\n' > "$TREE/package.json"
+  printf '{"scripts":{"build":"vite build"}}\n' > "$TREE/packages/a/package.json"
+  _settings vitest.config.ts "word $1"
+  printf 'export default { test: { projects: [{ test: { name: "a" } }] } }\n' >> "$TREE/vitest.config.ts"
+  _settings packages/a/vite.config.ts "word $2"
+  _commit inline
+}
+
+@test "check-merged: a top config with projects of its own applies, not the build config of a package" {
+  _inline_projects top build
+  _check
+  _exit_is 0
+  _ran_in .
+}
+
+@test "check-merged: a test that is red with the projects of the top config is not green with the build config" {
+  _inline_projects other top
+  _check
+  _exit_is 2
+  _ran_in .
+}
+
+@test "check-merged: an alias or a comment with the word projects does not hand over to a package" {
+  _js_project 'npm test'
+  _js_runner vitest
+  printf '{"scripts":{"test":"vitest run"}}\n' > "$TREE/package.json"
+  _settings web/vite.config.ts 'word build'
+  local line
+  for line in "resolve: { alias: { '@/projects': '/x' } }," "alias: { projects: './src/projects' }," \
+    "alias: { workspace: './src/workspace' }," '  // projects: ["web"]' 'projects,'; do
+    printf 'export default {\n%s\n}\n' "$line" > "$TREE/vitest.config.ts"
+    _commit alias
+    _refuses 'web/src/add.test.ts' 'web/vite.config.ts' 'where vitest.config.ts applies' 'cd web && npx vitest run' 'UNVERIFIED' \
+      || { echo "$line"; return 1; }
+  done
+  # Named in the command, the config is certain.
+  _config_js 'npx vitest run --config vitest.config.ts'
+  _check
+  _exit_is 0
+  _ran_in .
+}
+
+@test "runner: a file runs from the start of the command, and a config of its own below that is a doubt" {
   _js_project
   _js_runner jest
   _js_runner vitest
   local runner
   for runner in vitest jest; do
     _config_js "npx $runner"
+    printf '{"name":"top"}\n' > "$TREE/package.json"
     printf '{"name":"web"}\n' > "$TREE/web/package.json"
     _pick web/src/add.test.ts
-    [[ "$output" == "$runner"$'\tweb\t'* ]] || { echo "$output"; return 1; }
-    printf '{"name":"top","%s":{}}\n' "$runner" > "$TREE/package.json"
-    _pick web/src/add.test.ts
     [[ "$output" == "$runner"$'\t.\t'* ]] || { echo "$output"; return 1; }
-    printf '{"name":"top"}\n' > "$TREE/package.json"
-    printf '{"name":"web","%s":{}}\n' "$runner" > "$TREE/web/package.json"
+    _config_js "cd web && npx $runner"
     _pick web/src/add.test.ts
     [[ "$output" == "$runner"$'\tweb\t'* ]] || { echo "$output"; return 1; }
   done
+  # A key in package.json counts for jest, vitest does not read it.
+  printf '{"name":"web","jest":{},"vitest":{}}\n' > "$TREE/web/package.json"
+  _config_js 'npx jest'
+  _pick web/src/add.test.ts
+  _exit_is 3
+  [[ "$output" == *'where no config applies'*'web/package.json is meant'* ]] || { echo "$output"; return 1; }
+  _config_js 'npx vitest run'
+  _pick web/src/add.test.ts
+  [[ "$output" == $'vitest\t.\t'* ]] || { echo "$output"; return 1; }
+  printf '{"name":"top","jest":{"projects":["web"]}}\n' > "$TREE/package.json"
+  _config_js 'npx jest'
+  _pick web/src/add.test.ts
+  [[ "$output" == $'jest\t.\t'* ]] || { echo "$output"; return 1; }
+  # A package.json that cannot be read decides nothing.
+  printf '{ broken\n' > "$TREE/web/package.json"
+  _pick web/src/add.test.ts
+  _exit_is 3
+  [[ "$output" == *'web/package.json is not valid JSON'* ]] || { echo "$output"; return 1; }
 }
 
 @test "check-merged: with a config at the top and one in the package the command decides, and a doubt is refused" {
-  _js_project
+  _js_project 'npx vitest run'
   _js_runner vitest
   _settings vitest.config.ts 'word top'
   _settings web/vitest.config.ts 'word web'
   _js_file web/src/add.test.ts 'pass adds' 'needs-config web'
+  # No config applies at the start, but the package has one.
+  mv "$TREE/vitest.config.ts" "$TEST_TMP/top.ts"
+  _commit one
+  _refuses 'where no config applies' 'web/vitest.config.ts is meant'
+  mv "$TEST_TMP/top.ts" "$TREE/vitest.config.ts"
   _commit both
-  _config_js 'npx vitest run'
-  _refuses 'web/src/add.test.ts' 'web/vitest.config.ts' 'vitest.config.ts applies' 'cd web && npx vitest run' 'UNVERIFIED'
+  _refuses 'web/src/add.test.ts' 'web/vitest.config.ts is meant' 'where vitest.config.ts applies' 'cd web && npx vitest run' 'UNVERIFIED'
   # The command starts in the package, or its script stands there.
   _config_js 'cd web && npx vitest run'
   _check
@@ -984,14 +1117,127 @@ _ran_in() {
   _check
   _exit_is 0
   _ran_in web
-  # A config at the top that hands over to the packages.
+  # A config at the top that hands over to the packages: vitest does it itself.
   _config_js 'npx vitest run'
-  _settings vitest.config.ts 'word top'
+  _settings vitest.config.ts 'word top' 'projects web'
   printf 'export default { test: { projects: ["web"] } }\n' >> "$TREE/vitest.config.ts"
   _commit projects
   _check
   _exit_is 0
+  _ran_in .
+}
+
+@test "check-merged: a script of the start folder is followed before one of the package" {
+  _js_project 'npm test'
+  _js_runner vitest
+  printf '{"scripts":{"test":"vitest run"}}\n' > "$TREE/package.json"
+  _js_file web/src/add.test.ts 'pass adds' 'needs-here src/alpha.sh'
+  _commit top
+  _check
+  _exit_is 0
+  _ran_in .
+  # When it leads to no runner, or the command names the packages, the package decides.
+  _js_file web/src/add.test.ts 'pass adds'
+  _commit plain
+  _config_js 'npm --prefix web test'
+  _check
+  _exit_is 0
   _ran_in web
+  printf '{"scripts":{"test":"turbo run test"}}\n' > "$TREE/package.json"
+  _commit turbo
+  _config_js 'npm test'
+  _check
+  _exit_is 0
+  _ran_in web
+}
+
+@test "check-merged: a start folder that is not certain is refused, with and without --config" {
+  _js_project
+  _js_runner vitest
+  _settings vitest.ci.config.ts 'word top'
+  _settings web/vitest.ci.config.ts 'word web'
+  _js_file web/src/add.test.ts 'pass adds' 'needs-config web'
+  _commit both
+  local command
+  for command in 'if [ -d web ]; then cd web; fi && npx vitest run' '{ cd web; } && npx vitest run' \
+    'test -d web && cd web; npx vitest run' 'pushd web && npx vitest run' 'cd $WEB && npx vitest run' 'cd $X && cd .. && npx vitest run' \
+    'cd gone && npx vitest run' 'true || cd web && npx vitest run'; do
+    _config_js "$command --config vitest.ci.config.ts"
+    _refuses 'web/src/add.test.ts' 'vitest.ci.config.ts, and the folder it starts in is not certain' 'test_cmd' 'UNVERIFIED' || { echo "$command"; return 1; }
+    _config_js "$command"
+    _refuses 'web/src/add.test.ts' 'in a folder that is not certain' 'test_cmd' 'UNVERIFIED' || { echo "$command"; return 1; }
+  done
+  _config_js 'cd src && npx vitest run'
+  _refuses 'web/src/add.test.ts' 'in the folder src, which does not hold the file'
+  # Certain: the cd comes first in its chain, or ends with its brackets.
+  for command in 'true; cd web && npx vitest run' 'true && true; cd web; npx vitest run' '[ -d web ] || exit 1 && cd web && npx vitest run' '(true && cd src && true); cd web && npx vitest run'; do
+    _config_js "$command --config vitest.ci.config.ts"
+    _check
+    _exit_is 0 || { echo "$command"; return 1; }
+    _ran_in web
+  done
+}
+
+@test "check-merged: a variable in front of the command is refused by name, and its value is shown nowhere" {
+  _js_project
+  _js_runner jest web
+  local case
+  # A test that is red with the variable, and one that is red without it.
+  _js_file web/src/add.test.ts 'pass adds' 'needs-unset STRICT'
+  _commit strict
+  for case in 'cd web && STRICT=s3cret npx vitest run|STRICT' 'cd web && TZ=s3cret npx vitest run|TZ' \
+    'cd web && NODE_OPTIONS=--s3cret npx jest|NODE_OPTIONS' 'cd web && env STRICT=s3cret npx jest|STRICT' \
+    'cd web && npx cross-env NODE_ENV=s3cret vitest run|NODE_ENV' 'export STRICT=s3cret && cd web && npm test|STRICT' \
+    'STRICT=s3cret; export STRICT; cd web && npm test|STRICT' 'cd web && STRICT=s3cret npm test|STRICT' 'STRICT=s3cret npm --prefix web test|STRICT' \
+    'cd web && npx dotenv -e s3cret -- vitest run|dotenv' 'cd web && env-cmd -f s3cret vitest run|env-cmd' \
+    'cd web && . ./s3cret && npx vitest run|source' 'set -a; cd web && npx vitest run|set' 'unset CI; cd web && npx vitest run|unset' \
+    'cd web && STRICT=$(cat s3cret && true) npx vitest run|STRICT' 'cd web && CI=s3cret npx vitest run|CI'; do
+    _config_js "${case%|*}"
+    _refuses 'web/src/add.test.ts' "with ${case##*|} in front of it, which sets variables" 'config file of' 'UNVERIFIED' || { echo "$case"; return 1; }
+    ! cat "$(_report)" "$(_evidence)" - <<<"$output" | grep -q s3cret || { echo "value shown: $case"; return 1; }
+  done
+  printf '{"scripts":{"test":"STRICT=s3cret vitest run"}}\n' > "$TREE/web/package.json"
+  _commit script
+  _config_js 'cd web && npm test'
+  _refuses 'with STRICT in front of it'
+  # Harmless ones, and variables of another command.
+  for case in 'cd web && CI=true NODE_ENV=test NO_COLOR=1 FORCE_COLOR=0 npx vitest run' 'STRICT=1 bats tests && cd web && npx vitest run' \
+    'set -euo pipefail; cd web && timeout 60 npx --yes vitest run' 'A=$(pwd) && cd web && npx -p vitest vitest run'; do
+    _config_js "$case"
+    _check
+    _exit_is 0 || { echo "$case"; return 1; }
+  done
+}
+
+@test "check-merged: a test that is red only with the variable of the project's script gets no pass" {
+  _js_project 'cd web && npm test'
+  printf '{"scripts":{"test":"STRICT=1 vitest run"}}\n' > "$TREE/web/package.json"
+  _js_file web/src/add.test.ts 'pass adds' 'needs-unset STRICT'
+  _commit strict
+  _refuses 'web/src/add.test.ts' 'runs vitest with STRICT in front of it'
+  _gate PASSED
+  [ "$status" -ne 0 ]
+}
+
+@test "check-merged: a test that is green only with the time zone of the project's script is not called failed" {
+  _js_project 'cd web && npm test'
+  printf '{"scripts":{"test":"TZ=Asia/Tokyo vitest run"}}\n' > "$TREE/web/package.json"
+  _js_file web/src/add.test.ts 'fail in every other time zone'
+  _commit zone
+  _refuses 'web/src/add.test.ts' 'runs vitest with TZ in front of it'
+  [[ "$(_result)" == *'NO EVIDENCE'* ]]
+}
+
+@test "check-merged: a word in front of the command or a content that is not known is refused by name" {
+  _js_project
+  local case
+  for case in 'cd web && doppler run -- npx vitest run|doppler' 'pnpm --filter web exec vitest run|--filter' \
+    'yarn workspace web vitest run|workspace' 'cd web && node --import=x node_modules/.bin/vitest run|--import' 'cd web && env -i npx vitest run|-i'; do
+    _config_js "${case%|*}"
+    _refuses 'web/src/add.test.ts' "with ${case##*|} in front of it, which this check cannot follow" 'UNVERIFIED' || { echo "$case"; return 1; }
+  done
+  _config_js 'cd web && npx vitest run $OPTS'
+  _refuses 'with $OPTS, and what that stands for is not known'
 }
 
 @test "check-merged: the config option of the project's command is passed on, seen from the folder of the command" {
@@ -1025,6 +1271,12 @@ _ran_in() {
     _check
     _exit_is 0 || { echo "$command"; return 1; }
   done
+  # npm keeps an option without "--" for itself.
+  _config_js 'cd web && npm test --config it.config.ts'
+  _check
+  _exit_is 2
+  _ran_in web
+  ! tail -n 1 "$RAN/js.log" | grep -q 'it.config.ts' || return 1
   # The script of the top, with a config file in a folder below.
   _js_runner vitest
   printf '{"scripts":{"test:it":"vitest run --config web/it.config.ts"}}\n' > "$TREE/package.json"
@@ -1051,7 +1303,8 @@ _ran_in() {
   _settings web/unit.config.ts 'word unit'
   _commit config
   local case
-  for case in 'cd web && npx vitest run --config gone.config.ts|gone.config.ts, which is not a file' \
+  for case in 'npx vitest run && cd web && npx vitest run|more than once' \
+    'cd web && npx vitest run --config gone.config.ts|gone.config.ts, which is not a file' \
     'cd web && npx vitest run --config ../../outside.ts|outside.ts, which is not a file' \
     'cd web && npx vitest run --config|--config' \
     'cd web && npx vitest run --config it.config.ts -c unit.config.ts|more than one' \
@@ -1072,7 +1325,7 @@ _ran_in() {
     _refuses 'web/src/add.test.ts' "option ${option%%=*}" 'test_cmd' 'UNVERIFIED' || { echo "$option"; return 1; }
   done
   for option in --selectProjects --testPathPattern=x --env=jsdom --rootDir --setupFiles; do
-    _config_js "npx jest $option x"
+    _config_js "cd web && npx jest $option x"
     _refuses 'web/src/add.test.ts' "option ${option%%=*}" || { echo "$option"; return 1; }
   done
   # Also behind a script of package.json.
@@ -1080,10 +1333,10 @@ _ran_in() {
   _commit script
   _config_js 'npm test'
   _refuses 'option --project'
-  _config_js 'npx vitest run --reporter=verbose --reporter json --outputFile.json=x --coverage.provider v8 --coverage --watch=false --no-color --silent --passWithNoTests --maxWorkers 2 --bail 1 src/'
+  _config_js 'cd web && npx vitest run --reporter=verbose --reporter json --outputFile.json=x --coverage.provider v8 --coverage --watch=false --no-color --silent --passWithNoTests --maxWorkers 2 --bail 1 src/'
   _check
   _exit_is 0
-  _config_js 'npx jest --ci --runInBand -i --verbose --coverageDirectory=x --watchAll=false --forceExit'
+  _config_js 'cd web && npx jest --ci --runInBand -i --verbose --coverageDirectory=x --watchAll=false --forceExit'
   _check
   _exit_is 0
 }
@@ -1095,7 +1348,7 @@ _ran_in() {
   _commit ci
   local runner
   for runner in vitest jest; do
-    _config_js "npx $runner"
+    _config_js "cd web && npx $runner"
     CI=false _check
     _exit_is 0
   done
@@ -1426,6 +1679,65 @@ _stopped_at_limit() {
   [[ "$output" == *'time limit 300 seconds, the default, because test_execution.tier_1.timeout_seconds is not set'* ]]
 }
 
+# _go_command <command of tier 1> [command of tier 2]
+_go_command() {
+  { printf 'project_path: tree\ntest_execution:\n'
+    printf '  tier_1:\n    placement: local\n    command: "%s"\n    timeout_seconds: 120\n' "$1"
+    [ -z "${2:-}" ] || printf '  tier_2:\n    placement: ci-pre-merge\n    command: "%s"\n    timeout_seconds: 900\n' "$2"
+  } > "$CONFIG"
+}
+
+@test "check-merged: a variable in front of go test is refused by name, and its value is shown nowhere" {
+  _go_project
+  _go_file api/calc/strict_test.go - 'TestStrict|if os.Getenv("STRICT") != "" { t.Fatal("strict") }'
+  _commit strict
+  _story '- `api/calc/strict_test.go`'
+  local case
+  for case in 'STRICT=s3cret go test ./...|STRICT' 'cd api && env STRICT=s3cret go test ./...|STRICT' \
+    'export STRICT=s3cret; go test ./...|STRICT' 'CI=true go test ./...|CI' 'GOFLAGS=-s3cret go test ./...|GOFLAGS'; do
+    _go_command "${case%|*}"
+    _go_refuses 'api/calc/strict_test.go' "runs go with ${case##*|} in front of it, which sets variables" 't.Setenv' 'UNVERIFIED' || { echo "$case"; return 1; }
+    ! cat "$(_report)" "$(_evidence)" - <<<"$output" | grep -q s3cret || { echo "value shown: $case"; return 1; }
+  done
+  # The tier with the build tag of the file runs it, not the first one that names go.
+  _story '- `api/calc/store_test.go`'
+  _go_command 'STRICT=1 go test ./...' 'cd api && DB=s3cret go test -tags=integration ./...'
+  _go_refuses 'api/calc/store_test.go' 'test_execution.tier_2.command runs go with DB in front of it'
+  _go_command 'STRICT=1 go test ./...' 'cd api && go test -tags=integration ./...'
+  _check
+  _exit_is 0
+}
+
+@test "check-merged: options of go test that change a result are not passed on, and the report names them" {
+  _go_project
+  _story '- `api/calc/plain_test.go`'
+  _go_command 'cd api && go test -race --short -vet=off -v -count=1 -timeout 5m -coverprofile=c.out ./... -args -deep'
+  _check
+  _exit_is 0
+  grep -F '**Note:**' "$(_report)" | _has "options of the project's go test command that this check does not pass on: -args, -race, -short, -vet;"
+  jq -e '[.diagnostics[] | select(startswith("options of the project"))] | length == 1' "$(_evidence)"
+  ! jq -r '.suites[].command' "$(_evidence)" | grep -qE 'race|short|deep' || return 1
+  _gate PASSED
+  _exit_is 0
+  _go_command 'cd api && go test -v -count=1 -tags=integration ./...'
+  _check
+  _exit_is 0
+  ! grep -qF '**Note:**' "$(_report)" || return 1
+}
+
+@test "check-merged: a conditional Go skip is not taken for the written one of a test with a longer name" {
+  _go_project
+  _go_file api/calc/names_test.go - 'TestA|if len(os.Args) > 0 { t.Skip("no service") }' \
+    '=func TestAB(t *testing.T) { t.Skip("later") }'
+  _commit names
+  _story '- `api/calc/names_test.go`' '- `api/calc/plain_test.go`'
+  _check
+  _exit_is 3
+  [[ "$(_result)" == *'skipped by the run: TestA (no service)'* ]] || { _result; return 1; }
+  [[ "$(_result)" != *'TestAB ('* ]] || { _result; return 1; }
+  _not_eligible
+}
+
 @test "runner: --pick-runner names runner, folder, time limit and source" {
   _js_project
   _pick web/src/add.test.ts
@@ -1436,7 +1748,7 @@ _stopped_at_limit() {
   [ "$output" = "$(printf 'bats\t.\t60\ttest_execution.tier_1.command')" ]
   # The tier that names the runner gives the limit, whatever its placement.
   { printf 'test_execution:\n  tier_1:\n    placement: local\n    command: "bats tests/"\n    timeout_seconds: 60\n'
-    printf '  tier_2:\n    placement: ci-pre-merge\n    command: "npx vitest run"\n    timeout_seconds: 900\n'; } > "$CONFIG"
+    printf '  tier_2:\n    placement: ci-pre-merge\n    command: "cd web && npx vitest run"\n    timeout_seconds: 900\n'; } > "$CONFIG"
   _pick web/src/add.test.ts
   _exit_is 0
   [ "$output" = "$(printf 'vitest\tweb\t900\ttest_execution.tier_2.command')" ]
@@ -2116,7 +2428,7 @@ _repo() {
   _js_project
   _go_project
   printf 'package calc\n\nfunc Add(a, b int) int { return a + b }\n' > "$TREE/api/calc/calc.go"
-  _config_js 'bats tests && npx vitest run && go test -tags=integration ./...'
+  _config_js 'bats tests && (cd web && npx vitest run) && go test -tags=integration ./...'
   _commit project
   REPO="$TREE"
   git -C "$REPO" branch -M main
@@ -2258,8 +2570,8 @@ _later_test() {
     grep -F 'Time limit of the check.' "$doc" | grep -F 'timeout_seconds' | grep -F '300' | _has 'container'
     grep -F 'Files of an unknown kind.' "$doc" | grep -F '_test' | _has 'note'
     grep -F 'Tried with real programs.' "$doc" | grep -F 'vitest 2.1.9 and 3.2.6' | _has 'jest'
-    grep -F 'Folder and settings of vitest and jest.' "$doc" | grep -F -- '--config' | grep -F -- '--root' | grep -F 'test_cmd' | _has 'forceExit'
-    grep -F 'Go tests.' "$doc" | grep -F 'go.mod' | grep -F 'build' | grep -F 'go mod download' | _has 'Benchmarks'
+    grep -F 'Folder and settings of vitest and jest.' "$doc" | grep -F -- '--config' | grep -F -- '--root' | grep -F 'test_cmd' | grep -F 'never the value' | _has 'forceExit'
+    grep -F 'Go tests.' "$doc" | grep -F 'go.mod' | grep -F 'build' | grep -F 'go mod download' | grep -F -- '-race' | _has 'Benchmarks'
     grep -F 'Skipped tests.' "$doc" | grep -F '.skip' | grep -F 'first statement' | grep -F '.only' | grep -F 'container' | grep -F 'their own file' | _has 'UNVERIFIED'
     grep -F 'Any commit of the story.' "$doc" | grep -F 'before' | _has 'clean checkout'
     grep -F 'Existing tests are enough.' "$doc" | grep -F '(run, not changed)' | grep -F 'another story' | _has 'refused'
