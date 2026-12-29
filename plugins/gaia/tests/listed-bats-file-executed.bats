@@ -1215,9 +1215,11 @@ _qa_refused() {
   _commit folder
   _config
   local bad
+  # The run itself refuses such a list too, so the evidence is from before the wrong line.
+  _story tests/good.bats
+  _run_qa
   for bad in tests/skiped.bats 'tests/*.bats' ../elsewhere/x.bats /elsewhere/x.bats tests/folder.bats; do
     _story tests/good.bats "$bad"
-    _run_qa
     _qa_refused
     _err_has "$bad: "
     _err_has "correct the path in the File List"
@@ -1354,9 +1356,11 @@ $FILELIST_TEXT"
   _make_project
   _good_and_skipped
   _config
+  # The run itself refuses such a list too, so the evidence is from before the remark.
+  _story tests/good.bats
+  _run_qa
   FILELIST_TEXT='- tests/good.bats (see also skipped.bats)'
   _story_line
-  _run_qa
   _qa_refused
   _err_has "skipped.bats: not found in the reviewed commit"
 }

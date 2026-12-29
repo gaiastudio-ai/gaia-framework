@@ -9,6 +9,28 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
 
 ## [Unreleased]
 
+### The local QA test run runs Go, vitest, jest and pytest tests
+
+#### Added
+- The local test run of `/gaia-review-qa` runs the story's Go, vitest, jest and
+  pytest tests by themselves, beside `.bats` files, with the runner that the
+  owning stack or a test tier names. A tier with a whole-project command such as
+  `pnpm test` no longer stops the review: the story's tests run in its place,
+  and the evidence says so.
+- pytest is a known runner, also for `/gaia-test-automate --check-merged`. Simple
+  forms of the command are followed (`pytest`, `python3 -m pytest`,
+  `.venv/bin/pytest`, with folders and `-c`); every other form is refused with a
+  way out. Nothing is installed.
+
+#### Changed
+- **A listed test file that does not exist, or that no runner fits, now stops the
+  local QA run before it starts (exit 3).** Before, such a file was passed over,
+  and the review could pass without it. Correct the path in the File List, or
+  name a test command for the file in a stack.
+- `review-gate.sh` refuses a PASSED for QA Tests when a listed Go, vitest, jest or
+  pytest file was not part of the run, had all its tests skipped, or skipped a
+  test in the run, and when no test ran at all.
+
 ### Review reports of earlier rounds are kept
 
 #### Changed

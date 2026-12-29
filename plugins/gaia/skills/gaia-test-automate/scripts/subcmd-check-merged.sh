@@ -224,22 +224,8 @@ fi
 # one that passed. For .bats files the gate itself asks per file, because a
 # record of a macOS run can stand in for them. A Go file without a test of its own
 # only has to be compiled into the run.
-_cm_idle="$(jq -r '
-  (.code_tree // "") as $tree | (.diagnostics // []) as $said
-  | [.suites[] | select(.required != false) | select(has("skip_reason") | not)] as $r
-  | ([$r[] | .name as $runner | (.files // [])[] | select(.file | endswith(".bats") | not)
-      | select((.pass_count + .fail_count == 0 and .helper != true) or .part_of_run == false)
-      | (.file | ltrimstr($tree + "/")) as $file
-      # Why the output of go was not read stands in the diagnostics.
-      | first(($said[] | select(startswith("go: the output of go test for \($file) is larger than")) | ltrimstr("go: ")), null) as $unread
-      | " of \($file)"
-        + (if $unread != null then " (not part of the run: \($unread))"
-           elif .part_of_run == false then " (not part of the run: \($runner) reported no result for it and ended with exit code \(.exit_code))"
-           elif (.skip_count // 0) > 0 then " (all its tests were skipped)"
-           else " (it holds no test)" end)]
-    + (if ([$r[].pass_count] | add // 0) == 0 then [] else
-        [$r[] | select(.pass_count + .fail_count == 0) | " in suite \(.name)"] end))
-  | join(",")' "$_cm_ran" 2>/dev/null)" || _cm_idle=" that the evidence shows"
+_cm_idle="$("$PLUGIN_SCRIPTS/review-common/qa-test-runner.sh" --unproven-tests --evidence "$_cm_ran" 2>/dev/null \
+  | awk '{ printf "%s %s", (NR > 1 ? "," : ""), $0 }')" || _cm_idle=" that the evidence shows"
 
 if [ -n "$_cm_changes" ]; then
   RESULT="NO EVIDENCE" REASON="the run changed the code tree"

@@ -685,8 +685,12 @@ COMMANDS
   _not_eligible
 }
 
-@test "check-merged: a listed Python test is refused in every form of line" {
+@test "check-merged: a listed Python test that no test command runs is refused in every form of line" {
   _js_project
+  _py_file tests/test_a.py 'pass test_a'
+  _py_file tests/helper.py '=x = 1'
+  _py_file tests/conftest.py '=x = 1'
+  _commit python
   local line
   for line in '- `tests/test_a.py`' '| tests/test_a.py | new |' '- `tests/test_a.py tests/helper.py`' '- `pytest tests/test_a.py -q tests/conftest.py`'; do
     _story '- `tests/listed.bats`' "$line"
@@ -2273,7 +2277,7 @@ _red_before_the_limit() {
   printf 'x\n' > "$TREE/tests/test_a.py"
   printf 'x\n' > "$TREE/tests/a_spec.rb"
   _commit other
-  _config_js 'pytest && rspec'
+  _config_js 'pytest -k x && rspec'
   _pick tests/test_a.py
   _exit_is 3
   [[ "$output" == *"tests/test_a.py"*"pytest"* ]] || return 1
