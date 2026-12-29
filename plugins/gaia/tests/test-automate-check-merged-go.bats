@@ -195,6 +195,7 @@ LIST
   _pick api/calc/plain_test.go
   _exit_is 3
   [[ "$output" == *'test command of stack svc: it runs go test for packages that do not hold the file'* ]] || return 1
+  [[ "$output" == *"One test_cmd may join several folders with &&, for example 'cd apps/a && go test ./... && cd ../b && go test ./...'"* ]] || return 1
 }
 
 @test "check-merged: the go command of a stack counts when its paths stand on one line" {
@@ -258,6 +259,24 @@ _no_module_note() {
   fi
 }
 
+@test "check-merged: the example for a go command of another folder keeps its build tags and quotes the folder" {
+  _go_project
+  _story '- `api/calc/store_test.go`'
+  _go_command 'go test -tags=integration ./...'
+  _no_module_note there "for example 'cd \"api\" && go test -tags=integration ./...'"
+  # Said as it stands, the example runs the file, also in a folder with a blank.
+  mv "$TREE/api" "$TREE/my api"
+  _commit blank
+  _story '- `my api/calc/store_test.go`'
+  _go_command 'go test -tags=integration ./...'
+  _no_module_note there "for example 'cd \"my api\" && go test -tags=integration ./...'"
+  local example
+  example="$(grep -F '**Note:** the go test command of' "$(_report)" | sed "s/.*for example '//; s/'\$//")"
+  run bash -c 'cd "$1" && eval "$2 -v"' _ "$TREE" "$example"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'--- PASS: TestStore'* ]] || { echo "$output"; return 1; }
+}
+
 @test "check-merged: a go test command that does not run from the folder it starts in is named, with the way to repair it" {
   _go_project
   _story '- `api/calc/plain_test.go`'
@@ -267,7 +286,7 @@ _no_module_note() {
   run bash -c 'cd "$1" && GOWORK=off go test ./...' _ "$TREE"
   [ "$status" -ne 0 ]
   _no_module_note there "test_execution.tier_1.command $text"
-  _no_module_note there "from their own module folder; start go test there, for example 'cd api && go test ./...'"
+  _no_module_note there "from their own module folder; start go test there, for example 'cd \"api\" && go test ./...'"
   jq -e '[.diagnostics[] | select(startswith("the go test command of"))] | length == 1' "$(_evidence)"
   _gate PASSED
   _exit_is 0

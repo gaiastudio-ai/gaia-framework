@@ -532,6 +532,80 @@ _runner() { # _runner <code tree> [extra args]
   _refuses 'no test runner is configured' 'web/src/add.test.ts' 'vitest or jest' 'test_cmd'
 }
 
+@test "check-merged: without a tier for this place the message names the first test and the lines the config needs" {
+  _js_project
+  _js_file web/src/more.test.ts 'pass more'
+  _commit more
+  _story '- `tests/listed.bats`' '- `web/src/add.test.ts`' '- `web/src/more.test.ts`'
+  local stacks='stacks: [{name: web, language: typescript, paths: ["web/**", "tests/**"], test_cmd: "bats tests && cd web && npx vitest run"}]' form tier
+  while IFS='|' read -r tier form; do
+    printf 'project_path: tree\n%b\n%s\n' "$form" "$stacks" > "$CONFIG"
+    _refuses 'listed test web/src/add.test.ts: the project config' 'has no test_execution tier with placement local' \
+      'also when a stack names the test command' "'test_execution: / $tier: / placement: local'" || { echo "form: $form"; return 1; }
+    # These lines are enough.
+    yq -i ".test_execution.$tier.placement = \"local\"" "$CONFIG"
+    _check
+    _exit_is 0 || { echo "form: $form"; return 1; }
+    rm -r "$RAN"; mkdir "$RAN"
+  done <<'FORMS'
+tier_1|
+tier_1|test_execution: {tier_1: {timeout_seconds: 60}}
+tier_2|test_execution: {tier_1: {placement: ci-pre-merge, command: "npx vitest run"}}
+FORMS
+}
+
+@test "check-merged: a command that starts the runner in another folder is told how to cover several folders" {
+  _js_project
+  local runner call config
+  _js_file packages/ds/src/ds.test.ts 'pass ds'
+  _commit package
+  _story '- `web/src/add.test.ts`' '- `packages/ds/src/ds.test.ts`'
+  for runner in vitest jest; do
+    call="npx $runner"
+    [ "$runner" = jest ] || call="$call run"
+    _js_runner "$runner" web
+    _js_runner "$runner" packages/ds
+    _stack_config <<<"stacks: [{name: web, language: typescript, paths: ['web/**', 'packages/**'], test_cmd: 'cd web && $call'}]"
+    _refuses 'listed test packages/ds/src/ds.test.ts' "it starts $runner in a folder that does not hold the file" \
+      "One test_cmd may join several folders with &&, for example 'cd apps/a && $call && cd ../b && $call'" \
+      'a stack for each package works too' 'set test_cmd of the stack that owns the file' || return 1
+    # Both ways out work.
+    for config in "{name: web, language: typescript, paths: ['web/**', 'packages/**'], test_cmd: 'cd web && $call && cd ../packages/ds && $call'}" \
+      "{name: web, language: typescript, paths: ['web/**'], test_cmd: 'cd web && $call'}, {name: ds, language: typescript, paths: ['packages/**'], test_cmd: 'cd packages/ds && $call'}"; do
+      _stack_config <<<"stacks: [$config]"
+      _check
+      _exit_is 0 || { echo "$config"; return 1; }
+      rm -r "$RAN"; mkdir "$RAN"
+    done
+  done
+}
+
+@test "check-merged: the way out for a file that no stack owns is to add its folder to a stack" {
+  _js_project
+  local other='{name: other, language: typescript, paths: ["other/**"], test_cmd: "npx vitest run"}'
+  local way="no stack owns the file: add 'web/src/**' to the paths of a stack and set its test_cmd" command why
+  while IFS='|' read -r command why; do
+    _config_js "$command" "  - $other"
+    _refuses "$why" "$way" || { echo "$command"; return 1; }
+    ! grep -qF 'the stack that owns the file' "$(_report)" || { echo "$command"; cat "$(_report)"; return 1; }
+    # With an owner the message speaks of that stack.
+    _config_js 'bats tests' "  - {name: web, language: typescript, paths: ['web/**'], test_cmd: '$command'}"
+    _refuses 'test_cmd of the stack that owns the file' || { echo "owned: $command"; return 1; }
+    ! grep -qF 'no stack owns the file' "$(_report)" || return 1
+  done <<'COMMANDS'
+bats tests|no test runner is configured
+cd web && npx vitest run --shard=1/2|cannot follow the test command
+cd web && npx vitest run && npx jest|names both vitest and jest
+cd tests && npx vitest run|in a folder that does not hold the file
+COMMANDS
+  # A file at the top is named itself.
+  _js_file top.test.ts
+  _commit top
+  _story '- `top.test.ts`'
+  _config_js 'bats tests' "  - $other"
+  _refuses "add 'top.test.ts' to the paths of a stack"
+}
+
 @test "check-merged: a command that names vitest and jest is refused, not guessed" {
   _js_project 'npx vitest run && npx jest'
   _refuses 'names both vitest and jest' 'web/src/add.test.ts' 'test_cmd'
@@ -1654,7 +1728,7 @@ FORMS
   _exit_is 0
   printf 'project_path: tree\ntest_execution: {tier_1: {placement: ci-pre-merge, command: "cd web && npx vitest run"}}\n' > "$CONFIG"
   rm -r "$RAN"; mkdir "$RAN"
-  _refuses "no test tier matches context 'local'"
+  _refuses 'has no test_execution tier with placement local' "'test_execution: / tier_2: / placement: local'"
 }
 
 # _project_line <line>: the config of a web folder whose stack names its paths with the
@@ -2367,6 +2441,14 @@ _clock_jump() {
     grep -F 'Which test commands are followed.' "$doc" | _has 'no tier takes its place'
     grep -F 'Which test commands are followed.' "$doc" | grep -F 'can never match a file' | _has 'lead to more than one stack'
     grep -F 'go test ./...' "$doc" | _has 'above the module folder'
+    grep -F 'also when a stack names the test command' "$doc" | _has 'placement: local'
+    grep -F 'Workspace with several packages.' "$doc" | _has 'for each package'
+    # The example is the same in both and is valid.
+    awk '/Workspace with several packages/ { on = 1 } on && /test_execution:$/ { copy = 1 } copy && /```|<\/pre>/ { if (/services/) print; exit } copy' "$doc" \
+      | sed 's/<[^>]*>//g; s/&amp;/\&/g; s/&quot;/"/g; s/^  *test_execution/test_execution/' > "$TEST_TMP/example.yaml"
+    [ "$(yq -o=json -I=0 '[.test_execution.tier_1.placement, (.stacks | length)]' "$TEST_TMP/example.yaml")" = '["local",2]' ]
+    [ ! -e "$TEST_TMP/first.yaml" ] || diff "$TEST_TMP/first.yaml" "$TEST_TMP/example.yaml"
+    cp "$TEST_TMP/example.yaml" "$TEST_TMP/first.yaml"
     grep -F 'Files of an unknown kind.' "$doc" | _has 'stops the check also when all other listed tests are'
     grep -F 'script-shell' "$doc" | _has 'npmrc'
     ! grep -F 'NODE_ENV=test' "$doc" | grep -F 'NO_COLOR' || return 1

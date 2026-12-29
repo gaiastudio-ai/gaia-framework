@@ -1687,10 +1687,32 @@ $parts
 EOT
 }
 
-# _refuse_command PATH REASON — set PICK_WHY for a test command that cannot be
-# followed. No part of the command is printed. Reads PICK_SOURCE.
+# _stack_way PATH — the first words of a way out: which test_cmd to set. For a file that
+# no stack owns, its folder has to be added to a stack first. Reads PICK_OWNER.
+_stack_way() {
+  local entry="$1"
+  if [ -n "$PICK_OWNER" ]; then
+    printf 'set test_cmd of the stack that owns the file'
+  else
+    case "$entry" in */*) entry="${entry%/*}/**" ;; esac
+    printf "no stack owns the file: add '%s' to the paths of a stack and set its test_cmd" "$entry"
+  fi
+}
+
+# _refuse_command PATH REASON [WAY] — set PICK_WHY for a test command that cannot be
+# followed. WAY goes on where _stack_way ends. No part of the command is printed. Reads PICK_SOURCE.
 _refuse_command() {
-  PICK_WHY="listed test $1: this check cannot follow the test command of $PICK_SOURCE: $2. It follows only parts joined by && of these forms: cd FOLDER; vitest or jest, also behind npx, pnpm exec, yarn or bunx, with --config and harmless options; go test; npm, pnpm, yarn or bun run SCRIPT, read by the same rule; and plain preparing steps, which it does not run. Way out: set test_cmd of the stack that owns the file to a simpler command, for example 'cd web && npx vitest run', or record verdict=UNVERIFIED"
+  local way="${3:-}"
+  [ -n "$way" ] || way="to a simpler command, for example 'cd web && npx vitest run'"
+  PICK_WHY="listed test $1: this check cannot follow the test command of $PICK_SOURCE: $2. It follows only parts joined by && of these forms: cd FOLDER; vitest or jest, also behind npx, pnpm exec, yarn or bunx, with --config and harmless options; go test; npm, pnpm, yarn or bun run SCRIPT, read by the same rule; and plain preparing steps, which it does not run. Way out: $(_stack_way "$1") $way, or record verdict=UNVERIFIED"
+}
+
+# _refuse_folder PATH REASON — the same for a command that runs PICK_RUNNER, but not
+# where the file is.
+_refuse_folder() {
+  local call
+  case "$PICK_RUNNER" in go) call="go test ./..." ;; vitest) call="npx vitest run" ;; *) call="npx $PICK_RUNNER" ;; esac
+  _refuse_command "$1" "$2" "to a command that starts $PICK_RUNNER in the folder of its package. One test_cmd may join several folders with &&, for example 'cd apps/a && $call && cd ../b && $call'; a stack for each package works too"
 }
 
 # _read_source PATH COMMAND RUNNER... — set PICK_CALLS to what _read_command says about
@@ -2156,7 +2178,7 @@ _pick_go_command() {
   PICK_SOURCE="$source" PICK_CALLS="$calls" PICK_TAGS="$needed" PICK_OPTIONS="$options" _GO_CALLS="$go_calls"
   case "$held" in
     plain) return 0 ;;
-    none) _refuse_command "$1" "it runs go test for packages that do not hold the file; without a package go tests only the folder it starts in" ;;
+    none) _refuse_folder "$1" "it runs go test for packages that do not hold the file; without a package go tests only the folder it starts in" ;;
     *) _refuse_command "$1" "go does not compile the file with the build tags of the command" ;;
   esac
   return 1
@@ -2164,7 +2186,7 @@ _pick_go_command() {
 
 # _go_start_faults — set PICK_NO_MODULE to the calls in _GO_CALLS that go itself refuses
 # to run, because no module lies at or above the folder they start in: start folder,
-# module folder of the file and PICK_SOURCE. A go.work can reach the module from there.
+# module folder of the file, PICK_SOURCE and the build tags of the call. A go.work can reach the module from there.
 _go_start_faults() {
   local start tags packages
   while IFS=$'\t' read -r start tags packages; do
@@ -2172,7 +2194,7 @@ _go_start_faults() {
     [ "$tags" != "-" ] || tags=""
     # shellcheck disable=SC2086 # packages, separated by blanks
     ! _go_in "$start" list -find -tags="$tags" $packages >/dev/null 2>&1 || continue
-    PICK_NO_MODULE="$PICK_NO_MODULE$start"$'\t'"$PICK_FOLDER"$'\t'"$PICK_SOURCE"$'\n'
+    PICK_NO_MODULE="$PICK_NO_MODULE$start"$'\t'"$PICK_FOLDER"$'\t'"$PICK_SOURCE"$'\t'"$tags"$'\n'
   done <<<"$_GO_CALLS"
 }
 
@@ -2285,7 +2307,7 @@ _js_call() {
     fi
     found=true PICK_START="$start" PICK_CONFIG="$config"
   done <<<"$PICK_CALLS"
-  [ "$found" = "true" ] || { _refuse_command "$1" "it starts $PICK_RUNNER in a folder that does not hold the file"; return 1; }
+  [ "$found" = "true" ] || { _refuse_folder "$1" "it starts $PICK_RUNNER in a folder that does not hold the file"; return 1; }
 }
 
 # _runner_config RUNNER FOLDER — set _RC_FILE to the config of a runner in a folder
@@ -2352,7 +2374,7 @@ _js_folder() {
   [ -n "$found" ] || return 0
   [ -z "$upper" ] || ! _names_projects "$PICK_RUNNER" "$upper" || return 0
   case "$found" in */*) folder="${found%/*}" ;; *) folder="." ;; esac
-  PICK_WHY="listed test $1: the test command of $PICK_SOURCE starts $PICK_RUNNER where ${upper:-no config} applies, so it is not certain whether $found is meant for this file; set test_cmd of the stack that owns the file, for example to 'cd $folder && npx $PICK_RUNNER$([ "$PICK_RUNNER" != "vitest" ] || printf ' run')', or name the config file there with --config, or record verdict=UNVERIFIED"
+  PICK_WHY="listed test $1: the test command of $PICK_SOURCE starts $PICK_RUNNER where ${upper:-no config} applies, so it is not certain whether $found is meant for this file; $(_stack_way "$1"), for example to 'cd $folder && npx $PICK_RUNNER$([ "$PICK_RUNNER" != "vitest" ] || printf ' run')', or name the config file there with --config, or record verdict=UNVERIFIED"
   return 1
 }
 
@@ -2368,7 +2390,7 @@ _js_folder() {
 pick_runner() {
   local path="$1" folder fitting stack tier label command runner matches phys
   PICK_RUNNER="" PICK_FOLDER="." PICK_PROGRAM="" PICK_LIMIT="" PICK_SETTING="" PICK_SOURCE="" PICK_WHY=""
-  PICK_PACKAGE="" PICK_TAGS="" PICK_TESTS="" PICK_CONFIG="" PICK_START="" PICK_OPTIONS="" PICK_CALLS="" PICK_STEPS="" PICK_PASSED="" PICK_UNOWNED="" PICK_BARE="" PICK_NO_MODULE="" PICK_TAG_TIER=""
+  PICK_PACKAGE="" PICK_TAGS="" PICK_TESTS="" PICK_CONFIG="" PICK_START="" PICK_OPTIONS="" PICK_CALLS="" PICK_STEPS="" PICK_PASSED="" PICK_UNOWNED="" PICK_BARE="" PICK_NO_MODULE="" PICK_TAG_TIER="" PICK_OWNER=""
   phys="$(cd "$CODE_TREE" && pwd -P)" || phys="$CODE_TREE"
   path="${path#"$CODE_TREE"/}"
   path="${path#"$phys"/}"
@@ -2406,7 +2428,7 @@ pick_runner() {
     PICK_BARE="$(_bare_folders "$path" "${stack%%$'\t'*}")"
   fi
   # For a .bats file the first way that leads to a stack counts.
-  stack="${stack%%$'\t'*}"
+  stack="${stack%%$'\t'*}" PICK_OWNER="$stack"
   for tier in stack tier_1 tier_2 tier_3; do
     if [ "$tier" = "stack" ]; then
       [ -n "$stack" ] || continue
@@ -2439,11 +2461,11 @@ pick_runner() {
     fi
   done
   if [ -z "$PICK_RUNNER" ]; then
-    PICK_WHY="no test runner is configured for listed test $path (it needs ${fitting/ / or }); name the runner in test_cmd of the stack that owns the file, or in the command of a test_execution tier"
+    PICK_WHY="no test runner is configured for listed test $path (it needs ${fitting/ / or }); $(_stack_way "$path") to a command that names the runner, or name it in the command of a test_execution tier"
     return 1
   fi
   if [ "$matches" -gt 1 ]; then
-    PICK_WHY="$PICK_SOURCE names both ${fitting/ / and }, so the runner of $path is not certain; set test_cmd of the stack that owns the file to one of them"
+    PICK_WHY="$PICK_SOURCE names both ${fitting/ / and }, so the runner of $path is not certain; $(_stack_way "$path") to one of them"
     return 1
   fi
   if [ "$PICK_RUNNER" = "go" ]; then
@@ -3434,13 +3456,16 @@ fi
 if [ -n "$OTHER_TESTS" ]; then
   plan_runners "$_SCOPED_FILE_PATHS$OTHER_TESTS" || refuse_unscoped "$PICK_WHY"
   if [ -n "$_NO_TIER" ]; then
+    _free_tier=""
     for tier in tier_1 tier_2 tier_3; do
       plc="$(_tier_value "$tier" placement)" || plc=""
-      [ -n "$plc" ] || continue
-      _NO_TIER="no test tier matches context '$CONTEXT'"
+      [ -n "$plc" ] || { _free_tier="${_free_tier:-$tier}"; continue; }
       ! placement_matches_context "$plc" "$CONTEXT" || ACTIVE_TIERS+=("$tier")
     done
-    [ "${#ACTIVE_TIERS[@]}" -gt 0 ] || refuse_unscoped "$_NO_TIER"
+    if [ "${#ACTIVE_TIERS[@]}" -eq 0 ]; then
+      _first="${OTHER_TESTS%%$'\n'*}" plc="$(printf '%s' "$CONTEXT" | tr '_' '-')"
+      refuse_unscoped "listed test ${_first#"$CODE_TREE"/}: the project config $CONFIG has no test_execution tier with placement $plc; vitest, jest and Go tests need one, also when a stack names the test command. It needs these lines, each one indented below the one before: 'test_execution: / ${_free_tier:-tier_1}: / placement: $plc'"
+    fi
   fi
 elif [ -n "$_NO_TIER" ]; then
   refuse_unscoped "$_NO_TIER"
@@ -3517,10 +3542,10 @@ if [ -n "${BARE_FOLDERS:-}" ]; then
   info "$_note"
   _DIAGNOSTICS="${_DIAGNOSTICS:+$_DIAGNOSTICS,}$(json_str "$_note")"
 fi
-while IFS=$'\t' read -r _start _folder _source; do
+while IFS=$'\t' read -r _start _folder _source _tags; do
   [ -n "$_start" ] || continue
   [ "$_start" != "." ] || _start="the top of the code tree"
-  _note="the go test command of $_source does not run from the folder it starts in ($_start), because go finds no module for it there; this check ran the listed tests of module folder $_folder from their own module folder; start go test there, for example 'cd $_folder && go test ./...'"
+  _note="the go test command of $_source does not run from the folder it starts in ($_start), because go finds no module for it there; this check ran the listed tests of module folder $_folder from their own module folder; start go test there, for example 'cd \"$_folder\" && go test ${_tags:+-tags=$_tags }./...'"
   info "$_note"
   _DIAGNOSTICS="${_DIAGNOSTICS:+$_DIAGNOSTICS,}$(json_str "$_note")"
 done <<<"$(printf '%s' "${GO_NO_MODULE:-}" | sort -u)"
