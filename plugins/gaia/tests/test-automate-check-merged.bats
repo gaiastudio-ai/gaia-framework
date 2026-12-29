@@ -1657,9 +1657,146 @@ FORMS
   _refuses "no test tier matches context 'local'"
 }
 
+# _project_line <line>: the config of a web folder whose stack names its paths with the
+# project folder in front, below this project_path line. The stack runs jest, the tier vitest.
+_project_line() {
+  { printf '%s\n' "$1"
+    printf 'test_execution:\n  tier_1:\n    placement: local\n    command: "bats tests && cd web && npx vitest run"\n    timeout_seconds: 60\n'
+    printf 'stacks: [{name: web, language: typescript, paths: ["tree/web/**"], test_cmd: "%s"}]\n' "${2:-cd web && npx jest}"
+  } > "$CONFIG"
+}
+
+@test "runner: project_path is read in every ordinary form of YAML, for the stack, the command and the File List" {
+  _js_project
+  _js_runner jest web
+  local line
+  while IFS= read -r line; do
+    _project_line "$line"
+    _stack_wins "$line"
+    # A command may be written from the folder above the project.
+    _project_line "$line" 'cd tree/web && npx jest'
+    _stack_wins "$line, command"
+  done <<'LINES'
+project_path: tree
+project_path: tree  # the code
+project_path: "tree"   # the code
+"project_path": tree
+'project_path' : 'tree/'
+project_path: &code tree
+project_path: ../tree
+LINES
+  # The File List may be written like that too, for the .bats file beside the test as well.
+  _project_line 'project_path: tree  # the code'
+  _story '- `tree/web/src/add.test.ts`' '- `tree/tests/listed.bats`'
+  _check
+  _exit_is 0
+  [ -e "$RAN/listed" ]
+  [ "$(jq -r '[.suites[].name] | sort | join(" ")' "$(_evidence)")" = 'bats jest' ]
+}
+
+@test "check-merged: a stack command that is red stays red with a remark behind project_path" {
+  _js_project
+  _settings web/vitest.config.ts 'word loose'
+  _settings web/strict.config.ts 'word strict'
+  _js_file web/src/add.test.ts 'pass adds' 'needs-config loose'
+  _commit strict
+  _project_line 'project_path: tree  # the code' 'cd web && npx vitest run --config strict.config.ts'
+  _check
+  _exit_is 2
+  _gate PASSED
+  [ "$status" -ne 0 ]
+}
+
+@test "runner: a project_path that is no text refuses the file by its name, and no tier is used" {
+  _js_project
+  local line
+  for line in 'project_path: [tree]' 'project_path: 5' 'project_path: true' 'project_path: {a: s3cret}' 'project_path: "tr\nee"'; do
+    _project_line "$line"
+    _stack_refused 'its project_path is not a text' || { echo "$line"; return 1; }
+  done
+  _project_line 'project_path: [tree]'
+  _story '- `tree/web/src/add.test.ts`'
+  _refuses 'web/src/add.test.ts' 'its project_path is not a text'
+  # Without a value it is not set.
+  for line in 'project_path:' 'project_path: ""' 'other: 1'; do
+    _project_line "$line"
+    _pick web/src/add.test.ts
+    [[ "$output" == $'vitest\tweb\t60\ttest_execution.tier_1.command' ]] || { echo "$line: $output"; return 1; }
+  done
+}
+
+@test "check-merged: a file that belongs to another stack when its path is written in another way is refused, a .bats file is not" {
+  _js_project
+  local wide='{name: all, language: typescript, paths: ["**"], test_cmd: "bats tests && cd web && npx vitest run"}'
+  local web='{name: web, language: typescript, paths: ["tree/web/**", "tree/tests/**"], test_cmd: "cd web && npx jest"}'
+  local stacks
+  for stacks in "$web, $wide" "$wide, $web"; do
+    _stack_config <<<"stacks: [$stacks]"
+    rm -f "$RAN/js.log"
+    _refuses 'listed test web/src/add.test.ts belongs to more than one stack' 'as web/src/add.test.ts to stack all' \
+      'as tree/web/src/add.test.ts to stack web' 'in the paths of the stack that owns it' || return 1
+    # The first way counts for a .bats file, as before.
+    _pick tests/listed.bats
+    [ "$output" = "$(printf 'bats\t.\t60\tstack all')" ] || { echo "$output"; return 1; }
+  done
+  # The way out of the message works, and one stack for every way is no doubt.
+  _js_runner jest web
+  _stack_config <<<"stacks: [$wide, {name: web, language: typescript, paths: [\"tree/web/**\", \"web/**\"], test_cmd: \"cd web && npx jest\"}]"
+  _stack_wins 'both ways'
+  _stack_config <<<"stacks: [$wide]"
+  _pick web/src/add.test.ts
+  [ "$output" = "$(printf 'vitest\tweb\t60\tstack all')" ]
+}
+
+@test "runner: an entry of paths that can never match a file is refused with the right form, ./** is not" {
+  _js_project
+  local entry want wide='{name: all, language: typescript, paths: ["**"], test_cmd: "cd web && npx vitest run"}'
+  while IFS='|' read -r entry want; do
+    _stack_config <<<"stacks: [$wide, {name: web, language: typescript, paths: [\"docs/**\", \"$entry\"], test_cmd: s3cret}]"
+    _stack_refused "its stack number 2 (web) has the paths entry '$entry', which can never match a file; write '$want'" || return 1
+  done <<'ENTRIES'
+web/|web/**
+./web/**|web/**
+./web/|web/**
+./web|web/**
+./web/src/add.test.ts|web/src/add.test.ts
+./web/*.ts|web/*.ts
+web/**/|web/**
+./|**
+ENTRIES
+  _stack_config <<<'stacks: [{name: all, language: typescript, paths: ["./**"], test_cmd: "cd web && npx vitest run"}]'
+  _pick web/src/add.test.ts
+  [ "$output" = "$(printf 'vitest\tweb\t60\tstack all')" ]
+}
+
+@test "check-merged: a folder name without /** in the paths of a stack is a note in the report" {
+  _js_project
+  local entry wide='{name: all, language: typescript, paths: ["**"], test_cmd: "cd web && npx vitest run"}'
+  _stack_config <<<"stacks: [$wide, {name: page, language: typescript, paths: [web, web/src, tree/web], test_cmd: s3cret}]"
+  _check
+  _exit_is 0
+  for entry in web web/src tree/web; do
+    grep -F '**Note:** folder names without /** in the paths of a stack hold no file below them' "$(_report)" | _has "'$entry' of stack page (write '$entry/**')" \
+      || { echo "$entry"; cat "$(_report)"; return 1; }
+  done
+  # Another folder, another file, a pattern, or a stack that owns the file anyway: nothing to say.
+  _stack_config <<<"stacks: [$wide, {name: page, language: typescript, paths: [we, web/src/other.test.ts, 'web/*', docs], test_cmd: s3cret}]"
+  _check
+  _exit_is 0
+  ! grep -qF 'folder names without' "$(_report)" || return 1
+  _stack_config <<<'stacks: [{name: page, language: typescript, paths: ["web", "web/**"], test_cmd: "cd web && npx vitest run"}]'
+  _check
+  ! grep -qF 'folder names without' "$(_report)" || return 1
+  # The setting path does hold the files below its folder; here another stack is closer.
+  _stack_config <<<'stacks: [{name: page, language: typescript, path: web, paths: ["docs/**"], test_cmd: s3cret}, {name: src, language: typescript, paths: ["web/src/**"], test_cmd: "cd web && npx vitest run"}]'
+  _check
+  _exit_is 0
+  ! grep -qF 'folder names without' "$(_report)" || return 1
+}
+
 @test "check-merged: a file that no stack owns is named in the report, because a tier decides its command" {
   _js_project
-  _stack_config <<<'stacks: [{name: web, language: typescript, paths: ["web/**/*.tsx", "./web/**"], test_cmd: s3cret}]'
+  _stack_config <<<'stacks: [{name: web, language: typescript, paths: ["web/**/*.tsx", "web/*"], test_cmd: s3cret}]'
   _check
   _exit_is 0
   grep -F '**Note:** no stack of the project config owns these files' "$(_report)" | _has 'web/src/add.test.ts'
@@ -2228,6 +2365,9 @@ _clock_jump() {
 &&' | _has 'never the value'
     grep -F 'Preparing steps are not run.' "$doc" | grep -F 'run them first' | _has 'npm_package_'
     grep -F 'Which test commands are followed.' "$doc" | _has 'no tier takes its place'
+    grep -F 'Which test commands are followed.' "$doc" | grep -F 'can never match a file' | _has 'lead to more than one stack'
+    grep -F 'go test ./...' "$doc" | _has 'above the module folder'
+    grep -F 'Files of an unknown kind.' "$doc" | _has 'stops the check also when all other listed tests are'
     grep -F 'script-shell' "$doc" | _has 'npmrc'
     ! grep -F 'NODE_ENV=test' "$doc" | grep -F 'NO_COLOR' || return 1
     grep -F 'at most 8 scripts' "$doc" | _has 'by the same rule'

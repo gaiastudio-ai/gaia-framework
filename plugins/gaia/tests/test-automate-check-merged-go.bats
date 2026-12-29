@@ -247,6 +247,81 @@ LIST
   grep -F '**Note:**' "$(_report)" | _has 'not run by this check: go,'
 }
 
+# _no_module_note <there|none> [text]
+_no_module_note() {
+  _check
+  _exit_is 0
+  if [ "$1" = none ]; then
+    ! grep -F '**Note:** the go test command of' "$(_report)" || return 1
+  else
+    grep -F '**Note:** the go test command of' "$(_report)" | _has "$2" || { cat "$(_report)"; return 1; }
+  fi
+}
+
+@test "check-merged: a go test command that does not run from the folder it starts in is named, with the way to repair it" {
+  _go_project
+  _story '- `api/calc/plain_test.go`'
+  local text='does not run from the folder it starts in (the top of the code tree), because go finds no module for it there'
+  _go_command 'go test ./...'
+  # So says go itself.
+  run bash -c 'cd "$1" && GOWORK=off go test ./...' _ "$TREE"
+  [ "$status" -ne 0 ]
+  _no_module_note there "test_execution.tier_1.command $text"
+  _no_module_note there "from their own module folder; start go test there, for example 'cd api && go test ./...'"
+  jq -e '[.diagnostics[] | select(startswith("the go test command of"))] | length == 1' "$(_evidence)"
+  _gate PASSED
+  _exit_is 0
+  # The default command of a Go stack, and one good call beside a bad one.
+  printf 'stacks: [{name: svc, language: go, paths: ["api/**"]}]\n' >> "$CONFIG"
+  _no_module_note there "stack svc $text"
+  local command
+  for command in 'cd api && go test ./... && cd .. && go test ./...' 'go test ./... && cd api && go test ./...'; do
+    _go_command "$command"
+    _no_module_note there "$text"
+  done
+  # A file behind a build tag that no command sets.
+  _story '- `api/calc/store_test.go`'
+  _go_command 'go test ./...'
+  _no_module_note there "$text"
+  # A command that runs is not named.
+  _story '- `api/calc/plain_test.go`'
+  for command in 'cd api && go test ./...' 'cd api && go test ./calc ./gone'; do
+    _go_command "$command"
+    _no_module_note none
+  done
+  # With a go.work go reaches the module by its folder, but not with ./... from above it.
+  printf 'go 1.21\n\nuse ./api\n' > "$TREE/go.work"
+  _commit work
+  _go_command 'go test ./api/...'
+  _no_module_note none
+  _go_command 'go test ./...'
+  _no_module_note there "$text"
+}
+
+@test "check-merged: the build tag of a tier that steps in for the command of a stack is named in the report" {
+  _go_project
+  _go_file api/calc/more_test.go '//go:build integration' 'TestMore|'
+  _commit more
+  _story '- `api/calc/store_test.go`' '- `api/calc/more_test.go`' '- `api/calc/plain_test.go`'
+  _go_command 'cd api && go test ./...' 'cd api && go test -tags=integration ./...'
+  # Without a stack the tier is the command of the project for these files.
+  _check
+  _exit_is 0
+  ! grep -qF '**Note:** build tags of' "$(_report)" || return 1
+  printf 'stacks: [{name: svc, language: go, paths: ["api/**"], test_cmd: "cd api && go test ./..."}]\n' >> "$CONFIG"
+  _check
+  _exit_is 0
+  grep -F '**Note:** build tags of test_execution.tier_2.command (integration) were used for' "$(_report)" \
+    | _has 'api/calc/store_test.go, api/calc/more_test.go: go test of stack svc leaves these files out' || { cat "$(_report)"; return 1; }
+  jq -e '[.diagnostics[] | select(startswith("build tags of"))] | length == 1' "$(_evidence)"
+  # A stack that sets the tag itself needs no other command.
+  sed 's|test_cmd: "cd api && go test |&-tags=integration |' "$CONFIG" > "$CONFIG.own"; cp "$CONFIG.own" "$CONFIG"
+  _story '- `api/calc/store_test.go`'
+  _check
+  _exit_is 0
+  ! grep -qF '**Note:** build tags of' "$(_report)" || return 1
+}
+
 @test "check-merged: options of go test that change a result are not passed on, and the report names them" {
   _go_project
   _story '- `api/calc/plain_test.go`'
@@ -711,6 +786,9 @@ GO
   PATH="$TEST_TMP/shim:$PATH" _check
   _exit_is 3
   jq -r '.diagnostics[]' "$(_evidence)" | _has 'the output of go test for api/calc/plain_test.go is larger than 100000000 bytes and is not read'
+  # The result names the reason, and does not say that go reported nothing.
+  [[ "$(_result)" == *'api/calc/plain_test.go (not part of the run: the output of go test for api/calc/plain_test.go is larger than 100000000 bytes'* ]] || { _result; return 1; }
+  [[ "$(_result)" != *'reported no result'* ]] || return 1
   _not_eligible
 }
 

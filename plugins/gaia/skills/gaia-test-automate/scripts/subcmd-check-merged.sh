@@ -225,12 +225,16 @@ fi
 # record of a macOS run can stand in for them. A Go file without a test of its own
 # only has to be compiled into the run.
 _cm_idle="$(jq -r '
-  (.code_tree // "") as $tree
+  (.code_tree // "") as $tree | (.diagnostics // []) as $said
   | [.suites[] | select(.required != false) | select(has("skip_reason") | not)] as $r
   | ([$r[] | .name as $runner | (.files // [])[] | select(.file | endswith(".bats") | not)
       | select((.pass_count + .fail_count == 0 and .helper != true) or .part_of_run == false)
-      | " of \(.file | ltrimstr($tree + "/"))"
-        + (if .part_of_run == false then " (not part of the run: \($runner) reported no result for it and ended with exit code \(.exit_code))"
+      | (.file | ltrimstr($tree + "/")) as $file
+      # Why the output of go was not read stands in the diagnostics.
+      | first(($said[] | select(startswith("go: the output of go test for \($file) is larger than")) | ltrimstr("go: ")), null) as $unread
+      | " of \($file)"
+        + (if $unread != null then " (not part of the run: \($unread))"
+           elif .part_of_run == false then " (not part of the run: \($runner) reported no result for it and ended with exit code \(.exit_code))"
            elif (.skip_count // 0) > 0 then " (all its tests were skipped)"
            else " (it holds no test)" end)]
     + (if ([$r[].pass_count] | add // 0) == 0 then [] else
@@ -321,7 +325,7 @@ REPORT="$OUT_DIR/$STORY_KEY-$HEAD_SHA-check-merged-report$_cm_pass_suffix.md"
       printf '\n%s\n' "$_cm_pf_report"
     fi
   fi
-  _cm_notes="$(jq -r '.diagnostics[] | select(startswith("not run, because") or startswith("not run by this check") or startswith("passed over") or startswith("no stack of") or startswith("options of the project"))' "$_cm_ran" 2>/dev/null)" || _cm_notes=""
+  _cm_notes="$(jq -r '.diagnostics[] | select(startswith("not run, because") or startswith("not run by this check") or startswith("passed over") or startswith("no stack of") or startswith("options of the project") or startswith("folder names without") or startswith("the go test command of") or startswith("build tags of"))' "$_cm_ran" 2>/dev/null)" || _cm_notes=""
   [ -z "$_cm_notes" ] || printf '%s\n' "$_cm_notes" | awk '{ print "\n**Note:** " $0 }'
   if [ "$_cm_skipped" != "true" ]; then
     printf '\n## Command\n\n```\n%s\n```\n' "$(jq -r '.suites[].command' "$_cm_ran")"

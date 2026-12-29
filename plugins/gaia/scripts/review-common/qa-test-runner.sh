@@ -1216,6 +1216,16 @@ _last_folder() {
   case "$name" in ''|.|..) ;; *) printf '%s' "$name" ;; esac
 }
 
+# _project_folder — the last folder name of project_path: from the config as _read_config
+# read it, else, as for a story with only .bats files, from _config_project_path.
+_project_folder() {
+  if [ -n "$CONFIG_JSON" ]; then
+    _last_folder "$(jq -r '.project_path // ""' <<<"$CONFIG_JSON")"
+  else
+    _last_folder "$(_config_project_path)"
+  fi
+}
+
 # _reviewed_commit TREE [COMMIT] — the full commit to look files up in, HEAD
 # by default. Empty outside git; fails when git cannot say.
 _reviewed_commit() {
@@ -1410,7 +1420,7 @@ _call_folder() {
   esac
   if [ ! -d "$CODE_TREE/$folder" ]; then
     # A command may be written from the folder above the project.
-    prefix="$(_last_folder "$(_config_project_path)")"
+    prefix="$(_project_folder)"
     case "$folder" in
       "$prefix") folder="." ;;
       "${prefix:-?}"/*) folder="${folder#"$prefix"/}" ;;
@@ -1723,16 +1733,23 @@ _read_source() {
 # is matched, as resolve_file_to_stack reads them; or "!" and what cannot be read.
 _STACK_LINES='
   def text: type == "string" and length > 0 and (test("[[:cntrl:]]") | not);
+  # Paths are compared as they are written, so these match nothing; "./**" is every file.
+  def never: endswith("/") or (startswith("./") and . != "./**");
+  def ordinary: endswith("/") as $folder | sub("^(\\./)+"; "") | sub("/+$"; "")
+    | if . == "" then "**" elif endswith("*") or (($folder | not) and test("[*?]|\\.[^/]*$")) then . else . + "/**" end;
   def fault:
     if type != "object" then "is not a list of settings"
     elif .name | text | not then "has no name that can be read"
     elif .language | text | not then "has no language that can be read"
     elif .paths | (type == "array" and length > 0 and all(.[]; text)) | not then "has no list of paths that can be read"
+    elif any(.paths[]; never) then
+      (first(.paths[] | select(never)) | "has the paths entry \u0027\(.)\u0027, which can never match a file; write \u0027\(ordinary)\u0027")
     elif .path | (. == null or text) | not then "has a path that cannot be read"
     elif .test_cmd | (. == null or type == "string") | not then "has a test_cmd that is not a text"
     else empty end;
   def line($number; $kind): "\($number)\t\(sub("^gaia-public/"; "") | rtrimstr("/**"))\t\($kind)";
   if . != null and type != "object" then "!it holds no settings"
+  elif .project_path | (. == null or . == "" or text) | not then "!its project_path is not a text"
   elif .stacks == null then empty
   elif .stacks | type != "array" then "!its stacks are not a list"
   else
@@ -1793,23 +1810,49 @@ _holds() {
   [ "$1" = "." ] || case "$2" in "$1"/*) ;; *) return 1 ;; esac
 }
 
-# _owning_stack PATH — print the number of the stack that owns a file, or nothing.
-# The paths of a stack may be written from the top of the repository, from the
-# code tree, or from the folder above it.
-_owning_stack() {
-  local scripts inner prefix table path stack=""
-  scripts="$(cd "$(dirname "$0")/.." && pwd -P)" || return 1
+# _path_ways PATH — how the paths of a stack may name a file, one per line: from the top
+# of the repository, from the code tree, or from the folder above it.
+_path_ways() {
+  local inner prefix
   inner="$(git -C "$CODE_TREE" rev-parse --show-prefix 2>/dev/null)" || inner=""
-  prefix="$(_last_folder "$(_config_project_path)")"
+  prefix="$(_project_folder)"
+  printf '%s\n' "$inner$1" "$1" "${prefix:+$prefix/}$1"
+}
+
+# _owning_stack PATH — the stack that owns a file: its number and, after a tab, the path
+# that leads to it. One line for every stack that a way to write the path leads to,
+# nothing when there is none.
+_owning_stack() {
+  local scripts table path stack seen=" "
+  scripts="$(cd "$(dirname "$0")/.." && pwd -P)" || return 1
   table="$(mktemp 2>/dev/null || mktemp -t qastacks)"
   printf '%s\n' "$STACK_LINES" > "$table"
-  for path in "$inner$1" "$1" "${prefix:+$prefix/}$1"; do
+  while IFS= read -r path; do
     # shellcheck source=../lib/resolve-file-to-stack.sh
     stack="$( . "$scripts/lib/resolve-file-to-stack.sh" && resolve_file_to_stack "$path" "$table" )" || stack=""
-    [ -z "$stack" ] || break
-  done
+    [ -n "$stack" ] || continue
+    case "$seen" in *" $stack "*) continue ;; esac
+    seen="$seen$stack "
+    printf '%s\t%s\n' "$stack" "$path"
+  done <<<"$(_path_ways "$1")"
   rm -f "$table"
-  printf '%s' "$stack"
+}
+
+# _stack_name NUMBER — the name of a stack.
+_stack_name() { jq -r --argjson n "$1" '.stacks[$n].name' <<<"$CONFIG_JSON"; }
+
+# _bare_folders PATH STACK — the entries of stacks other than the number STACK that name a
+# folder above the file without "/**": they hold no file below it. One line each.
+_bare_folders() {
+  local number entry kind way ways
+  ways="$(_path_ways "$1")"
+  while IFS=$'\t' read -r number entry kind; do
+    { [ "$kind" = "glob" ] && [ "$number" != "$2" ]; } || continue
+    case "$entry" in *[*?[]*) continue ;; esac
+    while IFS= read -r way; do
+      case "$way" in "$entry"/*) printf "'%s' of stack %s (write '%s/**')\n" "$entry" "$(_stack_name "$number")" "$entry"; break ;; esac
+    done <<<"$ways"
+  done <<<"$STACK_LINES"
 }
 
 # _names_runner COMMAND RUNNER [TAGS] — whether a command calls the runner, for go with
@@ -2054,18 +2097,19 @@ _go_holds() {
 # file or above it and whose packages hold it. PICK_TAGS gets the build tags of those
 # that compile the file, PICK_OPTIONS the options of all of them, one per line, and
 # _GO_HELD "tags" when one sets tags, "plain" when none does, "" when there is no such call. NEEDED are tags
-# known to compile it. Returns 1 when no call compiles the file, 2 when two do with
+# known to compile it. _GO_CALLS gets start, tags and packages of the calls that hold
+# the file. Returns 1 when no call compiles the file, 2 when two do with
 # different tags, 3 when it is not certain whether the packages of a call hold it.
 _fit_go() {
   local runner start tags options packages rc found=false
-  _GO_HELD="" PICK_OPTIONS=""
+  _GO_HELD="" PICK_OPTIONS="" _GO_CALLS=""
   while IFS=$'\t' read -r runner start tags options packages; do
     { [ "$runner" = "go" ] && _holds "$start" "$1"; } || continue
     rc=0
     _go_holds "$start" "$packages" "$1" || rc=$?
     [ "$rc" -ne 2 ] || return 3
     [ "$rc" -eq 0 ] || continue
-    _GO_HELD="${_GO_HELD:-plain}"
+    _GO_HELD="${_GO_HELD:-plain}" _GO_CALLS="$_GO_CALLS$start"$'\t'"$tags"$'\t'"$packages"$'\n'
     [ "$tags" = "-" ] || _GO_HELD="tags"
     [ "$options" = "-" ] || PICK_OPTIONS="$PICK_OPTIONS${options//,/$'\n'}"$'\n'
     [ "$tags" != "-" ] || tags=""
@@ -2081,7 +2125,7 @@ _fit_go() {
 # other files of the package, so PICK_TAGS becomes exactly them. When no call sets
 # tags for the file, the fewest it needs stay. Returns 1 with PICK_WHY.
 _pick_go_command() {
-  local needed="$PICK_TAGS" source="$PICK_SOURCE" calls="$PICK_CALLS" tier command rc held="" options=""
+  local needed="$PICK_TAGS" source="$PICK_SOURCE" calls="$PICK_CALLS" tier command rc held="" options="" go_calls=""
   for tier in "" tier_1 tier_2 tier_3; do
     if [ -n "$tier" ]; then
       command="$(_tier_value "$tier" command)" || command=""
@@ -2090,7 +2134,13 @@ _pick_go_command() {
     fi
     rc=0
     _fit_go "$1" "$needed" || rc=$?
-    [ "$rc" -ne 0 ] || return 0
+    if [ "$rc" -eq 0 ]; then
+      case "$tier:$source" in
+        :*) ;;
+        *':stack '*) PICK_TAG_TIER="$PICK_SOURCE (${PICK_TAGS//,/, })"$'\t'"$source"$'\t'"$1" ;;
+      esac
+      return 0
+    fi
     if [ "$rc" -eq 2 ]; then
       _refuse_command "$1" "it runs go test more than once for this file, with different build tags"
       return 1
@@ -2099,17 +2149,31 @@ _pick_go_command() {
       _refuse_command "$1" "it names the packages of go test in a way that does not surely hold this file; write them as folders, such as ./..."
       return 1
     fi
-    [ -n "$tier" ] || held="${_GO_HELD:-none}" options="$PICK_OPTIONS"
+    [ -n "$tier" ] || held="${_GO_HELD:-none}" options="$PICK_OPTIONS" go_calls="$_GO_CALLS"
     # Only for build tags a tier may step in for the command of a stack.
     case "$held:$source" in 'none:stack '*) break ;; esac
   done
-  PICK_SOURCE="$source" PICK_CALLS="$calls" PICK_TAGS="$needed" PICK_OPTIONS="$options"
+  PICK_SOURCE="$source" PICK_CALLS="$calls" PICK_TAGS="$needed" PICK_OPTIONS="$options" _GO_CALLS="$go_calls"
   case "$held" in
     plain) return 0 ;;
     none) _refuse_command "$1" "it runs go test for packages that do not hold the file; without a package go tests only the folder it starts in" ;;
     *) _refuse_command "$1" "go does not compile the file with the build tags of the command" ;;
   esac
   return 1
+}
+
+# _go_start_faults — set PICK_NO_MODULE to the calls in _GO_CALLS that go itself refuses
+# to run, because no module lies at or above the folder they start in: start folder,
+# module folder of the file and PICK_SOURCE. A go.work can reach the module from there.
+_go_start_faults() {
+  local start tags packages
+  while IFS=$'\t' read -r start tags packages; do
+    { [ -n "$start" ] && ! _go_module_of "$start" >/dev/null; } || continue
+    [ "$tags" != "-" ] || tags=""
+    # shellcheck disable=SC2086 # packages, separated by blanks
+    ! _go_in "$start" list -find -tags="$tags" $packages >/dev/null 2>&1 || continue
+    PICK_NO_MODULE="$PICK_NO_MODULE$start"$'\t'"$PICK_FOLDER"$'\t'"$PICK_SOURCE"$'\n'
+  done <<<"$_GO_CALLS"
 }
 
 # _pick_go PATH — for a Go test file: set PICK_FOLDER to the folder of its module,
@@ -2160,6 +2224,7 @@ _pick_go() {
     return 1
   fi
   _pick_go_command "$path" || return 1
+  _go_start_faults
   if ! words="$(_go_in "$PICK_FOLDER" list -test -deps -tags="$PICK_TAGS" "$PICK_PACKAGE" 2>&1 >/dev/null)"; then
     PICK_WHY="go cannot load the package of listed test $path: $(printf '%s\n' "$words" | awk 'NR <= 5' | paste -sd' ' -); this check downloads nothing and changes no go.mod: when a module is missing, run 'go mod download' in $PICK_FOLDER first"
     return 1
@@ -2297,12 +2362,13 @@ _js_folder() {
 # PICK_SETTING (what holds the limit) and PICK_SOURCE; for a JavaScript file also
 # PICK_CONFIG (see _js_call), for a Go file what _pick_go sets; for both PICK_STEPS,
 # the parts of the test command that are not run, and PICK_PASSED, the settings that were
-# passed over (see _read_source), one per line. Returns 1 with file, reason and way out
+# passed over (see _read_source), one per line. PICK_BARE, PICK_NO_MODULE and PICK_TAG_TIER
+# hold what the report has to say about the config and the go command. Returns 1 with file, reason and way out
 # in PICK_WHY.
 pick_runner() {
   local path="$1" folder fitting stack tier label command runner matches phys
   PICK_RUNNER="" PICK_FOLDER="." PICK_PROGRAM="" PICK_LIMIT="" PICK_SETTING="" PICK_SOURCE="" PICK_WHY=""
-  PICK_PACKAGE="" PICK_TAGS="" PICK_TESTS="" PICK_CONFIG="" PICK_START="" PICK_OPTIONS="" PICK_CALLS="" PICK_STEPS="" PICK_PASSED="" PICK_UNOWNED=""
+  PICK_PACKAGE="" PICK_TAGS="" PICK_TESTS="" PICK_CONFIG="" PICK_START="" PICK_OPTIONS="" PICK_CALLS="" PICK_STEPS="" PICK_PASSED="" PICK_UNOWNED="" PICK_BARE="" PICK_NO_MODULE="" PICK_TAG_TIER=""
   phys="$(cd "$CODE_TREE" && pwd -P)" || phys="$CODE_TREE"
   path="${path#"$CODE_TREE"/}"
   path="${path#"$phys"/}"
@@ -2330,11 +2396,21 @@ pick_runner() {
     PICK_WHY="the stack that owns $path could not be found; check $CONFIG"
     return 1
   fi
-  [ -n "$stack" ] || [ -z "$STACK_LINES" ] || [ "$fitting" = "bats" ] || PICK_UNOWNED=", $path"
+  if [ "$fitting" != "bats" ]; then
+    case "$stack" in
+      *$'\n'*)
+        PICK_WHY="listed test $path belongs to more than one stack of the project config, because the paths of a stack may be written in more than one way: $(while IFS=$'\t' read -r label command; do printf 'as %s to stack %s, ' "$command" "$(_stack_name "$label")"; done <<<"$stack")so it is not certain whose test command runs it; write each of these ways in the paths of the stack that owns it, or record verdict=UNVERIFIED"
+        return 1 ;;
+      '') [ -z "$STACK_LINES" ] || PICK_UNOWNED=", $path" ;;
+    esac
+    PICK_BARE="$(_bare_folders "$path" "${stack%%$'\t'*}")"
+  fi
+  # For a .bats file the first way that leads to a stack counts.
+  stack="${stack%%$'\t'*}"
   for tier in stack tier_1 tier_2 tier_3; do
     if [ "$tier" = "stack" ]; then
       [ -n "$stack" ] || continue
-      label="stack $(jq -r --argjson n "$stack" '.stacks[$n].name' <<<"$CONFIG_JSON")"
+      label="stack $(_stack_name "$stack")"
       command="$(_stack_command "$stack")" || command=""
       # A language without a default command names no runner; the tiers decide.
       [ -n "$command" ] || PICK_PASSED="$label"$'\n'
@@ -2438,7 +2514,9 @@ EOF
 # plan_runners refuses them; UNCLEAR_FILES gets the files that could be a test,
 # LISTED_PATTERNS the patterns that stand in a remark.
 collect_other_tests() {
-  local ending lines line word words path
+  local ending lines line word words path _product_prefix="$_product_prefix"
+  # A config that cannot be read refuses the first listed test, here or in plan_runners.
+  ! _read_config "" || _product_prefix="$(_project_folder)"
   OTHER_TESTS="" OTHER_TESTS_ERROR="" UNCLEAR_FILES="" LISTED_PATTERNS=""
   for ending in _test.go $_JS_TEST_ENDINGS; do
     grep -qF -- "$ending" "$STORY_FILE" || continue
@@ -2453,7 +2531,11 @@ collect_other_tests() {
           info "${line#NOTICE:}"
           LISTED_PATTERNS="$LISTED_PATTERNS$(_noticed_pattern "$line")" ;;
         DELETED:*) info "listed test was deleted, not run: ${line#DELETED:}" ;;
-        REFUSED:*) OTHER_TESTS_ERROR="listed test ${line#REFUSED:}"; return 1 ;;
+        REFUSED:*)
+          path="${line#REFUSED:}"
+          OTHER_TESTS_ERROR="listed test $path"
+          _read_config "${path%%: *}" || OTHER_TESTS_ERROR="$PICK_WHY"
+          return 1 ;;
         *)
           if [ -z "$_run_commit" ] || [ ! -f "$line" ] || [ -L "$line" ]; then
             OTHER_TESTS_ERROR="listed test $line is not a file of the code tree's current commit"
@@ -2512,15 +2594,19 @@ EOF
 # without a test is compiled. GO_LEFT_OUT gets the options of go test that are not
 # passed on, STEPS_LEFT_OUT the parts of the test commands that are not run, and
 # PASSED_OVER the settings that were passed over, one per line. UNOWNED_FILES gets the
-# files that no stack of the config owns, each behind a comma. Returns 1 with PICK_WHY for the first file that has none.
+# files that no stack of the config owns, each behind a comma. BARE_FOLDERS, GO_NO_MODULE and GO_TAG_TIERS
+# collect PICK_BARE, PICK_NO_MODULE and PICK_TAG_TIER. Returns 1 with PICK_WHY for the first file that has none.
 plan_runners() {
   local path tags package tests host other_tags other_package other_tests other plan="" folder benchmarks
-  RUNNER_PLAN="" GO_PLAN="" GO_LEFT_OUT="" STEPS_LEFT_OUT="" PASSED_OVER="" UNOWNED_FILES=""
+  RUNNER_PLAN="" GO_PLAN="" GO_LEFT_OUT="" STEPS_LEFT_OUT="" PASSED_OVER="" UNOWNED_FILES="" BARE_FOLDERS="" GO_NO_MODULE="" GO_TAG_TIERS=""
   while IFS= read -r path; do
     [ -n "$path" ] || continue
     pick_runner "$path" || return 1
     RUNNER_PLAN="$RUNNER_PLAN$PICK_RUNNER"$'\t'"$PICK_LIMIT"$'\t'"$PICK_SETTING"$'\t'"$PICK_FOLDER"$'\t'"${PICK_PROGRAM:--}"$'\t'"${PICK_CONFIG:--}"$'\t'"$path"$'\n'
     PASSED_OVER="$PASSED_OVER$PICK_PASSED" UNOWNED_FILES="$UNOWNED_FILES$PICK_UNOWNED"
+    [ -z "$PICK_BARE" ] || BARE_FOLDERS="$BARE_FOLDERS$PICK_BARE"$'\n'
+    [ -z "$PICK_TAG_TIER" ] || GO_TAG_TIERS="$GO_TAG_TIERS$PICK_TAG_TIER"$'\n'
+    GO_NO_MODULE="$GO_NO_MODULE$PICK_NO_MODULE"
     [ -z "$PICK_STEPS" ] || STEPS_LEFT_OUT="$STEPS_LEFT_OUT$PICK_STEPS"$'\n'
     [ -z "$PICK_OPTIONS" ] || GO_LEFT_OUT="$GO_LEFT_OUT$PICK_OPTIONS"
     [ "$PICK_RUNNER" != "go" ] \
@@ -3238,6 +3324,11 @@ if [ -n "$STORY_FILE" ] && [ "$CONTEXT" = "local" ]; then
     # them: what the gate asks for is also run. A file that is not in the
     # commit yet is kept as written and runs when it is on disk.
     _run_commit="$(_reviewed_commit "$_project_path")" || _run_commit=""
+    if [ "$LISTED_ONLY" = "true" ]; then
+      collect_other_tests || refuse_unscoped "$OTHER_TESTS_ERROR"
+      # Beside other tests a .bats file is found with the same project folder as they are.
+      [ -z "$OTHER_TESTS" ] || _product_prefix="$(_project_folder)"
+    fi
     _listed_bats="$(resolve_listed_files "$STORY_FILE" "$_project_path" "$_run_commit" "$_product_prefix")" \
       || die "the File List of $STORY_FILE could not be resolved"
     # A notice is for the reader; only the other lines name files.
@@ -3245,7 +3336,6 @@ if [ -n "$STORY_FILE" ] && [ "$CONTEXT" = "local" ]; then
     _listed_bats="$(printf '%s\n' "$_listed_bats" | sed '/^NOTICE:/d')"
     [ -z "$_listed_notices" ] || info "$_listed_notices"
     if [ "$LISTED_ONLY" = "true" ]; then
-      collect_other_tests || refuse_unscoped "$OTHER_TESTS_ERROR"
       while IFS= read -r _line; do
         LISTED_PATTERNS="$LISTED_PATTERNS$(_noticed_pattern "$_line")"
       done <<EOF
@@ -3422,6 +3512,26 @@ if [ -n "${UNOWNED_FILES:-}" ]; then
   info "$_note"
   _DIAGNOSTICS="${_DIAGNOSTICS:+$_DIAGNOSTICS,}$(json_str "$_note")"
 fi
+if [ -n "${BARE_FOLDERS:-}" ]; then
+  _note="folder names without /** in the paths of a stack hold no file below them: $(printf '%s' "$BARE_FOLDERS" | awk '!seen[$0]++ { printf "%s%s", (n++ ? ", " : ""), $0 }'); listed tests lie there and were run without that stack"
+  info "$_note"
+  _DIAGNOSTICS="${_DIAGNOSTICS:+$_DIAGNOSTICS,}$(json_str "$_note")"
+fi
+while IFS=$'\t' read -r _start _folder _source; do
+  [ -n "$_start" ] || continue
+  [ "$_start" != "." ] || _start="the top of the code tree"
+  _note="the go test command of $_source does not run from the folder it starts in ($_start), because go finds no module for it there; this check ran the listed tests of module folder $_folder from their own module folder; start go test there, for example 'cd $_folder && go test ./...'"
+  info "$_note"
+  _DIAGNOSTICS="${_DIAGNOSTICS:+$_DIAGNOSTICS,}$(json_str "$_note")"
+done <<<"$(printf '%s' "${GO_NO_MODULE:-}" | sort -u)"
+while IFS=$'\t' read -r _source _stack _files; do
+  [ -n "$_source" ] || continue
+  _note="build tags of $_source were used for $_files: go test of $_stack leaves these files out, so the command of the stack itself does not run them"
+  info "$_note"
+  _DIAGNOSTICS="${_DIAGNOSTICS:+$_DIAGNOSTICS,}$(json_str "$_note")"
+done <<<"$(printf '%s' "${GO_TAG_TIERS:-}" | awk -F '\t' '
+  { key = $1 FS $2; if (!(key in files)) order[++n] = key; files[key] = files[key] (files[key] == "" ? "" : ", ") $3 }
+  END { for (i = 1; i <= n; i++) print order[i] FS files[order[i]] }')"
 if [ -n "${LISTED_PATTERNS:-}" ]; then
   _note="not run, because the File List does not name single files there: ${LISTED_PATTERNS#, }; when they belong to the story, list every test file with its path"
   info "$_note"
