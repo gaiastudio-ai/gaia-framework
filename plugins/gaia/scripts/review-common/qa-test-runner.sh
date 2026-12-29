@@ -1333,22 +1333,16 @@ _no_runner_known() {
   printf '%s' "no test runner is known for $1, so it cannot be run by this check (it runs .bats files, Go files named _test.go, and TypeScript and JavaScript files named .test or .spec); run it by hand and record verdict=UNVERIFIED, or remove the entry when the file is no test of this story"
 }
 
-# _package_script FOLDER NAME — print the folder of the nearest package.json at or
-# above FOLDER (relative to the code tree, "." for its top) that has the script
-# NAME and, after a tab, the script. Returns 1 when
-# none has it, 2 when a package.json cannot be read, with its path printed.
+# _package_script FOLDER NAME — print the script NAME of the package.json in FOLDER,
+# seen from the code tree. Returns 1 when there is none, 2 when the file cannot be
+# read, with its path printed.
 _package_script() {
-  local folder="$1" file text
-  while :; do
-    file="${folder:+$folder/}package.json"
-    if [ -f "$CODE_TREE/$file" ]; then
-      text="$(jq -r --arg name "$2" '.scripts[$name]? // empty' "$CODE_TREE/$file" 2>/dev/null)" \
-        || { printf '%s' "$file"; return 2; }
-      [ -z "$text" ] || { printf '%s\t%s' "${folder:-.}" "$text"; return 0; }
-    fi
-    [ -n "$folder" ] || return 1
-    case "$folder" in */*) folder="${folder%/*}" ;; *) folder="" ;; esac
-  done
+  local file="$1/package.json" text
+  [ -f "$CODE_TREE/$file" ] || return 1
+  text="$(jq -r --arg name "$2" '.scripts[$name]? // empty' "$CODE_TREE/$file" 2>/dev/null)" \
+    || { printf '%s' "${file#./}"; return 2; }
+  [ -n "$text" ] || return 1
+  printf '%s' "$text"
 }
 
 # _call_folder START TARGET — the folder "cd TARGET" leads to from START, both seen
@@ -1376,159 +1370,252 @@ _call_folder() {
   printf '%s' "$folder"
 }
 
-# _in_front WORD — what a word in front of a call of a runner means for the check:
-# nothing when it changes no test, " @=NAME" when it sets the variable NAME or
-# loads variables, " @ci" for CI=true, and " @?WORD" for a word this check does
-# not know. The value of a variable is never printed.
-_in_front() {
-  case "$1" in
-    CI=true|CI=1) printf ' @ci' ;;
-    NODE_ENV=test|NO_COLOR=*|FORCE_COLOR=*) ;;
-    dotenv|dotenvx|env-cmd|direnv) printf ' @=%s' "$1" ;;
-    --|-y|--yes|-s|--silent|-p|--package=*|--no|--no-install|--if-present) ;;
-    -*) printf ' @?%s' "${1%%=*}" ;;
-    [A-Za-z_]*=*) printf ' @=%s' "${1%%=*}" ;;
-    [0-9]*|'!'|'{'|if|elif|then|else|do|while|until|time|timeout|command|env|cross-env|node|go) ;;
-    exec|run|run-script|dlx|x) ;;
-    *)
-      case "${1%%@*}" in
-        npx|npm|pnpm|pnpx|yarn|bun|bunx|corepack|vitest|jest) ;;
-        *) printf ' @?%s' "$1" ;;
-      esac ;;
-  esac
+# _command_parts COMMAND — the parts of a command between "&&", one per line, without
+# the quotes around single words. Returns 1 when it holds anything but letters,
+# digits, blanks, _ . / @ : = , + - and &&: nothing that is left has a meaning of
+# its own for the shell.
+_command_parts() {
+  printf '%s\n' "$1" | LC_ALL=C awk '
+    NR > 1 { exit 1 }
+    {
+      line = " " $0 " "
+      gsub(/&&/, " \n ", line)
+      while (match(line, /[ =]("[A-Za-z0-9_.\/@:=,+-]+"|\047[A-Za-z0-9_.\/@:=,+-]+\047) /))
+        line = substr(line, 1, RSTART) substr(line, RSTART + 2, RLENGTH - 4) substr(line, RSTART + RLENGTH - 1)
+      if (line ~ /[^A-Za-z0-9_.\/@:=,+ \n-]/) exit 1
+      print line
+    }'
 }
 
-# _exported WORD... — what a command that sets variables for all later ones means
-# (see _in_front).
-_exported() {
-  local word
-  case "$1" in
-    export|declare|typeset)
-      for word in "${@:2}"; do
-        case "$word" in -*) ;; *=*) _in_front "$word" ;; *) printf ' @=%s' "$word" ;; esac
-      done ;;
-    unset|source) printf ' @=%s' "$1" ;;
-    .) printf ' @=source' ;;
-    set) case "${2:-}/${3:-}" in -*a*/*|-*o/allexport) printf ' @=set' ;; esac ;;
-  esac
-}
-
-# _runner_calls COMMAND FOLDER [START] [DEPTH] [VARIABLES] — print every call of a
-# runner in a command, one per line: runner, the folder it starts in (see
-# _call_folder) and its arguments, separated by tabs; what stands in front of the
-# call comes first among the arguments (see _in_front). A script of npm, pnpm,
-# yarn or bun is followed into package.json with the arguments it is given: from
-# the folder the command starts in when a script there leads to a runner, else,
-# and when the command names other packages, from FOLDER upwards.
-# "!<path>" stands for a package.json that cannot be read.
-_runner_calls() {
-  local folder="$2" start="${3:-.}" depth="${4:-0}" vars="${5:-}" segments segment word text rc manager before words
-  local i call args rest outer="" own mine front found later="" maybe="" either="" pending=""
-  # A chain of scripts this long calls itself.
-  [ "$depth" -lt 8 ] || return 0
-  ! _runs_same_runner "$1" || printf 'bats\t%s\t\n' "$start"
-  segments="$(printf '%s\n' "$1" | awk '{ gsub(/[()&|;]/, "\n&\n"); gsub(/["\047]/, ""); print; print ";" }')"
-  while IFS= read -r segment; do
-    read -r -a words <<<"$segment"
-    [ "${#words[@]}" -gt 0 ] || continue
-    case "${words[0]}" in
-      # What a pair of brackets changes ends with it.
-      '(') outer="$later:$maybe:$pending:$start"$'\n'"$outer" either=""; continue ;;
-      ')')
-        [ -n "$outer" ] || continue
-        IFS=: read -r later maybe pending start <<<"${outer%%$'\n'*}"
-        outer="${outer#*$'\n'}"
-        continue ;;
-      '&') pending="" later="later" either=""; continue ;;
-      '|') pending="" later="later" either="either"; continue ;;
-      # Behind "a && cd b;" it is not certain whether cd was reached.
-      ';') [ -z "$maybe" ] || start="?"; pending="" later="" maybe="" either=""; continue ;;
-      cd)
-        # "a || cd b" may not reach cd, and "a | cd b" does not keep the folder.
-        [ -z "$either" ] || start="?"
-        [ -z "$later" ] || maybe="maybe"
-        start="$(_call_folder "$start" "${words[1]:-}")"
-        continue ;;
-      export|declare|typeset|unset|source|.|set) vars="$vars$(_exported "${words[@]}")"; continue ;;
+# _js_arguments START WORD... — the config file that the arguments of vitest or jest
+# name, seen from the folder START, or "-". Returns 1 for an option that is not
+# known to be harmless, 2 when --config does not name one file of the code tree.
+_js_arguments() {
+  local start="$1" config="" file
+  shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --config|-c|--config=*|-c=*)
+        [ -z "$config" ] || return 2
+        case "$1" in *=*) config="${1#*=}" ;; *) config="${2:-}"; [ $# -lt 2 ] || shift ;; esac
+        case "$config" in ''|/*|-*) return 2 ;; esac
+        # ":" stands for the code tree, so that a path that leaves it is seen.
+        file="$(_canonical_rel ":/$start/$config")" || return 2
+        case "$file" in :/*) ;; *) return 2 ;; esac
+        [ -f "$CODE_TREE/${file#:/}" ] || return 2 ;;
+      -*) _harmless_option "$1" || return 1 ;;
     esac
-    # Behind "then", "{" or "bash -c" it is not certain where cd leads to.
-    case " ${words[*]} " in *' cd '*|*' pushd '*|*' popd '*) start="?"; continue ;; esac
-    # NAME=$(...) in front of a call: the brackets end the segment.
-    case "${words[${#words[@]}-1]}" in [A-Za-z_]*=*'$') pending="$(_in_front "${words[${#words[@]}-1]}")" ;; esac
-    manager="" before="" call="" args="" own="$vars$pending" mine="" front=""
-    for ((i = 0; i < ${#words[@]}; i++)); do
-      word="${words[$i]}"
-      case "$word" in
-        */bin/*|*/.bin/*) word="${word##*/}" ;;
-      esac
-      if [ -n "$manager" ] && [ -z "$call" ]; then
-        case "$word" in
-          -*|run|run-script|exec) mine="$mine$(_in_front "$word")"; continue ;;
-          t) word="test" ;;
-        esac
-        # npm keeps what stands before "--" for itself, the others do not.
-        rest=" ${words[*]:$((i + 1))}"
-        case "$manager$rest" in
-          npm*' -- '*) rest=" ${rest#* -- }" ;;
-          npm*) rest="" ;;
-          *) rest="${rest/ -- / }" ;;
-        esac
-        found=""
-        case "$start ${words[*]} " in
-          '?'*|*' -r '*|*' --recursive '*|*' -w '*|*' -ws '*|*' --workspace'*|*' -F '*|*' --filter'*|*' -C '*|*' --prefix'*|*' --dir'*|*' --cwd'*|*' workspace'*) ;;
-          *)
-            rc=0 text="$start"
-            [ "$text" != "." ] || text=""
-            text="$(_package_script "$text" "$word")" || rc=$?
-            [ "$rc" -ne 2 ] || { printf '!%s\n' "$text"; return 0; }
-            [ "$rc" -ne 0 ] \
-              || found="$(_runner_calls "${text#*$'\t'}$rest" "$folder" "${text%%$'\t'*}" $((depth + 1)) "$own")" ;;
-        esac
-        if [ -n "$found" ]; then
-          printf '%s\n' "$found"
-          manager="" mine=""
-          continue
-        fi
-        rc=0
-        text="$(_package_script "$folder" "$word")" || rc=$?
-        [ "$rc" -ne 2 ] || { printf '!%s\n' "$text"; return 0; }
-        if [ "$rc" -eq 0 ]; then
-          _runner_calls "${text#*$'\t'}$rest" "$folder" "${text%%$'\t'*}" $((depth + 1)) "$own"
-          manager="" mine=""
-          continue
-        fi
-      fi
-      case "${word%%@*}" in
-        npm|pnpm|yarn|bun) [ -n "$call" ] || manager="${word%%@*}" ;;
-        vitest|jest|pytest)
-          # "npx -p vitest vitest run" is one call.
-          { [ -z "$call" ] || [ "$call$args" = "${word%%@*}$front" ]; } || printf '%s\t%s\t%s\n' "$call" "$start" "$args"
-          front="$own$mine" call="${word%%@*}" args="$own$mine" manager="" before="$word"
-          continue ;;
-        test)
-          if [ "$before" = "go" ] && [ -z "$call" ]; then
-            call="go" args="$own$mine" before="$word"
-            continue
-          fi ;;
-      esac
-      if [ -n "$call" ]; then
-        args="${args:+$args }${words[$i]}"
-      elif [ -n "$manager" ]; then
-        mine="$mine$(_in_front "$word")"
-      else
-        own="$own$(_in_front "$word")"
-      fi
-      before="$word"
-    done
-    [ -z "$call" ] || printf '%s\t%s\t%s\n' "$call" "$start" "$args"
-  done <<EOF
-$segments
-EOF
+    shift
+  done
+  printf '%s' "${config:--}"
 }
 
-# _named_runners COMMAND FOLDER — print every runner a command names, one per
-# line, or "!<path>" for a package.json that cannot be read.
-_named_runners() { _runner_calls "$1" "$2" | cut -f1; }
+# _go_arguments WORD... — the build tags that the arguments of go test set, sorted and
+# separated by commas, and, after a tab, the options that can change a result and are
+# not passed on; "-" for nothing. Returns 1 for an option that is not known.
+_go_arguments() {
+  local name tags="" options=""
+  while [ $# -gt 0 ]; do
+    name="${1%%=*}"
+    case "$name" in --[!-]*) name="${name#-}" ;; esac
+    case "$name" in
+      -tags)
+        [ -z "$tags" ] || return 1
+        case "$1" in *=*) tags="${1#*=}" ;; *) tags="${2:-}"; [ $# -lt 2 ] || shift ;; esac
+        case "$tags" in ''|*[!A-Za-z0-9_.,]*) return 1 ;; esac ;;
+      -v|-json|-count|-timeout|-p|-parallel|-cover|-covermode|-coverpkg|-coverprofile|-failfast|-o|-outputdir|-x) ;;
+      -race|-msan|-asan|-short|-vet|-run|-skip|-shuffle|-cpu|-bench|-benchmem|-benchtime|-fuzz|-fuzztime|-fuzzminimizetime|\
+      -fullpath|-gcflags|-ldflags|-asmflags|-mod|-modfile|-overlay|-trimpath|-buildvcs|-exec|-C)
+        options="$options,$name" ;;
+      # What follows belongs to the test program.
+      -args) options="$options,$name"; break ;;
+      -*) return 1 ;;
+    esac
+    shift
+  done
+  tags="$(printf '%s' "$tags" | tr ',' '\n' | sed '/^$/d' | sort -u | paste -sd, -)"
+  options="${options#,}"
+  printf '%s\t%s' "${tags:--}" "${options:--}"
+}
+
+# _may_run_tests WORD... — whether a part of a command could itself run a test: a
+# script file, a program that runs what a file of the project says, or a word in
+# front of a runner.
+_may_run_tests() {
+  local word
+  case "$1" in */*|*.sh|*.js|*.mjs|*.cjs|*.ts|*.py) return 0 ;; esac
+  for word in "$@"; do
+    case "${word%%@*}" in
+      vitest|jest|go|npm|npx|pnpm|pnpx|yarn|bun|bunx|corepack) return 0 ;;
+      make|gmake|just|task|mage|rake|gradle|mvn|bazel|turbo|nx|lerna|rush|lage|moon|wireit) return 0 ;;
+      node|deno|tsx|ts-node|vite-node|python|python3|ruby|perl|php|zx) return 0 ;;
+      gotestsum|ginkgo|richgo|npm-run-all|run-s|run-p|concurrently) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# _read_command COMMAND START [DEPTH] [VARIABLE] — read a test command as a whole,
+# started in the folder START of the code tree. Only what is known is accepted; the
+# forms stand in _refuse_command. One line each, fields separated by tabs, "-" for
+# nothing:
+#   vitest|jest <folder it starts in> <config file, seen from there>
+#   go <folder it starts in> <build tags> <options that are not passed on>
+#   bats
+#   step <first word of a part that this check does not run>
+#   !<reason>  the command cannot be followed; no part of it stands in the reason,
+#              but the name of a variable
+#   !@<path>   a package.json that cannot be read
+#   ?          a part could itself run the test
+# A script of npm, pnpm, yarn or bun is read by the same rule, DEPTH scripts deep.
+# VARIABLE is one of the harmless variables, set in front of the script.
+_read_command() {
+  local start="$2" depth="${3:-0}" front="${4:-}" parts part own manager ran name text rc
+  ! _runs_same_runner "$1" || printf 'bats\n'
+  if [ "$depth" -gt 8 ]; then
+    printf '!its scripts call each other more than 8 times\n'
+    return 0
+  fi
+  if ! parts="$(_command_parts "$1")"; then
+    printf '!it holds a character other than letters, digits, blanks, _ . / @ : = , + - and &&, or quotes that do not stand around one word\n'
+    return 0
+  fi
+  while IFS= read -r part; do
+    # shellcheck disable=SC2086 # no character is left that the shell would expand
+    set -- $part
+    own="$front" manager="" ran=""
+    while :; do
+      name="${1:-}" name="${name%%=*}"
+      case "${1:-}" in
+        CI=true|CI=1|NODE_ENV=test|NO_COLOR=*|FORCE_COLOR=*) own="$name"; shift ;;
+        [A-Za-z_]*=*)
+          case "$name" in *[!A-Za-z0-9_]*) name="" ;; esac
+          printf '!it sets a variable%s in front of a call, and this check does not pass it on\n' "${name:+ ($name)}"
+          continue 2 ;;
+        *) break ;;
+      esac
+    done
+    case "${1:-}" in
+      '') printf '!one of its parts is empty\n'; continue ;;
+      bats) continue ;;
+      cd)
+        text="?"
+        [ $# -ne 2 ] || text="$(_call_folder "$start" "$2")"
+        [ "$text" != "?" ] || printf '!it changes into something that is not one folder of the code tree\n'
+        start="$text"
+        continue ;;
+      go)
+        case "${2:-}" in
+          test)
+            shift 2
+            if [ -n "$own" ]; then
+              printf '!it sets a variable (%s) in front of go test, and this check does not pass it on\n' "$own"
+            elif text="$(_go_arguments "$@")"; then
+              printf 'go\t%s\t%s\n' "$start" "$text"
+            else
+              printf '!it gives go test an option that this check does not know\n'
+            fi ;;
+          build|fmt|generate|install|list|mod|version|vet) printf 'step\tgo\n' ;;
+          *) printf '?\n' ;;
+        esac
+        continue ;;
+      npm|pnpm|yarn|bun|npx|bunx) manager="$1"; shift ;;
+    esac
+    case "$manager ${1:-}" in
+      ' '*) ;;
+      'npx '*|'bunx '*|'pnpm exec')
+        [ "$manager" != "pnpm" ] || shift
+        while :; do case "${1:-}" in -y|--yes|--no-install) shift ;; *) break ;; esac; done ;;
+      'npm ci'|*' install'|*' i'|*' audit'|'yarn ') printf 'step\t%s\n' "$manager"; continue ;;
+      *)
+        [ "${1:-}" != "run" ] || { ran=" run"; shift; }
+        name="${1:-}"
+        case "$manager$ran $name" in
+          'npm t'|'pnpm t') name="test" ;;
+          'npm test'|'npm run '*) ;;
+          # Without "run" these are commands of npm and bun themselves.
+          'npm '*|'bun test') name="" ;;
+        esac
+        case "$name" in ''|-*) printf '?\n'; continue ;; esac
+        rc=0
+        text="$(_package_script "$start" "$name")" || rc=$?
+        if [ "$rc" -eq 0 ]; then
+          shift
+          if [ "${1:---}" != "--" ]; then
+            printf '!it gives a script arguments without -- in front of them\n'
+            continue
+          fi
+          [ $# -eq 0 ] || shift
+          # npm hands them on as they are, the others not in every version.
+          case "$manager $* " in
+            npm*) ;;
+            *' -c'*|*' --config'*) printf '!it gives a script --config in a way that not every version of the package manager hands on\n'; continue ;;
+          esac
+          for rc in "pre$name" "post$name"; do
+            ! _package_script "$start" "$rc" >/dev/null || printf 'step\t%s\n' "$rc"
+          done
+          _read_command "$text${*:+ $*}" "$start" $((depth + 1)) "$own"
+          continue
+        fi
+        [ "$rc" -ne 2 ] || { printf '!@%s\n' "$text"; continue; }
+        case "$manager $name" in
+          'yarn vitest'|'yarn jest') ;;
+          *) printf '!it names a script that the package.json of the folder it starts in does not have\n'; continue ;;
+        esac ;;
+    esac
+    case "${1:-}" in
+      vitest|jest)
+        name="$1" rc=0
+        shift
+        text="$(_js_arguments "$start" "$@")" || rc=$?
+        case "$rc" in
+          0) printf '%s\t%s\t%s\n' "$name" "$start" "$text" ;;
+          1) printf '!it gives %s an option that could change the tests or their settings\n' "$name" ;;
+          *) printf '!its --config does not name exactly one file of the code tree\n' ;;
+        esac ;;
+      export|declare|typeset|readonly|local|set|unset|shopt|source|.|eval|exec|command|builtin|read|let|umask|ulimit|\
+      env|cross-env|dotenv|dotenvx|env-cmd|direnv|sh|bash|zsh|pushd|popd|alias|trap|exit|return)
+        printf '!it uses a command that changes the shell or its variables, or starts another shell\n' ;;
+      ''|-*|*=*) printf '?\n' ;;
+      *) if _may_run_tests "$@"; then printf '?\n'; else printf 'step\t%s\n' "${manager:-$1}"; fi ;;
+    esac
+  done <<EOT
+$parts
+EOT
+}
+
+# _refuse_command PATH REASON — set PICK_WHY for a test command that cannot be
+# followed. No part of the command is printed. Reads PICK_SOURCE.
+_refuse_command() {
+  PICK_WHY="listed test $1: this check cannot follow the test command of $PICK_SOURCE: $2. It follows only parts joined by && of these forms: cd FOLDER; vitest or jest, also behind npx, pnpm exec, yarn or bunx, with --config and harmless options; go test; npm, pnpm, yarn or bun run SCRIPT, read by the same rule; and plain preparing steps, which it does not run. Way out: set test_cmd of the stack that owns the file to a simpler command, for example 'cd web && npx vitest run', or record verdict=UNVERIFIED"
+}
+
+# _read_source PATH COMMAND RUNNER... — set PICK_CALLS to what _read_command says about
+# the command of PICK_SOURCE; empty for a command that cannot be followed and names
+# neither a RUNNER nor a package manager. Returns 1 with PICK_WHY when it does.
+_read_source() {
+  local path="$1" command="$2" bad words
+  shift 2
+  PICK_CALLS="$(_read_command "$command" .)"
+  bad="$(awk '/^[!?]/ { print; exit }' <<<"$PICK_CALLS")"
+  [ -n "$bad" ] || return 0
+  words="$*"
+  if ! grep -qwE -- "${words// /|}|npm|npx|pnpm|yarn|bun|bunx" <<<"$command"; then
+    PICK_CALLS=""
+    return 0
+  fi
+  case "$bad" in
+    '!@'*) PICK_WHY="${bad#!@} is not valid JSON, so the runner of $path cannot be chosen; repair it" ;;
+    '!'*) _refuse_command "$path" "${bad#!}" ;;
+    *) _refuse_command "$path" "one of its parts could itself run the test, or starts it in a way that is not known here" ;;
+  esac
+  return 1
+}
+
+# _holds FOLDER PATH — whether a file lies in a folder of the code tree or below it.
+_holds() {
+  [ "$1" = "." ] || case "$2" in "$1"/*) ;; *) return 1 ;; esac
+}
 
 # _owning_stack PATH — print the name of the stack that owns a file, or nothing.
 # The paths of a stack may be written from the top of the repository, from the
@@ -1553,47 +1640,36 @@ _owning_stack() {
   printf '%s' "$stack"
 }
 
-# _command_tags COMMAND — the build tags a command sets with -tags, one per line.
-_command_tags() {
-  printf '%s\n' "$1" | awk '{
-    while (match($0, /-tags[= ]+("[^"]*"|\047[^\047]*\047|[^ ;&|)]+)/)) {
-      tags = substr($0, RSTART, RLENGTH)
-      $0 = substr($0, RSTART + RLENGTH)
-      sub(/^-tags[= ]+/, "", tags)
-      n = split(tags, tag, /[^A-Za-z0-9_.]+/)
-      for (i = 1; i <= n; i++) if (tag[i] != "") print tag[i]
-    }
-  }'
-}
-
-# _names_tags COMMAND TAGS — whether a command names all build TAGS (separated by
-# commas).
-_names_tags() {
-  local tags tag
-  tags="$(_command_tags "$1")"
-  for tag in ${2//,/ }; do
-    grep -qxF -- "$tag" <<<"$tags" || return 1
+# _names_runner COMMAND RUNNER [TAGS] — whether a command calls the runner, for go with
+# all build TAGS (separated by commas). Without TAGS the name of the runner is enough
+# in a command that cannot be followed: its tier still sets the time limit.
+_names_runner() {
+  local calls tag
+  calls="$(_read_command "$1" . | awk -F '\t' -v runner="$2" '/^[!?]/ { print "bad" } $1 == runner { print "call," $3 "," }')"
+  if [ -z "${3:-}" ]; then
+    grep -q '^call' <<<"$calls" || { grep -q '^bad' <<<"$calls" && grep -qw -- "$2" <<<"$1"; }
+    return
+  fi
+  for tag in ${3//,/ }; do
+    calls="$(grep -F -- ",$tag," <<<"$calls")" || return 1
   done
 }
 
-# _tier_limit RUNNER FOLDER [TAGS] — the time limit for a runner and, after a tab,
-# the setting that holds it: timeout_seconds of the first tier whose command names
-# the runner and all TAGS (separated by commas), else of the first tier that names
+# _tier_limit RUNNER [TAGS] — the time limit for a runner and, after a tab, the
+# setting that holds it: timeout_seconds of the first tier whose command calls the
+# runner with all TAGS (separated by commas), else of the first tier that names
 # the runner, else of the first local tier, else 300.
 _tier_limit() {
-  local tier command named limit="" found=false setting="" wanted
-  for wanted in "${3:-}" ""; do
+  local tier limit="" setting="" wanted
+  for wanted in "${2:-}" ""; do
     for tier in tier_1 tier_2 tier_3; do
-      command="$(yaml_get_tier_field "$tier" command)" || return 1
-      named="$(_named_runners "$command" "$2")"
-      grep -qx "$1" <<<"$named" || continue
-      _names_tags "$command" "$wanted" || continue
+      _names_runner "$(yaml_get_tier_field "$tier" command)" "$1" "$wanted" || continue
       limit="$(yaml_get_tier_field "$tier" timeout_seconds)" || return 1
-      found=true setting="test_execution.$tier.timeout_seconds"
+      setting="test_execution.$tier.timeout_seconds"
       break 2
     done
   done
-  if [ "$found" = "false" ]; then
+  if [ -z "$setting" ]; then
     for tier in tier_1 tier_2 tier_3; do
       [ "$(yaml_get_tier_field "$tier" placement)" = "local" ] || continue
       limit="$(yaml_get_tier_field "$tier" timeout_seconds)" || return 1
@@ -1731,20 +1807,13 @@ _go_compiles() {
 }
 
 # _go_tag_set PATH FOLDER PACKAGE — set PICK_TAGS to the fewest tags with which go
-# compiles the file, separated by commas. Tags that a tier sets are tried first.
-# Returns 1 when there is no such set, 2 when the build line has too many tags.
+# compiles the file, separated by commas. Returns 1 when there is no such set, 2 when
+# the build line has too many tags.
 _go_tag_set() {
-  local lines candidates="" word preferred tier count=0 size mask bits i set list=()
+  local lines word count=0 size mask bits i set list=()
   lines="$(_go_build_lines "$CODE_TREE/$1")"
-  preferred="$(for tier in tier_1 tier_2 tier_3; do _command_tags "$(yaml_get_tier_field "$tier" command)"; done)"
-  candidates="$(printf '%s\n' "$lines" | tr -c 'A-Za-z0-9_.\n' '\n' | awk '$0 != "" && !seen[$0]++')"
-  for i in first later; do
-    for word in $candidates; do
-      _go_is_tag "$word" || continue
-      if grep -qxF -- "$word" <<<"$preferred"; then [ "$i" = "first" ] || continue
-      else [ "$i" = "later" ] || continue; fi
-      list+=("$word") count=$((count + 1))
-    done
+  for word in $(printf '%s\n' "$lines" | tr -c 'A-Za-z0-9_.\n' '\n' | awk '$0 != "" && !seen[$0]++'); do
+    ! _go_is_tag "$word" || list+=("$word") count=$((count + 1))
   done
   [ "$count" -le 6 ] || return 2
   for ((size = 0; size <= count; size++)); do
@@ -1763,10 +1832,63 @@ _go_tag_set() {
   return 1
 }
 
+# _fit_go PATH NEEDED — read the go calls in PICK_CALLS that start in the folder of the
+# file or above it. PICK_TAGS gets the build tags of those that compile the file,
+# PICK_OPTIONS the options of all of them, one per line, and _GO_HELD "tags" when one
+# sets tags, "plain" when none does, "" when there is no such call. NEEDED are tags
+# known to compile it. Returns 1 when no call compiles the file, 2 when two do with
+# different tags.
+_fit_go() {
+  local runner start tags options found=false
+  _GO_HELD="" PICK_OPTIONS=""
+  while IFS=$'\t' read -r runner start tags options; do
+    { [ "$runner" = "go" ] && _holds "$start" "$1"; } || continue
+    _GO_HELD="${_GO_HELD:-plain}"
+    [ "$tags" = "-" ] || _GO_HELD="tags"
+    [ "$options" = "-" ] || PICK_OPTIONS="$PICK_OPTIONS${options//,/$'\n'}"$'\n'
+    [ "$tags" != "-" ] || tags=""
+    [ "$tags" = "$2" ] || _go_compiles "$PICK_FOLDER" "$PICK_PACKAGE" "$tags" "${1##*/}" || continue
+    [ "$found" = "false" ] || [ "$tags" = "$PICK_TAGS" ] || return 2
+    found=true PICK_TAGS="$tags"
+  done <<<"$PICK_CALLS"
+  [ "$found" = "true" ]
+}
+
+# _pick_go_command PATH — find the go call of the project that runs a file: in the
+# command of PICK_SOURCE, else in that of a tier. Its build tags also choose the
+# other files of the package, so PICK_TAGS becomes exactly them. When no call sets
+# tags for the file, the fewest it needs stay. Returns 1 with PICK_WHY.
+_pick_go_command() {
+  local needed="$PICK_TAGS" source="$PICK_SOURCE" calls="$PICK_CALLS" tier command rc held="" options=""
+  for tier in "" tier_1 tier_2 tier_3; do
+    if [ -n "$tier" ]; then
+      command="$(yaml_get_tier_field "$tier" command)" || command=""
+      PICK_SOURCE="test_execution.$tier.command"
+      _read_source "$1" "$command" go || return 1
+    fi
+    rc=0
+    _fit_go "$1" "$needed" || rc=$?
+    [ "$rc" -ne 0 ] || return 0
+    if [ "$rc" -eq 2 ]; then
+      _refuse_command "$1" "it runs go test more than once for this file, with different build tags"
+      return 1
+    fi
+    [ -n "$tier" ] || held="${_GO_HELD:-none}" options="$PICK_OPTIONS"
+  done
+  PICK_SOURCE="$source" PICK_CALLS="$calls" PICK_TAGS="$needed" PICK_OPTIONS="$options"
+  case "$held" in
+    plain) return 0 ;;
+    none) _refuse_command "$1" "it starts go test in a folder that does not hold the file" ;;
+    *) _refuse_command "$1" "go does not compile the file with the build tags of the command" ;;
+  esac
+  return 1
+}
+
 # _pick_go PATH — for a Go test file: set PICK_FOLDER to the folder of its module,
-# PICK_PROGRAM, PICK_PACKAGE, PICK_TAGS and PICK_TESTS (the tests and examples of
-# the file, "E:" before an example, separated by "|"; empty for a file without
-# one). Returns 1 with PICK_WHY when go cannot run the file on this host.
+# PICK_PROGRAM, PICK_PACKAGE, PICK_TAGS, PICK_OPTIONS and PICK_TESTS (the tests and
+# examples of the file, "E:" before an example, separated by "|"; empty for a file
+# without one). Returns 1 with PICK_WHY when go cannot run the file on this host, or
+# not as the project does.
 _pick_go() {
   local path="$1" folder rc=0 lines words system
   if [ ! -f "$CODE_TREE/$path" ]; then
@@ -1811,6 +1933,7 @@ _pick_go() {
     PICK_WHY="$PICK_WHY${words:+ (go says: $words)}; run it by hand where it can run and record verdict=UNVERIFIED"
     return 1
   fi
+  _pick_go_command "$path" || return 1
   if ! words="$(_go_in "$PICK_FOLDER" list -test -deps -tags="$PICK_TAGS" "$PICK_PACKAGE" 2>&1 >/dev/null)"; then
     PICK_WHY="go cannot load the package of listed test $path: $(printf '%s\n' "$words" | awk 'NR <= 5' | paste -sd' ' -); this check downloads nothing and changes no go.mod: when a module is missing, run 'go mod download' in $PICK_FOLDER first"
     return 1
@@ -1837,123 +1960,21 @@ _harmless_option() {
   esac
 }
 
-# _calls_for RUNNER COMMAND PATH FOLDER — the calls of RUNNER in a command (see
-# _runner_calls) that start in the folder of the file PATH or above it, when there
-# are any, else all.
-_calls_for() {
-  local calls own="" runner start args
-  calls="$(_runner_calls "$2" "$4" | awk -F '\t' -v runner="$1" '$1 == runner')"
-  while IFS=$'\t' read -r runner start args; do
-    [ -n "$runner" ] || continue
-    case "$start" in '?'|.) ;; *) case "$3" in "$start"/*) ;; *) continue ;; esac ;; esac
-    own="$own$runner"$'\t'"$start"$'\t'"$args"$'\n'
-  done <<EOF
-$calls
-EOF
-  printf '%s' "${own:-$calls}"
-}
-
-# _front_refused WORD RUNNER PATH — set PICK_WHY when what stands in front of the
-# call of a runner (see _in_front) can change a test, and return 1 when it cannot.
-# Reads PICK_SOURCE.
-_front_refused() {
-  local name="${1#@?}" place="in the config file of $2 or in the test"
-  [ "$2" != "go" ] || place="in the test, with t.Setenv or in TestMain,"
-  case "$1" in
-    @ci) [ "$2" = "go" ] || return 1; name="CI" ;;
-    @=*) ;;
-    '@?'*)
-      PICK_WHY="listed test $3: $PICK_SOURCE runs $2 with $name in front of it, which this check cannot follow; set test_cmd of the stack that owns the file to a command without it, or record verdict=UNVERIFIED"
-      return 0 ;;
-    *) return 1 ;;
-  esac
-  PICK_WHY="listed test $3: $PICK_SOURCE runs $2 with $name in front of it, which sets variables this check does not pass on; set them $place and take $name out of the command, or record verdict=UNVERIFIED"
-}
-
-# _go_settings_of COMMAND PATH FOLDER — PICK_OPTIONS gets the options of the
-# project's go test command for a file that can change a result and are not passed
-# on, one per line. Returns 1 with PICK_WHY when something in front of the
-# command can change a test.
-_go_settings_of() {
-  local runner start args words word name
-  PICK_OPTIONS=""
-  while IFS=$'\t' read -r runner start args; do
-    [ -n "$runner" ] || continue
-    read -r -a words <<<"$args"
-    for word in ${words[@]+"${words[@]}"}; do
-      ! _front_refused "$word" go "$2" || return 1
-      case "$word" in -*|'$'*) ;; *) continue ;; esac
-      name="${word%%=*}"
-      case "$name" in --[!-]*) name="${name#-}" ;; esac
-      case "$name" in
-        -v|-json|-count|-timeout|-tags|-p|-parallel|-cover|-covermode|-coverpkg|-coverprofile|-failfast|-o|-outputdir|-x) continue ;;
-      esac
-      PICK_OPTIONS="$PICK_OPTIONS$name"$'\n'
-      # What follows belongs to the test program.
-      [ "$name" != "-args" ] || break
-    done
-  done <<EOF
-$(_calls_for go "$1" "$2" "$3")
-EOF
-}
-
-# _command_settings RUNNER COMMAND PATH FOLDER — what the command of the project says
-# about a call of RUNNER for the file PATH in FOLDER: PICK_START, the folder it starts
-# in, and PICK_CONFIG, the config file it names, seen from there. Returns 1 with
-# PICK_WHY for a call that cannot be followed. Reads PICK_SOURCE.
-_command_settings() {
-  local runner start args words word config expect first="" why=""
-  local way="; set test_cmd of the stack that owns the file to a command this check can follow, for example one that starts in the folder of the package and names one config file with --config, or record verdict=UNVERIFIED"
-  PICK_CONFIG="" PICK_START="?"
-  while IFS=$'\t' read -r runner start args; do
-    [ -n "$runner" ] || continue
-    config="" expect=false
-    read -r -a words <<<"$args"
-    for word in ${words[@]+"${words[@]}"}; do
-      if [ "$expect" = "true" ]; then
-        config="$word" expect=false
-        continue
-      fi
-      ! _front_refused "$word" "$1" "$3" || return 1
-      case "$word" in
-        --config|-c|--config=*|-c=*)
-          [ -z "$config" ] || { why="with more than one --config"; break; }
-          case "$word" in *=*) config="${word#*=}" ;; *) expect=true ;; esac
-          [ "$expect" = "true" ] || [ -n "$config" ] || why="with --config, but without a file for it" ;;
-        --) ;;
-        -*) _harmless_option "$word" \
-              || { why="with the option ${word%%=*}, which this check does not pass on, so the file could be tested with other settings than those of the project"; break; } ;;
-        *'$'*) why="with $word, and what that stands for is not known"; break ;;
-      esac
-    done
-    [ "$expect" = "false" ] || why="with --config, but without a file for it"
-    if [ -z "$why" ] && [ -n "$config" ]; then
-      if [ "$start" = "?" ]; then
-        why="with --config $config, and the folder it starts in is not certain"
-      elif ! word="$(_canonical_rel ":/$start/$config")" || [ "$word" = "${word#:/}" ] || [ ! -f "$CODE_TREE/${word#:/}" ]; then
-        why="with --config $config, which is not a file of the code tree, seen from the folder $start"
-      fi
-    fi
-    if [ -z "$why" ]; then
-      case "$start" in
-        '?') why="in a folder that is not certain" ;;
-        .) ;;
-        *) case "$3" in "$start"/*) ;; *) why="in the folder $start, which does not hold the file" ;; esac ;;
-      esac
-    fi
-    if [ -n "$why" ]; then
-      PICK_WHY="listed test $3: $PICK_SOURCE runs $1 $why$way"
+# _js_call PATH — PICK_START and PICK_CONFIG from the calls of PICK_RUNNER in
+# PICK_CALLS that start in the folder of the file or above it. Returns 1 with
+# PICK_WHY when there is none, or when two differ.
+_js_call() {
+  local runner start config found=false
+  while IFS=$'\t' read -r runner start config; do
+    { [ "$runner" = "$PICK_RUNNER" ] && _holds "$start" "$1"; } || continue
+    [ "$config" != "-" ] || config=""
+    if [ "$found" = "true" ] && [ "$start|$config" != "$PICK_START|$PICK_CONFIG" ]; then
+      _refuse_command "$1" "it runs $PICK_RUNNER more than once for this file, with different settings"
       return 1
     fi
-    if [ -z "$first" ]; then
-      first=true PICK_CONFIG="$config" PICK_START="$start"
-    elif [ "$config" != "$PICK_CONFIG" ] || [ "$start" != "$PICK_START" ]; then
-      PICK_WHY="listed test $3: $PICK_SOURCE runs $1 more than once with different settings (in the folder $PICK_START with ${PICK_CONFIG:-the config found there}, in the folder $start with ${config:-the config found there}), so it is not certain which apply$way"
-      return 1
-    fi
-  done <<EOF
-$(_calls_for "$1" "$2" "$3" "$4")
-EOF
+    found=true PICK_START="$start" PICK_CONFIG="$config"
+  done <<<"$PICK_CALLS"
+  [ "$found" = "true" ] || { _refuse_command "$1" "it starts $PICK_RUNNER in a folder that does not hold the file"; return 1; }
 }
 
 # _runner_config RUNNER FOLDER — set _RC_FILE to the config of a runner in a folder
@@ -2020,7 +2041,7 @@ _js_folder() {
   [ -n "$found" ] || return 0
   [ -z "$upper" ] || ! _names_projects "$PICK_RUNNER" "$upper" || return 0
   case "$found" in */*) folder="${found%/*}" ;; *) folder="." ;; esac
-  PICK_WHY="listed test $1: $PICK_SOURCE starts $PICK_RUNNER in the folder $PICK_START, where ${upper:-no config} applies, so it is not certain whether $found is meant for this file; set test_cmd of the stack that owns the file, for example to 'cd $folder && npx $PICK_RUNNER$([ "$PICK_RUNNER" != "vitest" ] || printf ' run')', or name the config file there with --config, or record verdict=UNVERIFIED"
+  PICK_WHY="listed test $1: the test command of $PICK_SOURCE starts $PICK_RUNNER where ${upper:-no config} applies, so it is not certain whether $found is meant for this file; set test_cmd of the stack that owns the file, for example to 'cd $folder && npx $PICK_RUNNER$([ "$PICK_RUNNER" != "vitest" ] || printf ' run')', or name the config file there with --config, or record verdict=UNVERIFIED"
   return 1
 }
 
@@ -2028,12 +2049,12 @@ _js_folder() {
 # relative to CODE_TREE; the file itself need not exist. Sets PICK_RUNNER,
 # PICK_FOLDER (relative to CODE_TREE, "." for its top), PICK_PROGRAM, PICK_LIMIT,
 # PICK_SETTING (what holds the limit) and PICK_SOURCE; for a JavaScript file also
-# PICK_CONFIG (see _command_settings), for a Go file what _pick_go and
-# _go_settings_of set. Returns 1 with file, reason and way out in PICK_WHY.
+# PICK_CONFIG (see _js_call), for a Go file what _pick_go sets; for both PICK_STEPS,
+# the parts of the test command that are not run, one per line. Returns 1 with file, reason and way out in PICK_WHY.
 pick_runner() {
-  local path="$1" folder fitting stack scripts tier label command named runner matches phys source
+  local path="$1" folder fitting stack scripts tier label command runner matches phys
   PICK_RUNNER="" PICK_FOLDER="." PICK_PROGRAM="" PICK_LIMIT="" PICK_SETTING="" PICK_SOURCE="" PICK_WHY=""
-  PICK_PACKAGE="" PICK_TAGS="" PICK_TESTS="" PICK_CONFIG="" PICK_START="?" PICK_OPTIONS=""
+  PICK_PACKAGE="" PICK_TAGS="" PICK_TESTS="" PICK_CONFIG="" PICK_START="" PICK_OPTIONS="" PICK_CALLS="" PICK_STEPS=""
   phys="$(cd "$CODE_TREE" && pwd -P)" || phys="$CODE_TREE"
   path="${path#"$CODE_TREE"/}"
   path="${path#"$phys"/}"
@@ -2045,6 +2066,10 @@ pick_runner() {
   fitting="$(_fitting_runners "$path")"
   if [ -z "$fitting" ]; then
     PICK_WHY="$(_no_runner_known "$path")"
+    return 1
+  fi
+  if [ "$fitting" = "pytest" ]; then
+    PICK_WHY="listed test $path: pytest tests cannot be run by this check yet; record verdict=UNVERIFIED"
     return 1
   fi
   case "$path" in */*) folder="${path%/*}" ;; *) folder="" ;; esac
@@ -2068,20 +2093,20 @@ pick_runner() {
       label="test_execution.$tier.command"
       command="$(yaml_get_tier_field "$tier" command)" || command=""
     fi
-    named="$(_named_runners "$command" "$folder")"
-    case "$named" in
-      *'!'*)
-        named="${named#*!}"
-        PICK_WHY="${named%%$'\n'*} is not valid JSON, so the runner of $path cannot be chosen; repair it"
-        return 1 ;;
-    esac
+    [ -n "$command" ] || continue
+    PICK_SOURCE="$label"
+    if [ "$fitting" = "bats" ]; then
+      PICK_CALLS="$(_read_command "$command" .)"
+    else
+      # shellcheck disable=SC2086 # the names of runners
+      _read_source "$path" "$command" $fitting || return 1
+    fi
     matches=0
     for runner in $fitting; do
-      if grep -qx "$runner" <<<"$named"; then
+      if cut -f1 <<<"$PICK_CALLS" | grep -x "$runner" >/dev/null; then
         matches=$((matches + 1)) PICK_RUNNER="$runner"
       fi
     done
-    [ "$matches" -eq 0 ] || PICK_SOURCE="$label"
     [ "$matches" -eq 0 ] || break
   done
   if [ -z "$PICK_RUNNER" ]; then
@@ -2095,28 +2120,16 @@ pick_runner() {
   if [ "$PICK_RUNNER" = "go" ]; then
     _pick_go "$path" || return 1
   fi
-  PICK_LIMIT="$(_tier_limit "$PICK_RUNNER" "$folder" "$PICK_TAGS")" || PICK_LIMIT=""
+  PICK_LIMIT="$(_tier_limit "$PICK_RUNNER" "$PICK_TAGS")" || PICK_LIMIT=""
   PICK_SETTING="${PICK_LIMIT#*$'\t'}" PICK_LIMIT="${PICK_LIMIT%%$'\t'*}"
   if ! [[ "$PICK_LIMIT" =~ ^[1-9][0-9]*$ ]]; then
     PICK_WHY="timeout_seconds for $PICK_RUNNER is not a whole number of seconds (got '$PICK_LIMIT'), so $path cannot be run; correct it in test_execution"
     return 1
   fi
-  case "$PICK_RUNNER" in
-    bats) return 0 ;;
-    go)
-      # The tier that names the build tags of the file runs it in the project.
-      tier="${PICK_SETTING#test_execution.}" tier="${tier%%.*}"
-      source="$PICK_SOURCE"
-      if [ -n "$PICK_TAGS" ] && ! _names_tags "$command" "$PICK_TAGS"; then
-        named="$(yaml_get_tier_field "$tier" command)" || named=""
-        ! _names_tags "$named" "$PICK_TAGS" || command="$named" PICK_SOURCE="test_execution.$tier.command"
-      fi
-      _go_settings_of "$command" "$path" "$folder" || return 1
-      PICK_SOURCE="$source"
-      return 0 ;;
-    pytest) PICK_WHY="listed test $path: pytest tests cannot be run by this check yet; record verdict=UNVERIFIED"; return 1 ;;
-  esac
-  _command_settings "$PICK_RUNNER" "$command" "$path" "$folder" || return 1
+  [ "$PICK_RUNNER" != "bats" ] || return 0
+  PICK_STEPS="$(awk -F '\t' '$1 == "step" { print $2 }' <<<"$PICK_CALLS")"
+  [ "$PICK_RUNNER" != "go" ] || return 0
+  _js_call "$path" || return 1
   _js_folder "$path" "$folder" || return 1
   folder="$PICK_FOLDER"
   [ "$folder" != "." ] || folder=""
@@ -2125,7 +2138,7 @@ pick_runner() {
     PICK_PROGRAM="$CODE_TREE/${folder:+$folder/}node_modules/.bin/$PICK_RUNNER"
     [ ! -x "$PICK_PROGRAM" ] || return 0
     if [ -z "$folder" ]; then
-      PICK_WHY="$PICK_RUNNER is not installed for listed test $path: there is no node_modules/.bin/$PICK_RUNNER in $PICK_FOLDER or above it in the code tree; install the packages of the project in this checkout, or let the command of the project start in the folder that has them"
+      PICK_WHY="$PICK_RUNNER is not installed for listed test $path: there is no node_modules/.bin/$PICK_RUNNER in the folder the test command starts in, or above it in the code tree; install the packages of the project in this checkout, or let the command of the project start in the folder that has them"
       return 1
     fi
     case "$folder" in */*) folder="${folder%/*}" ;; *) folder="" ;; esac
@@ -2244,15 +2257,16 @@ EOF
 # none) and path, separated by tabs. GO_PLAN gets one more line per Go file: tags, package, tests, host and
 # path, "-" for nothing. The host is the listed test file into whose run a file
 # without a test is compiled. GO_LEFT_OUT gets the options of go test that are not
-# passed on, one per line.
-# Returns 1 with PICK_WHY for the first file that has none.
+# passed on, and STEPS_LEFT_OUT the parts of the test commands that are not run, one
+# per line. Returns 1 with PICK_WHY for the first file that has none.
 plan_runners() {
   local path tags package tests host other_tags other_package other_tests other plan="" folder benchmarks
-  RUNNER_PLAN="" GO_PLAN="" GO_LEFT_OUT=""
+  RUNNER_PLAN="" GO_PLAN="" GO_LEFT_OUT="" STEPS_LEFT_OUT=""
   while IFS= read -r path; do
     [ -n "$path" ] || continue
     pick_runner "$path" || return 1
     RUNNER_PLAN="$RUNNER_PLAN$PICK_RUNNER"$'\t'"$PICK_LIMIT"$'\t'"$PICK_SETTING"$'\t'"$PICK_FOLDER"$'\t'"${PICK_PROGRAM:--}"$'\t'"${PICK_CONFIG:--}"$'\t'"$path"$'\n'
+    [ -z "$PICK_STEPS" ] || STEPS_LEFT_OUT="$STEPS_LEFT_OUT$PICK_STEPS"$'\n'
     [ -z "$PICK_OPTIONS" ] || GO_LEFT_OUT="$GO_LEFT_OUT$PICK_OPTIONS"
     [ "$PICK_RUNNER" != "go" ] \
       || GO_PLAN="$GO_PLAN${PICK_TAGS:--}"$'\t'"$PICK_PACKAGE"$'\t'"${PICK_TESTS:--}"$'\t-\t'"$path"$'\n'
@@ -2319,7 +2333,7 @@ go_test_words() {
 }
 
 # planned_suite RUNNER — set the files (_SCOPED_FILE_PATHS), the time limit
-# (SUITE_LIMIT, the smallest of its files, held by SUITE_SETTING) and the command
+# (SUITE_LIMIT, that of its first file, held by SUITE_SETTING) and the command
 # (SUITE_CMD) of a suite. The Go files of one setting follow each other, because
 # they share its time; files without a test come last, after the run they are part of.
 planned_suite() {
@@ -2342,9 +2356,7 @@ planned_suite() {
       SUITE_CMD="$SUITE_CMD $(_sh_quote "$path")" plain=true
     fi
     _SCOPED_FILE_PATHS="$_SCOPED_FILE_PATHS$path"$'\n'
-    if [ -z "$SUITE_LIMIT" ] || [ "$limit" -lt "$SUITE_LIMIT" ]; then
-      SUITE_LIMIT="$limit" SUITE_SETTING="$setting"
-    fi
+    [ -n "$SUITE_LIMIT" ] || SUITE_LIMIT="$limit" SUITE_SETTING="$setting"
   done <<EOF
 $plan
 EOF
@@ -3084,6 +3096,11 @@ if [ -n "$UNCLEAR_FILES" ]; then
 fi
 if [ -n "${GO_LEFT_OUT:-}" ]; then
   _note="options of the project's go test command that this check does not pass on: $(printf '%s' "$GO_LEFT_OUT" | sort -u | awk '{ printf "%s%s", (NR > 1 ? ", " : ""), $0 }'); the result says nothing about what they change"
+  info "$_note"
+  _DIAGNOSTICS="${_DIAGNOSTICS:+$_DIAGNOSTICS,}$(json_str "$_note")"
+fi
+if [ -n "${STEPS_LEFT_OUT:-}" ]; then
+  _note="not run by this check: $(printf '%s' "$STEPS_LEFT_OUT" | awk '!seen[$0]++ { printf "%s%s", (n++ ? ", " : ""), $0 }'), other steps of the project's test command; when a listed test needs what they prepare, run them first"
   info "$_note"
   _DIAGNOSTICS="${_DIAGNOSTICS:+$_DIAGNOSTICS,}$(json_str "$_note")"
 fi

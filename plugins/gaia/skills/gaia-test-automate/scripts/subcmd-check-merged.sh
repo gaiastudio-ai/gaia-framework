@@ -249,6 +249,7 @@ elif [ "$_cm_none_ran" = "true" ]; then
   RESULT="NO EVIDENCE" REASON="no test was executed (the test command ended with exit code $_cm_exit)"
 elif [ "$_cm_fail" -gt 0 ] || { [ "$_cm_nonzero" = "true" ] && [ "$_cm_planned" != "true" ] && [ -z "$_cm_limit" ]; }; then
   RESULT="TESTS FAILED" REASON="at least one listed test failed${_cm_limit:+; $_cm_limit}"
+  [ "$_cm_planned" != "true" ] || REASON="$REASON; preparing steps of the project's test command are not run by this check: when the test needs them, run them first and check again"
 elif [ -n "$_cm_limit" ]; then
   RESULT="NO EVIDENCE" REASON="$_cm_limit"
 elif [ -n "$_cm_self_skipped" ]; then
@@ -320,7 +321,7 @@ REPORT="$OUT_DIR/$STORY_KEY-$HEAD_SHA-check-merged-report$_cm_pass_suffix.md"
       printf '\n%s\n' "$_cm_pf_report"
     fi
   fi
-  _cm_notes="$(jq -r '.diagnostics[] | select(startswith("not run, because") or startswith("options of the project"))' "$_cm_ran" 2>/dev/null)" || _cm_notes=""
+  _cm_notes="$(jq -r '.diagnostics[] | select(startswith("not run, because") or startswith("not run by this check") or startswith("options of the project"))' "$_cm_ran" 2>/dev/null)" || _cm_notes=""
   [ -z "$_cm_notes" ] || printf '%s\n' "$_cm_notes" | awk '{ print "\n**Note:** " $0 }'
   if [ "$_cm_skipped" != "true" ]; then
     printf '\n## Command\n\n```\n%s\n```\n' "$(jq -r '.suites[].command' "$_cm_ran")"
