@@ -32,7 +32,7 @@ This skill pattern-matches against `gaia-code-review` as the canonical reference
 - The story MUST be in `review` status. If not, fail with "story must be in review status before QA tests".
 - This skill is READ-ONLY in the fork. Do NOT attempt to call Write or Edit — the allowlist enforces this. Persistence is routed through the parent context.
 - Do NOT write executable test files to the source tree (`tests/`, `spec/`, `__tests__/`, `e2e/`). Document test cases in the QA report only — test-file authoring belongs to `/gaia-test-automate`.
-- The verdict is `verdict-resolver.sh`'s output (APPROVE | REQUEST_CHANGES | BLOCKED). The LLM MUST NOT compute or override it.
+- The verdict is `verdict-resolver.sh`'s output (APPROVE | REQUEST_CHANGES | BLOCKED). The LLM MUST NOT compute or override it (one exception, and only towards BLOCKED: the collector block of Phase 3A ended with a non-zero exit code).
 - Mapping to Review Gate canonical vocabulary (inline, no separate script): APPROVE → PASSED; REQUEST_CHANGES → FAILED; BLOCKED → FAILED.
 - Determinism settings: `temperature: 0` (recorded convention), `model: claude-opus-4-7` (recorded in the report header; the fork inherits the parent model; skill dispatch enforces no model), `prompt_hash` recorded in the report header. Re-running with identical `analysis-results.json` MUST yield findings that match by category and severity; textual variation is allowed.
 - Sprint-status.yaml is NEVER written by this skill (Sprint-Status Write Safety rule).
@@ -141,21 +141,29 @@ Phase 3A is the **evidence layer**. Output: `analysis-results.json` written to `
 
 **Collector invocation.**
 
-The collector discovers the stacks of the story's test files first, then runs the coverage analysis with all of them. `{test_dir}` must hold the tests of all stacks, normally the repository root; a file outside it is reported as not discovered. The exit code of the first call decides: when it fails, go to the verdict phase — the result there is errored and gives BLOCKED. Do not choose stacks by hand; use only what the script prints.
+The collector discovers the stacks of the story's test files first, then runs the coverage analysis with all of them. `{test_dir}` must hold the tests of all stacks, normally the repository root; a file outside it is reported as not discovered. Do not choose stacks by hand; use only what the script prints. When the block ends with a non-zero exit code, the verdict is BLOCKED. The resolver gives the same answer from the errored or missing result; if it gives another one, a file of an earlier run is in the way: do not use its answer.
 
 ```bash
+out=".gaia/state/review/qa-tests/{story_key}"
+rm -f "$out/analysis-results.json" || exit 1   # an old result must not count: BLOCKED
 collect=("${CLAUDE_PLUGIN_ROOT}/skills/gaia-qa-tests/scripts/phase3a-collect.sh"
   --story-key {story_key} --story-file "{story_file_path}"
-  --output-dir ".gaia/state/review/qa-tests/{story_key}" --test-dir "{test_dir}")
-printed="$("${collect[@]}" --stack {stack} --print-stacks)" || exit 1   # BLOCKED: go to the verdict phase
+  --output-dir "$out" --test-dir "{test_dir}")
+printed="$("${collect[@]}" --stack "{stack}" --print-stacks)" || exit 1   # BLOCKED: go to the verdict phase
 stack_args=()
 while IFS= read -r arg; do stack_args+=("$arg"); done <<< "$printed"
 "${collect[@]}" "${stack_args[@]}" [--model {model}]
 ```
 
-The report names the searched stacks and every file of `undecided_test_files`.
+The report repeats the note "no File List section in the story" when the collector prints it. The report names the searched stacks and every file of `undecided_test_files`.
 
-Exit semantics: exit 0 always writes `analysis-results.json` (even with an errored check); exit 1 only for missing or invalid required arguments (defence in depth — these cannot occur once Phase 1 has resolved key/file and created the output directory), or for `--print-stacks` failure (the errored result is already written). An errored `ac-coverage` check in `analysis-results.json` maps to BLOCKED via verdict-resolver precedence rule 1.
+Limits of the File List reader:
+
+- A test name or remark attached to a path in backticks (`a_test.py::name`, `a.bats:name`, `a.bats(new)`, a path in quotes) is not cut off, so the stack is not found. The file is reported as undecided (`a_test.py::name`) or not at all (`a.bats:name`, `a.bats(new)`): list the path alone.
+- A folder entry (`tests/`) gives neither a stack nor an undecided file: list the test files themselves.
+- Of several paths in one pair of backticks separated only by blanks, a test file without a known stack is not named on its own, and often not at all: separate paths with commas.
+
+Exit semantics: exit 0 of the collector always writes `analysis-results.json` (even with an errored check); exit 1 only for missing or invalid required arguments (defence in depth — these cannot occur once Phase 1 has resolved key/file and created the output directory), or for `--print-stacks` failure (the errored result is already written). An errored `ac-coverage` check in `analysis-results.json` maps to BLOCKED via verdict-resolver precedence rule 1.
 
 **AC-coverage analyzer** (`skills/gaia-qa-tests/scripts/ac-coverage-analyzer.sh`). The analyzer is invoked by the collector and produces a single `ac-coverage` check. It performs test-discovery bounded by `--test-dir`, then matches each story AC against discovered tests via a dual-strategy:
 
@@ -423,7 +431,7 @@ The fork extends Phase 3B's findings with architecture and design checks; findin
 
 ### Phase 5 — Verdict
 
-The verdict is computed by `verdict-resolver.sh`. The LLM never computes or overrides it.
+The verdict is computed by `verdict-resolver.sh`. The LLM never computes or overrides it. One exception, and only towards BLOCKED: when the collector block of Phase 3A ended with a non-zero exit code, the verdict is BLOCKED (Review Gate: FAILED), whatever the resolver prints.
 
 **Register path (primary).** Whenever a story key is available, record each finding through the shared register writer, record a run, and resolve via the register. If the skill's arguments contain `--run-id <id>`, use that value as `{run_id}` for `record-run`; otherwise mint a standalone run ID (`standalone-<timestamp>-<pid>`):
 
@@ -446,7 +454,7 @@ ${CLAUDE_PLUGIN_ROOT}/scripts/verdict-resolver.sh \
 
 `--gate qa-tests` scopes the register rule to the findings this gate raised or rated; another gate's open blocker does not fail this gate.
 
-**Resolver authority (register path).** The Review Gate verdict is the resolver's stdout, mapped mechanically: APPROVE → PASSED; REQUEST_CHANGES → FAILED; BLOCKED → FAILED. Never replace it with a verdict from your own reading of the findings, even when you believe the resolver is wrong. Report the disagreement in the review report and write the mapped verdict unchanged.
+**Resolver authority (register path).** The Review Gate verdict is the resolver's stdout, mapped mechanically: APPROVE → PASSED; REQUEST_CHANGES → FAILED; BLOCKED → FAILED. Never replace it with a verdict from your own reading of the findings, even when you believe the resolver is wrong; only the exception above applies. Report the disagreement in the review report and write the mapped verdict unchanged.
 
 **Legacy path.** Without a story key (and therefore no register), write the LLM findings to disk first, then invoke the resolver:
 

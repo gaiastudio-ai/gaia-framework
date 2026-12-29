@@ -1869,7 +1869,14 @@ STORY
   run_no_bats "$ANALYZER" --story-file "$STORY" --story-key "$KEY" \
     --test-dir "$REPO" --stack ts-dev
   [ "$RNB_RC" -eq 0 ] || { printf 'exit %s\n' "$RNB_RC" >&2; return 1; }
-  [ -z "$RNB_STDERR" ] || { printf 'expected empty stderr, got: %s\n' "$RNB_STDERR" >&2; return 1; }
+  # Allow exactly the timeout-not-found note on stderr, only when timeout
+  # is absent.
+  if command -v timeout >/dev/null 2>&1; then
+    [ -z "$RNB_STDERR" ] || { printf 'expected empty stderr, got: %s\n' "$RNB_STDERR" >&2; return 1; }
+  else
+    local _timeout_note="ac-coverage-analyzer.sh: timeout command not found; running find uncapped (bounded by --test-dir)"
+    [ "$RNB_STDERR" = "$_timeout_note" ] || { printf 'expected timeout note only, got: %s\n' "$RNB_STDERR" >&2; return 1; }
+  fi
   printf '%s' "$RNB_STDOUT" > "$CHECK"
   local actual
   actual="$(jq -S '.' "$CHECK")"
@@ -1892,7 +1899,295 @@ STORY
   }
 }
 
-# ---- AC6: no skip, registration ----
+# ---- timeout note ----
+
+@test "single stack: timeout note on stderr when timeout absent" {
+  # Build a PATH with links to needed tools but NOT timeout.
+  local bin="$TEST_TMP/no-timeout-bin"
+  mkdir -p "$bin"
+  local tool p
+  for tool in find jq grep sed awk cat tr cut head tail sort wc mktemp rm mkdir mv cp chmod git dirname basename; do
+    p="$(type -P "$tool" 2>/dev/null)" || continue
+    ln -sf "$p" "$bin/$tool"
+  done
+  ln -sf "$(type -P bash)" "$bin/bash"
+  ln -sf "$(type -P env)" "$bin/env"
+  # Verify no timeout in this PATH.
+  PATH="$bin" command -v timeout >/dev/null 2>&1 && { printf 'timeout still found\n' >&2; return 1; }
+  write_map_json AC2 web/label.test.ts "label shows the total"
+  run_no_bats env PATH="$bin" "$ANALYZER" --story-file "$STORY" --story-key "$KEY" \
+    --test-dir "$REPO" --stack ts-dev
+  [ "$RNB_RC" -eq 0 ] || { printf 'exit %s: %s\n' "$RNB_RC" "$RNB_STDERR" >&2; return 1; }
+  local _want="ac-coverage-analyzer.sh: timeout command not found; running find uncapped (bounded by --test-dir)"
+  [ "$RNB_STDERR" = "$_want" ] || { printf 'expected timeout note, got: %s\n' "$RNB_STDERR" >&2; return 1; }
+}
+
+# ---- comma/semicolon in backtick span ----
+
+@test "File List: comma in backtick span separates" {
+  _fl_exact "span-comma" "$(printf '%s\n' '--stack' 'ts-dev' '--undecided' 'tests/run.sh')" \
+    '- `tests/run.sh,web/b.test.ts`'
+}
+
+@test "File List: semicolon in backtick span separates" {
+  _fl_exact "span-semi" "$(printf '%s\n' '--stack' 'ts-dev' '--stack' 'bash-dev')" \
+    '- `tests/c.bats;web/b.test.ts`'
+}
+
+@test "File List: comma with brace groups in span" {
+  # tests/run.sh,lib/{a,b}_test.rb names all three; whole-span expansions too
+  _fl_exact "span-comma-brace" \
+    "$(printf '%s\n' '--undecided' 'tests/run.sh,lib/a_test.rb' '--undecided' 'tests/run.sh,lib/b_test.rb' '--undecided' 'tests/run.sh' '--undecided' 'lib/a_test.rb' '--undecided' 'lib/b_test.rb')" \
+    '- `tests/run.sh,lib/{a,b}_test.rb`'
+  # test/a,b/c_test.dart keeps flutter-dev (whole span as stack)
+  _fl_exact "span-comma-dir" "$(printf '%s\n' '--stack' 'flutter-dev' '--undecided' 'b/c_test.dart')" \
+    '- `test/a,b/c_test.dart`'
+}
+
+@test "File List: comma span with doc and test files" {
+  _fl_exact "span-comma-mixed" "$(printf '%s\n' '--stack' 'bash-dev' '--stack' 'ts-dev')" \
+    '- `web/b.test.ts,docs/x.md tests/c.bats`'
+}
+
+# ---- undecided / map / pattern table ----
+
+@test "print-stacks: undecided recorded in check with passed status" {
+  write_map_json AC1 services/api/add_test.go TestAddTwoNumbers \
+    AC2 web/label.test.ts "label shows the total"
+  "$COLLECTOR" --story-key "$KEY" --story-file "$STORY" \
+    --output-dir "$OUT" --test-dir "$REPO" \
+    --stack go-dev --stack ts-dev --undecided "lib/order_test.rb"
+  jq -e '.checks[0].undecided_test_files == ["lib/order_test.rb"]' \
+    "$OUT/analysis-results.json"
+  jq -e '.checks[0].status == "passed"' \
+    "$OUT/analysis-results.json" || {
+    printf 'expected passed, got: %s\n' \
+      "$(jq -r '.checks[0].status' "$OUT/analysis-results.json")" >&2; return 1
+  }
+}
+
+@test "print-stacks: map file without test pattern named undecided" {
+  local sfolder="$TEST_TMP/fl-mapnotest"
+  local sstory="$sfolder/story.md"
+  local smap="$sfolder/test-ac-map.json"
+  mkdir -p "$sfolder"
+  cat > "$sstory" <<STORY
+---
+key: "$KEY"
+title: "t"
+status: review
+priority: "P1"
+---
+
+# Story
+
+## Acceptance Criteria
+
+- [x] **AC1:** Given a thing, when it is used, then it works.
+STORY
+  printf '{"entries": [{"ac": "AC1", "file": "tools/check.sh", "test": "mytest"}]}\n' > "$smap"
+  run_no_bats "$ANALYZER" --story-file "$sstory" --story-key "$KEY" --print-stacks
+  [ "$RNB_RC" -eq 0 ] || { printf 'exit %s: %s\n' "$RNB_RC" "$RNB_STDERR" >&2; return 1; }
+  local expected
+  expected="$(printf '%s\n' '--undecided' 'tools/check.sh')"
+  [ "$RNB_STDOUT" = "$expected" ] || {
+    printf 'mapnotest: expected:\n%s\ngot:\n%s\n' "$expected" "$RNB_STDOUT" >&2; return 1
+  }
+}
+
+@test "print-stacks: every stack pattern in _is_test_path" {
+  local sfolder="$TEST_TMP/fl-allstacks"
+  local sstory="$sfolder/story.md"
+  mkdir -p "$sfolder"
+  story_with "$sstory" \
+    "- a.test.ts" "- a.test.tsx" "- a.test.js" "- a.test.jsx" \
+    "- a.spec.ts" "- a.spec.tsx" "- a.spec.js" "- a.spec.jsx" \
+    "- __tests__/a.ts" "- __tests__/a.tsx" "- __tests__/a.js" "- __tests__/a.jsx" \
+    "- src/test/ATest.java" \
+    "- test_a.py" "- a_test.py" \
+    "- a_test.go" \
+    "- test/a_test.dart" \
+    "- ATests.swift" "- ATest.kt" \
+    "- a.bats" \
+    "- a_test.c" "- a_test.cpp"
+  run_no_bats "$ANALYZER" --story-file "$sstory" --story-key "$KEY" --print-stacks
+  [ "$RNB_RC" -eq 0 ] || { printf 'exit %s: %s\n' "$RNB_RC" "$RNB_STDERR" >&2; return 1; }
+  local expected
+  expected="$(printf '%s\n' \
+    '--stack' 'ts-dev' \
+    '--stack' 'java-dev' \
+    '--stack' 'python-dev' \
+    '--stack' 'go-dev' \
+    '--stack' 'flutter-dev' \
+    '--stack' 'mobile-dev' \
+    '--stack' 'bash-dev' \
+    '--stack' 'embedded-dev')"
+  [ "$RNB_STDOUT" = "$expected" ] || {
+    printf 'allstacks: expected:\n%s\ngot:\n%s\n' "$expected" "$RNB_STDOUT" >&2; return 1
+  }
+  # Angular patterns with --stack angular-dev must give only angular-dev.
+  local ang_story="$sfolder/ang-story.md"
+  story_with "$ang_story" \
+    "- a.spec.ts" "- a.spec.js" "- a.test.ts" "- a.test.js"
+  run_no_bats "$ANALYZER" --story-file "$ang_story" --story-key "$KEY" \
+    --stack angular-dev --print-stacks
+  [ "$RNB_RC" -eq 0 ] || { printf 'angular: exit %s\n' "$RNB_RC" >&2; return 1; }
+  local ang_expected
+  ang_expected="$(printf '%s\n' '--stack' 'angular-dev')"
+  [ "$RNB_STDOUT" = "$ang_expected" ] || {
+    printf 'angular: expected:\n%s\ngot:\n%s\n' "$ang_expected" "$RNB_STDOUT" >&2; return 1
+  }
+}
+
+# ---- SKILL.md block tests ----
+
+_block_setup() {
+  _BLOCK_PROJ="$TEST_TMP/m2-$1"
+  mkdir -p "$_BLOCK_PROJ/.gaia/state/review/qa-tests/$KEY" "$_BLOCK_PROJ/services/api" "$_BLOCK_PROJ/web"
+  cp "$GO_DIR/add_test.go" "$_BLOCK_PROJ/services/api/"
+  printf "test('label shows the total', () => {})\n" > "$_BLOCK_PROJ/web/label.test.ts"
+  git init -q "$_BLOCK_PROJ"
+  git -C "$_BLOCK_PROJ" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false add -A
+  git -C "$_BLOCK_PROJ" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -q -m init
+  _BLOCK_SF="$_BLOCK_PROJ/artifacts/my-story"
+  mkdir -p "$_BLOCK_SF"
+  write_story_two_acs "$_BLOCK_SF/story.md"
+  write_map_json AC1 services/api/add_test.go TestAddTwoNumbers \
+    AC2 web/label.test.ts "label shows the total"
+  cp "$MAP" "$_BLOCK_SF/test-ac-map.json"
+  _BLOCK_RESULT="$_BLOCK_PROJ/.gaia/state/review/qa-tests/$KEY/analysis-results.json"
+  jq -n --arg sk "$KEY" '{
+    schema_version: "1.0", story_key: $sk, skill: "gaia-qa-tests",
+    model: "test", model_temperature: 0,
+    checks: [{name: "ac-coverage", status: "passed", findings: [],
+      ac_results: [{ac_id: "AC1", matched: true, test_count: 1, status: "MET"},
+                   {ac_id: "AC2", matched: true, test_count: 1, status: "MET"}],
+      unattributed_tests: []}]
+  }' > "$_BLOCK_RESULT"
+  local _vrd
+  _vrd="$("$RESOLVER" --skill gaia-review-qa \
+    --analysis-results "$_BLOCK_RESULT" --llm-findings "$TEST_TMP/llm.json" 2>&1 | tail -1)"
+  [ "$_vrd" = "APPROVE" ] || { printf 'old result not APPROVE: %s\n' "$_vrd" >&2; return 1; }
+  _BLOCK_SRC="$(awk '
+    /Collector invocation/ { found = 1 }
+    found && /^```bash/ { cap = 1; next }
+    cap && /^```/ { exit }
+    cap { print }
+  ' "$SKILL_MD")"
+  [ -n "$_BLOCK_SRC" ] || { printf 'could not extract bash block\n' >&2; return 1; }
+}
+
+_block_fill_and_run() {
+  local _mn="$1" _pr="$2"; shift 2
+  local _filled
+  _filled="$(printf '%s\n' "$_BLOCK_SRC" | sed \
+    -e "s|\.gaia/state/review/qa-tests/{story_key}|$_BLOCK_PROJ/.gaia/state/review/qa-tests/$KEY|g" \
+    -e "s|{story_key}|$KEY|g" \
+    -e "s|{story_file_path}|$_BLOCK_SF/story.md|g" \
+    -e "s|{test_dir}|$_BLOCK_PROJ|g" \
+    -e "s|{stack}|go-dev|g" \
+    -e 's|\[--model {model}\]||g' \
+    -e "s|{model}|test|g" \
+    -e 's|\${CLAUDE_PLUGIN_ROOT}|'"$_pr"'|g' \
+    "$@")"
+  local _script="$TEST_TMP/m2-$_mn.sh"
+  printf '#!/bin/bash\nset -u\n%s\n' "$_filled" > "$_script"
+  chmod +x "$_script"
+  _BLOCK_RC=0
+  /bin/bash "$_script" > "$TEST_TMP/m2-$_mn.out" 2>"$TEST_TMP/m2-$_mn.err" || _BLOCK_RC=$?
+}
+
+@test "SKILL.md block: empty story file gives BLOCKED" {
+  _block_setup "empty-sf"
+  _block_fill_and_run "empty-sf" "$BATS_TEST_DIRNAME/.." -e "s|$_BLOCK_SF/story.md||g"
+  [ "$_BLOCK_RC" -ne 0 ] || { printf 'expected non-zero exit\n' >&2; return 1; }
+  local _vrd _vrc=0
+  _vrd="$("$RESOLVER" --skill gaia-review-qa \
+    --analysis-results "$_BLOCK_RESULT" --llm-findings "$TEST_TMP/llm.json" 2>&1 | tail -1)" || _vrc=$?
+  [ "$_vrd" = "BLOCKED" ] || { printf 'expected BLOCKED, got %s\n' "$_vrd" >&2; return 1; }
+}
+
+@test "SKILL.md block: malformed story key gives BLOCKED" {
+  _block_setup "bad-key"
+  _block_fill_and_run "bad-key" "$BATS_TEST_DIRNAME/.." -e "s|--story-key $KEY|--story-key not-a-key|g"
+  [ "$_BLOCK_RC" -ne 0 ] || { printf 'expected non-zero exit\n' >&2; return 1; }
+  local _vrd _vrc=0
+  _vrd="$("$RESOLVER" --skill gaia-review-qa \
+    --analysis-results "$_BLOCK_RESULT" --llm-findings "$TEST_TMP/llm.json" 2>&1 | tail -1)" || _vrc=$?
+  [ "$_vrd" = "BLOCKED" ] || { printf 'expected BLOCKED, got %s\n' "$_vrd" >&2; return 1; }
+}
+
+@test "SKILL.md block: collector not executable gives BLOCKED" {
+  _block_setup "no-coll"
+  local _copy="$TEST_TMP/m2-no-coll-plugin"
+  mkdir -p "$_copy/skills/gaia-qa-tests/scripts"
+  cp "$ANALYZER" "$_copy/skills/gaia-qa-tests/scripts/"
+  cp "$COLLECTOR" "$_copy/skills/gaia-qa-tests/scripts/"
+  chmod -x "$_copy/skills/gaia-qa-tests/scripts/phase3a-collect.sh"
+  _block_fill_and_run "no-coll" "$_copy"
+  [ "$_BLOCK_RC" -ne 0 ] || { printf 'expected non-zero exit\n' >&2; return 1; }
+  local _vrd _vrc=0
+  _vrd="$("$RESOLVER" --skill gaia-review-qa \
+    --analysis-results "$_BLOCK_RESULT" --llm-findings "$TEST_TMP/llm.json" 2>&1 | tail -1)" || _vrc=$?
+  [ "$_vrd" = "BLOCKED" ] || { printf 'expected BLOCKED, got %s\n' "$_vrd" >&2; return 1; }
+}
+
+@test "SKILL.md block: empty stack gives BLOCKED and names it" {
+  _block_setup "empty-stack"
+  _block_fill_and_run "empty-stack" "$BATS_TEST_DIRNAME/.." -e "s|go-dev||g"
+  [ "$_BLOCK_RC" -ne 0 ] || { printf 'expected non-zero exit\n' >&2; return 1; }
+  local _err
+  _err="$(cat "$TEST_TMP/m2-empty-stack.err")"
+  case "$_err" in *"unknown stack: "*) ;; *) printf 'stderr lacks "unknown stack: ": %s\n' "$_err" >&2; return 1;; esac
+  local _reason
+  _reason="$(jq -r '.checks[0].error_reason' "$_BLOCK_RESULT" 2>/dev/null)" || _reason=""
+  case "$_reason" in *"unknown stack: "*) ;; *) printf 'error_reason lacks "unknown stack: ": %s\n' "$_reason" >&2; return 1;; esac
+  local _vrd _vrc=0
+  _vrd="$("$RESOLVER" --skill gaia-review-qa \
+    --analysis-results "$_BLOCK_RESULT" --llm-findings "$TEST_TMP/llm.json" 2>&1 | tail -1)" || _vrc=$?
+  [ "$_vrd" = "BLOCKED" ] || { printf 'expected BLOCKED, got %s\n' "$_vrd" >&2; return 1; }
+}
+
+@test "SKILL.md block: removal failure exits 1 without calling collector" {
+  _block_setup "rm-fail"
+  rm -f "$_BLOCK_RESULT"
+  mkdir -p "$_BLOCK_RESULT"
+  local _copy="$TEST_TMP/m2-rm-fail-plugin"
+  mkdir -p "$_copy/skills/gaia-qa-tests/scripts"
+  cp "$ANALYZER" "$_copy/skills/gaia-qa-tests/scripts/"
+  local _marker="$TEST_TMP/m2-rm-fail-marker"
+  printf '#!/usr/bin/env bash\ntouch "%s"\nexit 0\n' "$_marker" > "$_copy/skills/gaia-qa-tests/scripts/phase3a-collect.sh"
+  chmod +x "$_copy/skills/gaia-qa-tests/scripts/phase3a-collect.sh"
+  _block_fill_and_run "rm-fail" "$_copy"
+  [ "$_BLOCK_RC" -eq 1 ] || { printf 'expected exit 1, got %s\n' "$_BLOCK_RC" >&2; return 1; }
+  [ ! -e "$_marker" ] || { printf 'collector was called (marker exists)\n' >&2; return 1; }
+  [ -d "$_BLOCK_RESULT" ] || { printf 'directory was replaced\n' >&2; return 1; }
+  rm -rf "$_BLOCK_RESULT"
+}
+
+@test "SKILL.md block: page states the three rules" {
+  grep -qF 'When the block ends with a non-zero exit code, the verdict is BLOCKED.' "$SKILL_MD" || {
+    printf 'missing: When the block ends with a non-zero exit code, the verdict is BLOCKED.\n' >&2; return 1; }
+  grep -qF 'The resolver gives the same answer from the errored or missing result; if it gives another one, a file of an earlier run is in the way: do not use its answer.' "$SKILL_MD" || {
+    printf 'missing: The resolver gives the same answer...\n' >&2; return 1; }
+  grep -qF '(one exception, and only towards BLOCKED: the collector block of Phase 3A ended with a non-zero exit code)' "$SKILL_MD" || {
+    printf 'missing: one exception clause\n' >&2; return 1; }
+}
+
+@test "SKILL.md mentions no File List note in report" {
+  grep -qF 'The report repeats the note "no File List section in the story" when the collector prints it.' "$SKILL_MD" || {
+    printf 'SKILL.md does not mention the no-File-List note\n' >&2; return 1
+  }
+}
+
+@test "SKILL.md block: page states verdict exception" {
+  grep -qF 'One exception, and only towards BLOCKED: when the collector block of Phase 3A ended with a non-zero exit code, the verdict is BLOCKED (Review Gate: FAILED), whatever the resolver prints.' "$SKILL_MD" || {
+    printf 'missing: verdict exception sentence\n' >&2; return 1; }
+  grep -qF '; only the exception above applies' "$SKILL_MD" || {
+    printf 'missing: resolver authority exception clause\n' >&2; return 1; }
+}
+
+# ---- no skip, registration ----
 
 @test "no skip command in this file" {
   # control — passes when no skip command is present
@@ -1916,12 +2211,21 @@ STORY
   grep -q "$fpath" "$base/../../.github/scripts/macos-bash32-tests.txt" || {
     printf '%s not in macos-bash32-tests.txt\n' "$fpath" >&2; return 1
   }
-  # Must be in the macos-bash32-suites job specifically (echo group + bats)
+  # Must be in the macos-bash32-suites job specifically (echo group + bats).
+  # Extract only that job: from "  macos-bash32-suites:" to the next
+  # two-space-indented job name line.
   local ci="$base/../../.github/workflows/plugin-ci.yml"
-  grep -q "echo \"::group::$fpath\"" "$ci" || {
-    printf 'group label %s not in macos-bash32-suites job\n' "$fpath" >&2; return 1
+  local job_body
+  job_body="$(awk '
+    /^  macos-bash32-suites:/ { found = 1; next }
+    found && /^  [a-zA-Z][a-zA-Z0-9_-]*:/ { exit }
+    found { print }
+  ' "$ci")"
+  [ -n "$job_body" ] || {
+    printf 'could not extract macos-bash32-suites job from plugin-ci.yml\n' >&2; return 1
   }
-  grep -q "bats $fpath" "$ci" || {
-    printf 'bats %s not in macos-bash32-suites job\n' "$fpath" >&2; return 1
-  }
+  case "$job_body" in *"echo \"::group::$fpath\""*)
+    ;; *) printf 'group label %s not in macos-bash32-suites job\n' "$fpath" >&2; return 1;; esac
+  case "$job_body" in *"bats $fpath"*)
+    ;; *) printf 'bats %s not in macos-bash32-suites job\n' "$fpath" >&2; return 1;; esac
 }

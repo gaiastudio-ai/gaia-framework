@@ -425,7 +425,7 @@ EOF
         if (c != "" && c !~ /^#/) expand_brace("f\t" c)
       }
     }
-    function emit_span(span,    c,n,sp,k) {
+    function emit_span(span,    c,n,sp,k,np,pieces,p) {
       if (span == "") return
       # When the span has blanks or tabs, its parts carry the actual paths
       # in text order and are emitted first; the whole span follows.
@@ -438,6 +438,12 @@ EOF
       }
       c = clean(span)
       if (c != "") expand_brace("f\t" c)
+      # Commas and semicolons separate paths too; the pieces are read
+      # in addition, so no stack or name of the whole span is lost.
+      np = split(protect_brace_commas(span), pieces, /[ \t]*[,;][ \t]*/)
+      if (np > 1)
+        for (p = 1; p <= np; p++)
+          emit_span(restore_brace_commas(pieces[p]))
     }
     { sub(/\r$/, "") }
     # A fence line whose marker is closed on the same line is no fence;
