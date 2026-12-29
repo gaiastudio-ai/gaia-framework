@@ -1770,7 +1770,7 @@ _read_command() {
         elif [ -n "$manager$own" ]; then
           printf 'pytest\t%s\t!it starts pytest through another program or with a variable in front\n' "$start"
         elif text="$(_pytest_arguments "$start" "$@")"; then
-          printf 'pytest\t%s\t%s\n' "$start" "${text/$'\t'/$'\t'$name$'\t'}"
+          printf 'pytest\t%s\t%s\t%s\t%s\n' "$start" "${text%%$'\t'*}" "$name" "${text#*$'\t'}"
         else
           printf 'pytest\t%s\t!%s\n' "$start" "$text"
         fi ;;

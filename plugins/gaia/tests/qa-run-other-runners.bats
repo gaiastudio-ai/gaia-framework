@@ -65,8 +65,9 @@ _whole_project_tier() { # _whole_project_tier <tier command> [extra tier line]
   local good='- `tests/listed.bats`' path
   printf 'class LoginTest {}\n' > "$TREE/tests/LoginTest.java"
   printf 'x\n' > "$TREE/tests/a_spec.rb"
+  printf 'x\n' > "$TREE/tests/login_test.robot"
   _commit kinds
-  for path in tests/gone.bats web/src/gone.test.ts web/src/gone.spec.ts api/calc/gone_test.go tests/test_gone.py tests/LoginTest.java tests/a_spec.rb; do
+  for path in tests/gone.bats web/src/gone.test.ts web/src/gone.spec.ts api/calc/gone_test.go tests/test_gone.py tests/LoginTest.java tests/a_spec.rb tests/login_test.robot; do
     _story "$good" "- \`$path\`"
     _qa_refuses "$path" || { echo "$path"; return 1; }
   done
@@ -96,6 +97,12 @@ _whole_project_tier() { # _whole_project_tier <tier command> [extra tier line]
   _qa_is '[.suites[].name] == ["tier_1"] and .diagnostics == [] and (.suites[0].files | length == 1)
     and (.suites[0].files[0] | has("part_of_run") | not)'
   [ ! -e "$RAN/alpha-extra" ]
+  # A program in a test folder that may be a test is no part of the evidence here.
+  printf 'x\n' > "$TREE/tests/thing.sh"
+  _commit thing
+  _story '- `tests/listed.bats`' '- `tests/thing.sh`'
+  _qa_passes
+  _qa_is '.diagnostics == []'
   # A file that is on disk but not in the commit runs as before.
   _bats_file fresh "touch '$RAN/fresh'"
   _story '- `tests/listed.bats`' '- `tests/fresh.bats`'
@@ -293,7 +300,7 @@ _qa_later() { # _qa_later <file> <name of its test>
   _py_file tests/test_load.py 'error'
   _py_file tests/test_empty.py '=x = 1'
   _py_file tests/test_none.py 'no-report'
-  _py_file tests/test_cut.py 'pass test_a' 'cut'
+  _py_file tests/test_cut.py 'pass test_a' 'pass test_b' 'cut'
   _py_file tests/test_wrong.py 'pass test_a' 'other-file'
   _py_file tests/test_exit.py 'pass test_a' 'exit 1'
   _commit results

@@ -411,8 +411,8 @@ for a in "\$@"; do
   before="\$a" file="\$a"
 done
 [ -z "\$cache" ] || mkdir -p "\$cache/v"
-[ -n "\$cache" ] || mkdir -p .pytest_cache
-[ -n "\$PYTHONDONTWRITEBYTECODE" ] || mkdir -p __pycache__
+[ -n "\$cache" ] || { mkdir -p .pytest_cache; echo x > .pytest_cache/x; }
+[ -n "\$PYTHONDONTWRITEBYTECODE" ] || { mkdir -p __pycache__; echo x > __pycache__/x; }
 root="\$(pwd -P)"
 if [ -n "\$config" ]; then root="\$(cd "\$(dirname "\$config")" && pwd -P)"; fi
 if grep -q '^# hang' "\$file"; then sleep 15; fi
