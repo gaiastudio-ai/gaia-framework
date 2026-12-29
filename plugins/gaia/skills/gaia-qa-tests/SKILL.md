@@ -32,7 +32,7 @@ This skill pattern-matches against `gaia-code-review` as the canonical reference
 - The story MUST be in `review` status. If not, fail with "story must be in review status before QA tests".
 - This skill is READ-ONLY in the fork. Do NOT attempt to call Write or Edit — the allowlist enforces this. Persistence is routed through the parent context.
 - Do NOT write executable test files to the source tree (`tests/`, `spec/`, `__tests__/`, `e2e/`). Document test cases in the QA report only — test-file authoring belongs to `/gaia-test-automate`.
-- The verdict is `verdict-resolver.sh`'s output (APPROVE | REQUEST_CHANGES | BLOCKED). The LLM MUST NOT compute or override it.
+- The verdict is `verdict-resolver.sh`'s output (APPROVE | REQUEST_CHANGES | BLOCKED). The LLM MUST NOT compute or override it (one exception, and only towards BLOCKED: the collector block of Phase 3A ended with a non-zero exit code).
 - Mapping to Review Gate canonical vocabulary (inline, no separate script): APPROVE → PASSED; REQUEST_CHANGES → FAILED; BLOCKED → FAILED.
 - Determinism settings: `temperature: 0` (recorded convention), `model: claude-opus-4-7` (recorded in the report header; the fork inherits the parent model; skill dispatch enforces no model), `prompt_hash` recorded in the report header. Re-running with identical `analysis-results.json` MUST yield findings that match by category and severity; textual variation is allowed.
 - Sprint-status.yaml is NEVER written by this skill (Sprint-Status Write Safety rule).
@@ -141,21 +141,33 @@ Phase 3A is the **evidence layer**. Output: `analysis-results.json` written to `
 
 **Collector invocation.**
 
+The collector discovers the stacks of the story's test files first, then runs the coverage analysis with all of them. `{test_dir}` must hold the tests of all stacks, normally the repository root; a file outside it is reported as not discovered. Do not choose stacks by hand; use only what the script prints. When the block ends with a non-zero exit code, the verdict is BLOCKED. The resolver gives the same answer from the errored or missing result; if it gives another one, a file of an earlier run is in the way: do not use its answer.
+
 ```bash
-${CLAUDE_PLUGIN_ROOT}/skills/gaia-qa-tests/scripts/phase3a-collect.sh \
-  --story-key {story_key} \
-  --story-file {story_file_path} \
-  --output-dir .gaia/state/review/qa-tests/{story_key} \
-  --test-dir {test_dir} \
-  --stack {stack} \
-  [--model {model}]
+out=".gaia/state/review/qa-tests/{story_key}"
+rm -f "$out/analysis-results.json" || exit 1   # an old result must not count: BLOCKED
+collect=("${CLAUDE_PLUGIN_ROOT}/skills/gaia-qa-tests/scripts/phase3a-collect.sh"
+  --story-key {story_key} --story-file "{story_file_path}"
+  --output-dir "$out" --test-dir "{test_dir}")
+printed="$("${collect[@]}" --stack "{stack}" --print-stacks)" || exit 1   # BLOCKED: go to the verdict phase
+stack_args=()
+while IFS= read -r arg; do stack_args+=("$arg"); done <<< "$printed"
+"${collect[@]}" "${stack_args[@]}" [--model {model}]
 ```
 
-Exit semantics: exit 0 always writes `analysis-results.json` (even with an errored check); exit 1 only for missing or invalid required arguments (defence in depth — these cannot occur once Phase 1 has resolved key/file and created the output directory). An errored `ac-coverage` check in `analysis-results.json` maps to BLOCKED via verdict-resolver precedence rule 1.
+The report repeats the note "no File List section in the story" when the collector prints it. The report names the searched stacks and every file of `undecided_test_files`.
+
+Limits of the File List reader:
+
+- A test name or remark attached to a path in backticks (`a_test.py::name`, `a.bats:name`, `a.bats(new)`, a path in quotes) is not cut off, so the stack is not found. The file is reported as undecided (`a_test.py::name`) or not at all (`a.bats:name`, `a.bats(new)`): list the path alone.
+- A folder entry (`tests/`) gives neither a stack nor an undecided file: list the test files themselves.
+- Of several paths in one pair of backticks separated only by blanks, a test file without a known stack is not named on its own, and often not at all: separate paths with commas.
+
+Exit semantics: exit 0 of the collector always writes `analysis-results.json` (even with an errored check); exit 1 only for missing or invalid required arguments (defence in depth — these cannot occur once Phase 1 has resolved key/file and created the output directory), or for `--print-stacks` failure (the errored result is already written). An errored `ac-coverage` check in `analysis-results.json` maps to BLOCKED via verdict-resolver precedence rule 1.
 
 **AC-coverage analyzer** (`skills/gaia-qa-tests/scripts/ac-coverage-analyzer.sh`). The analyzer is invoked by the collector and produces a single `ac-coverage` check. It performs test-discovery bounded by `--test-dir`, then matches each story AC against discovered tests via a dual-strategy:
 
-1. **Test discovery.** Look up the test-file globs in the Stack Toolkit Table above using the canonical stack name from Phase 1. Discovery is bounded by `--test-dir` (default `.`); wall-clock cap: 30 s (graceful degrade when `timeout` is absent). Any non-zero discovery status — a timeout, a permission or I/O error, or a traversal that stopped part-way — fails the analyzer with a diagnostic; partial results are discarded, the collector writes an errored check carrying that diagnostic, and the resolver returns BLOCKED. Discovery walks the physical test root, so an absolute `--test-dir`, a relative one, and `.` run from inside the root find the same files. For `ts-dev`, the `__tests__` form counts only when the `__tests__` directory sits at or below `--test-dir` (or `--test-dir` is itself a `__tests__` directory). For `flutter-dev`, a `*_test.dart` file counts only when a `test` directory sits at or below `--test-dir` on its path (or `--test-dir` is itself a `test` directory); a `test` directory above `--test-dir` confers nothing. For `mobile-dev`, Swift test identifiers are `func test…` methods; Kotlin test identifiers are functions annotated `@Test`, `@ParameterizedTest` or `@RepeatedTest` (backtick-quoted names included), plus unannotated functions whose name starts with `test`.
+1. **Test discovery.** Discovery runs once for each passed stack with that stack's patterns; a file counts once, and a failure in one stack fails the whole check. Test-file globs come from the Stack Toolkit Table above. Discovery is bounded by `--test-dir` (default `.`); wall-clock cap: 30 s (graceful degrade when `timeout` is absent). Any non-zero discovery status — a timeout, a permission or I/O error, or a traversal that stopped part-way — fails the analyzer with a diagnostic; partial results are discarded, the collector writes an errored check carrying that diagnostic, and the resolver returns BLOCKED. Discovery walks the physical test root, so an absolute `--test-dir`, a relative one, and `.` run from inside the root find the same files. For `ts-dev`, the `__tests__` form counts only when the `__tests__` directory sits at or below `--test-dir` (or `--test-dir` is itself a `__tests__` directory). For `flutter-dev`, a `*_test.dart` file counts only when a `test` directory sits at or below `--test-dir` on its path (or `--test-dir` is itself a `test` directory); a `test` directory above `--test-dir` confers nothing. For `mobile-dev`, Swift test identifiers are `func test…` methods; Kotlin test identifiers are functions annotated `@Test`, `@ParameterizedTest` or `@RepeatedTest` (backtick-quoted names included), plus unannotated functions whose name starts with `test`.
 
 2. **AC parser.** Extract ACs from the story file (lines matching `^- [<space-or-xX>] **AC`, accepting both unchecked `- [ ]` and checked-off `- [x]`/`- [X]` forms). AC id = the leading token matching `AC[A-Za-z0-9_-]*` from the bold label between `**` markers; decorated forms like `**AC2 — Export works:**` or `**AC1 (P0):**` yield `AC2` / `AC1`. A label that contains `*`, or whose bold is never closed, is not dropped: its text runs from the opening `**` to the last `**` on the line, or to the end of the line when no closing `**` follows, and the rules below then apply (`**AC*2:**` is a malformed label; `**AC2 handles * glob:**` yields `AC2`). A bold label whose text has no such leading token is treated as malformed; malformed labels with Given/When/Then structure produce a blocking `ac-coverage-malformed` finding (fail closed); malformed labels without Given/When/Then structure are skipped with `skip_reason` and a non-blocking `ac-quality` finding (severity warning, `blocking: false`). A label whose extracted id is followed by `.` and an alphanumeric (e.g. `AC1.1`, `AC1.2`) is a truncated dotted label — it produces a blocking `ac-coverage-truncated` finding (the `.` character is not part of the id grammar). A repeated AC id (literal or produced by truncation) produces a blocking `ac-coverage-duplicate` finding. An AC is an edge case only when its id is exactly `AC-EC` followed by digits and at most one lowercase letter (for example `AC-EC3` or `AC-EC6a`), matched case-sensitively; every other id, including ids such as `AC-SEC1`, is a primary AC. Given/When/Then structure = all three keywords present (case-insensitive) after `:**`. ACs without Given/When/Then structure (and with a valid id) are reported with `status: skipped` and a `skip_reason`, plus a non-blocking `ac-quality` finding (rule `ac-quality`, severity warning, `blocking: false`). Unknown `--stack` values cause the analyzer to exit non-zero; the collector writes an errored check and the resolver returns BLOCKED.
 
@@ -169,7 +181,7 @@ Exit semantics: exit 0 always writes `analysis-results.json` (even with an error
      {"entries": [{"ac": "AC1", "file": "tests/login.bats", "test": "login shows the dashboard"}]}
      ```
 
-     - An entry counts as a primary match for the AC it names, and for no other AC, when discovery finds the file under `--test-dir` and the test name is in it. List a test once per AC it covers. A test that both the map and the story key attribute to an AC is counted once.
+     - An entry counts as a primary match for the AC it names, and for no other AC, when the discovery for one of the passed stacks finds the file under `--test-dir` and the test name is in it. List a test once per AC it covers. A test that both the map and the story key attribute to an AC is counted once.
      - An entry whose file is not discovered, whose test name is not in that file, or whose AC is not in the story covers nothing and gives a blocking `ac-coverage-map` finding that names all three fields. Correct or remove stale entries.
      - An entry may also name a commit in `ref`, or name recorded evidence instead of a file and test; see the next two items. Without `ref` or `evidence`, only files discovered under `--test-dir` count.
      - A map that cannot be read, is not one valid JSON object, has no `entries` array, has an entry without one of the fields, or has an evidence entry without a non-empty `evidence` or with a `file`, `test` or `ref` fails the analyzer: the check is errored, names the map file and the problem, and the resolver returns BLOCKED. A broken map is never treated as an empty one.
@@ -193,7 +205,7 @@ Exit semantics: exit 0 always writes `analysis-results.json` (even with an error
      ```
 
      - Type `{repo}`, `{base}` and `{head}` after `--` literally: the script replaces them, and `{base}` and `{head}` are required. It runs the guard as it is at the ref, without changing the work tree, and adds the command, ref, base, head, exit code, output hash and time to `guard-runs.json` next to `story.md`. Exit 0: recorded, the guard passed. Exit 1: recorded, the guard failed. Exit 2: nothing recorded.
-     - The entry counts for the AC it names when all of this holds: the ref is on the first branch of the promotion chain (the branch on `origin` when there is one); the file at that commit matches the stack's test-file patterns and has the named test; and the latest recorded run for that file, ref and reviewed commit has exit code 0, a guard script that exists at the ref, and an accepted base. The base in the latest review packet of the reviewed commit is always accepted. The first parent of the reviewed commit is accepted only when that commit is on the integration branch; otherwise it could leave out earlier commits of the story.
+     - The entry counts for the AC it names when all of this holds: the ref is on the first branch of the promotion chain (the branch on `origin` when there is one); the file at that commit matches the patterns of one of the passed stacks and has the named test; and the latest recorded run for that file, ref and reviewed commit has exit code 0, a guard script that exists at the ref, and an accepted base. The base in the latest review packet of the reviewed commit is always accepted. The first parent of the reviewed commit is accepted only when that commit is on the integration branch; otherwise it could leave out earlier commits of the story.
      - Everything is read with git commands that fetch nothing and change nothing. Each counted entry is listed in `integration_branch_tests[]` of the check with `source: "integration-branch"`, the branch, the ref and the guard run.
      - **Run the recorded guard again.** The analyzer checks the record, not that the run took place, so the reviewer MUST repeat it for every entry in `integration_branch_tests[]` during Phase 3B and compare. First check that the guard in `guard_run.command` is the one the named test covers. Then run `record-guard-run.sh` with the recorded ref, test file, base, head and command, and with a copy of `story.md` in a new temporary directory as `--story-file`, so that the story folder is not written to. The new run must have exit code 0, and its `exit_code` and `output_sha256` must equal the recorded ones. A wrong guard, a run that cannot be repeated, or another exit code is a Critical finding. When only the hash differs, read the output: it is a Critical finding unless the output shows a harmless cause, such as a path or a time, which the report then states. The report gives both results for each entry.
      - In every other case the entry covers nothing and gives a blocking `ac-coverage-map` finding with the reason, including a record that is missing or not in the format of the script. It is never counted as an entry without a `ref`. Do not write `guard-runs.json` by hand.
@@ -419,7 +431,7 @@ The fork extends Phase 3B's findings with architecture and design checks; findin
 
 ### Phase 5 — Verdict
 
-The verdict is computed by `verdict-resolver.sh`. The LLM never computes or overrides it.
+The verdict is computed by `verdict-resolver.sh`. The LLM never computes or overrides it. One exception, and only towards BLOCKED: when the collector block of Phase 3A ended with a non-zero exit code, the verdict is BLOCKED (Review Gate: FAILED), whatever the resolver prints.
 
 **Register path (primary).** Whenever a story key is available, record each finding through the shared register writer, record a run, and resolve via the register. If the skill's arguments contain `--run-id <id>`, use that value as `{run_id}` for `record-run`; otherwise mint a standalone run ID (`standalone-<timestamp>-<pid>`):
 
@@ -442,7 +454,7 @@ ${CLAUDE_PLUGIN_ROOT}/scripts/verdict-resolver.sh \
 
 `--gate qa-tests` scopes the register rule to the findings this gate raised or rated; another gate's open blocker does not fail this gate.
 
-**Resolver authority (register path).** The Review Gate verdict is the resolver's stdout, mapped mechanically: APPROVE → PASSED; REQUEST_CHANGES → FAILED; BLOCKED → FAILED. Never replace it with a verdict from your own reading of the findings, even when you believe the resolver is wrong. Report the disagreement in the review report and write the mapped verdict unchanged.
+**Resolver authority (register path).** The Review Gate verdict is the resolver's stdout, mapped mechanically: APPROVE → PASSED; REQUEST_CHANGES → FAILED; BLOCKED → FAILED. Never replace it with a verdict from your own reading of the findings, even when you believe the resolver is wrong; only the exception above applies. Report the disagreement in the review report and write the mapped verdict unchanged.
 
 **Legacy path.** Without a story key (and therefore no register), write the LLM findings to disk first, then invoke the resolver:
 

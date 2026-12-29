@@ -1301,6 +1301,10 @@ jobs:
           bats plugins/gaia/tests/qa-tests-phase3a-collect.bats
           echo "::endgroup::"
 
+          echo "::group::plugins/gaia/tests/qa-tests-several-stacks.bats"
+          bats plugins/gaia/tests/qa-tests-several-stacks.bats
+          echo "::endgroup::"
+
           echo "::group::plugins/gaia/tests/qa-tests-test-ac-map.bats"
           bats plugins/gaia/tests/qa-tests-test-ac-map.bats
           echo "::endgroup::"

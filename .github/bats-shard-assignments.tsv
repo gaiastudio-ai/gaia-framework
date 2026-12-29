@@ -887,3 +887,4 @@
 6	sprint-state-key-alignment.bats	56
 6	test-automate-phase2.bats	4
 6	test-hygiene-guard.bats	41
+6	qa-tests-several-stacks.bats	30
