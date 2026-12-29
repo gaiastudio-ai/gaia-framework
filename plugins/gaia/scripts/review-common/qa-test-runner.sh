@@ -1345,6 +1345,22 @@ _package_script() {
   printf '%s' "$text"
 }
 
+# _npmrc_changes_calls FOLDER — whether a .npmrc in FOLDER or above it in the code tree
+# changes how or where npm runs a program, or cannot be read. A key may stand in
+# quotes or without a value; lines may end with a carriage return.
+_npmrc_changes_calls() {
+  local folder="$1" file
+  while :; do
+    file="$CODE_TREE/$folder/.npmrc"
+    if [ -e "$file" ] || [ -L "$file" ]; then
+      { [ -f "$file" ] && [ -r "$file" ]; } || return 0
+      ! LC_ALL=C tr '\r' '\n' < "$file" \
+        | LC_ALL=C grep -E "^[^A-Za-z0-9#;]*(node-options|script-shell|workspaces?)[]\"'[]*[[:space:]]*(=|\$)" >/dev/null || return 0
+    fi
+    case "$folder" in .) return 1 ;; */*) folder="${folder%/*}" ;; *) folder="." ;; esac
+  done
+}
+
 # _call_folder START TARGET — the folder "cd TARGET" leads to from START, both seen
 # from the code tree: "." for its top, "?" when that is not certain.
 _call_folder() {
@@ -1471,6 +1487,7 @@ _may_run_tests() {
 # VARIABLE is one of the harmless variables, set in front of the script.
 _read_command() {
   local start="$2" depth="${3:-0}" front="${4:-}" parts part own manager ran name text rc
+  local npmrc='a .npmrc of the project sets node-options, script-shell or workspaces, which this check does not pass on, or it cannot be read'
   ! _runs_same_runner "$1" || printf 'bats\n'
   if [ "$depth" -gt 8 ]; then
     printf '!its scripts call each other more than 8 times\n'
@@ -1487,7 +1504,7 @@ _read_command() {
     while :; do
       name="${1:-}" name="${name%%=*}"
       case "${1:-}" in
-        CI=true|CI=1|NODE_ENV=test|NO_COLOR=*|FORCE_COLOR=*) own="$name"; shift ;;
+        CI=true|CI=1|NODE_ENV=test) own="$name"; shift ;;
         [A-Za-z_]*=*)
           case "$name" in *[!A-Za-z0-9_]*) name="" ;; esac
           printf '!it sets a variable%s in front of a call, and this check does not pass it on\n' "${name:+ ($name)}"
@@ -1541,6 +1558,7 @@ _read_command() {
         text="$(_package_script "$start" "$name")" || rc=$?
         if [ "$rc" -eq 0 ]; then
           shift
+          ! _npmrc_changes_calls "$start" || { printf '!%s\n' "$npmrc"; continue; }
           if [ "${1:---}" != "--" ]; then
             printf '!it gives a script arguments without -- in front of them\n'
             continue
@@ -1567,6 +1585,8 @@ _read_command() {
       vitest|jest)
         name="$1" rc=0
         shift
+        # npx and its like read the same settings as "npm run".
+        [ -z "$manager" ] || ! _npmrc_changes_calls "$start" || { printf '!%s\n' "$npmrc"; continue; }
         text="$(_js_arguments "$start" "$@")" || rc=$?
         case "$rc" in
           0) printf '%s\t%s\t%s\n' "$name" "$start" "$text" ;;
@@ -1574,8 +1594,10 @@ _read_command() {
           *) printf '!its --config does not name exactly one file of the code tree\n' ;;
         esac ;;
       export|declare|typeset|readonly|local|set|unset|shopt|source|.|eval|exec|command|builtin|read|let|umask|ulimit|\
-      env|cross-env|dotenv|dotenvx|env-cmd|direnv|sh|bash|zsh|pushd|popd|alias|trap|exit|return)
+      env|cross-env|dotenv|dotenvx|env-cmd|direnv|sh|bash|zsh|chdir|pushd|popd|alias|trap|exit|return)
         printf '!it uses a command that changes the shell or its variables, or starts another shell\n' ;;
+      cp|mv|ln|rm|tee|touch|patch|git)
+        printf '!one of its steps can change the files that are tested, and this check does not run it\n' ;;
       ''|-*|*=*) printf '?\n' ;;
       *) if _may_run_tests "$@"; then printf '?\n'; else printf 'step\t%s\n' "${manager:-$1}"; fi ;;
     esac
@@ -1591,8 +1613,9 @@ _refuse_command() {
 }
 
 # _read_source PATH COMMAND RUNNER... — set PICK_CALLS to what _read_command says about
-# the command of PICK_SOURCE; empty for a command that cannot be followed and names
-# neither a RUNNER nor a package manager. Returns 1 with PICK_WHY when it does.
+# the command of PICK_SOURCE; empty for a command of a tier that cannot be followed and
+# names neither a RUNNER nor a package manager. Returns 1 with PICK_WHY for every other
+# one that cannot be followed: no tier takes the place of the command of a stack.
 _read_source() {
   local path="$1" command="$2" bad words
   shift 2
@@ -1600,7 +1623,7 @@ _read_source() {
   bad="$(awk '/^[!?]/ { print; exit }' <<<"$PICK_CALLS")"
   [ -n "$bad" ] || return 0
   words="$*"
-  if ! grep -qwE -- "${words// /|}|npm|npx|pnpm|yarn|bun|bunx" <<<"$command"; then
+  if [ "${PICK_SOURCE#stack }" = "$PICK_SOURCE" ] && ! grep -qwE -- "${words// /|}|npm|npx|pnpm|yarn|bun|bunx" <<<"$command"; then
     PICK_CALLS=""
     return 0
   fi
@@ -2108,6 +2131,10 @@ pick_runner() {
       fi
     done
     [ "$matches" -eq 0 ] || break
+    if [ "$tier" = "stack" ] && [ "$fitting" != "bats" ]; then
+      _refuse_command "$path" "it does not run ${fitting/ / or }"
+      return 1
+    fi
   done
   if [ -z "$PICK_RUNNER" ]; then
     PICK_WHY="no test runner is configured for listed test $path (it needs ${fitting/ / or }); name the runner in test_cmd of the stack that owns the file, or in the command of a test_execution tier"

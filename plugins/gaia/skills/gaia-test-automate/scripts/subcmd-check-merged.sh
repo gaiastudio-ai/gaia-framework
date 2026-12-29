@@ -249,7 +249,7 @@ elif [ "$_cm_none_ran" = "true" ]; then
   RESULT="NO EVIDENCE" REASON="no test was executed (the test command ended with exit code $_cm_exit)"
 elif [ "$_cm_fail" -gt 0 ] || { [ "$_cm_nonzero" = "true" ] && [ "$_cm_planned" != "true" ] && [ -z "$_cm_limit" ]; }; then
   RESULT="TESTS FAILED" REASON="at least one listed test failed${_cm_limit:+; $_cm_limit}"
-  [ "$_cm_planned" != "true" ] || REASON="$REASON; preparing steps of the project's test command are not run by this check: when the test needs them, run them first and check again"
+  [ "$_cm_planned" != "true" ] || REASON="$REASON; preparing steps of the project's test command are not run by this check: when the test needs them, run them first and check again; the variables that npm sets itself (npm_package_...) are not set"
 elif [ -n "$_cm_limit" ]; then
   RESULT="NO EVIDENCE" REASON="$_cm_limit"
 elif [ -n "$_cm_self_skipped" ]; then

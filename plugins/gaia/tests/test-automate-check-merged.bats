@@ -759,6 +759,66 @@ _pick() { # _pick <path> [code tree]
   [ "$(jq -r '.suites[0].name' "$(_evidence)")" = jest ]
 }
 
+@test "runner: when the command of the owning stack cannot run the file, no tier takes its place" {
+  _js_project
+  local command stack=('  - name: web' '    language: typescript' '    paths:' '      - "web/**"')
+  for command in 'make t' 'STRICT=1 sh all.sh' 'if [ -d x ]; then make t; fi' 'eslint src' 'bats tests'; do
+    _config_js 'cd web && npx vitest run' "${stack[@]}" "    test_cmd: \"$command\""
+    _pick web/src/add.test.ts
+    { [ "$status" -eq 3 ] && [[ "$output" == *'cannot follow the test command of stack web: '*'UNVERIFIED'* ]]; } \
+      || { printf 'passed over: %s\n%s\n' "$command" "$output"; return 1; }
+    [[ "$output" != *"$command"* ]] || { echo "shown: $command"; return 1; }
+    # The reason is the one of the command, not only that no runner was found.
+    case "$command" in
+      STRICT*) [[ "$output" == *'it sets a variable (STRICT)'* ]] || return 1 ;;
+      make*) [[ "$output" == *'could itself run the test'* ]] || return 1 ;;
+    esac
+  done
+  [[ "$output" == *'it does not run vitest or jest'* ]]
+  # A stack without any command leaves the choice to the tiers.
+  stack[1]='    language: cobol'
+  _config_js 'cd web && npx vitest run' "${stack[@]}"
+  _pick web/src/add.test.ts
+  _exit_is 0
+  [[ "$output" == *'test_execution.tier_1.command' ]]
+}
+
+@test "runner: a .npmrc that changes how npm runs a program is refused, without its value" {
+  _js_project
+  printf '{"scripts":{"test":"cd web && npx vitest run"}}\n' > "$TREE/package.json"
+  local line file command
+  # Every form of the line that npm takes, once for a script and once for npx.
+  for line in 'node-options=--s3cret' ' "node-options" = s3cret' "'script-shell'=/s3cret" 'a=1\rscript-shell=s3cret' '\357\273\277workspaces=true' \
+    'workspaces' 'workspace=s3cret' 'workspace[]=s3cret' 'x=1\nnode-options=s3cret\r'; do
+    printf "$line\n" > "$TREE/web/.npmrc"
+    for command in 'cd web && npm test' 'cd web && npx vitest run'; do
+      _config_js "$command"
+      _pick web/src/add.test.ts
+      { [ "$status" -eq 3 ] && [[ "$output" == *'test_execution.tier_1.command: a .npmrc '*'node-options, script-shell or workspaces'* && "$output" != *s3cret* ]]; } \
+        || { printf 'not refused: %s, %s\n%s\n' "$line" "$command" "$output"; return 1; }
+    done
+  done
+  # Above the folder of the call; and one that cannot be read.
+  mv "$TREE/web/.npmrc" "$TREE/.npmrc"
+  _pick web/src/add.test.ts
+  _exit_is 3
+  rm "$TREE/.npmrc"
+  mkdir "$TREE/web/.npmrc"
+  _pick web/src/add.test.ts
+  _exit_is 3
+  rmdir "$TREE/web/.npmrc"
+  # What does not reach the call: other settings, a remark, another folder, and
+  # one above the code tree.
+  printf '%s\n' 'registry=https://example.invalid/' '; node-options=x' '# script-shell=x' 'link-workspace-packages=true' 'workspace-concurrency=1' > "$TREE/web/.npmrc"
+  printf 'node-options=x\n' > "$TREE/tests/.npmrc"
+  printf 'node-options=x\n' > "$TEST_TMP/.npmrc"
+  for command in 'cd web && npm test' 'cd web && npx vitest run'; do
+    _config_js "$command"
+    _pick web/src/add.test.ts
+    _exit_is 0
+  done
+}
+
 @test "check-merged: a listed test without a configured runner is refused with file, runner and way out" {
   _js_project 'bats tests/'
   _story '- `tests/listed.bats`' '- `web/src/add.test.ts`'
@@ -1213,7 +1273,7 @@ npx vitest run --config web/it.config.ts|vitest . web/it.config.ts
 cd web && npx jest -c=../top.config.ts|jest web ../top.config.ts
 cd web && npx vitest run --reporter=verbose --reporter json --outputFile.json=x --coverage.provider v8 --watch=false --no-color --silent --passWithNoTests --maxWorkers 2 --bail 1 src/|vitest web
 cd web && npx jest --ci --runInBand -i --verbose --coverageDirectory=x --watchAll=false --forceExit|jest web
-cd web && CI=true NODE_ENV=test NO_COLOR=1 FORCE_COLOR=0 npx vitest run|vitest web
+cd web && CI=true NODE_ENV=test npx vitest run|vitest web
 cd web && CI=1 npm test|vitest web
 cd web && npm test|vitest web
 cd web && npm t|vitest web
@@ -1249,6 +1309,8 @@ _refused_commands() {
 @TZ=UTC npx vitest run
 @CI=false npx vitest run
 @NODE_ENV=production npx vitest run
+@NO_COLOR=1 npx vitest run
+@FORCE_COLOR=3 npm test
 @STRICT=1 npm test
 @CI=true STRICT=1 npx vitest run
 STRICT=1 bats tests && cd web && npx vitest run
@@ -1283,6 +1345,16 @@ bash -c 'cd web' && npx vitest run
 @zsh x && npx vitest run
 pushd web && npx vitest run
 @popd && npx vitest run
+chdir web && vitest run
+@cp a b && npx vitest run
+@mv a b && npx vitest run
+@ln a b && npx vitest run
+@rm a b && npx vitest run
+@tee a b && npx vitest run
+@touch a b && npx vitest run
+@patch a b && npx vitest run
+@git a b && npx vitest run
+@npx vitest run && git checkout x
 @alias x && npx vitest run
 @trap x && npx vitest run
 @exit 0 && npx vitest run
@@ -1414,6 +1486,8 @@ npm run gone
 vitest run; true
 vitest run --root x
 cd ../src && vitest run
+chdir ../web && vitest run
+cp a b && vitest run
 LIST
   jq -n '{scripts: {test: "vitest run\nvitest run"}}' > "$TREE/web/package.json"
   _pick web/src/add.test.ts
@@ -1472,7 +1546,7 @@ LIST
   _commit red
   _check
   _exit_is 2
-  [[ "$(_result)" == *'preparing steps of the project'*'are not run by this check'*'run them first'* ]]
+  [[ "$(_result)" == *'preparing steps of the project'*'are not run by this check'*'run them first'*'npm_package_'*'not set'* ]]
 }
 
 @test "runner: a command that names no runner of the file leaves the choice to the next setting" {
@@ -2810,7 +2884,10 @@ _later_test() {
     grep -F 'Folder and settings of vitest and jest.' "$doc" | grep -F -- '--config' | grep -F -- '--root' | _has 'forceExit'
     grep -F 'Which test commands are followed.' "$doc" | grep -F 'test_cmd' | grep -F '&amp;&amp;
 &&' | _has 'never the value'
-    grep -F 'Preparing steps are not run.' "$doc" | _has 'run them first'
+    grep -F 'Preparing steps are not run.' "$doc" | grep -F 'run them first' | _has 'npm_package_'
+    grep -F 'Which test commands are followed.' "$doc" | _has 'no tier takes its place'
+    grep -F 'script-shell' "$doc" | _has 'npmrc'
+    ! grep -F 'NODE_ENV=test' "$doc" | grep -F 'NO_COLOR' || return 1
     grep -F 'at most 8 scripts' "$doc" | _has 'by the same rule'
     grep -F 'Go tests.' "$doc" | grep -F 'go.mod' | grep -F 'build' | grep -F 'go mod download' | _has 'Benchmarks'
     grep -F 'Skipped tests.' "$doc" | grep -F '.skip' | grep -F 'first statement' | grep -F '.only' | grep -F 'container' | grep -F 'their own file' | _has 'UNVERIFIED'
