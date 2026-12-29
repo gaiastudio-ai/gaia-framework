@@ -36,8 +36,9 @@
 #   0  The listed tests ran and passed; the evidence can back a PASSED
 #   1  Refused before anything ran; nothing was written
 #   2  The listed tests ran and at least one failed; the evidence records it
-#   3  No evidence that can back a PASSED: nothing to run, no test executed, or
-#      the run changed the checkout. The report gives the reason.
+#   3  No evidence that can back a PASSED: nothing to run, no test executed, the
+#      time limit reached without a failed test, or the run changed the checkout.
+#      The report gives the reason.
 #
 # POSIX discipline: bash 3.2 compatible.
 
@@ -50,7 +51,11 @@ PLUGIN_SCRIPTS="$(CDPATH='' cd -- "$SCRIPT_DIR/../../.." >/dev/null && pwd)/scri
 # Looking at the checkout must not refresh its index file.
 GIT_OPTIONAL_LOCKS=0; export GIT_OPTIONAL_LOCKS
 
-_cm_die() { printf '%s: %s\n' "$SCRIPT_NAME" "$*" >&2; exit 1; }
+# Print stdin with a blank for every control character but tab and line end: test
+# names, skip texts and file names of the project must not steer the terminal.
+_cm_plain() { LC_ALL=C sed $'s/[\001-\010\013-\037\177]/ /g; s/\302[\200-\237]/ /g'; }
+
+_cm_die() { printf '%s: %s\n' "$SCRIPT_NAME" "$*" | _cm_plain >&2; exit 1; }
 
 _cm_usage() { awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]:-$0}"; }
 
@@ -68,13 +73,15 @@ _cm_physical() {
 }
 
 # Print the state of the checkout: its head, git's view, and every path with the
-# content of files and the target of links, ignored files included.
+# content of files and the target of links, ignored files included. The folder
+# node_modules/.vite-temp itself is left out: vite leaves it behind, empty, when it
+# reads a config file. A file in it still counts.
 _cm_snapshot() {
   (
     cd "$CODE_TREE" || exit 1
     printf 'HEAD %s\n' "$(git rev-parse HEAD)"
     git status --porcelain --untracked-files=all | sed 's/^/status /'
-    find . -path ./.git -prune -o ! -type f ! -type l -print | sed 's/^/path /'
+    find . -path ./.git -prune -o ! -type f ! -type l ! \( -type d -path '*/node_modules/.vite-temp' \) -print | sed 's/^/path /'
     find . -path ./.git -prune -o -type f -exec cksum {} + | sed 's/^/file /'
     # shellcheck disable=SC2016 # expanded by the inner shell
     find . -path ./.git -prune -o -type l -exec sh -c \
@@ -200,6 +207,40 @@ if [ "$_cm_nonzero" = "true" ] && [ "$_cm_killed" = "false" ] && [ "$_cm_pass" -
   fi
 fi
 
+# With other runners than bats the evidence says per file whether it was part of
+# the run. Then only a result line of a test is a failed test: a reached time
+# limit or an exit code alone has its own message.
+_cm_planned="$(jq -r '[.suites[].files[]? | has("part_of_run")] | any' "$_cm_ran" 2>/dev/null)" || _cm_planned=false
+_cm_self_skipped=""
+_cm_limit="$(jq -r '[(.diagnostics // [])[] | select(startswith("time limit reached"))] | join("; ")' "$_cm_ran" 2>/dev/null)" || _cm_limit=""
+if [ "$_cm_planned" = "true" ]; then
+  _cm_none_ran=false
+  _cm_fail="$(grep -cE '^not ok [0-9]+' "$WORK/run/qa-tier-output-$HEAD_SHA.log")" || _cm_fail="${_cm_fail:-0}"
+  _cm_self_skipped="$(jq -r '[.diagnostics[] | select(startswith("skipped by the run"))] | join("; ")' "$_cm_ran")" \
+    || _cm_self_skipped="the evidence cannot be read"
+fi
+
+# A file or a suite of which no test was executed must not hide behind another
+# one that passed. For .bats files the gate itself asks per file, because a
+# record of a macOS run can stand in for them. A Go file without a test of its own
+# only has to be compiled into the run.
+_cm_idle="$(jq -r '
+  (.code_tree // "") as $tree | (.diagnostics // []) as $said
+  | [.suites[] | select(.required != false) | select(has("skip_reason") | not)] as $r
+  | ([$r[] | .name as $runner | (.files // [])[] | select(.file | endswith(".bats") | not)
+      | select((.pass_count + .fail_count == 0 and .helper != true) or .part_of_run == false)
+      | (.file | ltrimstr($tree + "/")) as $file
+      # Why the output of go was not read stands in the diagnostics.
+      | first(($said[] | select(startswith("go: the output of go test for \($file) is larger than")) | ltrimstr("go: ")), null) as $unread
+      | " of \($file)"
+        + (if $unread != null then " (not part of the run: \($unread))"
+           elif .part_of_run == false then " (not part of the run: \($runner) reported no result for it and ended with exit code \(.exit_code))"
+           elif (.skip_count // 0) > 0 then " (all its tests were skipped)"
+           else " (it holds no test)" end)]
+    + (if ([$r[].pass_count] | add // 0) == 0 then [] else
+        [$r[] | select(.pass_count + .fail_count == 0) | " in suite \(.name)"] end))
+  | join(",")' "$_cm_ran" 2>/dev/null)" || _cm_idle=" that the evidence shows"
+
 if [ -n "$_cm_changes" ]; then
   RESULT="NO EVIDENCE" REASON="the run changed the code tree"
 elif [ "$_cm_rc" -ne 0 ] || [ "$_cm_skipped" = "true" ]; then
@@ -210,13 +251,25 @@ elif [ "$_cm_named" != "$HEAD_SHA" ]; then
   RESULT="NO EVIDENCE" REASON="the test runner did not name commit $HEAD_SHA in its evidence"
 elif [ "$_cm_none_ran" = "true" ]; then
   RESULT="NO EVIDENCE" REASON="no test was executed (the test command ended with exit code $_cm_exit)"
-elif [ "$_cm_nonzero" = "true" ] || [ "$_cm_fail" -gt 0 ]; then
-  RESULT="TESTS FAILED" REASON="at least one listed test failed"
+elif [ "$_cm_fail" -gt 0 ] || { [ "$_cm_nonzero" = "true" ] && [ "$_cm_planned" != "true" ] && [ -z "$_cm_limit" ]; }; then
+  RESULT="TESTS FAILED" REASON="at least one listed test failed${_cm_limit:+; $_cm_limit}"
+  [ "$_cm_planned" != "true" ] || REASON="$REASON; preparing steps of the project's test command are not run by this check: when the test needs them, run them first and check again; the variables that npm sets itself (npm_package_...) are not set"
+elif [ -n "$_cm_limit" ]; then
+  RESULT="NO EVIDENCE" REASON="$_cm_limit"
+elif [ -n "$_cm_self_skipped" ]; then
+  RESULT="NO EVIDENCE" REASON="$_cm_self_skipped${_cm_idle:+; no test was executed$_cm_idle}"
+elif [ -n "$_cm_idle" ]; then
+  RESULT="NO EVIDENCE" REASON="no test was executed$_cm_idle"
+elif [ "$_cm_nonzero" = "true" ]; then
+  RESULT="NO EVIDENCE"
+  REASON="$(jq -r '[.suites[] | select(.exit_code != 0) | "\(.name) ended with exit code \(.exit_code)"] | join(", ")' "$_cm_ran"), although no listed test failed"
 elif [ "$_cm_pass" -eq 0 ]; then
   RESULT="NO EVIDENCE" REASON="no test was executed"
 else
   RESULT="TESTS PASSED" REASON="every executed listed test passed"
 fi
+
+REASON="$(printf '%s\n' "$REASON" | _cm_plain)"
 
 # ---------- Write ----------
 if [ "$RESULT" = "NO EVIDENCE" ]; then
@@ -229,6 +282,11 @@ if [ "$RESULT" = "NO EVIDENCE" ]; then
   fi
   if [ "${_cm_has_skips:-0}" -gt 0 ] 2>/dev/null; then
     cp "$_cm_ran" "$WORK/evidence"
+  elif [ "$_cm_planned" = "true" ] && [ -z "$_cm_changes" ] && [ "$_cm_rc" -eq 0 ] && [ "$_cm_named" = "$HEAD_SHA" ]; then
+    # The results per file are kept. A non-zero exit code or a time limit in them
+    # stops a PASSED; without one, "skipped" does.
+    jq --arg reason "$REASON" --argjson nonzero "$_cm_nonzero" \
+      '.skipped = ($nonzero | not) | .diagnostics |= (. - [$reason]) + [$reason]' "$_cm_ran" > "$WORK/evidence"
   else
     # A document that cannot back a PASSED: skipped, no suites, no commit.
     jq -n --arg reason "$REASON" '{tier:"none", context:"local", wall_clock_seconds:0,
@@ -267,6 +325,8 @@ REPORT="$OUT_DIR/$STORY_KEY-$HEAD_SHA-check-merged-report$_cm_pass_suffix.md"
       printf '\n%s\n' "$_cm_pf_report"
     fi
   fi
+  _cm_notes="$(jq -r '.diagnostics[] | select(startswith("not run, because") or startswith("not run by this check") or startswith("passed over") or startswith("no stack of") or startswith("options of the project") or startswith("folder names without") or startswith("the go test command of") or startswith("build tags of"))' "$_cm_ran" 2>/dev/null)" || _cm_notes=""
+  [ -z "$_cm_notes" ] || printf '%s\n' "$_cm_notes" | awk '{ print "\n**Note:** " $0 }'
   if [ "$_cm_skipped" != "true" ]; then
     printf '\n## Command\n\n```\n%s\n```\n' "$(jq -r '.suites[].command' "$_cm_ran")"
   fi
@@ -281,7 +341,7 @@ REPORT="$OUT_DIR/$STORY_KEY-$HEAD_SHA-check-merged-report$_cm_pass_suffix.md"
   if [ "$RESULT" = "NO EVIDENCE" ]; then
     printf '\nThis check cannot back a PASSED on the Test Automation row.\n'
   fi
-} > "$WORK/report"
+} | _cm_plain > "$WORK/report"
 
 mkdir -p "$OUT_DIR"
 # Each rename is atomic, and only the evidence decides a PASSED.
@@ -290,7 +350,7 @@ for _cm_pair in "evidence:$EVIDENCE" "report:$REPORT"; do
   mv -f "${_cm_pair#*:}.tmp.$$" "${_cm_pair#*:}"
 done
 
-printf 'result: %s: %s\ncommit: %s\nevidence: %s\nreport: %s\n' "$RESULT" "$REASON" "$HEAD_SHA" "$EVIDENCE" "$REPORT"
+printf 'result: %s: %s\ncommit: %s\nevidence: %s\nreport: %s\n' "$RESULT" "$REASON" "$HEAD_SHA" "$EVIDENCE" "$REPORT" | _cm_plain
 case "$RESULT" in
   "TESTS PASSED") exit 0 ;;
   "TESTS FAILED") exit 2 ;;

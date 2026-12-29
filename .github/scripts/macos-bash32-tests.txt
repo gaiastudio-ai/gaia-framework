@@ -141,6 +141,7 @@ plugins/gaia/tests/sprint-status-dashboard-stranded-ready.bats
 plugins/gaia/tests/story-state-path-resolution.bats
 plugins/gaia/tests/template-overrides.bats
 plugins/gaia/tests/test-automate-check-merged.bats
+plugins/gaia/tests/test-automate-check-merged-go.bats
 plugins/gaia/tests/test-automate-check-worktree.bats
 plugins/gaia/tests/test-automate-phase2.bats
 plugins/gaia/tests/test-environment-manifest-generator.bats

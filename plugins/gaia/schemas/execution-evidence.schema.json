@@ -8,7 +8,7 @@
   "required": ["suites", "tier", "context", "wall_clock_seconds"],
   "properties": {
     "suites": {
-      "description": "Per-suite execution evidence array. Empty when skipped=true.",
+      "description": "Per-suite execution evidence array. Empty when nothing ran.",
       "type": "array",
       "items": {
         "type": "object",
@@ -107,7 +107,29 @@
                   }
                 },
                 "timeout": { "type": "boolean" },
-                "duration_seconds": { "type": "number", "minimum": 0 }
+                "duration_seconds": { "type": "number", "minimum": 0 },
+                "part_of_run": {
+                  "description": "True when the runner reported a result for this listed file. Written for every file of a run that has listed tests of another runner than bats; absent otherwise.",
+                  "type": "boolean"
+                },
+                "module_folder": {
+                  "description": "Go files only: the folder of the go.mod the file was run from, relative to the code tree; '.' for its top.",
+                  "type": "string"
+                },
+                "build_tags": {
+                  "description": "Go files only: the build tags the file was run with.",
+                  "type": "array",
+                  "items": { "type": "string" }
+                },
+                "time_limit_seconds": {
+                  "description": "Go files only: the time limit of the setting that applies to the file. Files with the same setting share it.",
+                  "type": "number",
+                  "minimum": 0
+                },
+                "helper": {
+                  "description": "True for a listed Go file without a test of its own. It is part of the run when it was compiled into the run of another listed file.",
+                  "type": "boolean"
+                }
               }
             }
           }
@@ -139,7 +161,7 @@
       "minimum": 0
     },
     "skipped": {
-      "description": "True when test_execution was absent or no tier matched the active context.",
+      "description": "True when test_execution was absent or no tier matched the active context, and when a check of listed tests ended with exit code 0 although a listed file has no executed test. Such evidence never backs a PASSED.",
       "type": "boolean"
     },
     "bridge_used": {
