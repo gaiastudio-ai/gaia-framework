@@ -205,22 +205,25 @@ fi
 # the run. Then only a result line of a test is a failed test: a reached time
 # limit or an exit code alone has its own message.
 _cm_planned="$(jq -r '[.suites[].files[]? | has("part_of_run")] | any' "$_cm_ran" 2>/dev/null)" || _cm_planned=false
-_cm_limit=""
+_cm_limit="" _cm_self_skipped=""
 if [ "$_cm_planned" = "true" ]; then
   _cm_none_ran=false
   _cm_fail="$(grep -cE '^not ok [0-9]+' "$WORK/run/qa-tier-output-$HEAD_SHA.log")" || _cm_fail="${_cm_fail:-0}"
   _cm_limit="$(jq -r '[.diagnostics[] | select(startswith("time limit reached"))] | join("; ")' "$_cm_ran")" \
     || _cm_limit="the evidence cannot be read"
+  _cm_self_skipped="$(jq -r '[.diagnostics[] | select(startswith("skipped by the run"))] | join("; ")' "$_cm_ran")" \
+    || _cm_self_skipped="the evidence cannot be read"
 fi
 
 # A file or a suite of which no test was executed must not hide behind another
 # one that passed. For .bats files the gate itself asks per file, because a
-# record of a macOS run can stand in for them.
+# record of a macOS run can stand in for them. A Go file without a test of its own
+# only has to be compiled into the run.
 _cm_idle="$(jq -r '
   (.code_tree // "") as $tree
   | [.suites[] | select(.required != false) | select(has("skip_reason") | not)] as $r
   | ([$r[] | .name as $runner | (.files // [])[] | select(.file | endswith(".bats") | not)
-      | select(.pass_count + .fail_count == 0 or .part_of_run == false)
+      | select((.pass_count + .fail_count == 0 and .helper != true) or .part_of_run == false)
       | " of \(.file | ltrimstr($tree + "/"))"
         + (if .part_of_run == false then " (not part of the run: \($runner) reported no result for it and ended with exit code \(.exit_code))"
            elif (.skip_count // 0) > 0 then " (all its tests were skipped)"
@@ -243,6 +246,8 @@ elif [ "$_cm_fail" -gt 0 ] || { [ "$_cm_nonzero" = "true" ] && [ "$_cm_planned" 
   RESULT="TESTS FAILED" REASON="at least one listed test failed${_cm_limit:+; $_cm_limit}"
 elif [ -n "$_cm_limit" ]; then
   RESULT="NO EVIDENCE" REASON="$_cm_limit"
+elif [ -n "$_cm_self_skipped" ]; then
+  RESULT="NO EVIDENCE" REASON="$_cm_self_skipped${_cm_idle:+; no test was executed$_cm_idle}"
 elif [ -n "$_cm_idle" ]; then
   RESULT="NO EVIDENCE" REASON="no test was executed$_cm_idle"
 elif [ "$_cm_nonzero" = "true" ]; then
@@ -269,7 +274,7 @@ if [ "$RESULT" = "NO EVIDENCE" ]; then
     # The results per file are kept. A non-zero exit code or a time limit in them
     # stops a PASSED; without one, "skipped" does.
     jq --arg reason "$REASON" --argjson nonzero "$_cm_nonzero" \
-      '.skipped = ($nonzero | not) | .diagnostics += [$reason]' "$_cm_ran" > "$WORK/evidence"
+      '.skipped = ($nonzero | not) | .diagnostics |= (. - [$reason]) + [$reason]' "$_cm_ran" > "$WORK/evidence"
   else
     # A document that cannot back a PASSED: skipped, no suites, no commit.
     jq -n --arg reason "$REASON" '{tier:"none", context:"local", wall_clock_seconds:0,

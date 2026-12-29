@@ -1241,7 +1241,8 @@ jobs:
 
       - name: Install bats and deps via Homebrew
         run: |
-          brew install bats-core jq
+          # The check of listed tests is tested with the real go command.
+          brew install bats-core jq go
           # The action-items writer needs mikefarah yq v4 for structural
           # verification. Install it so tests that exercise aiw_resolve do
           # not skip or produce false failures.
@@ -1551,7 +1552,8 @@ jobs:
 
       - name: Install bats and deps via Homebrew
         run: |
-          brew install bats-core jq
+          # The check of listed tests is tested with the real go command.
+          brew install bats-core jq go
           # The action-items writer needs mikefarah yq v4 for structural
           # verification. Install it so tests that exercise aiw_resolve do
           # not skip or produce false failures.

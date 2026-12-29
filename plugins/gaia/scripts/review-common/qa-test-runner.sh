@@ -1312,7 +1312,7 @@ _unknown_test_kind() {
 
 # _no_runner_known PATH — the refusal of a test that no known runner fits.
 _no_runner_known() {
-  printf '%s' "no test runner is known for $1, so it cannot be run by this check (it runs .bats files, and TypeScript and JavaScript files named .test or .spec); run it by hand and record verdict=UNVERIFIED, or remove the entry when the file is no test of this story"
+  printf '%s' "no test runner is known for $1, so it cannot be run by this check (it runs .bats files, Go files named _test.go, and TypeScript and JavaScript files named .test or .spec); run it by hand and record verdict=UNVERIFIED, or remove the entry when the file is no test of this story"
 }
 
 # _package_script FOLDER NAME — print the script NAME of the nearest package.json
@@ -1399,19 +1399,38 @@ _owning_stack() {
   printf '%s' "$stack"
 }
 
-# _tier_limit RUNNER FOLDER — the time limit for a runner and, after a tab, the
-# setting that holds it: timeout_seconds of the first tier that names the
-# runner, else of the first local tier, else 300.
+# _command_tags COMMAND — the build tags a command sets with -tags, one per line.
+_command_tags() {
+  printf '%s\n' "$1" | awk '{
+    while (match($0, /-tags[= ]+("[^"]*"|\047[^\047]*\047|[^ ;&|)]+)/)) {
+      tags = substr($0, RSTART, RLENGTH)
+      $0 = substr($0, RSTART + RLENGTH)
+      sub(/^-tags[= ]+/, "", tags)
+      n = split(tags, tag, /[^A-Za-z0-9_.]+/)
+      for (i = 1; i <= n; i++) if (tag[i] != "") print tag[i]
+    }
+  }'
+}
+
+# _tier_limit RUNNER FOLDER [TAGS] — the time limit for a runner and, after a tab,
+# the setting that holds it: timeout_seconds of the first tier whose command names
+# the runner and all TAGS (separated by commas), else of the first tier that names
+# the runner, else of the first local tier, else 300.
 _tier_limit() {
-  local tier command named limit="" found=false setting=""
-  for tier in tier_1 tier_2 tier_3; do
-    command="$(yaml_get_tier_field "$tier" command)" || return 1
-    named="$(_named_runners "$command" "$2")"
-    if grep -qx "$1" <<<"$named"; then
+  local tier command named limit="" found=false setting="" wanted tags tag
+  for wanted in "${3:-}" ""; do
+    for tier in tier_1 tier_2 tier_3; do
+      command="$(yaml_get_tier_field "$tier" command)" || return 1
+      named="$(_named_runners "$command" "$2")"
+      grep -qx "$1" <<<"$named" || continue
+      tags="$(_command_tags "$command")"
+      for tag in ${wanted//,/ }; do
+        grep -qxF -- "$tag" <<<"$tags" || continue 2
+      done
       limit="$(yaml_get_tier_field "$tier" timeout_seconds)" || return 1
       found=true setting="test_execution.$tier.timeout_seconds"
-      break
-    fi
+      break 2
+    done
   done
   if [ "$found" = "false" ]; then
     for tier in tier_1 tier_2 tier_3; do
@@ -1426,13 +1445,199 @@ _tier_limit() {
   printf '%s\t%s' "${limit:-300}" "$setting"
 }
 
+# ---------- Go files ----------
+
+# _go_settings FOLDER — the settings of every go call for a module folder, one
+# NAME=VALUE per line. Nothing is downloaded, go.mod and go.sum are not changed,
+# and tests are built for this host. GOFLAGS must not be empty: only then does it
+# replace what the user has set, such as -mod=mod. A go.work above the code tree
+# does not belong to the checked commit. Links in the path are resolved, here and
+# where go is started: go compares the folders of go.work and go.mod by name.
+_go_settings() {
+  local folder="$1" work=off
+  while :; do
+    [ ! -f "$folder/go.work" ] || { work="$(cd "$folder" && pwd -P)/go.work"; break; }
+    [ "$folder" != "$CODE_TREE" ] || break
+    folder="${folder%/*}"
+  done
+  printf 'GOFLAGS=-count=1\nGO111MODULE=on\nGOPROXY=off\nGOTOOLCHAIN=local\nGOOS=%s\nGOARCH=%s\nGOWORK=%s\n' \
+    "${GO_HOST_SYSTEM% *}" "${GO_HOST_SYSTEM#* }" "$work"
+}
+
+# _go_in FOLDER ARG... — run go in a module folder of the code tree.
+_go_in() {
+  local folder="$CODE_TREE" line settings=()
+  [ "$1" = "." ] || folder="$CODE_TREE/$1"
+  shift
+  while IFS= read -r line; do settings+=("$line"); done <<EOF
+$(_go_settings "$folder")
+EOF
+  (cd -P "$folder" && env "${settings[@]}" "$GO_PROGRAM" "$@")
+}
+
+# _go_build_lines FILE — the terms of its build lines, "//go:build" and the older
+# "// +build", which stand above the package line.
+_go_build_lines() {
+  awk '
+    /^[ \t]*package[ \t]/ { exit }
+    /^[ \t]*\/\/(go:build|[ \t]*\+build)[ \t]/ { sub(/^[ \t]*/, ""); sub(/[ \t\r]*$/, ""); print }' "$1"
+}
+
+# _go_is_tag WORD — whether a word of a build line is a tag that a project sets.
+# The others are facts of the host, the compiler or the kind of build; setting
+# one of them as a tag would compile a file that does not belong to this host.
+_go_is_tag() {
+  case "$1" in
+    ''|go|build|ignore|unix|cgo|gc|gccgo|race|msan|asan|go1|go1.*|goexperiment.*) return 1 ;;
+  esac
+  ! _go_is_system "$1"
+}
+
+# _go_is_system WORD — whether it names an operating system or a processor.
+_go_is_system() {
+  local known=" aix android darwin dragonfly freebsd hurd illumos ios js linux nacl netbsd openbsd plan9 solaris wasip1 windows zos \
+386 amd64 amd64p32 arm armbe arm64 arm64be loong64 mips mipsle mips64 mips64le mips64p32 mips64p32le ppc ppc64 ppc64le riscv riscv64 s390 s390x sparc sparc64 wasm "
+  case "$known" in *" $1 "*) return 0 ;; esac
+  return 1
+}
+
+# _go_tests FILE — "<kind> <name>" for every test (T), example (E) and benchmark
+# (B) function of a Go file; a fuzz test is a T, because go runs its seeds as a
+# test. Comments and quoted texts are left out first. TestMain is no test.
+_go_tests() {
+  awk '
+    {
+      code = ""; i = 1; n = length($0)
+      while (i <= n) {
+        c = substr($0, i, 1); two = substr($0, i, 2)
+        if (inside == "comment") { if (two == "*/") { inside = ""; code = code " "; i += 2 } else i++; continue }
+        if (inside == "text") { if (c == "`") inside = ""; i++; continue }
+        if (two == "//") break
+        if (two == "/*") { inside = "comment"; i += 2; continue }
+        if (c == "`") { inside = "text"; i++; continue }
+        if (c == "\"" || c == "\047") {
+          for (i++; i <= n && substr($0, i, 1) != c; i++) if (substr($0, i, 1) == "\\") i++
+          i++; continue
+        }
+        code = code c; i++
+      }
+      if (!match(code, /^[ \t]*func[ \t]+(Test|Fuzz|Example|Benchmark)[^ \t([]*/)) next
+      name = substr(code, RSTART, RLENGTH); sub(/^[ \t]*func[ \t]+/, "", name)
+      match(name, /^(Test|Fuzz|Example|Benchmark)/)
+      kind = substr(name, 1, 1); if (kind == "F") kind = "T"
+      if (substr(name, RLENGTH + 1) ~ /^[a-z]/) next
+      if (name == "TestMain" && code ~ /[.*]M[ \t]*\)/) next
+      print kind, name
+    }' "$1"
+}
+
+# _go_compiles FOLDER PACKAGE TAGS NAME — whether go compiles the test file NAME of
+# this package with these tags, as go itself says.
+_go_compiles() {
+  local found
+  found="$(_go_in "$1" list -e -find -json -tags="$3" "$2" 2>/dev/null \
+    | jq -r --arg name "$4" --arg folder "$(cd "$CODE_TREE/$1" && pwd -P)" '
+        (.Module.Dir == $folder) and (((.TestGoFiles // []) + (.XTestGoFiles // [])) | any(. == $name))' 2>/dev/null)" || return 1
+  [ "$found" = "true" ]
+}
+
+# _go_tag_set PATH FOLDER PACKAGE — set PICK_TAGS to the fewest tags with which go
+# compiles the file, separated by commas. Tags that a tier sets are tried first.
+# Returns 1 when there is no such set, 2 when the build line has too many tags.
+_go_tag_set() {
+  local lines candidates="" word preferred tier count=0 size mask bits i set list=()
+  lines="$(_go_build_lines "$CODE_TREE/$1")"
+  preferred="$(for tier in tier_1 tier_2 tier_3; do _command_tags "$(yaml_get_tier_field "$tier" command)"; done)"
+  candidates="$(printf '%s\n' "$lines" | tr -c 'A-Za-z0-9_.\n' '\n' | awk '$0 != "" && !seen[$0]++')"
+  for i in first later; do
+    for word in $candidates; do
+      _go_is_tag "$word" || continue
+      if grep -qxF -- "$word" <<<"$preferred"; then [ "$i" = "first" ] || continue
+      else [ "$i" = "later" ] || continue; fi
+      list+=("$word") count=$((count + 1))
+    done
+  done
+  [ "$count" -le 6 ] || return 2
+  for ((size = 0; size <= count; size++)); do
+    for ((mask = 0; mask < (1 << count); mask++)); do
+      set="" bits=0
+      for ((i = 0; i < count; i++)); do
+        [ $((mask >> i & 1)) -eq 0 ] || { set="$set,${list[$i]}"; bits=$((bits + 1)); }
+      done
+      [ "$bits" -eq "$size" ] || continue
+      if _go_compiles "$2" "$3" "${set#,}" "${1##*/}"; then
+        PICK_TAGS="${set#,}"
+        return 0
+      fi
+    done
+  done
+  return 1
+}
+
+# _pick_go PATH — for a Go test file: set PICK_FOLDER to the folder of its module,
+# PICK_PROGRAM, PICK_PACKAGE, PICK_TAGS and PICK_TESTS (the tests and examples of
+# the file, "E:" before an example, separated by "|"; empty for a file without
+# one). Returns 1 with PICK_WHY when go cannot run the file on this host.
+_pick_go() {
+  local path="$1" folder rc=0 lines words system
+  if [ ! -f "$CODE_TREE/$path" ]; then
+    PICK_WHY="listed test $path is not a file of the code tree; correct the path"
+    return 1
+  fi
+  if ! GO_PROGRAM="$(command -v go)"; then
+    PICK_WHY="go is not installed for listed test $path; install go, or record verdict=UNVERIFIED"
+    return 1
+  fi
+  GO_HOST_SYSTEM="$(cd / && GOTOOLCHAIN=local GOWORK=off "$GO_PROGRAM" env GOHOSTOS GOHOSTARCH 2>/dev/null | paste -sd' ' -)"
+  case "$GO_HOST_SYSTEM" in
+    ?*' '?*) ;;
+    *) PICK_WHY="the go command does not work, so listed test $path cannot be run; repair the installation of go"; return 1 ;;
+  esac
+  case "$path" in */*) folder="${path%/*}" ;; *) folder="" ;; esac
+  while [ ! -f "$CODE_TREE/${folder:+$folder/}go.mod" ]; do
+    if [ -z "$folder" ]; then
+      PICK_WHY="listed test $path has no go.mod above it in the code tree, so go cannot run it; add one, or correct the path"
+      return 1
+    fi
+    case "$folder" in */*) folder="${folder%/*}" ;; *) folder="" ;; esac
+  done
+  PICK_FOLDER="${folder:-.}" PICK_PROGRAM="$GO_PROGRAM"
+  PICK_PACKAGE="./${path#"${folder:+$folder/}"}"
+  PICK_PACKAGE="${PICK_PACKAGE%/*}"
+  _go_tag_set "$path" "$PICK_FOLDER" "$PICK_PACKAGE" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    lines="$(_go_build_lines "$CODE_TREE/$path" | paste -sd' ' -)"
+    system="${GO_HOST_SYSTEM/ //}, cgo $(_go_in "$PICK_FOLDER" env CGO_ENABLED 2>/dev/null | sed 's/^1$/on/; s/^0$/off/')"
+    words="$(_go_in "$PICK_FOLDER" list -find "$PICK_PACKAGE" 2>&1 >/dev/null | awk 'NR <= 3' | paste -sd' ' -)"
+    folder="${path##*/}" folder="${folder%_test.go}"
+    if [ "$rc" -eq 2 ]; then
+      PICK_WHY="listed test $path: its build line '$lines' has more than 6 tags, too many to try"
+    elif _go_is_system "${folder##*_}" && [ "$folder" != "${folder##*_}" ]; then
+      PICK_WHY="listed test $path cannot be compiled on this host ($system): its file name is for another system${lines:+; its build line: $lines}"
+    elif [ -n "$lines" ]; then
+      PICK_WHY="listed test $path: its build line '$lines' cannot be met on this host ($system)"
+    else
+      PICK_WHY="listed test $path is not compiled by go in module folder $PICK_FOLDER"
+    fi
+    PICK_WHY="$PICK_WHY${words:+ (go says: $words)}; run it by hand where it can run and record verdict=UNVERIFIED"
+    return 1
+  fi
+  if ! words="$(_go_in "$PICK_FOLDER" list -test -deps -tags="$PICK_TAGS" "$PICK_PACKAGE" 2>&1 >/dev/null)"; then
+    PICK_WHY="go cannot load the package of listed test $path: $(printf '%s\n' "$words" | awk 'NR <= 5' | paste -sd' ' -); this check downloads nothing and changes no go.mod: when a module is missing, run 'go mod download' in $PICK_FOLDER first"
+    return 1
+  fi
+  PICK_TESTS="$(_go_tests "$CODE_TREE/$path" | awk '$1 != "B" { print ($1 == "E" ? "E:" : "") $2 }' | paste -sd'|' -)"
+}
+
 # pick_runner PATH — decide which runner runs a test file. PATH is absolute or
 # relative to CODE_TREE; the file itself need not exist. Sets PICK_RUNNER,
 # PICK_FOLDER (relative to CODE_TREE, "." for its top), PICK_PROGRAM, PICK_LIMIT,
-# PICK_SETTING (what holds the limit) and PICK_SOURCE. Returns 1 with file, reason and way out in PICK_WHY.
+# PICK_SETTING (what holds the limit) and PICK_SOURCE; for a Go file also what
+# _pick_go sets. Returns 1 with file, reason and way out in PICK_WHY.
 pick_runner() {
   local path="$1" folder fitting stack scripts tier label command named runner matches phys
   PICK_RUNNER="" PICK_FOLDER="." PICK_PROGRAM="" PICK_LIMIT="" PICK_SETTING="" PICK_SOURCE="" PICK_WHY=""
+  PICK_PACKAGE="" PICK_TAGS="" PICK_TESTS=""
   phys="$(cd "$CODE_TREE" && pwd -P)" || phys="$CODE_TREE"
   path="${path#"$CODE_TREE"/}"
   path="${path#"$phys"/}"
@@ -1447,7 +1652,7 @@ pick_runner() {
     return 1
   fi
   case "$path" in */*) folder="${path%/*}" ;; *) folder="" ;; esac
-  if [ "$fitting" = "vitest jest" ] && ! command -v jq >/dev/null 2>&1; then
+  if [ "$fitting" != "bats" ] && ! command -v jq >/dev/null 2>&1; then
     PICK_WHY="jq is required to choose the runner of $path; install jq"
     return 1
   fi
@@ -1491,15 +1696,17 @@ pick_runner() {
     PICK_WHY="$PICK_SOURCE names both ${fitting/ / and }, so the runner of $path is not certain; set test_cmd of the stack that owns the file to one of them"
     return 1
   fi
-  PICK_LIMIT="$(_tier_limit "$PICK_RUNNER" "$folder")" || PICK_LIMIT=""
+  if [ "$PICK_RUNNER" = "go" ]; then
+    _pick_go "$path" || return 1
+  fi
+  PICK_LIMIT="$(_tier_limit "$PICK_RUNNER" "$folder" "$PICK_TAGS")" || PICK_LIMIT=""
   PICK_SETTING="${PICK_LIMIT#*$'\t'}" PICK_LIMIT="${PICK_LIMIT%%$'\t'*}"
   if ! [[ "$PICK_LIMIT" =~ ^[1-9][0-9]*$ ]]; then
     PICK_WHY="timeout_seconds for $PICK_RUNNER is not a whole number of seconds (got '$PICK_LIMIT'), so $path cannot be run; correct it in test_execution"
     return 1
   fi
   case "$PICK_RUNNER" in
-    bats) return 0 ;;
-    go) PICK_WHY="listed test $path: Go tests cannot be run by this check yet; record verdict=UNVERIFIED"; return 1 ;;
+    bats|go) return 0 ;;
     pytest) PICK_WHY="listed test $path: pytest tests cannot be run by this check yet; record verdict=UNVERIFIED"; return 1 ;;
   esac
   # A JavaScript runner reads its settings from the folder of the package.
@@ -1597,37 +1804,110 @@ EOF
 
 # plan_runners PATHS — pick the runner of every file. RUNNER_PLAN gets one line
 # per file: runner, time limit, its setting, folder, program and path, separated
-# by tabs.
+# by tabs. GO_PLAN gets one more line per Go file: tags, package, tests, host and
+# path, "-" for nothing. The host is the listed test file into whose run a file
+# without a test is compiled.
 # Returns 1 with PICK_WHY for the first file that has none.
 plan_runners() {
-  local path
-  RUNNER_PLAN=""
+  local path tags package tests host other_tags other_package other_tests other plan="" folder benchmarks
+  RUNNER_PLAN="" GO_PLAN=""
   while IFS= read -r path; do
     [ -n "$path" ] || continue
     pick_runner "$path" || return 1
     RUNNER_PLAN="$RUNNER_PLAN$PICK_RUNNER"$'\t'"$PICK_LIMIT"$'\t'"$PICK_SETTING"$'\t'"$PICK_FOLDER"$'\t'"${PICK_PROGRAM:--}"$'\t'"$path"$'\n'
+    [ "$PICK_RUNNER" != "go" ] \
+      || GO_PLAN="$GO_PLAN${PICK_TAGS:--}"$'\t'"$PICK_PACKAGE"$'\t'"${PICK_TESTS:--}"$'\t-\t'"$path"$'\n'
   done <<EOF
 $1
 EOF
+  while IFS=$'\t' read -r tags package tests host path; do
+    [ -n "$path" ] || continue
+    if [ "$tests" = "-" ]; then
+      folder="$(_planned_folder "$path")"
+      while IFS=$'\t' read -r other_tags other_package other_tests _ other; do
+        [ "$other_tests" != "-" ] || continue
+        [ "${other%/*}" = "${path%/*}" ] || continue
+        [ "$other_tags" != "-" ] || other_tags=""
+        ! _go_compiles "$folder" "$other_package" "$other_tags" "${path##*/}" || { host="$other"; break; }
+      done <<EOF
+$GO_PLAN
+EOF
+      if [ "$host" = "-" ]; then
+        benchmarks=""
+        [ -z "$(_go_tests "$path")" ] || benchmarks=" (benchmarks do not count, they are not run)"
+        PICK_WHY="listed file ${path#"$CODE_TREE"/} holds no test$benchmarks and is not compiled into the run of another listed file; list a test file of its package that uses it, or remove the entry"
+        return 1
+      fi
+    fi
+    plan="$plan$tags"$'\t'"$package"$'\t'"$tests"$'\t'"$host"$'\t'"$path"$'\n'
+  done <<EOF
+$GO_PLAN
+EOF
+  GO_PLAN="$plan"
+}
+
+# _planned_folder PATH — the folder a planned file runs in.
+_planned_folder() {
+  printf '%s' "$RUNNER_PLAN" | awk -F '\t' -v path="$1" '$6 == path { print $4; exit }'
+}
+
+# planned_go PATH — set what GO_PLAN and RUNNER_PLAN say about a Go file: GO_TAGS,
+# GO_PACKAGE, GO_TESTS, GO_HOST ("" for nothing), GO_FOLDER, GO_LIMIT, GO_SETTING.
+planned_go() {
+  local path runner program
+  while IFS=$'\t' read -r GO_TAGS GO_PACKAGE GO_TESTS GO_HOST path; do
+    [ "$path" != "$1" ] || break
+  done <<EOF
+$GO_PLAN
+EOF
+  while IFS=$'\t' read -r runner GO_LIMIT GO_SETTING GO_FOLDER program path; do
+    [ "$path" != "$1" ] || break
+  done <<EOF
+$RUNNER_PLAN
+EOF
+  [ "$GO_TAGS" != "-" ] || GO_TAGS=""
+  [ "$GO_TESTS" != "-" ] || GO_TESTS=""
+  [ "$GO_HOST" != "-" ] || GO_HOST=""
+}
+
+# go_test_words — the arguments of go test for the file planned_go was called for,
+# but its time limit, quoted for sh.
+go_test_words() {
+  local names="${GO_TESTS//E:/}"
+  printf "test -json -count=1 -run=%s" "$(_sh_quote "^($names)\$")"
+  [ -z "$GO_TAGS" ] || printf ' -tags=%s' "$(_sh_quote "$GO_TAGS")"
+  printf ' %s' "$(_sh_quote "$GO_PACKAGE")"
 }
 
 # planned_suite RUNNER — set the files (_SCOPED_FILE_PATHS), the time limit
 # (SUITE_LIMIT, the smallest of its files, held by SUITE_SETTING) and the command
-# (SUITE_CMD) of a suite.
+# (SUITE_CMD) of a suite. The Go files of one setting follow each other, because
+# they share its time; files without a test come last, after the run they are part of.
 planned_suite() {
-  local runner limit setting folder program path
+  local runner limit setting folder program path plan="$RUNNER_PLAN" helpers=""
+  if [ "$1" = "go" ]; then
+    plan="$(printf '%s' "$RUNNER_PLAN" | sort -s -t $'\t' -k3,3)"
+  fi
   _SCOPED_FILE_PATHS="" SUITE_LIMIT="" SUITE_SETTING="" SUITE_CMD="$1"
   [ "$1" != "vitest" ] || SUITE_CMD="vitest run"
   while IFS=$'\t' read -r runner limit setting folder program path; do
     [ "$runner" = "$1" ] || continue
+    if [ "$1" = "go" ]; then
+      planned_go "$path"
+      [ -z "$GO_HOST" ] || { helpers="$helpers$path"$'\n'; continue; }
+      [ "$SUITE_CMD" != "go" ] || SUITE_CMD=""
+      SUITE_CMD="${SUITE_CMD:+$SUITE_CMD; }(cd $(_sh_quote "$folder") && go $(go_test_words))"
+    else
+      SUITE_CMD="$SUITE_CMD $(_sh_quote "$path")"
+    fi
     _SCOPED_FILE_PATHS="$_SCOPED_FILE_PATHS$path"$'\n'
-    SUITE_CMD="$SUITE_CMD $(_sh_quote "$path")"
     if [ -z "$SUITE_LIMIT" ] || [ "$limit" -lt "$SUITE_LIMIT" ]; then
       SUITE_LIMIT="$limit" SUITE_SETTING="$setting"
     fi
   done <<EOF
-$RUNNER_PLAN
+$plan
 EOF
+  _SCOPED_FILE_PATHS="$_SCOPED_FILE_PATHS$helpers"
 }
 
 # _sh_quote TEXT — TEXT as one word for sh.
@@ -1642,14 +1922,26 @@ _sh_quote() {
 # resolved, which is how vitest and jest name it in their report.
 _physical_file() { printf '%s/%s' "$(cd "$(dirname "$1")" && pwd -P)" "${1##*/}"; }
 
-# planned_command PATH REPORT — the sh command that runs one planned file of
-# vitest or jest and lets it write its results to REPORT. CI=true and --ci keep
+# planned_command PATH REPORT SECONDS — the sh command that runs one planned file of
+# another runner than bats and lets it write its results to REPORT. go gets the
+# time that is left and ten seconds more: its own limit of 10 minutes must not end
+# a longer run, and the limit of this script comes first. CI=true and --ci keep
 # the runner from writing snapshots, --cache=false from writing below
 # node_modules: the check must not change the checkout.
 planned_command() {
   local runner limit setting folder program path
   while IFS=$'\t' read -r runner limit setting folder program path; do
     [ "$path" = "$1" ] || continue
+    if [ "$runner" = "go" ]; then
+      planned_go "$path"
+      [ "$folder" != "." ] || folder=""
+      printf 'cd -P %s && env' "$(_sh_quote "$CODE_TREE${folder:+/$folder}")"
+      while IFS= read -r setting; do printf ' %s' "$(_sh_quote "$setting")"; done <<EOF
+$(_go_settings "$CODE_TREE${folder:+/$folder}")
+EOF
+      printf ' %s %s -timeout=%ss > %s' "$(_sh_quote "$program")" "$(go_test_words)" "$(($3 + 10))" "$(_sh_quote "$2")"
+      return 0
+    fi
     printf 'cd %s && CI=true %s' "$(_sh_quote "$CODE_TREE/$folder")" "$(_sh_quote "$program")"
     case "$runner" in
       vitest) printf ' run --reporter=json --outputFile=%s --cache=false %s' "$(_sh_quote "$2")" "$(_sh_quote "$(_physical_file "$path")")" ;;
@@ -1698,6 +1990,84 @@ report_to_result_lines() {
   printf '%s' "$problem"
 }
 
+# go_report_to_result_lines PATH REPORT OUTPUT STOPPED — the same for the JSON lines
+# of go test, for the file planned_go was called for. Only names of tests of this
+# file count. A test with subtests counts through them, so a test whose subtests
+# were all skipped was not executed. A test that did not finish has failed, unless
+# the run was STOPPED from outside.
+go_report_to_result_lines() {
+  local result detail
+  detail="$(grep -m1 '\.go:[0-9]' "$3")" || detail=""
+  result="$(jq -nR --arg names "$GO_TESTS" --arg path "${1#"$CODE_TREE"/}" --arg stopped "$4" --arg detail "$detail" '
+      def line: split("\n") | join(" ") | split("#") | join("(#)");
+      ($names | split("|")) as $listed
+      | [$listed[] | ltrimstr("E:")] as $names
+      | [inputs | fromjson? | objects] as $all
+      | (reduce ($all[] | select((.Test // "") != "")) as $event ({};
+          if ($event.Test | split("/")[0]) as $top | any($names[]; . == $top) then
+            .[$event.Test] |= ((. // {ends: 0, text: ""})
+              | if any("pass", "fail", "skip"; . == $event.Action) then
+                  .ends += 1 | .status = (if .status == "fail" then "fail" else $event.Action end)
+                elif $event.Action == "output" then .text += ($event.Output // "") else . end)
+          else . end)) as $seen
+      | def above: split("/") as $parts | range(1; $parts | length) | $parts[:.] | join("/");
+        (reduce ($seen | keys_unsorted[] | above) as $name ({}; .[$name] = true)) as $parents
+      | (reduce ($seen | to_entries[] | select(.value.status == "fail") | .key | above) as $name ({}; .[$name] = true)) as $explained
+      | [$all[] | select(.Action == "output") | .Output // "" | select(test("\\[(build|setup) failed\\]"))] as $broken
+      | [ if ($broken | length) > 0 then
+            {status: "fail", name: ("the package could not be built: " + ([$all[] | select(.Action == "build-output") | .Output // "" | select(test("\\.go:[0-9]"))][0] // $detail))}
+          else
+            $seen | to_entries[] | .key as $name | .value as $test
+            | if $test.status == "skip" then
+                {status: "skip", $name, reason: ([$test.text | split("\n")[] | select(test("^(=== |\\s*--- )") | not) | gsub("^\\s+|\\s+$"; "") | select(. != "")] | join(" "))}
+              elif $parents[$name] then (if $test.status == "fail" and ($explained[$name] | not) then {status: "fail", $name} else empty end)
+              elif $test.status != null then {status: $test.status, $name}
+              elif $stopped == "true" then empty
+              else {status: "fail", name: "\($name): did not finish"} end
+          end ] as $results
+      | { lines: [$results | to_entries[] | "\(.key + 1) \(.value.name | line)" as $text
+            | if .value.status == "pass" then "ok \($text)"
+              elif .value.status == "skip" then "ok \($text) # skip \(.value.reason | line | if . == "" then "(no text)" else . end)"
+              else "not ok \($text)" end],
+          problem: (if ($broken | length) > 0 then "" else
+            [ ([$listed[] | select(startswith("E:") | not) | select(($seen[.].ends // 0) == 0)]
+                | if length > 0 then "no result for \(join(", ")) of \($path)" else empty end),
+              ([$names[] | select(($seen[.].ends // 0) > 1)]
+                | if length > 0 then "more than one result for \(join(", ")), because another file of the package has the same name, so nothing is proven for \($path)" else empty end)
+            ] | join("; ") end) }' "$2" 2>/dev/null)" || result=""
+  # What go printed, and the output of the tests, as comments.
+  { awk '{ print "# " $0 }' "$3"
+    jq -Rj 'fromjson? | objects | select(.Action == "output" or .Action == "build-output") | .Output // ""' "$2" 2>/dev/null | awk '{ print "# " $0 }'
+    [ -z "$result" ] || jq -r '.lines[]' <<<"$result"; } > "$3.lines"
+  mv -f "$3.lines" "$3"
+  if [ -n "$result" ]; then
+    jq -r '.problem' <<<"$result"
+  else
+    printf 'the result report for %s cannot be read' "${1#"$CODE_TREE"/}"
+  fi
+}
+
+# Words of a skip that wants something from outside the test: a container, a
+# service, a connection or an environment variable. A skip without a text could
+# mean the same. Names of variables count only in capitals.
+_MISSING_SERVICE='container|docker|podman|daemon|service|server|database|postgres|mysql|mariadb|redis|mongo|kafka|rabbitmq'
+_MISSING_SERVICE="$_MISSING_SERVICE|connect|dial tcp|refused|reachable|no such host|timed out|unavailable|not (available|running|responding|listening|set|configured)"
+_MISSING_SERVICE="$_MISSING_SERVICE|env(ironment)?[ _-]?var|environment|^\(no text\)$"
+_VARIABLE_NAME='(^|[^A-Za-z0-9_])[A-Z][A-Z0-9]*_[A-Z0-9_]*[A-Z0-9]([^A-Za-z0-9_]|$)'
+# A skip that is written into a TypeScript or JavaScript file: the call stands at
+# the start of its line. "db ? it : it.skip" and skipIf are decided in the run.
+_WRITTEN_SKIP='^[[:space:]]*((it|test|describe|suite)(\.[A-Za-z]+)*\.(skip|todo)|xit|xtest|xdescribe)(\.[A-Za-z]+)*[[:space:]]*[(<`]'
+
+# _skip_from_run RUNNER PATH TEXT — whether a skipped test skipped itself in the
+# run, so that nothing is proven, and not because the file says so on purpose.
+_skip_from_run() {
+  if [ "$1" = "go" ]; then
+    grep -qiE -- "$_MISSING_SERVICE" <<<"$3" || grep -qE -- "$_VARIABLE_NAME" <<<"$3"
+  elif grep -qE -- "$_WRITTEN_SKIP" "$2"; then
+    return 1
+  fi
+}
+
 if [ -n "$PICK_ARG" ]; then
   [ -n "$CODE_TREE" ] || die "--pick-runner requires --code-tree"
   { [ -n "$CONFIG" ] && [ -r "$CONFIG" ]; } || die "--pick-runner requires a readable --config"
@@ -1732,6 +2102,10 @@ format_per_file_report() {
     | (if ([$all[] | select(.file == $f)] | length) > 1 then " (\(.tier))" else "" end) as $in
     | "- \($rel): \(.pass_count + .fail_count) executed, \(.skip_count // 0) skipped"
       + (if has("part_of_run") then ", part of the run: " + (if .part_of_run then "yes" else "no" end) else "" end)
+      + (if has("module_folder") then ", module \(.module_folder), "
+          + (if (.build_tags | length) > 0 then "tags \(.build_tags | join(","))" else "no build tag" end)
+          + ", time limit \(.time_limit_seconds) seconds" else "" end)
+      + (if .helper then ", holds no test itself" else "" end)
       + $in
   ' "$EVIDENCE_ARG" || { printf '(error: could not read per-file data from evidence)\n'; printf 'error: could not read per-file data from evidence\n' >&2; }
   _fr_skipped="$(jq -r --arg tree "$_fr_code_tree" '
@@ -2053,6 +2427,7 @@ _SCOPED_FILE_PATHS=""
 OTHER_TESTS=""
 UNCLEAR_FILES=""
 RUNNER_PLAN=""
+GO_PLAN=""
 if [ -n "$STORY_FILE" ] && [ "$CONTEXT" = "local" ]; then
   # Resolve the discovery root for story-scoped test files. When --code-tree
   # is set, tests live there (the story worktree); otherwise fall back to the
@@ -2225,12 +2600,19 @@ if [ -n "$UNCLEAR_FILES" ]; then
   _DIAGNOSTICS="$(json_str "$_note")"
 fi
 
+# _note_limit RUNNER — record a reached time limit of run_per_file.
+_note_limit() {
+  [ -z "$_pf_unfinished" ] \
+    || _record_diagnostic "time limit reached: $1 was stopped after $_pf_budget seconds ($_pf_setting); not finished: $_pf_unfinished; when these tests need longer, raise timeout_seconds in the first test_execution tier whose command names $1$([ "$1" != "go" ] || printf ' and the build tag of the file'), and run the check again"
+}
+
 # ---------- per-file execution function ----------
 # Runs each scoped file individually with a shared time budget. The fifth
 # argument is the runner, bats by default; the results of another runner are
 # turned into the result lines of bats first, so there is one way to count.
 # With a runner plan every file also says whether it was part of the run, and a
-# reached time limit is recorded with SUITE_SETTING and the unfinished files.
+# reached time limit is recorded with its setting and the unfinished files. The
+# Go files of another setting get their own time.
 # Sets _PF_SUITE_JSON for the caller.
 # Reads globals: _SCOPED_FILE_PATHS, CODE_TREE, TIER_LOG.
 run_per_file() {
@@ -2239,7 +2621,8 @@ run_per_file() {
   _pf_budget="$_rpf_to"
   _pf_total_pass=0 _pf_total_fail=0 _pf_total_skip=0 _pf_total_exit=0
   _pf_total_dur=0 _pf_total_timeout=false
-  _pf_files_json="" _pf_unfinished=""
+  _pf_files_json="" _pf_unfinished="" _pf_setting="${SUITE_SETTING:-}" _pf_go="" _pf_parts=""
+  [ "$_rpf_runner" != "go" ] || _pf_setting=""
   _pf_budget_start="$(perl -MTime::HiRes -e 'printf "%.6f", Time::HiRes::time()' 2>/dev/null || date +%s)"
   while IFS= read -r _pf_path; do
     [ -n "$_pf_path" ] || continue
@@ -2248,6 +2631,26 @@ run_per_file() {
     _pf_elapsed="$(awk -v a="$_pf_budget_start" -v b="$_pf_now" 'BEGIN{ d=b-a; if(d<0)d=0; printf "%.0f",d }')"
     _pf_remain=$((_pf_budget - _pf_elapsed))
     _pf_part="" _pf_shown="${_pf_path#"$CODE_TREE"/}"
+    if [ "$_rpf_runner" = "go" ]; then
+      planned_go "$_pf_path"
+      _pf_go="$(jq -nc --arg folder "$GO_FOLDER" --arg tags "$GO_TAGS" --argjson limit "$GO_LIMIT" \
+        '{module_folder: $folder, build_tags: ($tags | split(",")), time_limit_seconds: $limit}')"
+      _pf_go=",${_pf_go#?}"
+      _pf_go="${_pf_go%?}"
+      if [ -n "$GO_HOST" ]; then
+        # No test of its own: part of the run it was compiled into.
+        _pf_part=false
+        ! grep -qxF -- "$GO_HOST" <<<"$_pf_parts" || _pf_part=true
+        _pf_files_json="${_pf_files_json:+$_pf_files_json,}{\"file\":$(json_str "$_pf_path"),\"exit_code\":0,\"pass_count\":0,\"fail_count\":0,\"skip_count\":0,\"skipped_tests\":[],\"timeout\":false,\"duration_seconds\":0,\"part_of_run\":$_pf_part,\"helper\":true$_pf_go}"
+        continue
+      fi
+      if [ "$GO_SETTING" != "$_pf_setting" ]; then
+        _note_limit "$_rpf_runner"
+        _pf_setting="$GO_SETTING" _rpf_to="$GO_LIMIT" _pf_unfinished=""
+        _pf_budget="$GO_LIMIT" _pf_remain="$GO_LIMIT" _pf_budget_start="$_pf_now"
+      fi
+      info "go test of $_pf_shown: module folder $GO_FOLDER, tags ${GO_TAGS:-none}, time limit $GO_LIMIT seconds, $GO_SETTING"
+    fi
     if [ "$_pf_remain" -le 0 ]; then
       # Budget exhausted: record as timed out without running.
       _pf_total_timeout=true
@@ -2257,7 +2660,7 @@ run_per_file() {
         _pf_unfinished="${_pf_unfinished:+$_pf_unfinished, }$_pf_shown"
       fi
       [ -n "$_pf_files_json" ] && _pf_files_json="${_pf_files_json},"
-      _pf_files_json="${_pf_files_json}{\"file\":$(json_str "$_pf_path"),\"exit_code\":124,\"pass_count\":0,\"fail_count\":0,\"skip_count\":0,\"skipped_tests\":[],\"timeout\":true,\"duration_seconds\":0$_pf_part}"
+      _pf_files_json="${_pf_files_json}{\"file\":$(json_str "$_pf_path"),\"exit_code\":124,\"pass_count\":0,\"fail_count\":0,\"skip_count\":0,\"skipped_tests\":[],\"timeout\":true,\"duration_seconds\":0$_pf_part$_pf_go}"
       continue
     fi
     if [ "$_rpf_runner" = "bats" ]; then
@@ -2274,16 +2677,21 @@ run_per_file() {
       fi
     else
       _pf_report="$(mktemp 2>/dev/null || mktemp -t qareport)"
-      _pf_cmd="$(planned_command "$_pf_path" "$_pf_report")"
+      _pf_cmd="$(planned_command "$_pf_path" "$_pf_report" "$_pf_remain")"
     fi
     run_with_timeout "$_pf_cmd" "$_pf_remain" </dev/null
+    _pf_stopped="$RT_TIMEOUT"
     if [ -n "$RUNNER_PLAN" ]; then
       _pf_part=',"part_of_run":true'
       RT_TIMEOUT="$RT_LIMIT"
       [ "$RT_LIMIT" = "false" ] || _pf_unfinished="${_pf_unfinished:+$_pf_unfinished, }$_pf_shown"
     fi
     if [ "$_rpf_runner" != "bats" ]; then
-      _pf_problem="$(report_to_result_lines "$_pf_path" "$_pf_report" "$RT_OUTPUT_FILE")"
+      if [ "$_rpf_runner" = "go" ]; then
+        _pf_problem="$(go_report_to_result_lines "$_pf_path" "$_pf_report" "$RT_OUTPUT_FILE" "$_pf_stopped")"
+      else
+        _pf_problem="$(report_to_result_lines "$_pf_path" "$_pf_report" "$RT_OUTPUT_FILE")"
+      fi
       rm -f "$_pf_report"
       if [ -n "$_pf_problem" ]; then
         _pf_part=',"part_of_run":false'
@@ -2293,7 +2701,7 @@ run_per_file() {
     fi
     # Parse TAP output per file.
     _pf_pass=0 _pf_fail=0 _pf_skip=0 _pf_empty_plan=false
-    _pf_skipped_json=""
+    _pf_skipped_json="" _pf_self_skipped=""
     if [ -f "$RT_OUTPUT_FILE" ]; then
       while IFS= read -r _pf_line; do
         case "$_pf_line" in
@@ -2308,6 +2716,9 @@ run_per_file() {
                 _pf_dname="${_pf_dname% }"
                 _pf_reason="${_pf_name#*\# [sS][kK][iI][pP]}"
                 _pf_reason="${_pf_reason# }"
+                if [ "$_rpf_runner" != "bats" ] && _skip_from_run "$_rpf_runner" "$_pf_path" "$_pf_reason"; then
+                  _pf_self_skipped="${_pf_self_skipped:+$_pf_self_skipped, }$_pf_dname ($_pf_reason)"
+                fi
                 [ -z "$_pf_skipped_json" ] || _pf_skipped_json="${_pf_skipped_json},"
                 _pf_skipped_json="${_pf_skipped_json}{\"name\":$(json_str "$_pf_dname"),\"reason\":$(json_str "$_pf_reason")}"
                 ;;
@@ -2323,6 +2734,11 @@ run_per_file() {
       done < "$RT_OUTPUT_FILE"
       cat "$RT_OUTPUT_FILE" >> "$TIER_LOG" 2>/dev/null || true
       rm -f "$RT_OUTPUT_FILE" || true
+    fi
+    if [ -n "$_pf_self_skipped" ]; then
+      _pf_hint="or record verdict=UNVERIFIED"
+      [ "$_rpf_runner" = "go" ] || _pf_hint="$_pf_hint; a skip on purpose is written into the file with .skip or .todo"
+      _record_diagnostic "skipped by the run: $_pf_self_skipped of $_pf_shown; start the service it needs and run the check again, $_pf_hint"
     fi
     # A file without a test: newer bats ends with 1 for it, older bats with 0.
     # No test failed, so neither may count as a failure. The file has no
@@ -2356,12 +2772,12 @@ run_per_file() {
     _pf_total_dur="$(awk -v a="$_pf_total_dur" -v b="$RT_DURATION" 'BEGIN{printf "%.3f",a+b}')"
     [ "$RT_TIMEOUT" = "false" ] || _pf_total_timeout=true
     [ -n "$_pf_files_json" ] && _pf_files_json="${_pf_files_json},"
-    _pf_files_json="${_pf_files_json}{\"file\":$(json_str "$_pf_path"),\"exit_code\":$RT_EXIT,\"pass_count\":$_pf_pass,\"fail_count\":$_pf_fail,\"skip_count\":$_pf_skip,\"skipped_tests\":[$_pf_skipped_json],\"timeout\":$RT_TIMEOUT,\"duration_seconds\":$RT_DURATION$_pf_part}"
+    _pf_files_json="${_pf_files_json}{\"file\":$(json_str "$_pf_path"),\"exit_code\":$RT_EXIT,\"pass_count\":$_pf_pass,\"fail_count\":$_pf_fail,\"skip_count\":$_pf_skip,\"skipped_tests\":[$_pf_skipped_json],\"timeout\":$RT_TIMEOUT,\"duration_seconds\":$RT_DURATION$_pf_part$_pf_go}"
+    [ "$_pf_part" != ',"part_of_run":true' ] || _pf_parts="$_pf_parts$_pf_path"$'\n'
   done <<EOF
 $_SCOPED_FILE_PATHS
 EOF
-  [ -z "$_pf_unfinished" ] \
-    || _record_diagnostic "time limit reached: $_rpf_runner was stopped after $_rpf_to seconds ($SUITE_SETTING); not finished: $_pf_unfinished; when these tests need longer, raise timeout_seconds in the first test_execution tier whose command names $_rpf_runner, and run the check again"
+  _note_limit "$_rpf_runner"
   _PF_SUITE_JSON="$(printf '{"name":%s,"command":%s,"exit_code":%s,"duration_seconds":%s,"pass_count":%s,"fail_count":%s,"skip_count":%s,"timeout":%s,"required":%s,"files":[%s]}' \
     "$(json_str "$_rpf_tier")" \
     "$(json_str "$_rpf_cmd")" \
@@ -2381,7 +2797,11 @@ SUITES_JSON_PARTS=()
 if [ -n "$RUNNER_PLAN" ]; then
   for _runner in $(printf '%s' "$RUNNER_PLAN" | cut -f1 | sort -u); do
     planned_suite "$_runner"
-    info "listed tests run with $_runner (time limit $SUITE_LIMIT seconds, $SUITE_SETTING): $SUITE_CMD"
+    if [ "$_runner" = "go" ]; then
+      info "listed tests run with go: $SUITE_CMD"
+    else
+      info "listed tests run with $_runner (time limit $SUITE_LIMIT seconds, $SUITE_SETTING): $SUITE_CMD"
+    fi
     run_per_file "$_runner" "$SUITE_CMD" "$SUITE_LIMIT" true "$_runner"
     SUITES_JSON_PARTS+=("$_PF_SUITE_JSON")
   done

@@ -558,11 +558,19 @@ SH
   chmod +x "$bin/$1"
 }
 
-# _js_file <path> <line>...: a test file for the stand-in.
+# _js_file <path> <line>...: a test file for the stand-in. A "skip NAME" line is
+# written as a skip of the file too; "=line" is copied as it is.
 _js_file() {
   local path="$TREE/$1"; shift
   mkdir -p "$(dirname "$path")"
-  printf '// %s\n' "$@" > "$path"
+  local line
+  for line in "$@"; do
+    case "$line" in
+      =*) printf '%s\n' "${line#=}" ;;
+      skip\ *) printf '// %s\nit.skip("%s")\n' "$line" "${line#skip }" ;;
+      *) printf '// %s\n' "$line" ;;
+    esac
+  done > "$path"
 }
 
 # _js_project [tier command]: a web folder with one passing test, vitest installed.
@@ -672,14 +680,6 @@ _pick() { # _pick <path> [code tree]
   _commit broken
   _config_js 'npm test'
   _refuses 'web/package.json' 'not valid JSON' 'web/src/add.test.ts'
-}
-
-@test "check-merged: a listed Go test is refused by name while Go tests cannot be proven to run" {
-  _js_project 'bats tests && npx vitest run && go test ./...'
-  printf 'package a\n' > "$TREE/src/a_test.go"
-  _commit go
-  _story '- `web/src/add.test.ts`' '- `src/a_test.go`'
-  _refuses 'src/a_test.go' 'Go tests cannot be run by this check yet'
 }
 
 @test "check-merged: three runners give one suite each and every file runs once" {
@@ -1084,6 +1084,461 @@ _stopped_at_limit() {
   [[ "$output" == *"--pick-runner requires --code-tree"* ]]
 }
 
+# ---------- Go tests, run with the real go command ----------
+
+# _go_file <path> <build line or -> <NAME|body, or =line>...: a Go test file.
+# "NAME|body" is a test function, "=line" is copied as it is.
+_go_file() {
+  local path="$TREE/$1" build="$2" package item; shift 2
+  mkdir -p "$(dirname "$path")"
+  package="$(basename "$(dirname "$path")")"
+  { [ "$build" = - ] || printf '%s\n\n' "$build"
+    printf 'package %s\n\nimport (\n\t"flag"\n\t"os"\n\t"os/exec"\n\t"testing"\n\t"time"\n)\n\n' "${GO_PACKAGE:-$package}"
+    printf 'var _, _, _, _, _ = flag.Lookup, os.Args, exec.Command, testing.Short, time.Now\n\n'
+    for item in "$@"; do
+      case "$item" in
+        =*) printf '%s\n' "${item#=}" ;;
+        *) printf 'func %s(t *testing.T) { os.WriteFile("%s/go-%s", nil, 0o644); %s }\n' "${item%%|*}" "$RAN" "${item%%|*}" "${item#*|}" ;;
+      esac
+    done; } > "$path"
+}
+
+# _go_module <folder>: its go.mod, written here because a committed one would be
+# taken for a module of this repository.
+_go_module() {
+  mkdir -p "$TREE/$1"
+  printf 'module example.com/%s\n\ngo 1.21\n' "$1" > "$TREE/$1/go.mod"
+}
+
+# _go_project: a module below the top of the repository. Its package calc has a
+# plain test and one behind a build tag. A missing go fails the test.
+_go_project() {
+  command -v go >/dev/null || { echo 'the go command is needed for this test'; return 1; }
+  # One build cache for all tests of this run, outside of the checkout.
+  export GOCACHE="$BATS_RUN_TMPDIR/gocache"
+  _go_module api
+  _go_file api/calc/plain_test.go - 'TestPlain|'
+  _go_file api/calc/store_test.go '//go:build integration' 'TestStore|'
+  _go_config
+  _commit go
+}
+
+_go_config() { # _go_config [limit of tier 1] [limit of tier 2]
+  { printf 'project_path: tree\ntest_execution:\n'
+    printf '  tier_1:\n    placement: local\n    command: "bats tests && go test ./..."\n    timeout_seconds: %s\n' "${1:-120}"
+    printf '  tier_2:\n    placement: ci-pre-merge\n    command: "cd api && go test -tags=integration ./..."\n    timeout_seconds: %s\n' "${2:-900}"
+  } > "$CONFIG"
+}
+
+# _go_refuses <text>...: refused before anything ran.
+_go_refuses() {
+  _refuses "$@"
+  [ -z "$(ls "$RAN")" ] || { echo "something ran: $(ls "$RAN")"; return 1; }
+}
+
+# _go_shim <sh lines>: a go command that runs the lines first, then the real one.
+_go_shim() {
+  local real; real="$(command -v go)"
+  mkdir -p "$TEST_TMP/shim"
+  { printf '#!/usr/bin/env bash\n%s\n' "$1"; printf 'exec "%s" "$@"\n' "$real"; } > "$TEST_TMP/shim/go"
+  chmod +x "$TEST_TMP/shim/go"
+}
+
+_result() { grep -F '**Result:**' "$(_report)"; }
+
+# One line per listed Go file: path, part of the run, executed, skipped.
+_go_files() {
+  jq -r --arg t "$(cd "$TREE" && pwd -P)/" '[.suites[] | select(.name == "go") | .files[]
+    | "\(.file | ltrimstr($t)):\(.part_of_run):\(.pass_count + .fail_count):\(.skip_count)"] | sort | join(" ")' "$(_evidence)"
+}
+
+@test "check-merged: listed Go tests run from their own module with the tags of their build line" {
+  _go_project
+  _go_module tools
+  _go_file tools/lint/lint_test.go - 'TestLint|'
+  # Not listed, in the same package: it must not run.
+  _go_file api/calc/other_test.go - 'TestOther|t.Fatal("not listed")'
+  _commit modules
+  _story '- `tests/listed.bats`' '- `api/calc/plain_test.go`' '- `api/calc/store_test.go`' '- `tools/lint/lint_test.go`'
+  _check
+  _exit_is 0
+  [ -e "$RAN/go-TestPlain" ]
+  [ -e "$RAN/go-TestStore" ]
+  [ -e "$RAN/go-TestLint" ]
+  [ ! -e "$RAN/go-TestOther" ]
+  [ "$(jq -r '[.suites[] | "\(.name):\(.pass_count):\(.exit_code)"] | sort | join(" ")' "$(_evidence)")" = 'bats:1:0 go:3:0' ]
+  [ "$(_go_files)" = 'api/calc/plain_test.go:true:1:0 api/calc/store_test.go:true:1:0 tools/lint/lint_test.go:true:1:0' ]
+  # Module folder, tags and time limit of every run.
+  [ "$(jq -c '[.suites[] | select(.name == "go") | .files[] | [.module_folder, .build_tags, .time_limit_seconds > 110, .time_limit_seconds > 800]] | sort' "$(_evidence)")" \
+    = '[["api",[],true,false],["api",["integration"],true,true],["tools",[],true,false]]' ]
+  grep -F 'api/calc/store_test.go' "$(_report)" | grep -F 'module api' | grep -F 'tags integration' | grep -qF 'time limit'
+  _gate PASSED
+  _exit_is 0
+}
+
+@test "go: plain go test leaves a tagged file out and ends with 0" {
+  _go_project
+  _go_file api/calc/store_test.go '//go:build integration' 'TestStore|t.Fatal("broken")'
+  cd "$TREE/api"
+  run go test -v ./calc
+  _exit_is 0
+  [[ "$output" == *TestPlain* ]]
+  [[ "$output" != *TestStore* ]]
+  run go test -v -tags=integration ./calc
+  _exit_is 1
+}
+
+@test "check-merged: a failing Go test behind a build tag is run and reported as failed" {
+  _go_project
+  _go_file api/calc/store_test.go '//go:build integration' 'TestStore|t.Fatal("broken")'
+  _commit red
+  _story '- `api/calc/plain_test.go`' '- `api/calc/store_test.go`'
+  _check
+  _exit_is 2
+  grep -qE '^not ok .*TestStore' "$(_report)"
+  _not_eligible
+}
+
+@test "check-merged: without the tag in the go command the left-out file is named and nothing passes" {
+  _go_project
+  _story '- `api/calc/plain_test.go`' '- `api/calc/store_test.go`'
+  _go_shim 'if [ "$1" = test ]; then for a in "$@"; do shift; case "$a" in -tags=*) ;; *) set -- "$@" "$a" ;; esac; done; fi'
+  PATH="$TEST_TMP/shim:$PATH" _check
+  _exit_is 3
+  [ ! -e "$RAN/go-TestStore" ]
+  [[ "$(_result)" == *'api/calc/store_test.go'*'not part of the run'* ]]
+  [ "$(_go_files)" = 'api/calc/plain_test.go:true:1:0 api/calc/store_test.go:false:0:0' ]
+  _not_eligible
+}
+
+@test "check-merged: a package reported as ok without an entry for the listed file is no proof" {
+  _go_project
+  _story '- `api/calc/plain_test.go`' '- `api/calc/store_test.go`'
+  _go_shim 'case "$*" in test*TestStore*)
+    printf "%s\n" "{\"Action\":\"run\",\"Package\":\"p\",\"Test\":\"TestPlain\"}" "{\"Action\":\"pass\",\"Package\":\"p\",\"Test\":\"TestPlain\"}" \
+      "{\"Action\":\"output\",\"Package\":\"p\",\"Output\":\"ok  p 0.1s TestStore\\n\"}" "{\"Action\":\"pass\",\"Package\":\"p\"}"; exit 0 ;; esac'
+  PATH="$TEST_TMP/shim:$PATH" _check
+  _exit_is 3
+  [[ "$(_result)" == *'api/calc/store_test.go'*'not part of the run'* ]]
+  _not_eligible
+}
+
+@test "check-merged: a Go file that this host cannot compile is refused by name before anything runs" {
+  _go_project
+  local other=windows; [ "$(go env GOHOSTOS)" != windows ] || other=linux
+  _go_file api/calc/host_test.go "//go:build $other && integration" 'TestHost|'
+  _go_file "api/calc/name_${other}_test.go" - 'TestName|'
+  _go_file api/calc/never_test.go '//go:build ignore' 'TestNever|'
+  _go_file api/calc/cgo_test.go '//go:build cgo' 'TestCgo|'
+  _go_file loose/loose_test.go - 'TestLoose|'
+  _commit host
+  _story '- `tests/listed.bats`' '- `api/calc/plain_test.go`' '- `api/calc/host_test.go`'
+  _go_refuses 'api/calc/host_test.go' "//go:build $other && integration" 'cannot be met on this host'
+  _story '- `api/calc/plain_test.go`' "- \`api/calc/name_${other}_test.go\`"
+  _go_refuses "api/calc/name_${other}_test.go" 'its file name'
+  _story '- `api/calc/plain_test.go`' '- `api/calc/never_test.go`'
+  _go_refuses 'api/calc/never_test.go' '//go:build ignore'
+  _story '- `api/calc/plain_test.go`' '- `api/calc/cgo_test.go`'
+  CGO_ENABLED=0 _go_refuses 'api/calc/cgo_test.go' '//go:build cgo'
+  _story '- `api/calc/plain_test.go`' '- `loose/loose_test.go`'
+  _go_refuses 'loose/loose_test.go' 'no go.mod above it'
+}
+
+@test "check-merged: build lines of every form get the tags they need, contradicting ones in separate runs" {
+  _go_project
+  _go_file api/calc/not_test.go '//go:build !integration' 'TestNot|'
+  _go_file api/calc/or_test.go '//go:build (e2e || integration) && !slow' 'TestOr|'
+  _go_file api/calc/and_test.go '//go:build e2e && slow && go1.18' 'TestAnd|'
+  _go_module old
+  printf 'module example.com/old\n\ngo 1.16\n' > "$TREE/old/go.mod"
+  _go_file old/calc/old_test.go '// +build e2e,!slow' 'TestOld|'
+  _commit forms
+  _story '- `api/calc/store_test.go`' '- `api/calc/not_test.go`' '- `api/calc/or_test.go`' '- `api/calc/and_test.go`' '- `old/calc/old_test.go`'
+  _check
+  _exit_is 0
+  # For "e2e || integration" the tag that a tier names is taken.
+  [ "$(jq -Sc '[.suites[0].files[] | {(.file | split("/") | last): .build_tags}] | add' "$(_evidence)")" \
+    = '{"and_test.go":["e2e","slow"],"not_test.go":[],"old_test.go":["e2e"],"or_test.go":["integration"],"store_test.go":["integration"]}' ]
+  [ "$(jq '.suites[0].pass_count' "$(_evidence)")" = 5 ]
+}
+
+@test "check-merged: a Go build line with too many tags to try is refused by name" {
+  _go_project
+  _go_file api/calc/many_test.go '//go:build a1 && a2 && a3 && a4 && a5 && a6 && a7' 'TestMany|'
+  _commit many
+  _story '- `api/calc/plain_test.go`' '- `api/calc/many_test.go`'
+  _go_refuses 'api/calc/many_test.go' 'more than 6 tags' 'verdict=UNVERIFIED'
+}
+
+@test "check-merged: a listed Go helper file is part of the run it was compiled into, and refused alone" {
+  _go_project
+  _go_file api/calc/helper_test.go '//go:build integration' '=func help(t *testing.T) { t.Helper() }'
+  _go_file api/calc/store_test.go '//go:build integration' 'TestStore|help(t)'
+  _commit helper
+  _story '- `api/calc/helper_test.go`' '- `api/calc/store_test.go`'
+  _check
+  _exit_is 0
+  [ "$(_go_files)" = 'api/calc/helper_test.go:true:0:0 api/calc/store_test.go:true:1:0' ]
+  _gate PASSED
+  _exit_is 0
+  mv "$RAN" "$TEST_TMP/ran-before"; mkdir "$RAN"
+  _story '- `api/calc/helper_test.go`' '- `api/calc/plain_test.go`'
+  _go_refuses 'api/calc/helper_test.go' 'holds no test' 'list a test file of its package'
+}
+
+@test "check-merged: a Go test that skips itself for want of a container stops the pass, another skip is listed" {
+  _go_project
+  local text
+  for text in 'Docker is not running' 'postgres: connection refused' 'STORE_DSN not set' 'testcontainers: no provider'; do
+    _go_file api/calc/store_test.go '//go:build integration' 'TestStore|' "TestSkips|t.Skip(\"$text\")"
+    _commit skip
+    _story '- `api/calc/store_test.go`'
+    _check
+    _exit_is 3
+    [[ "$(_result)" == *'TestSkips'*"$text"*'api/calc/store_test.go'*'start the service'*'UNVERIFIED'* ]] || { _result; return 1; }
+    _not_eligible
+  done
+  _go_file api/calc/store_test.go '//go:build integration' 'TestStore|' 'TestSkips|t.SkipNow()'
+  _commit silent
+  _check
+  _exit_is 3
+  [[ "$(_result)" == *'TestSkips'*'no text'* ]]
+  # The evidence says it once.
+  [ "$(jq '[.diagnostics[] | select(contains("TestSkips"))] | length' "$(_evidence)")" = 1 ]
+  _go_file api/calc/store_test.go '//go:build integration' 'TestStore|' 'TestSkips|t.Skip("rounding is not decided yet")'
+  _commit other
+  _check
+  _exit_is 0
+  grep -F 'TestSkips' "$(_report)" | grep -qF 'rounding is not decided yet'
+  _gate PASSED
+  _exit_is 0
+}
+
+@test "check-merged: a Go test whose subtests were all skipped is not an executed test" {
+  _go_project
+  _go_file api/calc/plain_test.go - 'TestPlain|t.Run("one", func(t *testing.T) { t.Skip("later") })'
+  _commit subtests
+  _story '- `api/calc/plain_test.go`'
+  _check
+  _exit_is 3
+  [ "$(_go_files)" = 'api/calc/plain_test.go:true:0:1' ]
+  [[ "$(_result)" == *'all its tests were skipped'* ]]
+  _not_eligible
+}
+
+@test "check-merged: a vitest test that skips itself in the run stops the pass, a skip written into the file does not" {
+  _js_project
+  local line
+  for line in '' "it.skipIf(!process.env.DB)('later', () => {})" "(process.env.DB ? it : it.skip)('later', () => {})" "// it.skip('later')"; do
+    _js_file web/src/add.test.ts 'pass adds' '=// skip later' "=$line"
+    _commit "skip $line"
+    _check
+    _exit_is 3
+    [[ "$(_result)" == *'later'*'web/src/add.test.ts'*'start the service'*'UNVERIFIED'* ]] || { _result; return 1; }
+    _not_eligible
+  done
+  for line in "  it.skip('later', () => {})" "describe.skip('x', () => {" "test.concurrent.skip.each([1])('later', () => {})" "it.todo('later')" "xit('later', () => {})"; do
+    _js_file web/src/add.test.ts 'pass adds' '=// skip later' "=$line"
+    _commit "written $line"
+    _check
+    _exit_is 0
+    grep -qF 'web/src/add.test.ts: later (skip:' "$(_report)"
+  done
+}
+
+@test "check-merged: a Go run at the time limit ends with its child process, before the limit of go itself" {
+  _go_project
+  _go_file api/calc/store_test.go '//go:build integration' \
+    "TestStore|c := exec.Command(\"sh\", \"-c\", \"trap '' TERM; echo \$\$ > $RAN/child.pid; for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do sleep 1; done\"); c.Run()"
+  _go_file api/calc/zlast_test.go '//go:build integration' 'TestLast|'
+  _commit hang
+  _go_config 120 8
+  _story '- `api/calc/plain_test.go`' '- `api/calc/store_test.go`' '- `api/calc/zlast_test.go`'
+  _check
+  _exit_is 3
+  local child
+  child="$(cat "$RAN/child.pid")"
+  [ -n "$child" ]
+  if kill -0 "$child" 2>/dev/null; then kill -9 "$child"; echo 'the child process was still there'; return 1; fi
+  [[ "$(_result)" == *'time limit reached'*'go'*'8 seconds'*'test_execution.tier_2.timeout_seconds'* ]]
+  [[ "$(_result)" == *'not finished: api/calc/store_test.go, api/calc/zlast_test.go'* ]]
+  [[ "$(_result)" != *'failed'* ]]
+  [ ! -e "$RAN/go-TestLast" ]
+  _not_eligible
+}
+
+@test "check-merged: the time limit of the project is passed on to go test" {
+  _go_project
+  _go_file api/calc/store_test.go '//go:build integration' \
+    "TestStore|os.WriteFile(\"$RAN/limit\", []byte(flag.Lookup(\"test.timeout\").Value.String()), 0o644)"
+  _commit limit
+  _story '- `api/calc/store_test.go`'
+  _check
+  _exit_is 0
+  # Tier 2 names the tag: 900 seconds and a little more, not the 10 minutes of go.
+  [[ "$(cat "$RAN/limit")" == 15m* ]] || { cat "$RAN/limit"; return 1; }
+}
+
+@test "check-merged: Go files of different tiers do not share one time limit" {
+  _go_project
+  _go_file api/calc/store_test.go '//go:build integration' 'TestStore|time.Sleep(4 * time.Second)'
+  _commit slow
+  # Fill the build cache, so that the short limit is not used up by compiling.
+  (cd "$TREE/api" && go test -run '^$' ./calc && go test -run '^$' -tags=integration ./calc)
+  _go_config 3 60
+  _story '- `api/calc/plain_test.go`' '- `api/calc/store_test.go`'
+  _check
+  _exit_is 0
+  jq -e '.suites | length == 1' "$(_evidence)"
+}
+
+@test "check-merged: a missing Go module is refused, nothing is downloaded and go.mod stays as it is" {
+  _go_project
+  _go_file api/calc/dep_test.go - 'TestDep|'
+  sed 's|"flag"|"flag"; _ "example.invalid/dep"|' "$TREE/api/calc/dep_test.go" > "$TEST_TMP/dep"
+  cp "$TEST_TMP/dep" "$TREE/api/calc/dep_test.go"
+  _commit dep
+  _story '- `api/calc/dep_test.go`'
+  _tree_state > "$TEST_TMP/before"
+  # Not even when the user lets go change go.mod on its own.
+  GOFLAGS=-mod=mod GOPROXY=direct _go_refuses 'api/calc/dep_test.go' 'example.invalid/dep' 'go mod download'
+  _tree_state > "$TEST_TMP/after"
+  cmp "$TEST_TMP/before" "$TEST_TMP/after"
+}
+
+@test "check-merged: vendored packages and a go.work of the checkout are used, a go.work above it is not" {
+  _go_project
+  _go_module lib
+  mkdir -p "$TREE/lib/sum" "$TREE/api/vendor/example.com/dep"
+  printf 'package sum\n\nfunc Two() int { return 2 }\n' > "$TREE/lib/sum/sum.go"
+  _go_file api/calc/work_test.go - 'TestWork|if sum.Two() != 2 { t.Fatal() }'
+  sed 's|"flag"|"example.com/lib/sum"; "flag"|' "$TREE/api/calc/work_test.go" > "$TEST_TMP/work"
+  cp "$TEST_TMP/work" "$TREE/api/calc/work_test.go"
+  mv "$TREE/api/vendor" "$TEST_TMP/vendor"
+  _commit work
+  printf 'go 1.21\n\nuse (\n\t./tree/api\n\t./tree/lib\n)\n' > "$TEST_TMP/go.work"
+  _story '- `api/calc/work_test.go`'
+  _go_refuses 'api/calc/work_test.go' 'example.com/lib/sum'
+  printf 'go 1.21\n\nuse (\n\t./api\n\t./lib\n)\n' > "$TREE/go.work"
+  _commit go-work
+  _check
+  _exit_is 0
+  mv "$TREE/go.work" "$TEST_TMP/used.work"
+  mkdir -p "$TREE/api/vendor/example.com/lib/sum"
+  cp "$TREE/lib/sum/sum.go" "$TREE/api/vendor/example.com/lib/sum/"
+  printf '\nrequire example.com/lib v1.0.0\n' >> "$TREE/api/go.mod"
+  printf '# example.com/lib v1.0.0\n## explicit; go 1.21\nexample.com/lib/sum\n' > "$TREE/api/vendor/modules.txt"
+  _commit vendor
+  _check
+  _exit_is 0
+}
+
+@test "check-merged: a Go package that does not compile, or a test that panics, fails the check" {
+  _go_project
+  _go_file api/calc/store_test.go '//go:build integration' 'TestStore|nope()'
+  _commit build
+  _story '- `api/calc/plain_test.go`' '- `api/calc/store_test.go`'
+  _check
+  _exit_is 2
+  grep -E '^not ok .*could not be built' "$(_report)" | grep -qF 'undefined: nope'
+  _not_eligible
+  _go_file api/calc/store_test.go '//go:build integration' 'TestStore|panic("boom")' 'TestAfter|'
+  _commit panic
+  _check
+  _exit_is 2
+  grep -qE '^not ok .*TestStore' "$(_report)"
+  _not_eligible
+}
+
+@test "check-merged: a TestMain that ends without running the tests is not a pass" {
+  _go_project
+  _go_file api/calc/main_test.go - '=func TestMain(m *testing.M) { os.Exit(0) }'
+  _commit main
+  _story '- `api/calc/plain_test.go`'
+  _check
+  _exit_is 3
+  [[ "$(_result)" == *'api/calc/plain_test.go'*'not part of the run'* ]]
+  _not_eligible
+}
+
+@test "check-merged: Go test names come from code, not from comments or texts" {
+  _go_project
+  _go_file api/calc/names_test.go - '=/*' '=func TestInComment(t *testing.T) {' '=*/' \
+    '=var text = `' '=func TestInText(t *testing.T) {' '=`' '=func Testify() string { return text + "/*" }' 'Test_real|Testify()' \
+    '=func FuzzSeed(f *testing.F) { f.Add(1); f.Fuzz(func(t *testing.T, n int) {}) }' \
+    '=func ExampleTestify() {}' '=func BenchmarkIt(b *testing.B) { b.Fatal("benchmarks do not run") }'
+  _commit names
+  _story '- `api/calc/names_test.go`'
+  _check
+  _exit_is 0
+  # The real test and the seed of the fuzz test; an example without output does not run.
+  [ "$(_go_files)" = 'api/calc/names_test.go:true:2:0' ]
+}
+
+@test "check-merged: a Go test name that two files of the package share is no proof" {
+  _go_project
+  GO_PACKAGE=calc_test _go_file api/calc/outer_test.go - 'TestPlain|'
+  _commit twice
+  _story '- `api/calc/plain_test.go`'
+  _check
+  _exit_is 3
+  [[ "$output" == *'more than one result for TestPlain'* ]]
+  _not_eligible
+}
+
+@test "check-merged: a Go file with only benchmarks is not a pass and says why" {
+  _go_project
+  _go_file api/calc/bench_test.go - '=func BenchmarkIt(b *testing.B) {}'
+  _commit bench
+  _story '- `api/calc/bench_test.go`'
+  _go_refuses 'api/calc/bench_test.go' 'holds no test' 'benchmarks do not count'
+}
+
+@test "check-merged: a missing go command and a file name that fits two modules are refused" {
+  _go_project
+  _go_module tools
+  _go_file tools/calc/plain_test.go - 'TestPlain|'
+  _commit two
+  _story '- `plain_test.go`'
+  _go_refuses 'plain_test.go'
+  _story '- `api/calc/plain_test.go`'
+  _path_without go
+  PATH="$TEST_TMP/path" BATS_SAVED_PATH="$TEST_TMP/path" _go_refuses 'api/calc/plain_test.go' 'go is not installed'
+}
+
+@test "check-merged: the evidence of a Go run uses only fields the schema declares" {
+  _go_project
+  _go_file api/calc/helper_test.go - '=func help() {}'
+  _commit helper
+  _story '- `api/calc/plain_test.go`' '- `api/calc/helper_test.go`'
+  _check
+  _exit_is 0
+  jq -e --slurpfile s "$SCRIPTS_DIR/../schemas/execution-evidence.schema.json" '$s[0].properties.suites.items.properties.files.items.properties as $p
+    | all(.suites[].files[]; (keys - ($p | keys)) == [] and has("module_folder") and has("build_tags") and has("time_limit_seconds"))' "$(_evidence)"
+}
+
+@test "runner: --pick-runner names the module folder and the time limit of a Go file" {
+  _go_project
+  _pick api/calc/plain_test.go
+  _exit_is 0
+  [ "$output" = "$(printf 'go\tapi\t120\ttest_execution.tier_1.command')" ]
+  # The tier whose command names the tag gives the limit.
+  _pick api/calc/store_test.go
+  _exit_is 0
+  [ "$output" = "$(printf 'go\tapi\t900\ttest_execution.tier_1.command')" ]
+}
+
+@test "runner: a Go file is found through a link to the code tree, with and without a go.work" {
+  _go_project
+  ln -s "$TREE" "$TEST_TMP/link"
+  _pick api/calc/store_test.go "$TEST_TMP/link"
+  _exit_is 0
+  printf 'go 1.21\n\nuse ./api\n' > "$TREE/go.work"
+  _pick api/calc/store_test.go "$TEST_TMP/link"
+  _exit_is 0
+  [ "$output" = "$(printf 'go\tapi\t900\ttest_execution.tier_1.command')" ]
+}
+
 # ---------- documentation ----------
 
 @test "docs: the skill and the command page describe the mode and the commit rule" {
@@ -1105,5 +1560,7 @@ _stopped_at_limit() {
     grep -F 'Time limit of the check.' "$doc" | grep -F 'timeout_seconds' | grep -F '300' | grep -qF 'container'
     grep -F 'Files of an unknown kind.' "$doc" | grep -F '_test' | grep -qF 'note'
     grep -F 'Tried with real programs.' "$doc" | grep -F 'vitest 2.1.9' | grep -qF 'jest'
+    grep -F 'Go tests.' "$doc" | grep -F 'go.mod' | grep -F 'build' | grep -F 'go mod download' | grep -qF 'Benchmarks'
+    grep -F 'Skipped tests.' "$doc" | grep -F '.skip' | grep -F 'container' | grep -qF 'UNVERIFIED'
   done
 }
