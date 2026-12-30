@@ -1180,11 +1180,12 @@ EOF
   done
 }
 
-@test "qa run: a name in a remark is never refused, and an entry behind a few words is" {
+@test "qa run: the first path of a line is an entry, and a missing name in a remark behind it is not refused" {
   _py_project
   _config_js 'bats tests/' '  - {name: py, language: python, paths: ["**"], test_cmd: "pytest"}'
   local line
-  for line in '- `src/calc.py`: replaces the old run_tests.py script' '- `src/calc.py`: replaces `test_login.py`' '- Replaces the old run_tests.py script'; do
+  for line in '- `src/calc.py`: replaces the old run_tests.py script' '- `src/calc.py`: replaces `test_login.py`' \
+    '- src/calc.py replaces the old run_tests.py' '- calc.py replaces the old run_tests.py' '| src/calc.py | replaces the old run_tests.py |' $'- `src/calc.py`\n  replaces the old run_tests.py script' $'- `src/calc.py`:\n\n  it replaces the old run_tests.py'; do
     _story '- `tests/listed.bats`' "$line"
     _qa_passes || { echo "$line"; return 1; }
     _qa_is 'any(.diagnostics[]; test("(run_tests|test_login).py \\(in a remark, not found\\)"))' || { echo "$line"; return 1; }
@@ -1199,7 +1200,10 @@ EOF
   rm -f "$RAN"/*
   _story '- `tests/listed.bats`' '- `src/calc.py`: called by `scripts/run_tests.py`' '- `scripts/run_tests.py`'
   _qa_refuses scripts/run_tests.py 'pytest cannot be asked'
-  for line in '- Added new test `tests/test_gone.py`' '- New: tests/test_gone.py' '- `src/calc.py`, `app/gone/tests.py`'; do
+  for line in '- Added new test `tests/test_gone.py`' '- Added new test tests/test_gone.py' '- New: tests/test_gone.py' \
+    '- `src/calc.py`, `app/gone/tests.py`' '- A Node.js and new/old test tests/test_gone.py' '- Replaces the old run_tests.py script' \
+    '| the new test tests/test_gone.py |' $'- `src/calc.py`\n- the new test tests/test_gone.py' $'- `src/calc.py`\n  tests/test_gone.py' \
+    $'- `src/calc.py`\n\nNew test tests/test_gone.py'; do
     rm -f "$RAN"/*
     _story '- `tests/listed.bats`' "$line"
     _qa_refuses 'not found in the reviewed commit' || { echo "$line"; return 1; }

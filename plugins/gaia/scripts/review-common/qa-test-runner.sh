@@ -910,8 +910,9 @@ run_bridge() {
 #   PATH<tab>e|r<tab>path  a path or a bare file name
 #   SPAN<tab>e|r<tab>text  a backticked text with spaces: a name or a command
 #   GLOB<tab>e|r<tab>text  a pattern with "*"; "e" when it is the entry itself,
-#                          "r" when it stands in a remark. A first name in backticks
-#                          is an entry, also behind words such as "Added new test"
+#                          "r" when it stands in a remark. For other endings than
+#                          .bats the first path of a line is always an entry, unless
+#                          the line goes on with the text of the entry above it
 #   WORD                   the ending alone, such as the word ".bats"
 #   NONE                   the story has no File List section
 # Every line of the section counts, in any form: bullet, checkbox, arrow, table
@@ -936,6 +937,12 @@ _listed_mentions() {
       if (tolower(s) ~ /^(new|added|modified|changed|updated|edited|created|deleted|removed|tests?)$/) return "e"
       return "r"
     }
+    function role() { return E != ".bats" && !named ? "e" : entry(before) }
+    # Does this word name a path? "Node.js" and "new/old" in a sentence do not.
+    function is_path(w, code) {
+      if (code) return w ~ /[.\/]/
+      return w ~ /[A-Za-z0-9_-]\.[A-Za-z][A-Za-z0-9]*([^A-Za-z0-9.\/]|$)/ && (w ~ /\/.*\./ || before !~ /[A-Za-z]/)
+    }
     # The part of s behind its last bracket without a partner, so that
     # "[tests/x.bats" names tests/x.bats and "a[1].bats" stays whole.
     function unbracket(s,    i, c, depth, open, cut) {
@@ -950,10 +957,10 @@ _listed_mentions() {
     # One mention: base ends with E, after is the text behind it.
     function mention(base, after, word, code, alone,    k, tail, lead, flag) {
       gsub(/\001/, ",", base); sub(/\002\.py$/, "", base)
-      flag = (code && before !~ /[A-Za-z0-9_]\.[A-Za-z]/) ? "e" : entry(before)
+      flag = role()
       if (index(base, "*") > 0) {
         tail = base; sub(/^.*\*/, "", tail)
-        if (code || tail == E) { print "GLOB\t" entry(before) "\t" base; return }
+        if (code || tail == E) { print "GLOB\t" flag "\t" base; return }
         # Outside backticks "*" can also be bold or italic text.
         lead = base; sub(/\*.*$/, "", lead)
         if (lead ~ /[A-Za-z0-9_.\/-]$/ || (after !~ /^[._-]*\*/ && index(tail, "/") == 0)) {
@@ -999,6 +1006,7 @@ _listed_mentions() {
             }
           }
         }
+        if (is_path(w, code)) named = 1
         before = before " " w
         last = w
       }
@@ -1013,9 +1021,16 @@ _listed_mentions() {
       match($0, /#+/); h = RLENGTH
       if (lvl > 0 && h <= lvl && RSTART == 1) lvl = 0
       if (lvl == 0 && tolower($0) ~ /file[ \t]+list/) { lvl = h; found = 1 }
+      item = 0
+    }
+    # Does this line go on with the text of a list item?
+    {
+      more = item && !fence && (!gap || /^[ \t]/) && !/^[ \t]*\|/ && !/^[ \t>]*([-*+]|[0-9]+[.)])[ \t]/
+      gap = /^[ \t]*$/
+      item = more || /^[ \t>]*([-*+]|[0-9]+[.)])[ \t]/
     }
     lvl > 0 && index($0, E) > 0 {
-      rest = $0; before = ""; last = ""
+      rest = $0; before = ""; last = ""; named = more
       sub(/^[ \t>]*([-*+]|[0-9]+[.)])?[ \t]*\[[ xX]\]/, "- ", rest)
       while ((i = index(rest, "`")) > 0) {
         mentions(substr(rest, 1, i - 1), 0)
@@ -1025,8 +1040,8 @@ _listed_mentions() {
         span = substr(rest, 1, j - 1)
         rest = substr(rest, j + 1)
         if (phrase(span)) {
-          print "SPAN\t" entry(before) "\t" span
-          before = before " " span; last = span
+          print "SPAN\t" role() "\t" span
+          before = before " " span; last = span; named = 1
         } else mentions(span, 1)
       }
       mentions(rest, 0)

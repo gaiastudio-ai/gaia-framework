@@ -813,7 +813,6 @@
 5	plugin-version-resolution.bats	1
 5	pr-body.bats	1
 5	promotion-chain-guard.bats	1
-5	qa-run-other-runners.bats	280
 5	quality-gates.bats	6
 5	resolve-publish-adapter.bats	1
 5	review-gate-proof-of-execution.bats	8
@@ -874,6 +873,7 @@
 1	qa-tests-map-integration-ref.bats	5
 1	qa-runner-direct-parity.bats	4
 1	ac-coverage-evidence.bats	10
+1	qa-run-other-runners.bats	280
 4	register-carry-gate.bats	6
 2	macos-bash32-job.bats	28
 6	ci-setup-docs-only.bats	16

@@ -30,7 +30,9 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
 - The evidence names listed Python files that define tests under another name or
   are not found, and listed folders whose tests did not run, also in a story with
   only `.bats` files. An entry such as `app/*.py` is named there too; beside Go,
-  vitest, jest or pytest tests it is refused.
+  vitest, jest or pytest tests it is refused. The first path of a line of the
+  File List is an entry; a missing file that only a remark behind it names is
+  noted, not refused.
 - A note says when `PYTEST_ADDOPTS` is set and not passed on, and the
   `--check-merged` report names tests that the settings of pytest leave out.
 
