@@ -172,6 +172,35 @@ _whole_project_tier() { # _whole_project_tier <tier command> [extra tier line]
   _qa_refuses more/deep/test_calc.py 'list the tests in the File List'
 }
 
+@test "qa run: a test or a source in a folder with a letter such as e-acute is found by name" {
+  _py_project
+  local folder other
+  folder="$(printf '\303\251')" other="$(printf 'b\303\251"c')"
+  mkdir -p "$TREE/src" "$TREE/$folder"
+  printf 'x\n' | tee "$TREE/src/calc.py" > "$TREE/$folder/only.py"
+  _py_file tests/test_calc.py 'pass test_calc'
+  _py_file "$folder/test_only.py" 'pass test_only'
+  _commit letters
+  # A red one beside a green one with the same name is not passed over.
+  _story '- `src/calc.py`'
+  local path
+  for path in "$folder/test_calc.py" "$other/test_calc.py"; do
+    _py_file "$path" 'fail test_other'
+    _commit red
+    _qa_refuses tests/test_calc.py "$path" 'list the tests in the File List' || return 1
+    git -C "$TREE" rm -q "$path"
+    _commit gone
+  done
+  # The same for a second source with the name.
+  printf 'x\n' > "$TREE/$folder/calc.py"
+  _commit source
+  _qa_refuses "$folder/calc.py" tests/test_calc.py 'list the tests in the File List'
+  # The only test of the source lies there: it runs.
+  _story "- \`$folder/only.py\`"
+  _qa_passes
+  _qa_is '[.suites[0].files[].file | sub(".*/"; "")] == ["test_only.py"]'
+}
+
 @test "qa run: a listed file of a fixture folder is not run, and named" {
   _js_project
   _whole_project_tier 'bats tests/'
@@ -926,8 +955,18 @@ EOF
   [[ "$output" == *"$note"$'\n'* || "$output" == *"$note" ]] || { echo "$output"; return 1; }
   _check; _exit_is 0
   [[ "$(_result)" == *'TESTS PASSED'* ]] || return 1
-  grep -F '**Note:**' "$(_report)" | grep -F "$note;" || { cat "$(_report)"; return 1; }
+  grep -F '**Note:**' "$(_report)" | grep -F "$note; a test needs a name that says so, such as test_add.py" || { cat "$(_report)"; return 1; }
+  ! grep -F 'add.test.ts' "$(_report)" || return 1
   [ ! -e "$RAN/py.log" ]
+  # The name that is proposed fits the kind of the files.
+  printf 'x\n' > "$TREE/tests/seed.ts"
+  _commit seed
+  _story '- `tests/listed.bats`' '- `tests/seed.ts`'
+  _check; _exit_is 0
+  grep -F '**Note:**' "$(_report)" | grep -F 'tests/seed.ts; a test needs a name that says so, such as add.test.ts' || { cat "$(_report)"; return 1; }
+  _story '- `tests/listed.bats`' '- `tests/check_login.py`' '- `tests/seed.ts`'
+  _check; _exit_is 0
+  grep -F '**Note:**' "$(_report)" | grep -F 'such as test_add.py or add.test.ts' || { cat "$(_report)"; return 1; }
 }
 
 @test "pytest: a usage error while the tests are collected is no answer" {

@@ -581,7 +581,8 @@ discover_other_tests() {
   local root="$1" src rel folder name stem files names file tests sources ending
   shift
   FOUND_TESTS="" FOUND_WHY=""
-  files="$(git -C "$root" ls-files -co --exclude-standard 2>/dev/null | grep -vE '(^|/)(node_modules|\.venv|venv)/')" || return 0
+  # -z: without it git writes a path with a letter outside ASCII, or a quote, in quotes.
+  files="$(git -C "$root" ls-files -z -co --exclude-standard 2>/dev/null | tr '\0' '\n' | grep -vE '(^|/)(node_modules|\.venv|venv)/')" || return 0
   for src in "$@"; do
     rel="$(_canonical_rel "${src#"$root"/}")" || continue
     name="${rel##*/}" folder="."
@@ -3993,7 +3994,11 @@ if [ -n "$FIXTURE_FILES" ]; then
   _DIAGNOSTICS="${_DIAGNOSTICS:+$_DIAGNOSTICS,}$(json_str "$_note")"
 fi
 if [ -n "$UNCLEAR_FILES" ]; then
-  _note="not run, because it is not clear whether they are tests: $UNCLEAR_FILES; a test needs a name that says so, such as add.test.ts"
+  _names=""
+  case "$UNCLEAR_FILES," in *.py,*) _names="test_add.py" ;; esac
+  # Another file than a Python one is named too.
+  ! printf '%s\n' "$UNCLEAR_FILES" | tr ',' '\n' | grep -v '\.py$' >/dev/null || _names="${_names:+$_names or }add.test.ts"
+  _note="not run, because it is not clear whether they are tests: $UNCLEAR_FILES; a test needs a name that says so, such as $_names"
   info "$_note"
   _DIAGNOSTICS="${_DIAGNOSTICS:+$_DIAGNOSTICS,}$(json_str "$_note")"
 fi
