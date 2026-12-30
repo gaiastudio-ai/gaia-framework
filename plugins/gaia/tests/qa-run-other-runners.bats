@@ -1230,6 +1230,52 @@ EOF
   _qa_passes
 }
 
+@test "qa run: a star as a bullet or in a line of stars is no pattern" {
+  _js_project
+  _go_project
+  _py_project
+  _go_file api/calc/other_test.go - 'TestOther|'
+  _js_file web/src/other.test.ts 'pass other'
+  _py_file app/test_other.py 'pass test_other'
+  _commit others
+  _config_js 'bats tests/' '  - {name: api, language: go, paths: ["api/**"], test_cmd: "cd api && go test ./..."}
+  - {name: web, language: typescript, paths: ["web/**"], test_cmd: "cd web && npx vitest run"}
+  - {name: py, language: python, paths: ["app/**", "tests/**"], test_cmd: "pytest"}'
+  local test lines
+  for test in api/calc/plain_test.go web/src/add.test.ts tests/test_sum.py tests/listed.bats; do
+    for lines in "* $test"$'\n+ `src/calc.sh`\n\n***\n' "+ \`$test\`"$'\n* src/calc.sh' "1. $test"$'\n2. `src/calc.sh`\n\n* * *\n\n- * src/x.sh'; do
+      _story "$lines"
+      _qa_passes || { echo "$lines"; return 1; }
+      _qa_is 'any(.diagnostics[]; contains("a pattern") or contains("names no single file")) | not' || { echo "$lines"; return 1; }
+    done
+  done
+  _story '* api/calc/plain_test.go' '***' '* src/calc.sh'
+  _check; _exit_is 0
+  # In backticks a star is an entry, and it hides tests that did not run.
+  rm -f "$RAN"/*
+  _story '- `tests/test_sum.py`' '- `*/*`'
+  _qa_refuses 'is a pattern'
+}
+
+@test "qa run: a folder with brackets in its name is named when a test there did not run" {
+  _py_project
+  _py_file 'app/[slug]/test_red.py' 'fail test_red'
+  _js_file 'web/app/[id]/page.test.tsx' 'fail page'
+  _commit brackets
+  _config_js 'bats tests/' '  - {name: py, language: python, paths: ["**"], test_cmd: "pytest"}'
+  local entry test
+  for entry in 'app/[slug]/' 'app/[slug]' 'app/[slug]/test_red' 'web/app/[id]/'; do
+    for test in tests/listed.bats tests/test_sum.py; do
+      _story "- \`$test\`" "- \`$entry\`"
+      _qa_passes || { echo "$entry"; return 1; }
+      jq -e --arg entry "${entry%/}" 'any(.diagnostics[]; startswith("not run, because the File List names no single file") and contains($entry))' "$(_qa_evidence)" || { echo "$test $entry"; return 1; }
+    done
+  done
+  rm -f "$RAN"/*
+  _story '- `tests/test_sum.py`' '- `app/[slug]/test_*`'
+  _qa_refuses 'app/[slug]/test_*' 'is a pattern'
+}
+
 @test "qa run: a shell file of a test folder is a helper: it is named and stops nothing" {
   _py_project
   local entry test

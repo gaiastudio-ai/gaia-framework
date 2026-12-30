@@ -990,7 +990,7 @@ _listed_mentions() {
             t = piece[j]; gsub(/\001/, ",", t); sub(/[.:]+$/, "", t)
             # Outside backticks "**" beside a letter is bold text.
             if (!code && t ~ /^[*]+[A-Za-z0-9]|[A-Za-z0-9][*][*]$/) gsub(/^[*]+|[*]+$/, "", t)
-            if (t != "" && (code || t ~ /\// || before !~ /[A-Za-z]/)) print "PATH\t" role() "\t" t
+            if (t != "" && (code || t !~ /^[*]+$/) && (code || t ~ /\// || before !~ /[A-Za-z]/)) print "PATH\t" role() "\t" t
           }
         } else if (index(w, E) > 0) {
           # The comma in "test_{a,b}.py" parts no names.
@@ -2827,7 +2827,7 @@ _find_hidden_tests() {
     name="$(_canonical_rel "$path")" || continue
     case "$path" in */) re='/.*$' ;; *) re='([.][^/]*|/.*)?$' ;; esac
     # The pattern as an expression, with and without the project folder in front.
-    re="$(printf '%s\n%s\n' "$name" "${name#"$_product_prefix"/}" | sed -e 's/[].+^$()|\\]/\\&/g' -e 's/?/[^\/]/g' \
+    re="$(printf '%s\n%s\n' "$name" "${name#"$_product_prefix"/}" | sed -e 's/[].+^$()|\\[]/\\&/g' -e 's/?/[^\/]/g' \
       -e $'s/\\*\\*\\/*/\001/g' -e 's/\*/[^\/]*/g' -e $'s/\001/.*/g' -e '/{/s/,/|/g' -e 's/{/(/g' -e 's/}/)/g' -e "s#.*#^&$re#")"
     while IFS= read -r file; do
       # A script such as run_tests.py that defines no test hides nothing.

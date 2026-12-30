@@ -20,8 +20,8 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
 - pytest is a known runner, also for `/gaia-test-automate --check-merged`. Simple
   forms of the command are followed (`pytest`, `python3 -m pytest`,
   `.venv/bin/pytest`, with folders and `-c`); every other form is refused with a
-  way out. Nothing is installed. The project's own call runs, with only the tests
-  of the listed file, so pytest itself decides about settings and collected files.
+  way out. pytest is not installed for you. The project's own call runs, with only
+  the tests of the listed file, so pytest itself decides about settings and collected files.
 - For a listed `tests.py`, `test.py` or Python file with `_test` or `.test`, or
   `_spec` or `.spec` at the end, in its name, pytest is asked whether it holds
   tests. When it cannot be asked or gives no answer, the local QA run stops
@@ -32,7 +32,11 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
   whose tests did not run, also in a story with only `.bats` files. An entry such
   as `app/*.py`, or `app/test_*` when it hides a test, is named there too; beside
   Go, vitest, jest or pytest tests the local QA run refuses it.
-  `--check-merged` refuses patterns of test names and only names `app/*.py`.
+  `--check-merged` refuses patterns of test names and only names `app/*.py`; like
+  the QA run it refuses `app/*` or `app/test_*` beside such tests when it hides one.
+  An entry can stay silent when a folder in it has a blank, a comma, a quote or a
+  round or curly bracket in its name, when `?` stands for a letter such as `ü`, or
+  when the folder lies outside the project folder.
   The first path of a line of the File List is an entry; a missing file that only
   a remark behind it names is noted, not refused.
 - A note says when `PYTEST_ADDOPTS` is set and not passed on, and the
