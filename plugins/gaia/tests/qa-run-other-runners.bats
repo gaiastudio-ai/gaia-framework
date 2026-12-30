@@ -97,12 +97,12 @@ _whole_project_tier() { # _whole_project_tier <tier command> [extra tier line]
   _qa_is '[.suites[].name] == ["tier_1"] and .diagnostics == [] and (.suites[0].files | length == 1)
     and (.suites[0].files[0] | has("part_of_run") | not)'
   [ ! -e "$RAN/alpha-extra" ]
-  # A program in a test folder that may be a test is no part of the evidence here.
+  # A program in a test folder that may be a test does not run, and the evidence says so.
   printf 'x\n' > "$TREE/tests/thing.sh"
   _commit thing
   _story '- `tests/listed.bats`' '- `tests/thing.sh`'
   _qa_passes
-  _qa_is '.diagnostics == []'
+  _qa_is '(.diagnostics | length) == 1 and (.diagnostics[0] | contains("not clear whether they are tests: tests/thing.sh"))'
   # A file that is on disk but not in the commit runs as before.
   _bats_file fresh "touch '$RAN/fresh'"
   _story '- `tests/listed.bats`' '- `tests/fresh.bats`'
@@ -211,7 +211,7 @@ _whole_project_tier() { # _whole_project_tier <tier command> [extra tier line]
   _commit fixtures
   _story '- `tests/listed.bats`' '- `tests/fixtures/app/test_app.py`' '- `web/fixture/a.test.ts`' '- `api/testdata/a_test.go`'
   _qa_passes
-  _qa_is '.diagnostics == [] and [.suites[].name] == ["tier_1"]'
+  _qa_is '(.diagnostics | length) == 1 and (.diagnostics[0] | contains("fixture folder") and contains("tests/fixtures/app/test_app.py")) and [.suites[].name] == ["tier_1"]'
   _story '- `web/src/add.test.ts`' '- `tests/fixtures/app/test_app.py`' '- `web/fixture/a.test.ts`' '- `api/testdata/a_test.go`'
   _qa_passes
   _qa_is 'any(.diagnostics[]; contains("fixture folder") and contains("tests/fixtures/app/test_app.py") and contains("web/fixture/a.test.ts") and contains("api/testdata/a_test.go"))'
@@ -898,7 +898,7 @@ EOF
   _qa_refuses tests/login_spec.py 'does not say whether it holds tests'
 }
 
-@test "pytest: check-merged refuses a file whose name can be a test when pytest cannot be asked, the qa run names it" {
+@test "pytest: check-merged refuses a file whose name can be a test when pytest cannot be asked" {
   _py_project
   local names='tests/login_spec.py app/login.spec.py app/tests.py app/test.py app/api_tests.py' path command
   for path in $names; do _py_file "$path" 'fail test_login'; done
@@ -925,12 +925,108 @@ EOF
   _story '- `tests/listed.bats`' '- `tests/login_spec.py`' '- `tests/fixtures/tests.py`'
   _check; _exit_is 0
   grep -F '**Note:**' "$(_report)" | grep -F 'not clear whether they are tests: tests/login_spec.py, tests/fixtures/tests.py;' || { cat "$(_report)"; return 1; }
-  # The local qa run goes on in every case, and says it.
-  _story '- `tests/listed.bats`' '- `app/tests.py`' '- `app/gone/tests.py`'
-  _config_js 'bats tests/'
+}
+
+@test "pytest: the qa run refuses a file whose name can be a test and whose text defines tests when pytest cannot be asked" {
+  _py_project
+  local path command
+  _py_file app/tests.py 'fail test_login'
+  _py_file app/api_tests.py '=async def test_login(): assert False'
+  _py_file app/login_spec.py '=class LoginChecks(unittest.TestCase): pass'
+  _py_file app/more_tests.py '=class LoginTests(Base): pass'
+  _py_file app/sums_spec.py '=from app.checks import *'
+  _py_file app/made_tests.py '=test_login = make("login")'
+  # It leads to a pipe: nobody can say what it holds.
+  mkfifo "$TEST_TMP/pipe"
+  ln -s "$TEST_TMP/pipe" "$TREE/app/test.py"
+  _commit names
+  _config_js 'bats tests/' '  - {name: py, language: python, paths: ["app/**"], test_cmd: "uv run pytest"}'
+  for path in app/tests.py app/api_tests.py app/login_spec.py app/more_tests.py app/sums_spec.py app/made_tests.py app/test.py; do
+    _story '- `tests/listed.bats`' "- \`$path\`"
+    _qa_refuses "$path" 'pytest cannot be asked' 'when it is no test' || { echo "$path"; return 1; }
+  done
+  # The other commands that are not followed, and none at all.
+  _story '- `tests/listed.bats`' '- `app/tests.py`'
+  for command in 'poetry run pytest' 'pytest -m unit' 'python manage.py test' ''; do
+    _config_js 'bats tests/' ${command:+"  - {name: py, language: python, paths: [\"app/**\"], test_cmd: \"$command\"}"}
+    _qa_refuses app/tests.py 'pytest cannot be asked' || { echo "$command"; return 1; }
+  done
+  # It does not exist.
+  _story '- `tests/listed.bats`' '- `app/gone/tests.py`'
+  _qa_refuses app/gone/tests.py 'not found in the reviewed commit' 'correct the path in the File List'
+}
+
+@test "pytest: a source whose name can be a test stops no qa run when pytest cannot be asked, and the evidence names it" {
+  _py_project
+  _py_file tools/open_spec.py '=# used by the tests of the latest build' '=import testtools' '=from tests.data import path' '=def open_spec(path): return path'
+  _py_file app/tests.py 'fail test_login'
+  _py_file app/test_broken.py '=import not_there'
+  _commit source
+  local command
+  # Not followed, no command, and a call that gives no answer.
+  for command in 'uv run pytest' '' 'pytest'; do
+    _config_js 'bats tests/' ${command:+"  - {name: py, language: python, paths: [\"app/**\", \"tools/**\"], test_cmd: \"$command\"}"}
+    _story '- `tests/listed.bats`' '- `tools/open_spec.py`'
+    _qa_passes || { echo "$command"; return 1; }
+    _qa_is '([.suites[].files[].file | sub(".*/"; "")] == ["listed.bats"])
+      and any(.diagnostics[]; contains("not clear whether they are tests: tools/open_spec.py"))' || { echo "$command"; return 1; }
+    # --check-merged takes only the answer of pytest and refuses the file still.
+    _check; _exit_is 3 || { echo "$command"; return 1; }
+  done
+  rm "$RAN/listed"
+  _story '- `tests/listed.bats`' '- `tools/open_spec.py`' '- `app/tests.py`'
+  _qa_refuses 'app/tests.py: the project' 'does not say whether it holds tests'
+  [[ "$output" != *open_spec.py* ]] || { echo "$output"; return 1; }
+  # Pytest answers, and does not take the file for a test: the evidence says it.
+  git -C "$TREE" rm -q app/test_broken.py
+  _commit answer
+  _story '- `tests/listed.bats`' '- `app/tests.py`'
+  _qa_passes
+  _qa_is 'any(.diagnostics[]; contains("not clear whether they are tests: app/tests.py"))'
+}
+
+@test "pytest: the check-merged report names the tests that the settings leave out" {
+  _py_project
+  _py_file tests/test_sum.py 'pass test_adds' '=@pytest.mark.slow' 'fail test_slow'
+  printf '[pytest]\naddopts = -m "not slow"\n' > "$TREE/pytest.ini"
+  _commit slow
+  _check; _exit_is 0
+  grep -F '**Note:**' "$(_report)" | grep -F "tests/test_sum.py" | grep -F 'leave out test_slow' || { cat "$(_report)"; return 1; }
+}
+
+@test "pytest: PYTEST_ADDOPTS of the caller is not passed on, and a note says so without its value" {
+  _py_project
+  local call
+  for call in _qa_passes _check; do
+    PYTEST_ADDOPTS='-k made_up_word' "$call"; _exit_is 0 || return 1
+    grep -q '|unset$' "$RAN/py.log" && ! grep -v '|unset$' "$RAN/py.log" || return 1
+    [[ "$output" != *made_up_word* ]] || return 1
+  done
+  _qa_is 'any(.diagnostics[]; contains("PYTEST_ADDOPTS")) and (tostring | contains("made_up_word") | not)'
+  grep -F '**Note:**' "$(_report)" | grep -F PYTEST_ADDOPTS || { cat "$(_report)"; return 1; }
+  ! grep -rF made_up_word "$OUT" || return 1
+  _qa_passes
+  _qa_is 'all(.diagnostics[]; contains("PYTEST_ADDOPTS") | not)'
+}
+
+@test "qa run: jest tests run on their own; a red one and a file of which all tests were skipped back no PASSED" {
+  _js_project
+  _js_runner jest web
+  _js_file web/src/red.test.ts 'pass one' 'fail breaks'
+  _js_file web/src/later.test.ts 'skip one' 'skip two'
+  _commit jest
+  _config_js 'pnpm test' '  - {name: web, language: typescript, paths: ["web/**"], test_cmd: "cd web && npx jest"}'
+  _story '- `web/src/add.test.ts`'
+  _qa_passes
+  _qa_is '[.suites[] | [.name, .exit_code, .pass_count, .fail_count, .skip_count]] == [["jest", 0, 2, 0, 1]]'
+  grep -q '^jest|' "$RAN/js.log" && ! grep '^vitest|' "$RAN/js.log" || return 1
+  _story '- `web/src/add.test.ts`' '- `web/src/red.test.ts`'
   _qa; _exit_is 0
-  [[ "$output" == *'not clear whether they are tests: app/tests.py, app/gone/tests.py'* ]] || { echo "$output"; return 1; }
-  _qa_gate PASSED; _exit_is 0
+  _qa_is '.suites[0].fail_count == 1 and .suites[0].exit_code != 0'
+  _qa_row_refused
+  _story '- `web/src/add.test.ts`' '- `web/src/later.test.ts`'
+  _qa; _exit_is 0
+  _qa_row_refused web/src/later.test.ts 'no executed test'
 }
 
 @test "pytest: a listed file of a test folder that defines tests under another name is named, and stops nothing" {
@@ -950,9 +1046,7 @@ EOF
     '- `tests/conftest.py`' '- `tests/login_helpers.py`' '- `tests/load.py`' '- `tests/pipe.py`'
   local note='not run, because it is not clear whether they are tests: tests/check_login.py, tests/check_case.py'
   _qa_passes
-  _qa_is '.diagnostics == []'
-  _qa; _exit_is 0
-  [[ "$output" == *"$note"$'\n'* || "$output" == *"$note" ]] || { echo "$output"; return 1; }
+  _qa_is ".diagnostics == [\"$note; a test needs a name that says so, such as test_add.py\"]"
   _check; _exit_is 0
   [[ "$(_result)" == *'TESTS PASSED'* ]] || return 1
   grep -F '**Note:**' "$(_report)" | grep -F "$note; a test needs a name that says so, such as test_add.py" || { cat "$(_report)"; return 1; }
@@ -1012,6 +1106,17 @@ EOF
       _story "$first" "- \`$path\`"
       _qa_row_refused "$path" 'no result in this evidence' || { echo "$first $path"; return 1; }
     done
+  done
+  # The same for a name that can be a test: the evidence has no result and no note for it.
+  _py_file app/tests.py 'fail test_l'
+  _py_file app/open_spec.py '=x = 1'
+  _commit asked
+  for first in '- `tests/listed.bats`' '- `api/calc/plain_test.go`'; do
+    _story "$first" '- `app/open_spec.py`'
+    _qa_passes || return 1
+    _story "$first" '- `app/open_spec.py`' '- `app/tests.py`'
+    _qa_row_refused app/tests.py 'no result in this evidence' || { echo "$first"; return 1; }
+    [[ "$output" != *open_spec.py* ]] || return 1
   done
   # A listed file that is not in the commit cannot be compared.
   _story '- `api/calc/plain_test.go`' '- `api/calc/gone_test.go`'

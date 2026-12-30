@@ -311,7 +311,7 @@ REPORT="$OUT_DIR/$STORY_KEY-$HEAD_SHA-check-merged-report$_cm_pass_suffix.md"
       printf '\n%s\n' "$_cm_pf_report"
     fi
   fi
-  _cm_notes="$(jq -r '.diagnostics[] | select(startswith("not run, because") or startswith("not run by this check") or startswith("passed over") or startswith("no stack of") or startswith("options of the project") or startswith("folder names without") or startswith("the go test command of") or startswith("build tags of"))' "$_cm_ran" 2>/dev/null)" || _cm_notes=""
+  _cm_notes="$(jq -r '.diagnostics[] | select(startswith("not run, because") or startswith("not run by this check") or startswith("passed over") or startswith("no stack of") or startswith("options of the project") or startswith("pytest: ") or startswith("folder names without") or startswith("the go test command of") or startswith("build tags of"))' "$_cm_ran" 2>/dev/null)" || _cm_notes=""
   [ -z "$_cm_notes" ] || printf '%s\n' "$_cm_notes" | awk '{ print "\n**Note:** " $0 }'
   if [ "$_cm_skipped" != "true" ]; then
     printf '\n## Command\n\n```\n%s\n```\n' "$(jq -r '.suites[].command' "$_cm_ran")"

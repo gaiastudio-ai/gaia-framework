@@ -1339,7 +1339,7 @@ _story_lists_other_tests() {
   awk '/^#+[ \t]/ { match($0, /^#+/)
       if (on && RLENGTH <= level) on = 0
       if (!on && /[Ff]ile [Ll]ist/) { on = 1; level = RLENGTH } }
-    on' "$1" | grep -E '_test\.(go|py)|(^|[^A-Za-z0-9_])test_[^/ ]*\.py|\.(test|spec)\.[cm]?[jt]sx?' >/dev/null
+    on' "$1" | grep -E '_test\.(go|py)|(^|[^A-Za-z0-9_])tests?\.py|_test[^/ ]*\.py|[._]spec\.py|(^|[^A-Za-z0-9_])test_[^/ ]*\.py|\.(test|spec)\.[cm]?[jt]sx?' >/dev/null
 }
 
 # Refuse a PASSED when a Go, vitest, jest or pytest file that the story lists now has no

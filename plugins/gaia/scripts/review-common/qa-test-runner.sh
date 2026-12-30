@@ -464,6 +464,8 @@ discover_story_tests() {
   local found=""
   local seen=""
   for src in "$@"; do
+    # Under required scope collect_other_tests decides about it; bats would read it as shell.
+    case "$REQUIRE_SCOPE:$src" in true:*_spec.py) continue ;; esac
     # If the path is already a test file, include it directly.
     case "$src" in
       *.bats|*.test.*|*_test.*|*_spec.*)
@@ -2713,18 +2715,26 @@ _pytest_command() {
   [ "$3" = "-" ] || printf ' %s' "$3"
 }
 
+# _defines_no_test FILE — true only when the text of this Python file can be read and holds
+# nothing that defines or brings in a test.
+_defines_no_test() {
+  [ -f "$1" ] && [ -r "$1" ] || return 1
+  LC_ALL=C grep -qE 'def[[:space:]]+test|class[[:space:]]+[A-Za-z0-9_]*Test|TestCase|^[[:space:]]*from[[:space:]].*[[:space:]]import[[:space:]]+([^#]*[^A-Za-z0-9_#])?([Tt]est|[*])|^[[:space:]]*[Tt]est[A-Za-z0-9_]*[[:space:]]*=' "$1"
+  [ $? -eq 1 ]
+}
+
 # ask_pytest PATHS — from which of these listed Python files, whose names can be a test,
-# does the project's pytest call collect tests? They become tests in OTHER_TESTS. Without a
-# call that can be used they stay unclear, and with --listed-tests-only the first one is refused.
-# When it is refused or the call gives no answer, this returns 1 with the reason in
-# OTHER_TESTS_ERROR.
+# does the project's pytest call collect tests? They become tests in OTHER_TESTS. When no
+# call can be used or the call gives no answer, this returns 1 with the reason in
+# OTHER_TESTS_ERROR; only without --listed-tests-only a file that surely defines no test
+# stays unclear instead.
 ask_pytest() {
-  local path plan="" call files result folder program words limit
+  local path plan="" call files result folder program words limit unknown
   PY_ASKED=$'\n'"$1"
   while IFS= read -r path; do
     [ -n "$path" ] || continue
     if ! pick_runner "$path"; then
-      [ "$LISTED_ONLY" = "true" ] || continue
+      [ "$LISTED_ONLY" = "true" ] || ! _defines_no_test "$path" || continue
       OTHER_TESTS_ERROR="listed file ${path#"$CODE_TREE"/} has a name that can be a test, and pytest cannot be asked about it: $PICK_WHY; when it is no test, give it another name, or record verdict=UNVERIFIED"
       return 1
     fi
@@ -2737,7 +2747,11 @@ ask_pytest() {
     result="$(mktemp 2>/dev/null || mktemp -t qareport)"
     IFS=$'\t' read -r folder program words limit <<<"$call"
     run_with_timeout "$(_pytest_command "$folder" "$program" "$words" "$files" "$result" --collect-only)" "$limit" </dev/null
-    [ "$(tail -n 1 "$result")" = "end" ] || OTHER_TESTS_ERROR="listed file $(TREE="$CODE_TREE" awk -v ORS= '{ print (NR > 1 ? ", " : "") substr($0, length(ENVIRON["TREE"]) + 2) }' <<<"$files"): the project's own pytest command does not say whether it holds tests; run it with --collect-only, repair what it reports, and run this check again"
+    unknown=""
+    [ "$(tail -n 1 "$result")" = "end" ] || while IFS= read -r path; do
+      [ "$LISTED_ONLY" = "false" ] && _defines_no_test "$path" || unknown="${unknown:+$unknown, }${path#"$CODE_TREE"/}"
+    done <<<"$files"
+    [ -z "$unknown" ] || OTHER_TESTS_ERROR="listed file $unknown: the project's own pytest command does not say whether it holds tests; run it with --collect-only, repair what it reports, and run this check again"
     while IFS= read -r path; do
       grep -qxF -- "holds $path" "$result" || continue
       OTHER_TESTS="$OTHER_TESTS$path"$'\n' PY_ASKED="$PY_ASKED$path"$'\n'
@@ -2852,7 +2866,7 @@ EOF
           case "$line" in REFUSED:*) OTHER_TESTS_ERROR="listed test ${line#REFUSED:}"; return 1 ;; esac
           OTHER_TESTS="$OTHER_TESTS$line"$'\n' ;;
         ask|unclear)
-          if [ "$LISTED_ONLY:$kind:${line%%:*}" = "true:ask:REFUSED" ] && ! _in_fixture_folder "$path"; then
+          if [ "$kind:${line%%:*}" = "ask:REFUSED" ] && ! _in_fixture_folder "$path"; then
             OTHER_TESTS_ERROR="listed test ${line#REFUSED:}"
             return 1
           fi
@@ -2863,7 +2877,11 @@ EOF
 $lines
 EOF
   done
-  [ -z "$maybe" ] || [ -z "$CODE_TREE" ] || [ "$UNPROVEN" = "true" ] || ask_pytest "$maybe"
+  if [ "$UNPROVEN" = "true" ]; then
+    OTHER_TESTS="$OTHER_TESTS$maybe"
+  elif [ -n "$maybe" ] && [ -n "$CODE_TREE" ]; then
+    ask_pytest "$maybe"
+  fi
 }
 
 # plan_runners PATHS — pick the runner of every file. RUNNER_PLAN gets one line
@@ -3325,7 +3343,9 @@ if [ "$UNPROVEN" = "true" ]; then
     while IFS= read -r _line; do
       [ -n "$_line" ] || continue
       _line="${_line#"$CODE_TREE"/}"
-      jq -e --arg file "$_line" '(.code_tree // "") as $tree | any(.suites[].files[]?; .file == $file or .file == "\($tree)/\($file)")' "$EVIDENCE_ARG" >/dev/null 2>&1 \
+      # A file whose name can be a test may be named in a note as not run instead.
+      jq -e --arg file "$_line" '(.code_tree // "") as $tree | any(.suites[].files[]?; .file == $file or .file == "\($tree)/\($file)")
+        or any(.diagnostics[]?; startswith("not run, because it is not clear") and (sub("^[^:]*: "; "") | split("; a test needs")[0] | split(", ") | index([$file])))' "$EVIDENCE_ARG" >/dev/null 2>&1 \
         || printf 'of %s (it has no result in this evidence; run the tests again)\n' "$_line"
     done <<<"$OTHER_TESTS"
   fi
@@ -3983,10 +4003,8 @@ if [ -n "$_unrun_found" ]; then
   _DIAGNOSTICS="${_DIAGNOSTICS:+$_DIAGNOSTICS,}$(json_str "$_note")"
 fi
 if [ "$LISTED_ONLY" = "false" ] && [ -z "$RUNNER_PLAN" ]; then
-  # A story with .bats files only: said here, and its evidence stays as it always was.
-  [ -z "$UNCLEAR_FILES" ] || info "not run, because it is not clear whether they are tests: $UNCLEAR_FILES"
-  [ -z "$FIXTURE_FILES" ] || info "not run, because they lie in a fixture folder: $FIXTURE_FILES"
-  UNCLEAR_FILES="" LISTED_PATTERNS="" FIXTURE_FILES=""
+  # A story with .bats files only: patterns in a remark have been said above.
+  LISTED_PATTERNS=""
 fi
 if [ -n "$FIXTURE_FILES" ]; then
   _note="not run, because they lie in a fixture folder and are no tests of the story: $FIXTURE_FILES"
@@ -4009,6 +4027,11 @@ if [ -n "${GO_LEFT_OUT:-}" ]; then
 fi
 if [ -n "${PY_LEFT_OUT:-}" ]; then
   _note="options of the project's pytest command that this check does not pass on: $(printf '%s' "$PY_LEFT_OUT" | sort -u | awk '{ printf "%s%s", (NR > 1 ? ", " : ""), $0 }'); the result says nothing about what they change"
+  info "$_note"
+  _DIAGNOSTICS="${_DIAGNOSTICS:+$_DIAGNOSTICS,}$(json_str "$_note")"
+fi
+if [ -n "${PY_PLAN:-}" ] && [ -n "${PYTEST_ADDOPTS:-}" ]; then
+  _note="pytest: PYTEST_ADDOPTS is set in the environment and is not passed on; the result says nothing about what it changes"
   info "$_note"
   _DIAGNOSTICS="${_DIAGNOSTICS:+$_DIAGNOSTICS,}$(json_str "$_note")"
 fi
