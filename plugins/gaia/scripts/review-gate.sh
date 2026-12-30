@@ -1332,14 +1332,22 @@ _assert_evidence_ran_tests() {
     || die "proof-of-execution: refusing PASSED verdict for '$gate' — the execution evidence reports no executed test in a required suite. Run the tests and re-capture evidence, or record verdict=UNVERIFIED."
 }
 
-# Does the File List of a story name a Go, Python, TypeScript or JavaScript test file?
-# Needs no jq.
-# Usage: _story_lists_other_tests <story file>
-_story_lists_other_tests() {
-  awk '/^#+[ \t]/ { match($0, /^#+/)
-      if (on && RLENGTH <= level) on = 0
-      if (!on && /[Ff]ile [Ll]ist/) { on = 1; level = RLENGTH } }
-    on' "$1" | grep -E '_test\.(go|py)|(^|[^A-Za-z0-9_])tests?\.py|_test[^/ ]*\.py|[._]spec\.py|(^|[^A-Za-z0-9_])test_[^/ ]*\.py|\.(test|spec)\.[cm]?[jt]sx?' >/dev/null
+# What the evidence does not prove, one line for each file. The runner reads the File List
+# and knows which entries are tests; it is only asked about them when the story names any
+# Go, Python, TypeScript or JavaScript file. Without jq it still names the listed tests.
+# Usage: _unproven_tests <evidence file> <story file> <repo> <sha>
+_unproven_tests() {
+  local config args=()
+  # Results of CI (ci_source) are totals of the whole suite at that commit, without files.
+  if grep -E '[.{,](py|go|[cm]?[jt]sx?)([^A-Za-z0-9_]|$)' "$2" >/dev/null 2>&1 && ! jq -e '.ci_source | type == "object"' "$1" >/dev/null 2>&1; then
+    args=(--story-file "$2" --code-tree "${3:-.}")
+    config="$(_resolve_config_path "${3:-.}")" || config=""
+    [ -z "$config" ] || args+=(--config "$config")
+    [ -z "$4" ] || [ "$4" = "none" ] || args+=(--commit "$4")
+  elif ! grep '"part_of_run"' "$1" >/dev/null 2>&1; then
+    return 0
+  fi
+  bash "${_RG_DIR}/review-common/qa-test-runner.sh" --unproven-tests --evidence "$1" ${args[@]+"${args[@]}"} 2>/dev/null
 }
 
 # Refuse a PASSED when a Go, vitest, jest or pytest file that the story lists now has no
@@ -1348,18 +1356,9 @@ _story_lists_other_tests() {
 # everyone who reads such evidence decides alike.
 # Usage: _assert_planned_tests_ran <gate row name> <evidence file> <story file> <repo> <sha>
 _assert_planned_tests_ran() {
-  local gate="$1" evidence="$2" qa_runner="${_RG_DIR}/review-common/qa-test-runner.sh" planned unproven config args=()
+  local gate="$1" evidence="$2" planned unproven
   planned="$(jq -r '[.suites[].files[]? | has("part_of_run")] | any' "$evidence" 2>/dev/null)" || planned=true
-  # Results of CI (ci_source) are totals of the whole suite at that commit, without files.
-  if _story_lists_other_tests "$3" && ! jq -e '.ci_source | type == "object"' "$evidence" >/dev/null 2>&1; then
-    args=(--story-file "$3" --code-tree "${4:-.}")
-    config="$(_resolve_config_path "${4:-.}")" || config=""
-    [ -z "$config" ] || args+=(--config "$config")
-    [ -z "$5" ] || [ "$5" = "none" ] || args+=(--commit "$5")
-  elif [ "$planned" != "true" ]; then
-    return 0
-  fi
-  unproven="$(bash "$qa_runner" --unproven-tests --evidence "$evidence" ${args[@]+"${args[@]}"} 2>/dev/null)" \
+  unproven="$(_unproven_tests "$evidence" "$3" "$4" "$5")" \
     || die "proof-of-execution: refusing PASSED verdict for '$gate' — the per-file results of the execution evidence cannot be read. Capture the evidence again."
   # A suite of .bats files is checked per file elsewhere, with its macOS records.
   unproven="$(printf '%s\n' "$unproven" | sed -n 's/^of /no executed test of /p'
@@ -2012,7 +2011,7 @@ main() {
                 # Without jq the results of other runners than bats cannot be checked.
                 if [ "$verdict" = "PASSED" ] && [ -z "$plan_id" ] && [ "$gate_name" = "QA Tests" ] \
                    && [ "${REVIEW_GATE_PROOF_OF_EXECUTION:-on}" != "off" ] && ! command -v jq >/dev/null 2>&1; then
-                  if grep -q '"part_of_run"' "$execution_evidence" 2>/dev/null || _story_lists_other_tests "$STORY_FILE"; then
+                  if grep -q '"part_of_run"' "$execution_evidence" 2>/dev/null || [ -n "$(_unproven_tests "$execution_evidence" "$STORY_FILE" "$_lbf_repo" "$_lbf_row_sha")" ]; then
                     die "proof-of-execution: refusing PASSED verdict for '$gate_name' — jq is not on PATH, so the results of the story's Go, vitest, jest or pytest tests cannot be checked. Install jq and retry."
                   fi
                 fi

@@ -22,15 +22,17 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
   `.venv/bin/pytest`, with folders and `-c`); every other form is refused with a
   way out. Nothing is installed. The project's own call runs, with only the tests
   of the listed file, so pytest itself decides about settings and collected files.
-- For a listed `tests.py`, `test.py` or Python file with `_test`, or `_spec` or
-  `.spec` at the end, in its name, pytest is asked whether it holds tests. Every
-  other Python file counts as a source; in a test folder a note names it when it
-  defines tests. When pytest cannot be asked or gives no answer, the local QA run
-  stops (exit 3) if the text of the file defines tests or cannot be read.
-- The evidence names a listed file that may be a test and did not run, and a
-  listed folder with such tests, also in a story with only `.bats` files. A note says when `PYTEST_ADDOPTS` is set and not
-  passed on, and the `--check-merged` report names tests that the settings of
-  pytest leave out.
+- For a listed `tests.py`, `test.py` or Python file with `_test` or `.test`, or
+  `_spec` or `.spec` at the end, in its name, pytest is asked whether it holds
+  tests. When it cannot be asked or gives no answer, the local QA run stops
+  (exit 3) if the text of the file defines tests or cannot be read. Every other
+  Python file counts as a source.
+- The evidence names listed Python files that define tests under another name or
+  are not found, and listed folders whose tests did not run, also in a story with
+  only `.bats` files. An entry such as `app/*.py` is named there too; beside Go,
+  vitest, jest or pytest tests it is refused.
+- A note says when `PYTEST_ADDOPTS` is set and not passed on, and the
+  `--check-merged` report names tests that the settings of pytest leave out.
 
 #### Changed
 - **A listed file that is clearly a test now stops the local QA run before it
@@ -44,9 +46,8 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
   or `testdata` folder are not run, also by `--check-merged`; the run names them.
 - `review-gate.sh` refuses a PASSED for QA Tests when a listed Go, vitest, jest or
   pytest file was not part of the run, had all its tests skipped, or skipped a
-  test in the run, and when no test ran at all. A test file with a usual test name,
-  or a name such as `tests.py`, that came into the File List after the run is
-  refused by name: run the tests again. Evidence taken over from CI has only
+  test in the run, and when no test ran at all. A test file or a pattern that came
+  into the File List after the run is refused by name: run the tests again. Evidence taken over from CI has only
   totals and is not asked per file.
 
 ### Review reports of earlier rounds are kept
