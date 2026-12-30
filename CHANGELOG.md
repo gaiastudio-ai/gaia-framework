@@ -27,12 +27,14 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
   tests. When it cannot be asked or gives no answer, the local QA run stops
   (exit 3) if the text of the file defines tests or cannot be read. Every other
   Python file counts as a source.
-- The evidence names listed Python files that define tests under another name or
-  are not found, and listed folders whose tests did not run, also in a story with
-  only `.bats` files. An entry such as `app/*.py` is named there too; beside Go,
-  vitest, jest or pytest tests it is refused. The first path of a line of the
-  File List is an entry; a missing file that only a remark behind it names is
-  noted, not refused.
+- The evidence names listed Python files whose text defines tests under another
+  name or that are not found, and listed folders, or names without their ending,
+  whose tests did not run, also in a story with only `.bats` files. An entry such
+  as `app/*.py`, or `app/test_*` when it hides a test, is named there too; beside
+  Go, vitest, jest or pytest tests the local QA run refuses it.
+  `--check-merged` refuses patterns of test names and only names `app/*.py`.
+  The first path of a line of the File List is an entry; a missing file that only
+  a remark behind it names is noted, not refused.
 - A note says when `PYTEST_ADDOPTS` is set and not passed on, and the
   `--check-merged` report names tests that the settings of pytest leave out.
 
@@ -48,9 +50,14 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
   or `testdata` folder are not run, also by `--check-merged`; the run names them.
 - `review-gate.sh` refuses a PASSED for QA Tests when a listed Go, vitest, jest or
   pytest file was not part of the run, had all its tests skipped, or skipped a
-  test in the run, and when no test ran at all. A test file or a pattern that came
-  into the File List after the run is refused by name: run the tests again. Evidence taken over from CI has only
-  totals and is not asked per file.
+  test in the run, and when no test ran at all. A Go, vitest, jest or pytest file,
+  or a pattern such as `app/*.py`, that came into the File List after the run is
+  refused by name: run the tests again. A folder, a pattern without a file ending
+  or a test of another kind that came later is not noticed. Evidence taken over
+  from CI has only totals and is not asked per file.
+- A listed shell file (`.sh`, `.bash`) of a test folder counts as a helper, also
+  by `--check-merged`: a note names it. Before, `--check-merged` refused names
+  such as `test_common.sh`.
 
 ### Review reports of earlier rounds are kept
 

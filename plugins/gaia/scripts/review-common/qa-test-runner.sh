@@ -913,13 +913,14 @@ run_bridge() {
 #                          "r" when it stands in a remark. For other endings than
 #                          .bats the first path of a line is always an entry, unless
 #                          the line goes on with the text of the entry above it
+# With an empty ENDING every word that can name a folder or a file is a PATH.
 #   WORD                   the ending alone, such as the word ".bats"
 #   NONE                   the story has no File List section
 # Every line of the section counts, in any form: bullet, checkbox, arrow, table
 # row, link, sub-heading or plain text. A "#" line inside a code block does not
 # end the section.
 _listed_mentions() {
-  LC_ALL=C awk -v E="${2:-.bats}" '
+  LC_ALL=C awk -v E="${2-.bats}" '
     function ends(s) { return length(s) >= length(E) && substr(s, length(s) - length(E) + 1) == E }
     # Is s a text of several words that ends with a name?
     function phrase(s) {
@@ -933,7 +934,7 @@ _listed_mentions() {
       gsub(/[`*_#"\047]/, "", s)
       sub(/^[ \t]*([-+]|[0-9]+[.)])?[ \t(]*/, "", s)
       sub(/[ \t(]+$/, "", s)
-      if (s == "" || ends(s) || s ~ /^[A-Za-z ]*:$/ || s ~ /(^|[ \t])(and|or|[+&])$/) return "e"
+      if (s == "" || (E != "" && ends(s)) || s ~ /^[A-Za-z ]*:$/ || s ~ /(^|[ \t])(and|or|[+&])$/) return "e"
       if (tolower(s) ~ /^(new|added|modified|changed|updated|edited|created|deleted|removed|tests?)$/) return "e"
       return "r"
     }
@@ -982,7 +983,16 @@ _listed_mentions() {
       for (i = 1; i <= n; i++) {
         w = part[i]
         if (w == "") continue
-        if (index(w, E) > 0) {
+        if (E == "") {
+          while (match(w, /[{][^{}]*,/)) w = substr(w, 1, RSTART + RLENGTH - 2) "\001" substr(w, RSTART + RLENGTH)
+          m = split(w, piece, /[|<>(),;"`\047]+/)
+          for (j = 1; j <= m; j++) {
+            t = piece[j]; gsub(/\001/, ",", t); sub(/[.:]+$/, "", t)
+            # Outside backticks "**" beside a letter is bold text.
+            if (!code && t ~ /^[*]+[A-Za-z0-9]|[A-Za-z0-9][*][*]$/) gsub(/^[*]+|[*]+$/, "", t)
+            if (t != "" && (code || t ~ /\// || before !~ /[A-Za-z]/)) print "PATH\t" role() "\t" t
+          }
+        } else if (index(w, E) > 0) {
           # The comma in "test_{a,b}.py" parts no names.
           while (E != ".bats" && match(w, /[{][^{}]*,/)) w = substr(w, 1, RSTART + RLENGTH - 2) "\001" substr(w, RSTART + RLENGTH)
           t = w; sub(/^[("\047|]+/, "", t)
@@ -1029,7 +1039,7 @@ _listed_mentions() {
       gap = /^[ \t]*$/
       item = more || /^[ \t>]*([-*+]|[0-9]+[.)])[ \t]/
     }
-    lvl > 0 && index($0, E) > 0 {
+    lvl > 0 && (E == "" || index($0, E) > 0) {
       rest = $0; before = ""; last = ""; named = more
       sub(/^[ \t>]*([-*+]|[0-9]+[.)])?[ \t]*\[[ xX]\]/, "- ", rest)
       while ((i = index(rest, "`")) > 0) {
@@ -1402,7 +1412,7 @@ _in_test_folder() { case "/$1" in */tests/*|*/test/*|*/__tests__/*|*/spec/*|*/sp
 #     the same with spec; or
 #   - a TypeScript or JavaScript file whose text defines tests, in any folder; or
 #   - in a test folder, when its name starts with test_ or test-, or when its
-#     text defines tests.
+#     text defines tests. A shell file (.sh, .bash) of a test folder is always unclear.
 # Other program files of a test folder are unclear. Data files, type
 # declarations, fixtures, mocks and helpers are no tests. A Python file under any other
 # name is unclear when its text defines tests, in any folder; pytest is not asked about it.
@@ -1423,6 +1433,8 @@ _unknown_test_kind() {
     */fixtures/*|*/fixture/*|*/__fixtures__/*|*/testdata/*|*/mocks/*|*/__mocks__/*|*/__snapshots__/*|*/helpers/*) return 0 ;;
   esac
   case "$name" in *.d.ts|*.d.mts|*.d.cts|*[Hh]elper.*|*[Hh]elpers.*) return 0 ;; esac
+  # Beside .bats tests a shell file is a helper, also under a name such as test_common.sh.
+  case "$ending" in .sh|.bash) ! _in_test_folder "$1" || { printf 'unclear'; return 0; } ;; esac
   case "$stem" in
     ?*_test|?*_spec|?*.test|?*.spec|?*.e2e|?*.e2e-spec|?*.cy) printf 'test'; return 0 ;;
   esac
@@ -2797,28 +2809,37 @@ _noticed_pattern() {
   esac
 }
 
-# _listed_folders FILES — the folders the File List names, such as "tests/", that
-# hold a test file which is not in FILES (absolute paths, one per line). Prints
-# ", <folder> (a folder with tests)" for each. Reads the variables of
-# collect_other_tests.
-_listed_folders() {
-  local mentions kind path folder seen=$'\n' files
-  [ -n "$_run_commit" ] || return 0
-  mentions="$(_listed_mentions "$STORY_FILE" /)" || return 0
-  while IFS=$'\t' read -r kind _ path; do
-    [ "$kind" = "PATH" ] || continue
-    folder="$(_canonical_rel "$path")" || continue
-    [ -d "$_project_path/$folder" ] || [ -z "$_product_prefix" ] || folder="${folder#"$_product_prefix"/}"
-    [ -d "$_project_path/$folder" ] || continue
-    case "$seen" in *$'\n'"$folder"$'\n'*) continue ;; esac
-    seen="$seen$folder"$'\n'
-    files="$(git -C "$_project_path" ls-files -- ":(literal)$folder" 2>/dev/null \
-      | grep -E '\.bats$|_test\.(go|py)$|(^|/)test_[^/]*\.py$|\.(test|spec)\.[cm]?[jt]sx?$' \
-      | awk -v tree="$_project_path" '{ print tree "/" $0 }' | grep -vxF -- "${1:-/}")" || files=""
-    [ -z "$files" ] || printf ', %s/ (a folder with tests)' "$folder"
-  done <<EOF
-$mentions
-EOF
+# _find_hidden_tests FILES — the entries of the File List without a file ending that hold
+# a test which is not in FILES (absolute paths, one per line): a folder, a pattern such
+# as "app/test_*", or a name such as "app/test_login". A pattern goes to LISTED_GLOBS, the
+# rest to LISTED_PATTERNS. Reads the variables of collect_other_tests.
+_find_hidden_tests() {
+  local mentions path name re file files
+  [ -n "${_run_commit:-}" ] || return 0
+  mentions="$(_listed_mentions "$STORY_FILE" "" \
+    | awk -F '\t' '$1 == "PATH" && ($2 == "e" || $3 ~ /\/$/) && !seen[$3]++ { print $3 }')" || return 0
+  files="$(git -C "$_project_path" -c core.quotePath=false ls-files 2>/dev/null \
+    | grep -E '\.bats$|_test\.go$|(^|/)(test_[^/]*|tests?|[^/]*[._]test[^/]*|[^/]*[._]spec)\.py$|\.(test|spec)\.[cm]?[jt]sx?$' \
+    | grep -vxF -- "${1//"$_project_path"\//}")" || return 0
+  while IFS= read -r path; do
+    # An entry with a file ending is looked at by its ending.
+    [[ ! "${path##*/}" =~ \.[A-Za-z0-9]+$ || "$path" = *.test || "$path" = *.spec ]] || [ -d "$_project_path/$path" ] || continue
+    name="$(_canonical_rel "$path")" || continue
+    case "$path" in */) re='/.*$' ;; *) re='([.][^/]*|/.*)?$' ;; esac
+    # The pattern as an expression, with and without the project folder in front.
+    re="$(printf '%s\n%s\n' "$name" "${name#"$_product_prefix"/}" | sed -e 's/[].+^$()|\\]/\\&/g' -e 's/?/[^\/]/g' \
+      -e $'s/\\*\\*\\/*/\001/g' -e 's/\*/[^\/]*/g' -e $'s/\001/.*/g' -e '/{/s/,/|/g' -e 's/{/(/g' -e 's/}/)/g' -e "s#.*#^&$re#")"
+    while IFS= read -r file; do
+      # A script such as run_tests.py that defines no test hides nothing.
+      [ -n "$file" ] && { [ -n "$(_fitting_runners "$file")" ] || ! _defines_no_test "$_project_path/$file"; } || continue
+      case "$path:$file" in
+        *[*?\{]*:*) ! _in_fixture_folder "$file" || continue; LISTED_GLOBS="${LISTED_GLOBS:-}$path"$'\n' ;;
+        *:"$name"/*|*:"${name#"$_product_prefix"/}"/*) LISTED_PATTERNS="${LISTED_PATTERNS:-}, $name/ (a folder with tests)" ;;
+        *) LISTED_PATTERNS="${LISTED_PATTERNS:-}, $name (a test without its ending)" ;;
+      esac
+      break
+    done <<<"$(grep -E -- "$re" <<<"$files" 2>/dev/null)"
+  done <<<"$mentions"
 }
 
 # collect_other_tests — the listed test files of every runner but bats, one
@@ -2906,7 +2927,16 @@ EOF
       case "$ending:$line" in
         *:DELETED:*) [ "$ending" != .py ] || LISTED_PATTERNS="$LISTED_PATTERNS, $path (deleted)"; continue ;;
         .py:REFUSED:*|.go:REFUSED:*|.[cm][jt]s:REFUSED:*|.[jt]s:REFUSED:*|.[jt]sx:REFUSED:*)
-          case "$path" in *[*?\{]*) LISTED_GLOBS="$LISTED_GLOBS$path"$'\n'; continue ;; esac ;;
+          case "$path" in
+            *.d.ts|*.d.[mc]ts) continue ;;
+            *[*?\{]*)
+              # --check-merged refuses only a pattern that stands for the name of a test.
+              case "$LISTED_ONLY:/${path##*/}" in
+                false:*|*[!A-Za-z]test*|*[!A-Za-z]spec*) LISTED_GLOBS="$LISTED_GLOBS$path"$'\n' ;;
+                *) LISTED_PATTERNS="$LISTED_PATTERNS, $path (a pattern)" ;;
+              esac
+              continue ;;
+          esac ;;
       esac
       [ "$ending" != .go ] || continue
       kind="$(_unknown_test_kind "$path" "$_project_path")"
@@ -2915,7 +2945,9 @@ EOF
           case "$line" in REFUSED:*) OTHER_TESTS_ERROR="listed test ${line#REFUSED:}"; return 1 ;; esac
           OTHER_TESTS="$OTHER_TESTS$line"$'\n' ;;
         ask|unclear)
-          if [ "$kind:${line%%:*}" = "ask:REFUSED" ] && ! _in_fixture_folder "$path"; then
+          # A script in another folder of the repository that defines no test stops nothing.
+          if [ "$kind:${line%%:*}" = "ask:REFUSED" ] && ! _in_fixture_folder "$path" \
+              && ! _defines_no_test "$(git -C "$_project_path" rev-parse --show-toplevel 2>/dev/null)/$path"; then
             OTHER_TESTS_ERROR="listed test ${line#REFUSED:}"
             return 1
           fi
@@ -3834,7 +3866,6 @@ if [ -n "$STORY_FILE" ] && [ "$CONTEXT" = "local" ]; then
       done <<EOF
 $_listed_notices
 EOF
-      LISTED_PATTERNS="$LISTED_PATTERNS$(_listed_folders "$_listed_bats"$'\n'"$OTHER_TESTS")"
     fi
     if [ -n "$(printf '%s' "$_file_list$_listed_bats$OTHER_TESTS" | tr -d '[:space:]')" ]; then
       # Convert newline-separated list to positional args for discover_story_tests.
@@ -3947,6 +3978,7 @@ fi
 # A story that lists a test of another runner than bats: every listed file gets
 # its runner now, so that one file without a runner stops the whole run. A pattern can
 # hide such a file; beside .bats files only, the evidence names it.
+[ "$REQUIRE_SCOPE" = "false" ] || _find_hidden_tests "$_SCOPED_FILE_PATHS"$'\n'"$OTHER_TESTS"
 while IFS= read -r _line; do
   [ -n "$_line" ] || continue
   [ -z "$OTHER_TESTS" ] || refuse_unscoped "listed entry $_line is a pattern, not a file name; list every file it stands for"
@@ -4057,11 +4089,6 @@ if [ -n "$_unrun_found" ]; then
   _note="not run, because no test command of the project config runs them: $_unrun_found; they were found for a listed source and are not in the File List; when they belong to the story, list them"
   info "$_note"
   _DIAGNOSTICS="${_DIAGNOSTICS:+$_DIAGNOSTICS,}$(json_str "$_note")"
-fi
-if [ "$LISTED_ONLY" = "false" ] && [ -z "$RUNNER_PLAN" ]; then
-  # A story with .bats files only. A listed folder is named when it holds a test that is
-  # no part of the run.
-  [ "$REQUIRE_SCOPE" = "false" ] || LISTED_PATTERNS="${LISTED_PATTERNS:-}$(_listed_folders "$_SCOPED_FILE_PATHS")"
 fi
 if [ -n "$FIXTURE_FILES" ]; then
   _note="not run, because they lie in a fixture folder and are no tests of the story: $FIXTURE_FILES"

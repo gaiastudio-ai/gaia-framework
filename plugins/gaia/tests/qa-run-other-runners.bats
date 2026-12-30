@@ -1166,18 +1166,105 @@ EOF
   # A pattern of test names was always refused by --check-merged, also beside .bats files.
   _story '- `tests/listed.bats`' '- `app/test_*.py`'
   _check; _exit_is 3
-  for entry in 'app/*.py' 'app/test_{red,blue}.py' 'app/{red,test_red}.py' 'app/test_?ed.py' 'app/tests.{py,pyi}' 'app/test_red.{pyi,py}' 'api/*.go' 'web/*.ts' 'web/{a,b}.test.js'; do
+  for entry in 'app/*.py' 'app/test_{red,blue}.py' 'app/{red,test_red}.py' 'app/test_?ed.py' 'app/tests.{py,pyi}' 'app/test_red.{pyi,py}' 'app/*_spec.py' 'api/*.go' 'api/{a,b}.go' 'web/*.ts' 'web/{a,b}.test.js'; do
     rm -f "$RAN"/*
     _story '- `tests/test_sum.py`' "- \`$entry\`"
     _qa_refuses "$entry" 'is a pattern' 'list every file' || { echo "$entry"; return 1; }
-    _check; _exit_is 3 || { echo "$entry"; return 1; }
+    # --check-merged refuses only what stands for the name of a test; the rest is named.
+    _check
+    case "$entry" in
+      'app/*.py'|*.go|'web/*.ts') { _exit_is 0 && grep -F 'not run, because' "$(_report)" | _has "$entry (a pattern)" && _gate PASSED && _exit_is 0; } || { echo "$entry"; return 1; } ;;
+      *) _exit_is 3 || { echo "$entry"; return 1; } ;;
+    esac
     # Also when the test is only found for a listed source.
+    rm -f "$RAN"/*
     _story '- `src/sum.py`' "- \`$entry\`"
     _qa_refuses "$entry" 'is a pattern' || { echo "$entry"; return 1; }
     _story '- `tests/listed.bats`' "- \`$entry\`"
     _qa_passes || { echo "$entry"; return 1; }
     jq -e --arg entry "$entry (a pattern)" 'any(.diagnostics[]; contains($entry))' "$(_qa_evidence)" || { echo "$entry"; return 1; }
   done
+  # Type declarations are never tests.
+  _story '- `tests/test_sum.py`' '- `web/types/*.d.ts`'
+  _qa_passes
+  _qa_is 'any(.diagnostics[]; contains("d.ts")) | not'
+  _check; _exit_is 0
+}
+
+@test "qa run: an entry without a file ending that hides a test is named, and a pattern among them is refused beside other tests" {
+  _py_project
+  _py_file app/test_red.py 'fail test_red'
+  _py_file lib/tests.py 'fail test_lib'
+  _py_file 'tools/run_tests.py' '=import sys'
+  _py_file app/testdata/test_data.py 'fail test_data'
+  _text() { mkdir -p "$(dirname "$TREE/$1")"; printf 'x\n' > "$TREE/$1"; }
+  _text docs/a.md; _text web/a.test.ts; _text pkg/b_test.go; _text pkg/sub/c_test.go
+  _commit entries
+  _config_js 'bats tests/' '  - {name: py, language: python, paths: ["**"], test_cmd: "pytest"}'
+  local entry line test
+  for entry in 'app/test_*' 'app/test_r??' 'app/test_red.*' 'app/test_red.p*' 'app/{x,test_red}' '**/test_red*' 'pkg/b_*' 'pkg/*/' "${TREE##*/}/app/test_*"; do
+    rm -f "$RAN"/*
+    _story '- `tests/test_sum.py`' "- \`$entry\`"
+    _qa_refuses "$entry" 'is a pattern' || { echo "$entry"; return 1; }
+    _story '- `tests/listed.bats`' "- \`$entry\`"
+    _qa_passes || { echo "$entry"; return 1; }
+    jq -e --arg entry "$entry (a pattern)" 'any(.diagnostics[]; contains($entry))' "$(_qa_evidence)" || { echo "$entry"; return 1; }
+  done
+  # A folder or a name without its ending stops nothing.
+  for line in '- `app`' '- app' '- `app/`' '- `lib/`' '- New folder: lib/' '- `app/test_red`' '- app/test_red' '- `pkg`' '- `web/a.test`' '| **app/** | new |'; do
+    entry="$(printf '%s' "$line" | sed -E 's/^.*(app|lib|pkg|web)/\1/; s/[`|* ].*$//')"
+    for test in tests/test_sum.py tests/listed.bats; do
+      _story "- \`$test\`" "$line"
+      _qa_passes || { echo "$line"; return 1; }
+      jq -e --arg entry "${entry%/}" 'any(.diagnostics[]; startswith("not run, because the File List names no single file") and contains($entry))' "$(_qa_evidence)" || { echo "$test $line"; return 1; }
+    done
+  done
+  # Nothing is hidden: no test there, only a script, a fixture, or a test that ran.
+  for entry in 'docs/*' 'docs' 'tools/' 'tools/run_*' 'app/testdata/*' 'tests/test_s*' 'app/*/' 'gone/*'; do
+    _story '- `tests/test_sum.py`' "- \`$entry\`"
+    _qa_passes || { echo "$entry"; return 1; }
+    _qa_is 'any(.diagnostics[]; contains("names no single file")) | not' || { echo "$entry"; return 1; }
+  done
+  # A pattern without an ending in a remark is no entry.
+  _story '- `tests/test_sum.py`: replaces `app/test_*`'
+  _qa_passes
+}
+
+@test "qa run: a shell file of a test folder is a helper: it is named and stops nothing" {
+  _py_project
+  local entry test
+  for entry in tests/test_common.sh tests/test-automate.bash tests/lib/login_test.sh scripts/login_test.sh; do
+    mkdir -p "$(dirname "$TREE/$entry")"; printf 'h() { :; }\n' > "$TREE/$entry"
+  done
+  _commit helpers
+  _config_js 'bats tests/' '  - {name: py, language: python, paths: ["**"], test_cmd: "pytest"}'
+  for entry in tests/test_common.sh tests/test-automate.bash tests/lib/login_test.sh; do
+    for test in tests/listed.bats tests/test_sum.py; do
+      _story "- \`$test\`" "- \`$entry\`"
+      _qa_passes || { echo "$entry"; return 1; }
+      _qa_is "any(.diagnostics[]; contains(\"not clear whether they are tests: $entry\"))" || { echo "$entry"; return 1; }
+    done
+  done
+  rm -f "$RAN"/*
+  _story '- `tests/listed.bats`' '- `scripts/login_test.sh`'
+  _qa_refuses scripts/login_test.sh 'no test runner is known'
+}
+
+@test "qa run: a script of another folder of the repository whose name can be a test is named and stops nothing" {
+  mkdir -p "$TREE/product/tests" "$TREE/tools"
+  printf '@test "a" { true; }\n' > "$TREE/product/tests/a.bats"
+  printf 'import sys\n' > "$TREE/tools/run_tests.py"
+  printf 'def test_red():\n    assert False\n' > "$TREE/tools/api_tests.py"
+  _commit folders
+  _config_js 'bats tests/'
+  TREE="$TREE/product"
+  _story '- `tests/a.bats`' '- `tools/run_tests.py`'
+  _qa_passes
+  _qa_is 'any(.diagnostics[]; contains("not clear whether they are tests: tools/run_tests.py"))'
+  _story '- `tests/a.bats`' '- `tools/api_tests.py`'
+  _qa; _exit_is 3
+  _story '- `tests/a.bats`' '- `tools/gone_tests.py`'
+  _qa; _exit_is 3
 }
 
 @test "qa run: the first path of a line is an entry, and a missing name in a remark behind it is not refused" {

@@ -2033,7 +2033,7 @@ _text_file() {
 _unknown_kinds() {
   _js_project
   local entry
-  local names='lib/foo_test.rb lib/foo_spec.rb src/FooTest.java src/FooIT.kt web/src/foo.e2e.ts app/foo_test.dart tests/shell/test-login.sh tests/test_login.sh'
+  local names='lib/foo_test.rb lib/foo_spec.rb src/FooTest.java src/FooIT.kt web/src/foo.e2e.ts app/foo_test.dart scripts/login_test.sh'
   names="$names web/src/login-test.ts web/src/login.tests.ts web/src/login_tests.js web/src/login-spec.tsx web/src/login.specs.mjs"
   for entry in $names; do _text_file "$entry" 'x'; done
   _text_file web/src/__tests__/calc.ts "import { it } from 'vitest'" "it('adds', () => {})"
@@ -2060,14 +2060,14 @@ _unknown_kinds_in_other_lines() {
 
 @test "check-merged: a listed file that is clearly a test but has no known runner is refused by name" {
   _together '_unknown_kinds lib/foo_test.rb lib/foo_spec.rb src/FooTest.java src/FooIT.kt' \
-    '_unknown_kinds web/src/foo.e2e.ts app/foo_test.dart tests/shell/test-login.sh tests/test_login.sh' \
+    '_unknown_kinds web/src/foo.e2e.ts app/foo_test.dart scripts/login_test.sh' \
     '_unknown_kinds web/src/__tests__/calc.ts web/tests/flow.ts tests/Login.java' \
     '_unknown_kinds web/src/login-test.ts web/src/login.tests.ts web/src/login_tests.js web/src/login-spec.tsx web/src/login.specs.mjs web/src/login.integration.ts' _unknown_kinds_in_other_lines
 }
 
 @test "check-merged: helpers and fixtures are not refused, and what is unclear is named in the report" {
   local entry
-  local unclear='tests/seed.ts src/__tests__/setup.ts tests/run-all.sh'
+  local unclear='tests/seed.ts src/__tests__/setup.ts tests/run-all.sh tests/shell/test-login.sh tests/test_login.sh'
   local quiet='tests/test_helper.bash tests/fixtures/foo_test.rb tests/types.d.ts tests/data_test.json scripts/test-env.sh scripts/load-spec.sh scripts/run-tests.sh src/latest.ts src/test-env.ts src/Latest.java'
   for entry in $unclear $quiet; do _text_file "$entry" 'export const x = 1'; done
   _commit helpers
