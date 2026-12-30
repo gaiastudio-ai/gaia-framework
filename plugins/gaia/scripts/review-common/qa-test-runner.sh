@@ -1359,6 +1359,8 @@ _fitting_runners() {
 _PROGRAM_ENDINGS=".ts .tsx .js .jsx .mts .cts .mjs .cjs .vue .svelte .java .kt .kts .scala .groovy .cs .fs .swift"
 _PROGRAM_ENDINGS="$_PROGRAM_ENDINGS .dart .rb .php .rs .ex .exs .lua .c .cc .cpp .m .sh .bash"
 
+_in_test_folder() { case "/$1" in */tests/*|*/test/*|*/__tests__/*|*/spec/*|*/specs/*|*/e2e/*) return 0 ;; esac; return 1; }
+
 # _unknown_test_kind PATH TREE — for a file no known runner fits: print "test" when it is
 # clearly a test, "ask" when pytest has to say it, "unclear" when it could be one, or nothing.
 # Clearly a test is a file
@@ -1370,15 +1372,16 @@ _PROGRAM_ENDINGS="$_PROGRAM_ENDINGS .dart .rb .php .rs .ex .exs .lua .c .cc .cpp
 #   - in a test folder, when its name starts with test_ or test-, or when its
 #     text defines tests.
 # Other program files of a test folder are unclear. Data files, type
-# declarations, fixtures, mocks and helpers are no tests.
+# declarations, fixtures, mocks and helpers are no tests. A Python file of a test folder
+# is unclear only when its text defines tests; pytest is not asked about it.
 _unknown_test_kind() {
   local name="${1##*/}" stem ending defines=""
   ending=".${name##*.}" stem="${name%.*}"
   # Python files with a clear test name have a runner. These names can be tests by the
-  # settings of the project, so pytest is asked; every other Python file is a source.
+  # settings of the project, so pytest is asked; every other Python file counts as a source.
   case "$name" in
-    test.py|tests.py|*_test*.py) printf 'ask'; return 0 ;;
-    *.py) return 0 ;;
+    test.py|tests.py|*_test*.py|*_spec.py|*.spec.py) printf 'ask'; return 0 ;;
+    conftest.py) return 0 ;;
     *.t) printf 'unclear'; return 0 ;;
   esac
   case "$ending" in
@@ -1388,6 +1391,12 @@ _unknown_test_kind() {
     */fixtures/*|*/fixture/*|*/__fixtures__/*|*/testdata/*|*/mocks/*|*/__mocks__/*|*/__snapshots__/*|*/helpers/*) return 0 ;;
   esac
   case "$name" in *.d.ts|*.d.mts|*.d.cts|*[Hh]elper.*|*[Hh]elpers.*) return 0 ;; esac
+  if [ "$ending" = ".py" ]; then
+    # Only a regular file is read: a link can lead to a pipe or a device.
+    ! _in_test_folder "$1" || [ ! -f "$2/$1" ] \
+      || ! grep -qE '^[[:space:]]*(async[[:space:]]+)?def[[:space:]]+test' "$2/$1" 2>/dev/null || printf 'unclear'
+    return 0
+  fi
   case "$stem" in
     ?*_test|?*_spec|?*.test|?*.spec|?*.e2e|?*.e2e-spec|?*.cy) printf 'test'; return 0 ;;
   esac
@@ -1404,10 +1413,7 @@ _unknown_test_kind() {
       defines='^(describe|it|test|suite)(\.[A-Za-z]+)*[[:space:]]*\('
       ! grep -qE -- "$defines" "$2/$1" 2>/dev/null || { printf 'test'; return 0; } ;;
   esac
-  case "/$1" in
-    */tests/*|*/test/*|*/__tests__/*|*/spec/*|*/specs/*|*/e2e/*) ;;
-    *) return 0 ;;
-  esac
+  _in_test_folder "$1" || return 0
   case " $_PROGRAM_ENDINGS " in *" $ending "*) ;; *) return 0 ;; esac
   case "$name" in test_*|test-*) printf 'test'; return 0 ;; esac
   if [ -n "$defines" ] && grep -qE -- "$defines" "$2/$1" 2>/dev/null; then
@@ -2777,7 +2783,7 @@ EOF
 # plan_runners refuses them; UNCLEAR_FILES gets the files that could be a test,
 # LISTED_PATTERNS the patterns that stand in a remark.
 collect_other_tests() {
-  local ending lines line path maybe="" _product_prefix="$_product_prefix"
+  local ending lines line path kind maybe="" _product_prefix="$_product_prefix"
   # A config that cannot be read refuses the first listed test, here or in plan_runners.
   ! _read_config "" || _product_prefix="$(_project_folder)"
   OTHER_TESTS="" OTHER_TESTS_ERROR="" UNCLEAR_FILES="" LISTED_PATTERNS="" FIXTURE_FILES=""
@@ -2833,13 +2839,14 @@ EOF
       path="${path#"$_project_path"/}"
       # The loop above has the files of known runners.
       [ -z "$(_fitting_runners "$path")" ] || continue
-      case "$(_unknown_test_kind "$path" "$_project_path")" in
+      kind="$(_unknown_test_kind "$path" "$_project_path")"
+      case "$kind" in
         test)
           case "$line" in REFUSED:*) OTHER_TESTS_ERROR="listed test ${line#REFUSED:}"; return 1 ;; esac
           OTHER_TESTS="$OTHER_TESTS$line"$'\n' ;;
         ask|unclear)
           UNCLEAR_FILES="${UNCLEAR_FILES:+$UNCLEAR_FILES, }$path"
-          case "$line" in REFUSED:*) ;; *.py) _in_fixture_folder "$path" || maybe="$maybe$line"$'\n' ;; esac ;;
+          case "$kind:$line" in *:REFUSED:*) ;; ask:*) _in_fixture_folder "$path" || maybe="$maybe$line"$'\n' ;; esac ;;
       esac
     done <<EOF
 $lines

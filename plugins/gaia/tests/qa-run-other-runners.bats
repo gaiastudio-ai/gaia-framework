@@ -831,6 +831,70 @@ EOF
   [ ! -e "$RAN/py.log" ]
 }
 
+@test "pytest: a file named like a spec is run or refused, in the qa run and in check-merged" {
+  _py_project
+  local pair path
+  for pair in 'tests/login_spec.py|*_spec.py' 'app/login.spec.py|*.spec.py'; do
+    path="${pair%|*}"
+    _py_file "$path" 'fail test_login'
+    printf '[pytest]\npython_files = test_*.py %s\n' "${pair#*|}" > "$TREE/pytest.ini"
+    _commit "$path"
+    _config_js 'bats tests/' '  - {name: py, language: python, paths: ["tests/**", "app/**"], test_cmd: "pytest"}'
+    # Beside a green Python test, beside a green .bats test, and alone.
+    _story '- `tests/test_sum.py`' "- \`$path\`"
+    _qa; _exit_is 0 || return 1
+    _qa_is '.suites[0].fail_count == 1 and .suites[0].pass_count == 2' || { echo "$path"; return 1; }
+    _qa_row_refused || return 1
+    _story '- `tests/listed.bats`' "- \`$path\`"
+    _qa; _exit_is 0 || return 1
+    _qa_is '[.suites[] | [.name, .fail_count]] == [["bats", 0], ["pytest", 1]]' || { echo "$path"; return 1; }
+    _qa_row_refused || return 1
+    _check
+    [ "$status" -eq 2 ] || { echo "$path: $status $output"; return 1; }
+    [[ "$(_result)" == *'TESTS FAILED'* ]] || return 1
+    _gate PASSED; _exit_is 1 || return 1
+    _story "- \`$path\`"
+    _qa; _exit_is 0 || return 1
+    _qa_row_refused || return 1
+    git -C "$TREE" rm -q "$path"
+  done
+  # Pytest cannot say it: refused, nothing runs.
+  _py_file tests/login_spec.py 'fail test_login'
+  _py_file tests/test_broken.py '=import not_there'
+  printf '[pytest]\npython_files = test_*.py *_spec.py\n' > "$TREE/pytest.ini"
+  _commit broken
+  _story '- `tests/listed.bats`' '- `tests/login_spec.py`'
+  _check; _exit_is 3
+  mv "$RAN" "$TEST_TMP/ran-1"; mkdir "$RAN"
+  _qa_refuses tests/login_spec.py 'does not say whether it holds tests'
+}
+
+@test "pytest: a listed file of a test folder that defines tests under another name is named, and stops nothing" {
+  _py_project
+  _py_file tests/check_login.py 'fail test_login'
+  _py_file tests/check_case.py '=class Case(unittest.TestCase):' '=    async def test_c(self): assert False'
+  _py_file src/check_disk.py 'pass test_disk'
+  _py_file tests/conftest.py '=@pytest.fixture' '=def test_data(): return 1'
+  _py_file tests/login_helpers.py '=def test_user(): return 1'
+  printf 'x = "def test_a"\n' > "$TREE/tests/load.py"
+  mkfifo "$TEST_TMP/pipe"
+  ln -s "$TEST_TMP/pipe" "$TREE/tests/pipe.py"
+  _py_file tests/test_other.py '=import not_there'
+  _commit names
+  _config_js 'bats tests/' '  - {name: py, language: python, paths: ["tests/**", "src/**"], test_cmd: "pytest"}'
+  _story '- `tests/listed.bats`' '- `tests/check_login.py`' '- `tests/check_case.py`' '- `src/check_disk.py`' \
+    '- `tests/conftest.py`' '- `tests/login_helpers.py`' '- `tests/load.py`' '- `tests/pipe.py`'
+  local note='not run, because it is not clear whether they are tests: tests/check_login.py, tests/check_case.py'
+  _qa_passes
+  _qa_is '.diagnostics == []'
+  _qa; _exit_is 0
+  [[ "$output" == *"$note"$'\n'* || "$output" == *"$note" ]] || { echo "$output"; return 1; }
+  _check; _exit_is 0
+  [[ "$(_result)" == *'TESTS PASSED'* ]] || return 1
+  grep -F '**Note:**' "$(_report)" | grep -F "$note;" || { cat "$(_report)"; return 1; }
+  [ ! -e "$RAN/py.log" ]
+}
+
 @test "pytest: a usage error while the tests are collected is no answer" {
   _py_project
   _py_file polls/tests.py 'fail test_p'

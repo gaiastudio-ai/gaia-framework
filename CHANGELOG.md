@@ -22,12 +22,16 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
   `.venv/bin/pytest`, with folders and `-c`); every other form is refused with a
   way out. Nothing is installed. The project's own call runs, with only the tests
   of the listed file, so pytest itself decides about settings and collected files.
+- For a listed `tests.py`, `test.py` or Python file with `_test`, or `_spec` or
+  `.spec` at the end, in its name, pytest is asked whether it holds tests. Every
+  other Python file counts as a source; in a test folder a note names it when it
+  defines tests.
 
 #### Changed
-- **A listed test file that does not exist, or that no runner fits, now stops the
-  local QA run before it starts (exit 3).** Before, such a file was passed over,
-  and the review could pass without it. Correct the path in the File List, or
-  name a test command for the file in a stack.
+- **A listed file that is clearly a test now stops the local QA run before it
+  starts (exit 3) when it does not exist or no runner fits it.** Before, it was
+  passed over, and the review could pass without it. Correct the path in the File
+  List, or name a test command for the file in a stack.
 - A story that lists only sources also gets the Go, Python, TypeScript and
   JavaScript tests named like them, when each name exists once. When it does not,
   or no runner fits, the run stops (exit 3): list the tests in the File List.
