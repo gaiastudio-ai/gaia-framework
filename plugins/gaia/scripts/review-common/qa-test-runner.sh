@@ -2759,10 +2759,35 @@ _defines_no_test() {
   [ $? -eq 1 ]
 }
 
+# _holds_no_test FILE — _defines_no_test, and the file brings in no tests either: no name that
+# starts with test or Test by "from ... import" (but "testing", a common module), and no
+# star import that is relative or whose first part is a folder or file of the commit.
+_holds_no_test() {
+  local modules
+  _defines_no_test "$1" || return 1
+  modules="$(LC_ALL=C awk '
+    { sub(/^\357\273\277/, ""); sub(/\r$/, ""); sub(/#.*/, ""); line = line $0 }
+    sub(/\\$/, " ", line) || line ~ /(^|[;:])[ \t]*from[^()]*import[ \t]*\([^)]*$/ { line = line " "; next }
+    { n = split(line, part, /[;:]/); line = ""
+      for (i = 1; i <= n; i++) {
+        s = part[i]; gsub(/[ \t]*\.[ \t]*/, ".", s)
+        if (!match(s, /^[ \t]*from[ \t]*[^ \t]+[ \t]*import[ \t(*]/)) continue
+        names = substr(s, RSTART + RLENGTH - 1); sub(/^[ \t]*from[ \t]*/, "", s); gsub(/[()]/, " ", names)
+        if (names ~ /\*/) { sub(/[. \t].*/, "", s); print (s == "" ? "." : s) }
+        k = split(names, name, ",")
+        for (j = 1; j <= k; j++) { w = split(name[j], word, " "); if (word[w] ~ /^[Tt]est/ && word[w] != "testing") print "." }
+      } }' "$1")" || return 1
+  [ -n "$modules" ] || return 0
+  git -C "$(dirname "$1")" -c core.quotePath=false ls-files --full-name :/ 2>/dev/null | MODULES="$modules" awk -F / '
+    BEGIN { n = split(ENVIRON["MODULES"], m, "\n"); for (i = 1; i <= n; i++) want[m[i]] = 1; if ("." in want) found = 1 }
+    { for (i = 1; i < NF; i++) if (($i in want) && /\.py$/) found = 1; name = $NF; sub(/\.py$/, "", name); if (name in want) found = 1 }
+    END { exit found || !NR }'
+}
+
 # ask_pytest PATHS — from which of these listed Python files, whose names can be a test,
 # does the project's pytest call collect tests? They become tests in OTHER_TESTS. When no
 # call can be used or the call gives no answer, this returns 1 with the reason in
-# OTHER_TESTS_ERROR; only without --listed-tests-only a file that surely defines no test
+# OTHER_TESTS_ERROR; only without --listed-tests-only a file that surely holds no test
 # stays unclear instead.
 ask_pytest() {
   local path plan="" call files result folder program words limit unknown
@@ -2770,7 +2795,7 @@ ask_pytest() {
   while IFS= read -r path; do
     [ -n "$path" ] || continue
     if ! pick_runner "$path"; then
-      [ "$LISTED_ONLY" = "true" ] || ! _defines_no_test "$path" || continue
+      [ "$LISTED_ONLY" = "true" ] || ! _holds_no_test "$path" || continue
       OTHER_TESTS_ERROR="listed file ${path#"$CODE_TREE"/} has a name that can be a test, and pytest cannot be asked about it: $PICK_WHY; name a pytest command that this check can use, or record verdict=UNVERIFIED"
       return 1
     fi
@@ -2785,7 +2810,7 @@ ask_pytest() {
     run_with_timeout "$(_pytest_command "$folder" "$program" "$words" "$files" "$result" --collect-only)" "$limit" </dev/null
     unknown=""
     [ "$(tail -n 1 "$result")" = "end" ] || while IFS= read -r path; do
-      [ "$LISTED_ONLY" = "false" ] && _defines_no_test "$path" || unknown="${unknown:+$unknown, }${path#"$CODE_TREE"/}"
+      [ "$LISTED_ONLY" = "false" ] && _holds_no_test "$path" || unknown="${unknown:+$unknown, }${path#"$CODE_TREE"/}"
     done <<<"$files"
     [ -z "$unknown" ] || OTHER_TESTS_ERROR="listed file $unknown: the project's own pytest command does not say whether it holds tests; run it with --collect-only, repair what it reports, and run this check again"
     while IFS= read -r path; do
@@ -2945,9 +2970,9 @@ EOF
           case "$line" in REFUSED:*) OTHER_TESTS_ERROR="listed test ${line#REFUSED:}"; return 1 ;; esac
           OTHER_TESTS="$OTHER_TESTS$line"$'\n' ;;
         ask|unclear)
-          # A script in another folder of the repository that defines no test stops nothing.
+          # A script in another folder of the repository that holds no test stops nothing.
           if [ "$kind:${line%%:*}" = "ask:REFUSED" ] && ! _in_fixture_folder "$path" \
-              && ! _defines_no_test "$(git -C "$_project_path" rev-parse --show-toplevel 2>/dev/null)/$path"; then
+              && ! _holds_no_test "$(git -C "$_project_path" rev-parse --show-toplevel 2>/dev/null)/$path"; then
             OTHER_TESTS_ERROR="listed test ${line#REFUSED:}"
             return 1
           fi

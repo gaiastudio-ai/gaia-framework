@@ -25,8 +25,9 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
 - For a listed `tests.py`, `test.py` or Python file with `_test` or `.test`, or
   `_spec` or `.spec` at the end, in its name, pytest is asked whether it holds
   tests. When it cannot be asked or gives no answer, the local QA run stops
-  (exit 3) if the text of the file defines tests or cannot be read. Every other
-  Python file counts as a source.
+  (exit 3) if the text of the file defines tests, imports them by name or with a
+  star import from the project (`from app.cases import *`), or cannot be read.
+  Every other Python file counts as a source.
 - The evidence names listed Python files whose text defines tests under another
   name or that are not found, and listed folders, or names without their ending,
   whose tests did not run, also in a story with only `.bats` files. An entry such
@@ -35,8 +36,9 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
   `--check-merged` refuses patterns of test names and only names `app/*.py`; like
   the QA run it refuses `app/*` or `app/test_*` beside such tests when it hides one.
   An entry can stay silent when a folder in it has a blank, a comma, a quote or a
-  round or curly bracket in its name, when `?` stands for a letter such as `ü`, or
-  when the folder lies outside the project folder.
+  round or curly bracket in its name, when `?` stands for a letter such as `ü`, when
+  a file such as `tests.py` there only imports its tests, or when the folder lies
+  outside the project folder.
   The first path of a line of the File List is an entry; a missing file that only
   a remark behind it names is noted, not refused.
 - A note says when `PYTEST_ADDOPTS` is set and not passed on, and the

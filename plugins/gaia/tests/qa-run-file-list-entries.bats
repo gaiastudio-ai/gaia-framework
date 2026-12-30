@@ -49,6 +49,61 @@ load 'test-automate-check-merged.bash'
   _qa_is '[.suites[].files[].file | sub(".*/"; "")] == ["open_spec.bats"]'
 }
 
+@test "pytest: a file whose name can be a test and that imports its tests is refused when pytest cannot be asked" {
+  _py_project
+  local n=0 text command path
+  _py_file app/cases.py 'fail test_red'
+  mkdir "$TREE/app/k0"; printf '\357\273\277from app.cases import *\n' > "$TREE/app/k0/tests.py"
+  _py_file app/broken/test_broken.py '=import not_there'
+  # Tests by name: one line, brackets, "as", a condition, a line that goes on, no blanks.
+  for text in 'from app.cases import test_red' $'from app.cases import (\n    other,  # (one)\n    test_red,\n)' 'from app.cases import red as test_red' \
+      'from app.cases import other, TestLogin' $'try:\n    from .cases import test_red\nexcept ImportError: pass' $'from app.cases \\\n    import other, \\\n    test_red' \
+      'import os; from app.cases import(test_red)' $'from app.cases import \\\r\n    test_red\r' \
+      'from app.cases import *' $'from app.cases import (  \n    *)' 'from .cases import*' 'from . import *' 'from ..other import *' 'from app . cases import *' 'from cases import *' 'from app.gone import *  # made by a build' \
+      $'"""Which names to import (all of them.\n"""\nfrom app.cases import (test_red)'; do
+    n=$((n + 1))
+    _py_file "app/k$n/tests.py" "=$text"
+  done
+  _commit imports
+  # A command that is not followed, and a call that gives no answer.
+  for command in 'uv run pytest' 'pytest'; do
+    _config_js 'bats tests/' "  - {name: py, language: python, paths: [\"app/**\"], test_cmd: \"$command\"}"
+    text='pytest cannot be asked'; [ "$command" != pytest ] || text='does not say whether it holds tests'
+    for path in $(seq 0 "$n"); do
+      # One of each kind is enough for the second command.
+      case "$command:$path" in pytest:1|pytest:9|uv*) ;; *) continue ;; esac
+      _story '- `tests/listed.bats`' "- \`app/k$path/tests.py\`"
+      _qa_refuses "app/k$path/tests.py" "$text" || { cat "$TREE/app/k$path/tests.py"; return 1; }
+    done
+    _check; _exit_is 3
+  done
+  # Pytest answers: it decides alone.
+  git -C "$TREE" rm -qr app/broken
+  _commit answer
+  _story '- `tests/listed.bats`' '- `app/k1/tests.py`'
+  _qa_passes
+  _qa_is 'any(.diagnostics[]; contains("not clear whether they are tests: app/k1/tests.py"))'
+}
+
+@test "pytest: a script whose name can be a test and that imports no tests stops no qa run" {
+  _py_project
+  local n=0 text path
+  _py_file app/cases.py 'fail test_red'
+  mkdir -p "$TREE/docs/html"; echo x > "$TREE/docs/html/index.txt"
+  for text in 'from os.path import *' 'from html import *' 'from sqlalchemy import testing' 'import testing, app.cases' 'import app.test_cases as test_cases' $'test_dir = "x"\ntests = test_dir' \
+      'from tests.data import path' 'from app.cases import test_red as red' 'from app.cases import latest, contest' '# from app.cases import *' $'"""Taken from the old app: import test_red"""'; do
+    n=$((n + 1))
+    _py_file "tools/k$n/run_tests.py" "=$text"
+  done
+  _commit scripts
+  _config_js 'bats tests/' '  - {name: py, language: python, paths: ["tools/**"], test_cmd: "uv run pytest"}'
+  for path in $(seq "$n"); do
+    _story '- `tests/listed.bats`' "- \`tools/k$path/run_tests.py\`"
+    _qa_passes || { cat "$TREE/tools/k$path/run_tests.py"; return 1; }
+    _qa_is "any(.diagnostics[]; contains(\"not clear whether they are tests: tools/k$path/run_tests.py;\"))" || return 1
+  done
+}
+
 @test "qa run: a pattern in the File List is refused beside tests of other runners, and named beside bats files" {
   _py_project
   _py_file app/test_red.py 'fail test_red'
@@ -194,6 +249,7 @@ load 'test-automate-check-merged.bash'
   printf '@test "a" { true; }\n' > "$TREE/product/tests/a.bats"
   printf 'import sys\n' > "$TREE/tools/run_tests.py"
   printf 'def test_red():\n    assert False\n' > "$TREE/tools/api_tests.py"
+  printf 'from tools.api_tests import *\n' > "$TREE/tools/star_tests.py"
   _commit folders
   _config_js 'bats tests/'
   TREE="$TREE/product"
@@ -201,6 +257,8 @@ load 'test-automate-check-merged.bash'
   _qa_passes
   _qa_is 'any(.diagnostics[]; contains("not clear whether they are tests: tools/run_tests.py"))'
   _story '- `tests/a.bats`' '- `tools/api_tests.py`'
+  _qa; _exit_is 3
+  _story '- `tests/a.bats`' '- `tools/star_tests.py`'
   _qa; _exit_is 3
   _story '- `tests/a.bats`' '- `tools/gone_tests.py`'
   _qa; _exit_is 3
