@@ -523,6 +523,7 @@ lifecycle-event.bats	2
 lifecycle-immutability.bats	5
 lint-bats-script-refs.bats	1
 lint-pack.bats	21
+listed-bats-file-executed.bats	162
 load-stack-persona-units.bats	1
 load-stack-persona.bats	1
 load-taxonomy.bats	1
