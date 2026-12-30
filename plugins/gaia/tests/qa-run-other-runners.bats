@@ -866,7 +866,8 @@ EOF
   for pair in 'tests/login_spec.py|*_spec.py' 'app/login.spec.py|*.spec.py'; do
     path="${pair%|*}"
     _py_file "$path" 'fail test_login'
-    printf '[pytest]\npython_files = test_*.py %s\n' "${pair#*|}" > "$TREE/pytest.ini"
+    # A name with a second dot can be loaded only in this way.
+    printf '[pytest]\npython_files = test_*.py %s\naddopts = --import-mode=importlib\n' "${pair#*|}" > "$TREE/pytest.ini"
     _commit "$path"
     _config_js 'bats tests/' '  - {name: py, language: python, paths: ["tests/**", "app/**"], test_cmd: "pytest"}'
     # Beside a green Python test, beside a green .bats test, and alone.
@@ -1088,6 +1089,75 @@ EOF
   done
 }
 
+@test "pytest: a test that fails in its setup or teardown, or does not run to its end, is a failed test" {
+  _py_project
+  _py_file tests/test_sum.py '=@pytest.fixture' '=def late():' '=    yield 1' '=    raise RuntimeError("late")' '=def test_late(late): assert late'
+  _py_file tests/test_early.py '=@pytest.fixture' '=def early(): raise RuntimeError("early")' '=def test_early(early): pass' 'pass test_ok'
+  # The run itself ends with 0 here, and only the missing result tells it.
+  _py_file tests/test_stop.py 'pass test_ok' '=def test_stop(): pytest.exit("stop", returncode=0)'
+  _commit phases
+  local case
+  for case in 'test_sum.py|test_late|0' 'test_early.py|test_early|1' 'test_stop.py|test_stop did not run to its end|1'; do
+    _story "- \`tests/${case%%|*}\`"
+    _qa; _exit_is 0 || return 1
+    _qa_is ".suites[0].fail_count == 1 and .suites[0].pass_count == ${case##*|}" || { echo "$case"; return 1; }
+    case="${case#*|}"
+    grep -h '^not ok' "$OUT/qa/"qa-tier-output-*.log | grep -F "${case%|*}" || { echo "$case"; return 1; }
+    _qa_row_refused || return 1
+  done
+}
+
+@test "qa run: a test found by name that is not in the commit stops the run" {
+  _py_project
+  printf 'x = 1\n' > "$TREE/src/total.py"
+  _commit source
+  _py_file tests/test_total.py 'pass test_total'
+  # git knows the file, the commit does not hold it.
+  git -C "$TREE" add tests/test_total.py
+  _story '- `src/total.py`'
+  _qa_refuses tests/test_total.py "is not a file of the code tree's current commit" 'list the tests in the File List'
+}
+
+@test "qa run: a story with only bats files names a listed folder that holds other tests" {
+  _py_project
+  _py_file app/test_red.py 'fail test_red'
+  _commit folder
+  _config_js 'bats tests/'
+  _story '- `tests/listed.bats`' '- `app/`' '- `src/`'
+  _qa_passes
+  _qa_is '(.diagnostics | length) == 1 and (.diagnostics[0] | contains("app/ (a folder with tests)") and (contains("src/") | not))'
+  # Every test of the folder ran, one of them found for a listed source.
+  git -C "$TREE" rm -q tests/test_sum.py
+  _commit bats
+  _story '- `tests/listed.bats`' '- `src/alpha.sh`' '- `tests/`'
+  _qa_passes
+  _qa_is '.diagnostics == [] and .suites[0].pass_count == 2'
+}
+
+# ---------- Evidence that cannot be read ----------
+
+@test "gate: evidence whose results per file cannot be read backs no PASSED" {
+  _go_project
+  _story '- `api/calc/plain_test.go`'
+  _qa_passes
+  _story '- `api/calc/plain_test.go`'
+  jq '.suites[0].files = "none"' "$(_qa_evidence)" > "$TEST_TMP/text.json"
+  cp "$TEST_TMP/text.json" "$(_qa_evidence)"
+  _qa_row_refused 'the per-file results of the execution evidence cannot be read'
+}
+
+@test "check-merged: when the rule about files without a test cannot be asked, the tests did not pass" {
+  _py_project
+  mkdir -p "$TEST_TMP/shim"
+  # jq fails only for that rule.
+  printf '#!/bin/sh\ncase "$*" in *"it holds no test"*) exit 5 ;; esac\nexec "%s" "$@"\n' "$(command -v jq)" > "$TEST_TMP/shim/jq"
+  chmod +x "$TEST_TMP/shim/jq"
+  PATH="$TEST_TMP/shim:$PATH" _check
+  _exit_is 3
+  [[ "$(_result)" == *'NO EVIDENCE: no test was executed that the evidence shows'* ]] || { _result; return 1; }
+  _not_eligible
+}
+
 # ---------- The File List grew after the run ----------
 
 @test "gate: a listed test of any runner that has no result in the evidence backs no PASSED" {
@@ -1095,12 +1165,13 @@ EOF
   _go_project
   _whole_project_tier 'bats tests/'
   _js_file web/src/later.test.ts 'fail breaks'
+  _js_file web/src/later.spec.ts 'fail breaks'
   _py_file tests/test_later.py 'fail test_l'
   _go_file api/calc/later_test.go - 'TestLater|t.Fatal("red")'
   _commit later
   local first path
   for first in '- `tests/listed.bats`' '- `api/calc/plain_test.go`'; do
-    for path in web/src/later.test.ts tests/test_later.py api/calc/later_test.go; do
+    for path in web/src/later.test.ts web/src/later.spec.ts tests/test_later.py api/calc/later_test.go; do
       _story "$first"
       _qa_passes || return 1
       _story "$first" "- \`$path\`"

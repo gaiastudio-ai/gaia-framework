@@ -630,7 +630,7 @@ promotion-chain-guard.bats	1
 promotion-trigger.bats	2
 publish-adapters.bats	3
 publish-gate-release-commit.bats	3
-qa-run-other-runners.bats	184
+qa-run-other-runners.bats	214
 quality-gates.bats	7
 reconcile-cross-stack.bats	1
 reconcile-stale-graph.bats	2

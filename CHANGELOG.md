@@ -27,8 +27,8 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
   other Python file counts as a source; in a test folder a note names it when it
   defines tests. When pytest cannot be asked or gives no answer, the local QA run
   stops (exit 3) if the text of the file defines tests or cannot be read.
-- The evidence names a listed file that may be a test and did not run, also in a
-  story with only `.bats` files. A note says when `PYTEST_ADDOPTS` is set and not
+- The evidence names a listed file that may be a test and did not run, and a
+  listed folder with such tests, also in a story with only `.bats` files. A note says when `PYTEST_ADDOPTS` is set and not
   passed on, and the `--check-merged` report names tests that the settings of
   pytest leave out.
 

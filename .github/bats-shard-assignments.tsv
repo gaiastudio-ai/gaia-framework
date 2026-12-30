@@ -813,7 +813,7 @@
 5	plugin-version-resolution.bats	1
 5	pr-body.bats	1
 5	promotion-chain-guard.bats	1
-5	qa-run-other-runners.bats	184
+5	qa-run-other-runners.bats	214
 5	quality-gates.bats	6
 5	resolve-publish-adapter.bats	1
 5	review-gate-proof-of-execution.bats	8

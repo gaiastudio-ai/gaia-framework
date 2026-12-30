@@ -7,7 +7,9 @@ name, --collect-only, -m, --doctest-modules, the end after a usage error, and th
 the plugin of qa-test-runner.sh uses. It imports and runs the tests. Of pytest-cov it has
 only the options and the report it leaves behind, of pytest-xdist 3.6 the hooks of one
 worker and its first process (-n) and the groups in names (--dist), and with --lint an item
-for each file, as plugins of linters make one.
+for each file, as plugins of linters make one. Each test has the reports of its setup, its
+call and its teardown: without a call after a setup that did not pass, and none after
+pytest.exit.
 STAND_IN_ROOT=7 takes the root as pytest 7.4 does.
 """
 import ast, configparser, doctest, fnmatch, glob, importlib.util, inspect, os, re, shlex, sys, traceback, unittest
@@ -27,12 +29,20 @@ class XFailed(BaseException):
     pass
 
 
+class Exit(BaseException):
+    pass
+
+
 def skip(reason="", allow_module_level=False):
     raise Skipped(reason)
 
 
 def xfail(reason=""):
     raise XFailed(reason)
+
+
+def exit(reason="", returncode=None):
+    raise Exit(2 if returncode is None else returncode)
 
 
 class Mark:
@@ -187,6 +197,8 @@ class Run:
         name = ".".join(parts)
         if self.option.ini.get("--import-mode") == "importlib":
             name = str(path)
+        elif "." in path.stem and path.name != "conftest.py":
+            raise ImportError("No module named %r" % path.stem.split(".")[0])
         elif str(folder) not in sys.path:
             sys.path.insert(0, str(folder))
         if self.modules.setdefault(name, path) != path and path.name != "conftest.py":
@@ -297,35 +309,66 @@ class Run:
         for generator in reversed(waiting):
             next(generator, None)
 
-    def outcome(self, item):
-        known = None
+    def phases(self, item):
+        """The reports of one item, phase by phase."""
+        state = Space(known=None, arguments={}, open=[])
+        passed = True
+        for when, step in (("setup", self.set_up), ("call", self.run_test), ("teardown", self.tear_down)):
+            if when == "call" and not passed:
+                continue
+            said = dict(passed=False, failed=False, skipped=False)
+            said.update(self.outcome(step, item, state))
+            passed = passed and said["passed"]
+            yield Space(nodeid=item.nodeid, when=when, **said)
+
+    def set_up(self, item, state):
         if not isinstance(item, Function):
-            return dict(failed=True) if item.function and doctest.DocTestRunner().run(item.function).failed else dict(passed=True)
+            return
+        for one in item.marks:
+            conditions = [value for value in one.args if not isinstance(value, str)] + ([one.kwargs["condition"]] if "condition" in one.kwargs else [])
+            reason = one.kwargs.get("reason") or next((value for value in one.args if isinstance(value, str)), "")
+            if one.name == "skip" or one.name == "skipif" and any(conditions):
+                raise Skipped(reason or "unconditional skip")
+            if one.name == "xfail" and (not conditions or any(conditions)):
+                state.known = reason
+        if getattr(item.owner, "__unittest_skip__", False) and issubclass(item.owner, unittest.TestCase):
+            raise Skipped(item.owner.__unittest_skip_why__)
+        named = {}
+        for scope in self.conftests_of(item.path.parent) + [sys.modules[item.function.__module__]]:
+            named.update({name: thing for name, thing in vars(scope).items() if getattr(thing, "is_fixture", False)})
+        for name in inspect.signature(item.function).parameters:
+            if name in item.known:
+                state.arguments[name] = item.known[name]
+            elif name != "self":
+                value = named[name]()
+                if inspect.isgenerator(value):
+                    state.open.append(value)
+                    value = next(value)
+                state.arguments[name] = value
+
+    def run_test(self, item, state):
+        if not isinstance(item, Function):
+            if item.function and doctest.DocTestRunner().run(item.function).failed:
+                raise AssertionError("doctest")
+        elif item.owner and not item.static:
+            item.function(item.owner(), **state.arguments)
+        else:
+            item.function(**state.arguments)
+
+    def tear_down(self, item, state):
+        for generator in reversed(state.open):
+            next(generator, None)
+
+    def outcome(self, step, item, state):
         try:
-            for one in item.marks:
-                conditions = [value for value in one.args if not isinstance(value, str)] + ([one.kwargs["condition"]] if "condition" in one.kwargs else [])
-                reason = one.kwargs.get("reason") or next((value for value in one.args if isinstance(value, str)), "")
-                if one.name == "skip" or one.name == "skipif" and any(conditions):
-                    raise Skipped(reason or "unconditional skip")
-                if one.name == "xfail" and (not conditions or any(conditions)):
-                    known = reason
-            if getattr(item.owner, "__unittest_skip__", False) and issubclass(item.owner, unittest.TestCase):
-                raise Skipped(item.owner.__unittest_skip_why__)
-            named = {}
-            for scope in self.conftests_of(item.path.parent) + [sys.modules[item.function.__module__]]:
-                named.update({name: thing for name, thing in vars(scope).items() if getattr(thing, "is_fixture", False)})
-            arguments = {name: item.known[name] if name in item.known else named[name]() for name in inspect.signature(item.function).parameters if name != "self"}
-            if item.owner and not item.static:
-                item.function(item.owner(), **arguments)
-            else:
-                item.function(**arguments)
+            step(item, state)
         except (Skipped, unittest.SkipTest) as reason:
             return dict(skipped=True, longrepr=("x.py", 3, "Skipped: %s" % reason))
         except XFailed as reason:
             return dict(skipped=True, longrepr="", wasxfail="reason: %s" % reason)
         except Exception:
             traceback.print_exc()
-            return dict(failed=True) if known is None else dict(skipped=True, longrepr="", wasxfail=known)
+            return dict(failed=True) if state.known is None else dict(skipped=True, longrepr="", wasxfail=state.known)
         return dict(passed=True)
 
     def report(self, hook, report):
@@ -385,11 +428,13 @@ class Run:
             for item in items:
                 print(item.nodeid)
         elif not broken:
-            for item in items:
-                report = dict(nodeid=item.nodeid, when="call", passed=False, failed=False, skipped=False)
-                report.update(self.outcome(item))
-                status = 1 if report["failed"] else status
-                self.report("pytest_runtest_logreport", Space(**report))
+            try:
+                for item in items:
+                    for report in self.phases(item):
+                        status = 1 if report.failed else status
+                        self.report("pytest_runtest_logreport", report)
+            except Exit as reason:
+                status = reason.args[0]
         if self.option.cov_source:
             Path("coverage.xml").write_text("report")
             status = 1

@@ -4003,8 +4003,10 @@ if [ -n "$_unrun_found" ]; then
   _DIAGNOSTICS="${_DIAGNOSTICS:+$_DIAGNOSTICS,}$(json_str "$_note")"
 fi
 if [ "$LISTED_ONLY" = "false" ] && [ -z "$RUNNER_PLAN" ]; then
-  # A story with .bats files only: patterns in a remark have been said above.
+  # A story with .bats files only: patterns in a remark have been said above. A listed
+  # folder is named when it holds a test that is no part of the run.
   LISTED_PATTERNS=""
+  [ "$REQUIRE_SCOPE" = "false" ] || LISTED_PATTERNS="$(_listed_folders "$_SCOPED_FILE_PATHS")"
 fi
 if [ -n "$FIXTURE_FILES" ]; then
   _note="not run, because they lie in a fixture folder and are no tests of the story: $FIXTURE_FILES"
