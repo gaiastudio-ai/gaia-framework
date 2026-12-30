@@ -35,8 +35,9 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
   or `testdata` folder are not run, also by `--check-merged`; the run names them.
 - `review-gate.sh` refuses a PASSED for QA Tests when a listed Go, vitest, jest or
   pytest file was not part of the run, had all its tests skipped, or skipped a
-  test in the run, and when no test ran at all. A test file that came into the
-  File List after the run is refused by name: run the tests again.
+  test in the run, and when no test ran at all. A test file with a usual test name
+  that came into the File List after the run is refused by name: run the tests
+  again. Evidence taken over from CI has only totals and is not asked per file.
 
 ### Review reports of earlier rounds are kept
 

@@ -6,7 +6,8 @@ those of the files in GAIA_PYTEST_FILES (one path per line) are run.
 
 GAIA_PYTEST_RESULT gets one line per test, "ok N NAME", "ok N NAME # skip REASON" or
 "not ok N NAME", before them "note TEXT" for what the reader should know, and "end" as the
-last line. With --collect-only it gets "holds PATH" for each file with a test.
+last line. With --collect-only it gets "holds PATH" for each file with a test function.
+A passed item that is no test function, such as one of a doctest or a linter, is no test.
 """
 import os
 import re
@@ -16,7 +17,9 @@ import pytest
 FILES = os.environ["GAIA_PYTEST_FILES"].split("\n")
 RESULT = os.environ["GAIA_PYTEST_RESULT"]
 WANTED = {os.path.realpath(path): path for path in FILES}
+WHOLE = "the whole file"
 notes = []
+functions = []
 kept = []
 root = []
 left_early = []
@@ -33,7 +36,8 @@ def wanted(item):
 
 def name_of(nodeid):
     """tests/test_a.py::TestA::test_b[x::y] as TestA.test_b[x::y]"""
-    name, bracket, parameters = nodeid.split("::", 1)[-1].partition("[")
+    # pytest-xdist adds "@GROUP" behind the name with --dist=loadgroup.
+    name, bracket, parameters = re.sub(r"@[^\]]*$", "", nodeid.split("::", 1)[-1]).partition("[")
     return name.replace("::", ".") + bracket + parameters
 
 
@@ -51,11 +55,11 @@ def pytest_load_initial_conftests(early_config):
 
 @pytest.hookimpl(hookwrapper=True, tryfirst=True)
 def pytest_collection_modifyitems(config, items):
-    before = [item.nodeid for item in items if wanted(item)]
+    before = [(item, item.nodeid) for item in items if wanted(item)]
     yield
     kept[:] = [item for item in items if wanted(item)]
-    left = {item.nodeid for item in kept}
-    out = [name_of(nodeid) for nodeid in before if nodeid not in left]
+    functions[:] = [item.nodeid for item in kept if isinstance(item, pytest.Function)]
+    out = [name_of(nodeid) for item, nodeid in before if item not in kept]
     if out:
         notes.append("the project's own settings leave out " + ", ".join(out))
     others = [item for item in items if not wanted(item)]
@@ -76,7 +80,7 @@ def pytest_collectreport(report):
     path = WANTED.get(os.path.realpath(os.path.join(root[0], report.nodeid)))
     if report.skipped and path:
         left_early.append(path)
-        results[report.nodeid] = ("skip", "the whole file", reason_of(report))
+        results[report.nodeid] = ("skip", WHOLE, reason_of(report))
 
 
 def pytest_runtest_logreport(report):
@@ -94,21 +98,31 @@ def pytest_runtest_logreport(report):
         results[report.nodeid] = (state, name_of(report.nodeid), why)
 
 
+@pytest.hookimpl(optionalhook=True)
+def pytest_testnodedown(node):
+    said, found = getattr(node, "workeroutput", {}).get("gaia", ([], []))
+    notes.extend(said)
+    functions.extend(found)
+
+
 @pytest.hookimpl(trylast=True)
-def pytest_sessionfinish(session):
-    # A helper process of pytest-xdist; the first process has the results of all.
+def pytest_sessionfinish(session, exitstatus):
+    # A helper process of pytest-xdist collects; the first process has the results of all.
     if hasattr(session.config, "workerinput"):
+        session.config.workeroutput["gaia"] = (notes, functions)
         return
-    lines = ["note " + one_line(note) for note in notes]
+    tests = set(functions)
+    lines = ["note " + one_line(note) for note in dict.fromkeys(notes)]
     if session.config.option.collectonly:
         # After an error nobody can say what the other files hold.
-        if any(state == "bad" for state, name, why in results.values()):
+        if exitstatus not in (0, 5):
             return
-        lines += sorted({"holds " + path for path in [wanted(item) for item in kept] + left_early})
+        lines += sorted({"holds " + path for path in [wanted(item) for item in kept if item.nodeid in tests] + left_early})
     else:
         for item in kept:
             results.setdefault(item.nodeid, ("bad", name_of(item.nodeid) + " did not run to its end", ""))
-        for number, (state, name, why) in enumerate(results.values(), 1):
+        counted = [one for nodeid, one in results.items() if one[0] == "bad" or one[1] == WHOLE or nodeid in tests]
+        for number, (state, name, why) in enumerate(counted, 1):
             line = "%s %d %s" % ("not ok" if state == "bad" else "ok", number, one_line(name))
             lines.append(line + " # skip " + (one_line(why) or "(no text)") if state == "skip" else line)
     with open(RESULT, "w", encoding="utf-8", errors="replace") as handle:

@@ -552,14 +552,14 @@ EOF
 
 @test "pytest: a checkout behind a linked folder is run by its real files" {
   _py_project
-  _py_file src/check_login.py 'pass test_c'
-  printf '[pytest]\npython_files = test_*.py check_*.py\n' > "$TREE/pytest.ini"
+  _py_file src/login_tests.py 'pass test_c'
+  printf '[pytest]\npython_files = test_*.py *_tests.py\n' > "$TREE/pytest.ini"
   _commit names
   mkdir "$TEST_TMP/real"
   mv "$TREE" "$TEST_TMP/real/tree"
   ln -s "$TEST_TMP/real" "$TEST_TMP/linked"
   TREE="$TEST_TMP/linked/tree"
-  _story '- `tests/test_sum.py`' '- `src/check_login.py`'
+  _story '- `tests/test_sum.py`' '- `src/login_tests.py`'
   _qa_passes
   _qa_is '.suites[0].pass_count == 3 and ([.suites[0].files[].part_of_run] == [true, true])'
   _check; _exit_is 0
@@ -660,34 +660,34 @@ EOF
 @test "pytest: a listed file that only the settings of the project call a test runs too" {
   _py_project
   _py_file polls/tests.py 'fail test_p'
-  _py_file src/check_login.py 'pass test_c'
+  _py_file src/login_tests.py 'pass test_c'
   printf 'x = 1\n' > "$TREE/src/views.py"
-  printf '[pytest]\npython_files = tests.py check_*.py test_*.py\n' > "$TREE/pytest.ini"
+  printf '[pytest]\npython_files = tests.py *_tests.py test_*.py\n' > "$TREE/pytest.ini"
   _commit names
-  _story '- `tests/test_sum.py`' '- `src/check_login.py`' '- `src/views.py`'
+  _story '- `tests/test_sum.py`' '- `src/login_tests.py`' '- `src/views.py`'
   _qa_passes
-  _qa_is '[.suites[0].files[].file | sub(".*/"; "")] == ["test_sum.py", "check_login.py"]'
+  _qa_is '[.suites[0].files[].file | sub(".*/"; "")] == ["test_sum.py", "login_tests.py"]'
   _story '- `tests/test_sum.py`' '- `polls/tests.py`'
   _qa; _exit_is 0
   _qa_is '.suites[0].fail_count == 1'
   _qa_row_refused
   # It is the only listed test.
-  _story '- `src/check_login.py`' '- `src/views.py`'
+  _story '- `src/login_tests.py`' '- `src/views.py`'
   _qa_passes
   # Another listed one that leaves while it is loaded.
-  _py_file src/check_gone.py '=pytest.skip("no driver", allow_module_level=True)'
+  _py_file src/gone_tests.py '=pytest.skip("no driver", allow_module_level=True)'
   _commit leaves
-  _story '- `src/check_login.py`' '- `src/check_gone.py`'
+  _story '- `src/login_tests.py`' '- `src/gone_tests.py`'
   _qa; _exit_is 0
-  _qa_is 'any(.diagnostics[]; contains("the whole file (no driver)") and contains("src/check_gone.py"))'
+  _qa_is 'any(.diagnostics[]; contains("the whole file (no driver)") and contains("src/gone_tests.py"))'
   _qa_row_refused
   # Pytest gives no answer: it cannot load a file of the folder.
   _py_file tests/test_broken.py '=import not_there'
   _commit broken
-  _story '- `tests/listed.bats`' '- `src/check_login.py`'
+  _story '- `tests/listed.bats`' '- `src/login_tests.py`'
   _whole_project_tier 'bats tests/ && pytest'
   mv "$RAN" "$TEST_TMP/ran-1"; mkdir "$RAN"
-  _qa_refuses src/check_login.py 'does not say whether it holds tests'
+  _qa_refuses src/login_tests.py 'does not say whether it holds tests'
   git -C "$TREE" rm -q tests/test_broken.py
   # Not called a test there: a note, as before.
   git -C "$TREE" rm -q pytest.ini
@@ -774,6 +774,86 @@ EOF
   # Only where this host has no pytest of its own is the program missing.
   _path_without pytest
   PATH="$TEST_TMP/path" BATS_SAVED_PATH="$TEST_TMP/path" _qa_refuses 'pytest is not installed'
+}
+
+@test "pytest: a listed source is never a test, also when doctest or a linter makes an item of it" {
+  _py_project
+  _py_file src/calc.py '=def add(a, b):' '=    """' '=    >>> add(1, 2)' '=    3' '=    """' '=    return a + b'
+  _py_file tests/test_calc.py 'fail test_add'
+  local option
+  for option in --doctest-modules --lint; do
+    printf '[pytest]\naddopts = %s\n' "$option" > "$TREE/pytest.ini"
+    _commit "source$option"
+    _story '- `src/calc.py`'
+    _qa; _exit_is 0 || return 1
+    _qa_is '([.suites[0].files[].file | sub(".*/"; "")] == ["test_calc.py"]) and .suites[0].fail_count == 1 and .suites[0].pass_count == 0' || return 1
+    _qa_row_refused || return 1
+  done
+  # Also not for a name that pytest is asked about, and not beside a test.
+  git -C "$TREE" mv src/calc.py src/calc_tests.py
+  _commit asked
+  _story '- `tests/test_sum.py`' '- `src/calc_tests.py`'
+  _qa_passes
+  _qa_is '.suites[0].pass_count == 2 and (.suites[0].files | length) == 1 and any(.diagnostics[]; contains("not clear whether they are tests") and contains("src/calc_tests.py"))'
+}
+
+@test "pytest: in a listed test file only test functions count as executed, and a red item counts too" {
+  _py_project
+  _py_file tests/test_slow.py '=@pytest.mark.slow' 'pass test_a'
+  _py_file tests/test_doc.py '=def add(a, b):' '=    """' '=    >>> add(1, 2)' '=    4' '=    """' '=    return a + b' 'pass test_b'
+  _py_file tests/test_case.py '=class TestCase(unittest.TestCase):' '=    def test_c(self): pass'
+  printf '[pytest]\naddopts = --lint -m "not slow"\n' > "$TREE/pytest.ini"
+  _commit lint
+  _story '- `tests/test_sum.py`' '- `tests/test_slow.py`'
+  _qa; _exit_is 0
+  _qa_is '[.suites[0].files[] | [.pass_count, .part_of_run]] | sort == [[0, false], [2, true]]'
+  _qa_row_refused tests/test_slow.py
+  _story '- `tests/test_case.py`'
+  _qa_passes
+  _qa_is '.suites[0].pass_count == 1'
+  printf '[pytest]\naddopts = --doctest-modules\n' > "$TREE/pytest.ini"
+  _commit doctest
+  _story '- `tests/test_doc.py`'
+  _qa; _exit_is 0
+  _qa_is '.suites[0].pass_count == 1 and .suites[0].fail_count == 1'
+  _qa_row_refused
+}
+
+@test "pytest: a story with only bats tests runs as before when it lists a source and a Python test elsewhere is broken" {
+  _py_project
+  _py_file tests/test_other.py '=import not_there'
+  printf 'x = 1\n' | tee "$TREE/src/gen.py" "$TREE/tests/check_load.py" "$TREE/src/open.e2e.py" > "$TREE/tests/test-data.py"
+  _commit broken
+  _config_js 'bats tests/' '  - {name: py, language: python, paths: ["src/**", "tests/**"], test_cmd: "pytest"}'
+  _story '- `tests/listed.bats`' '- `src/gen.py`' '- `tests/check_load.py`' '- `tests/test-data.py`' '- `src/open.e2e.py`'
+  _qa_passes
+  _qa_is '[.suites[].name] == ["tier_1"] and .diagnostics == [] and (.suites[0].files[0] | has("part_of_run") | not)'
+  [ ! -e "$RAN/py.log" ]
+}
+
+@test "pytest: a usage error while the tests are collected is no answer" {
+  _py_project
+  _py_file polls/tests.py 'fail test_p'
+  printf '[pytest]\npython_files = tests.py\naddopts = gone_folder\n' > "$TREE/pytest.ini"
+  _commit usage
+  _config_js 'bats tests/' '  - {name: py, language: python, paths: ["polls/**"], test_cmd: "pytest"}'
+  _story '- `tests/listed.bats`' '- `polls/tests.py`'
+  _qa_refuses polls/tests.py 'does not say whether it holds tests'
+}
+
+@test "pytest: with workers of pytest-xdist the notes reach the report, and a group is no part of a name" {
+  _py_project
+  _py_file tests/test_a.py 'pass test_ok[a@b]' '=@pytest.mark.slow' 'fail test_slow' '=@pytest.mark.xdist_group("db")' 'skip test_later[c@d]'
+  _story '- `tests/test_a.py`'
+  local option
+  for option in '' '-n auto' '-n auto --dist loadgroup'; do
+    printf '[pytest]\naddopts = %s -m "not slow"\n' "$option" > "$TREE/pytest.ini"
+    _commit "workers$option"
+    _story '- `tests/test_a.py`'
+    _qa_passes || { echo "$option"; return 1; }
+    _qa_is '.suites[0].pass_count == 1 and [.suites[0].files[0].skipped_tests[].name] == ["test_later[c@d]"]
+      and ([.diagnostics[] | select(contains("tests/test_a.py") and endswith("leave out test_slow"))] | length) == 1' || { echo "$option"; return 1; }
+  done
 }
 
 # ---------- The File List grew after the run ----------

@@ -328,7 +328,7 @@ The runner emits `.gaia/state/review/qa-tests/{story_key}/execution-evidence.jso
 
 Treat exit 3 as "no execution evidence": record the reason as a blocked finding, and do not run the full suite instead. For a story with only `.bats` files, an optional tier with no command or a different test runner is recorded as skipped, not run in full. File names are passed to the test runner as literal arguments.
 
-A run can start and still prove nothing. `review-gate.sh` refuses a PASSED for QA Tests when a listed test file was not part of the run (also one that came into the File List after it: run the tests again), when all its tests were skipped, when a test skipped itself in the run, or when no test ran. Without `jq` it refuses a PASSED for every story with such tests. Do not record PASSED then; name the file and the reason in the report.
+A run can start and still prove nothing. `review-gate.sh` refuses a PASSED for QA Tests when a listed test file was not part of the run (also one that came into the File List after it: run the tests again), when all its tests were skipped, when a test skipped itself in the run, or when no test ran. Without `jq` it refuses a PASSED for every story with such tests. Do not record PASSED then; name the file and the reason in the report. Two limits: evidence taken over from CI has only the totals of the run, so nothing says whether a listed Go, TypeScript, JavaScript or Python file was part of it; and a `tests.py`, `test.py` or file such as `api_tests.py` that came into the File List after the run is not noticed.
 
 ### Phase 3A.2 — Mutation-score check
 

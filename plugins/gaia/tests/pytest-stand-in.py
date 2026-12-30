@@ -3,13 +3,20 @@
 Written after the public source of pytest 8.4 (findpaths.py, config, main.py, terminal.py):
 start folder, settings file and root, border of the conftest.py files, addopts, testpaths,
 --ignore, --deselect, -k, collect_ignore, python_files, the import of two files under one
-name, --collect-only, and the hooks that the plugin of qa-test-runner.sh uses. It imports
-and runs the tests. Of pytest-cov it has only the options and the report it leaves behind.
+name, --collect-only, -m, --doctest-modules, the end after a usage error, and the hooks that
+the plugin of qa-test-runner.sh uses. It imports and runs the tests. Of pytest-cov it has
+only the options and the report it leaves behind, of pytest-xdist 3.6 the hooks of one
+worker and its first process (-n) and the groups in names (--dist), and with --lint an item
+for each file, as plugins of linters make one.
 STAND_IN_ROOT=7 takes the root as pytest 7.4 does.
 """
-import ast, configparser, fnmatch, glob, importlib.util, inspect, os, re, shlex, sys, traceback, unittest
+import ast, configparser, doctest, fnmatch, glob, importlib.util, inspect, os, re, shlex, sys, traceback, unittest
 from pathlib import Path
 from types import SimpleNamespace as Space
+
+
+class Function(Space):
+    """An item of a test function."""
 
 
 class Skipped(BaseException):
@@ -52,7 +59,7 @@ def fixture(function):
     return function
 
 
-def hookimpl(hookwrapper=False, tryfirst=False, trylast=False):
+def hookimpl(hookwrapper=False, tryfirst=False, trylast=False, optionalhook=False):
     def set_options(function):
         function.hookwrapper = hookwrapper
         return function
@@ -108,7 +115,7 @@ class Stop(Exception):
 class Run:
     def __init__(self, arguments):
         self.start = Path.cwd()
-        self.option = Space(collectonly=False, cov_source=None, quiet=0, ignore=[], deselect=[], keyword="", ini={}, config="", root="", border="", plugins=[], files=[])
+        self.option = Space(collectonly=False, cov_source=None, quiet=0, ignore=[], deselect=[], keyword="", mark="", workers="", dist="", doctest=False, lint=False, ini={}, config="", root="", border="", plugins=[], files=[])
         self.parse(arguments)
         self.find_root()
         extra = words(self.settings.get("addopts"))
@@ -127,11 +134,16 @@ class Run:
         while rest:
             word = rest.pop(0)
             name, equal, value = word.partition("=")
-            if name in ("-c", "-o", "-k", "-p", "--ignore", "--deselect", "--confcutdir", "--rootdir", "--tb", "--maxfail") and not equal:
+            if name in ("-c", "-o", "-k", "-m", "-n", "--dist", "-p", "--ignore", "--deselect", "--confcutdir", "--rootdir", "--tb", "--maxfail") and not equal:
                 value = rest.pop(0)
             if name == "-c": option.config = value
             elif name == "-o": option.ini.update([value.split("=", 1)])
             elif name == "-k": option.keyword = value
+            elif name == "-m": option.mark = value
+            elif name == "-n": option.workers = value
+            elif name == "--dist": option.dist = value
+            elif name == "--doctest-modules": option.doctest = True
+            elif name == "--lint": option.lint = True
             elif name == "-p": option.plugins.append(value)
             elif name == "--ignore": option.ignore.append((self.start / value).resolve())
             elif name == "--ignore-glob": option.ignore.append(str(self.start / value))
@@ -206,14 +218,17 @@ class Run:
                 return True
         return False
 
-    def walk(self, folder):
+    def is_test(self, path):
         patterns = words(self.settings.get("python_files")) or ["test_*.py", "*_test.py"]
+        return any(fnmatch.fnmatch(path.name, pattern) for pattern in patterns)
+
+    def walk(self, folder):
         for path in sorted(folder.iterdir()):
             if path.name.startswith(".") or path.name in ("node_modules", "venv", "build", "dist", "__pycache__") or self.ignored(path):
                 continue
             if path.is_dir():
                 yield from self.walk(path)
-            elif path.suffix == ".py" and any(fnmatch.fnmatch(path.name, pattern) for pattern in patterns):
+            elif path.suffix == ".py" and (self.option.doctest or self.option.lint or self.is_test(path)):
                 yield path
 
     def node(self, path):
@@ -233,6 +248,11 @@ class Run:
         for path in paths:
             files += list(self.walk(path)) if path.is_dir() else [path]
         for path in dict.fromkeys(files):
+            other = dict(path=path, marks=[], function=None)
+            if self.option.lint:
+                yield Space(nodeid=self.node(path) + "::lint", **other)
+            if not (self.option.doctest or path in paths or self.is_test(path)):
+                continue
             try:
                 module = self.load(path)
             except Skipped as reason:
@@ -241,6 +261,11 @@ class Run:
             except Exception:
                 traceback.print_exc()
                 yield Space(nodeid=self.node(path), failed=True, skipped=False, passed=False)
+                continue
+            for one in doctest.DocTestFinder().find(module) if self.option.doctest else []:
+                if one.examples:
+                    yield Space(nodeid=self.node(path) + "::" + one.name, **dict(other, function=one))
+            if path not in paths and not self.is_test(path):
                 continue
             marks = getattr(module, "pytestmark", [])
             yield from self.tests(path, module, self.node(path), marks if isinstance(marks, list) else [marks], None)
@@ -255,23 +280,27 @@ class Run:
                 values = next((one.args[1] for one in own if one.name == "parametrize"), None)
                 for value in [None] if values is None else values:
                     known = {} if values is None else {next(one.args[0] for one in own if one.name == "parametrize"): value}
-                    yield Space(nodeid="%s::%s%s" % (prefix, name, "" if values is None else "[%s]" % value), path=path, function=thing, marks=own, owner=owner, known=known, static=isinstance(vars(holder).get(name), staticmethod))
+                    yield Function(nodeid="%s::%s%s" % (prefix, name, "" if values is None else "[%s]" % value), path=path, function=thing, marks=own, owner=owner, known=known, static=isinstance(vars(holder).get(name), staticmethod))
 
-    def call(self, hook, *arguments, inner=lambda: None, **named):
+    def call(self, hook, inner=lambda: None, **named):
         waiting = []
         for plugin in self.plugins:
             function = getattr(plugin, hook, None)
-            if function and getattr(function, "hookwrapper", False):
-                waiting.append(function(*arguments, **named))
-                next(waiting[-1])
-            elif function:
-                function(*arguments, **named)
+            if not function:
+                continue
+            # As pluggy: a hook gets the arguments that it names.
+            result = function(**{name: named[name] for name in inspect.signature(function).parameters})
+            if getattr(function, "hookwrapper", False):
+                waiting.append(result)
+                next(result)
         inner()
         for generator in reversed(waiting):
             next(generator, None)
 
     def outcome(self, item):
         known = None
+        if not isinstance(item, Function):
+            return dict(failed=True) if item.function and doctest.DocTestRunner().run(item.function).failed else dict(passed=True)
         try:
             for one in item.marks:
                 conditions = [value for value in one.args if not isinstance(value, str)] + ([one.kwargs["condition"]] if "condition" in one.kwargs else [])
@@ -299,21 +328,57 @@ class Run:
             return dict(failed=True) if known is None else dict(skipped=True, longrepr="", wasxfail=known)
         return dict(passed=True)
 
+    def report(self, hook, report):
+        """What a worker of pytest-xdist sees, the first process sees too."""
+        self.call(hook, report=report)
+        if self.first:
+            worker, self.plugins = self.plugins, self.first
+            self.call(hook, report=report)
+            self.plugins = worker
+
+    def finish(self, status):
+        if self.first:
+            self.workerinput, self.workeroutput = {}, {}
+            self.call("pytest_sessionfinish", session=Space(config=self), exitstatus=status)
+            del self.workerinput
+            self.plugins = self.first
+            self.call("pytest_testnodedown", node=Space(workeroutput=self.workeroutput), error=None)
+        self.call("pytest_sessionfinish", session=Space(config=self), exitstatus=status)
+
     def main(self):
         cache = Path(self.option.ini.get("cache_dir", str(self.root / ".pytest_cache")))
         cache.mkdir(parents=True, exist_ok=True)
         (cache / "x").write_text("x")
         self.call("pytest_load_initial_conftests", early_config=self)
+        self.first = None
+        if self.option.workers and not self.option.collectonly:
+            self.first, self.plugins = self.plugins, []
+            for name in self.option.plugins:
+                kept = sys.modules.pop(name)
+                self.plugins.append(importlib.import_module(name))
+                sys.modules[name] = kept
+            self.call("pytest_load_initial_conftests", early_config=self)
+        try:
+            return self.session()
+        except Stop:
+            # A usage error after the start, such as a folder that is not there.
+            self.finish(4)
+            raise
+
+    def session(self):
         items, broken = [], False
         for one in self.collect():
-            if hasattr(one, "function"):
+            if hasattr(one, "marks"):
                 items.append(one)
             else:
                 broken = broken or one.failed
-                self.call("pytest_collectreport", one)
+                self.report("pytest_collectreport", one)
 
         def choose():
-            items[:] = [item for item in items if self.option.keyword in item.nodeid and not any(item.nodeid.startswith(prefix) for prefix in self.option.deselect)]
+            items[:] = [item for item in items if self.option.keyword in item.nodeid and not any(item.nodeid.startswith(prefix) for prefix in self.option.deselect)
+                        and not (self.option.mark.startswith("not ") and self.option.mark[4:] in [one.name for one in item.marks])]
+            for item in items if self.first and self.option.dist == "loadgroup" else []:
+                item.nodeid += "".join("@" + one.args[0] for one in item.marks if one.name == "xdist_group")
         self.call("pytest_collection_modifyitems", config=self, items=items, inner=choose)
         status = 2 if broken else 0 if items else 5
         if self.option.collectonly:
@@ -324,11 +389,11 @@ class Run:
                 report = dict(nodeid=item.nodeid, when="call", passed=False, failed=False, skipped=False)
                 report.update(self.outcome(item))
                 status = 1 if report["failed"] else status
-                self.call("pytest_runtest_logreport", Space(**report))
+                self.report("pytest_runtest_logreport", Space(**report))
         if self.option.cov_source:
             Path("coverage.xml").write_text("report")
             status = 1
-        self.call("pytest_sessionfinish", Space(config=self))
+        self.finish(status)
         # As in terminal.py: no header with -q.
         if not self.option.quiet:
             print("rootdir: %s\nconfigfile: %s" % (self.root, self.ini))

@@ -1359,8 +1359,8 @@ _fitting_runners() {
 _PROGRAM_ENDINGS=".ts .tsx .js .jsx .mts .cts .mjs .cjs .vue .svelte .java .kt .kts .scala .groovy .cs .fs .swift"
 _PROGRAM_ENDINGS="$_PROGRAM_ENDINGS .dart .rb .php .rs .ex .exs .lua .c .cc .cpp .m .sh .bash"
 
-# _unknown_test_kind PATH TREE — for a file no known runner fits: print "test"
-# when it is clearly a test, "unclear" when it could be one, nothing otherwise.
+# _unknown_test_kind PATH TREE — for a file no known runner fits: print "test" when it is
+# clearly a test, "ask" when pytest has to say it, "unclear" when it could be one, or nothing.
 # Clearly a test is a file
 #   - whose name says so before its ending: _test, _spec, .test, .spec, .e2e,
 #     .e2e-spec or .cy, and for Java and its like also Test, Tests, TestCase, IT
@@ -1374,10 +1374,12 @@ _PROGRAM_ENDINGS="$_PROGRAM_ENDINGS .dart .rb .php .rs .ex .exs .lua .c .cc .cpp
 _unknown_test_kind() {
   local name="${1##*/}" stem ending defines=""
   ending=".${name##*.}" stem="${name%.*}"
-  # Python files with a clear test name have a runner.
+  # Python files with a clear test name have a runner. These names can be tests by the
+  # settings of the project, so pytest is asked; every other Python file is a source.
   case "$name" in
-    conftest.py|__init__.py|*[Hh]elper.py|*[Hh]elpers.py) return 0 ;;
-    *.t|test.py|tests.py|*_tests.py) printf 'unclear'; return 0 ;;
+    test.py|tests.py|*_test*.py) printf 'ask'; return 0 ;;
+    *.py) return 0 ;;
+    *.t) printf 'unclear'; return 0 ;;
   esac
   case "$ending" in
     .md|.txt|.json|.yaml|.yml|.toml|.xml|.csv|.tsv|.snap|.html|.css|.svg|.png|.lock|.log|.sql|.out|.orig) return 0 ;;
@@ -1406,7 +1408,7 @@ _unknown_test_kind() {
     */tests/*|*/test/*|*/__tests__/*|*/spec/*|*/specs/*|*/e2e/*) ;;
     *) return 0 ;;
   esac
-  case " $_PROGRAM_ENDINGS .py " in *" $ending "*) ;; *) return 0 ;; esac
+  case " $_PROGRAM_ENDINGS " in *" $ending "*) ;; *) return 0 ;; esac
   case "$name" in test_*|test-*) printf 'test'; return 0 ;; esac
   if [ -n "$defines" ] && grep -qE -- "$defines" "$2/$1" 2>/dev/null; then
     printf 'test'
@@ -2704,10 +2706,10 @@ _pytest_command() {
   [ "$3" = "-" ] || printf ' %s' "$3"
 }
 
-# ask_pytest PATHS — a test named by the project's own settings: which of these listed
-# Python files, none with the name of a test, does the project's pytest call collect tests
-# from? They become tests in OTHER_TESTS. Without a call of pytest that can be used, they stay
-# unclear; when the call gives no answer, this returns 1 with the reason in OTHER_TESTS_ERROR.
+# ask_pytest PATHS — from which of these listed Python files, whose names can be a test,
+# does the project's pytest call collect tests? They become tests in OTHER_TESTS. Without a
+# call that can be used they stay unclear; when it gives no answer, this returns 1 with the
+# reason in OTHER_TESTS_ERROR.
 ask_pytest() {
   local path plan="" call files result folder program words limit
   PY_ASKED=$'\n'"$1"
@@ -2835,11 +2837,9 @@ EOF
         test)
           case "$line" in REFUSED:*) OTHER_TESTS_ERROR="listed test ${line#REFUSED:}"; return 1 ;; esac
           OTHER_TESTS="$OTHER_TESTS$line"$'\n' ;;
-        unclear) UNCLEAR_FILES="${UNCLEAR_FILES:+$UNCLEAR_FILES, }$path" ;;
-      esac
-      case "$ending:$line:${path##*/}" in
-        *:REFUSED:*|*:__init__.py|*:conftest.py) ;;
-        .py:*) _in_fixture_folder "$path" || maybe="$maybe$line"$'\n' ;;
+        ask|unclear)
+          UNCLEAR_FILES="${UNCLEAR_FILES:+$UNCLEAR_FILES, }$path"
+          case "$line" in REFUSED:*) ;; *.py) _in_fixture_folder "$path" || maybe="$maybe$line"$'\n' ;; esac ;;
       esac
     done <<EOF
 $lines
