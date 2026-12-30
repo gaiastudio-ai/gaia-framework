@@ -869,6 +869,41 @@ EOF
   _qa_refuses tests/login_spec.py 'does not say whether it holds tests'
 }
 
+@test "pytest: check-merged refuses a file whose name can be a test when pytest cannot be asked, the qa run names it" {
+  _py_project
+  local names='tests/login_spec.py app/login.spec.py app/tests.py app/test.py app/api_tests.py' path command
+  for path in $names; do _py_file "$path" 'fail test_login'; done
+  _py_file tests/fixtures/tests.py 'fail test_fixture'
+  _commit names
+  for path in $names; do
+    _story '- `tests/listed.bats`' "- \`$path\`"
+    _config_js 'bats tests/'
+    _refused "$path" 'pytest cannot be asked' 'no test runner is configured' 'when it is no test' || return 1
+  done
+  _not_eligible
+  # A command that is not followed, and one whose program is not there.
+  for command in 'uv run pytest' '.venv/bin/pytest'; do
+    _config_js 'bats tests/' "  - {name: py, language: python, paths: [\"app/**\"], test_cmd: \"$command\"}"
+    _refused app/api_tests.py 'pytest cannot be asked' || { echo "$command"; return 1; }
+  done
+  # Not in the commit, with a command that works.
+  _config_js 'bats tests/' '  - {name: py, language: python, paths: ["tests/**", "app/**"], test_cmd: "pytest"}'
+  for path in tests/gone_spec.py app/gone/tests.py; do
+    _story '- `tests/listed.bats`' "- \`$path\`"
+    _refuses "$path" 'not found in the reviewed commit' 'correct the path in the File List' || return 1
+  done
+  # Pytest is asked and finds no test in it, or the file belongs to a fixture: a note.
+  _story '- `tests/listed.bats`' '- `tests/login_spec.py`' '- `tests/fixtures/tests.py`'
+  _check; _exit_is 0
+  grep -F '**Note:**' "$(_report)" | grep -F 'not clear whether they are tests: tests/login_spec.py, tests/fixtures/tests.py;' || { cat "$(_report)"; return 1; }
+  # The local qa run goes on in every case, and says it.
+  _story '- `tests/listed.bats`' '- `app/tests.py`' '- `app/gone/tests.py`'
+  _config_js 'bats tests/'
+  _qa; _exit_is 0
+  [[ "$output" == *'not clear whether they are tests: app/tests.py, app/gone/tests.py'* ]] || { echo "$output"; return 1; }
+  _qa_gate PASSED; _exit_is 0
+}
+
 @test "pytest: a listed file of a test folder that defines tests under another name is named, and stops nothing" {
   _py_project
   _py_file tests/check_login.py 'fail test_login'

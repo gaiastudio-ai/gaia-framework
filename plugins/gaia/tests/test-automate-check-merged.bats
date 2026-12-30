@@ -1374,18 +1374,18 @@ LIST
 
 @test "check-merged: what the File List names without a single test file is a note in the report" {
   _js_project
-  mkdir -p "$TREE/more" "$TREE/app" "$TREE/t" "$TREE/plain"
+  mkdir -p "$TREE/more" "$TREE/app/tests" "$TREE/t" "$TREE/plain"
   _js_file more/b.test.ts 'pass b'
-  printf 'x\n' > "$TREE/app/tests.py"
+  printf 'def test_a(): pass\n' > "$TREE/app/tests/check_a.py"
   printf 'x\n' > "$TREE/t/x.t"
   printf 'x\n' > "$TREE/plain/a.txt"
   _commit more
-  _story '- `web/src/add.test.ts`, all of `more/*.test.ts` too' '- `more/` (new tests)' '- `plain/`' '- `web/src/`' '- `app/tests.py`' '- `t/x.t`'
+  _story '- `web/src/add.test.ts`, all of `more/*.test.ts` too' '- `more/` (new tests)' '- `plain/`' '- `web/src/`' '- `app/tests/check_a.py`' '- `t/x.t`'
   _check
   _exit_is 0
   local text notes
   notes="$(grep -F '**Note:**' "$(_report)")"
-  for text in 'more/*.test.ts' 'more/ ' 'app/tests.py' 't/x.t'; do
+  for text in 'more/*.test.ts' 'more/ ' 'app/tests/check_a.py' 't/x.t'; do
     [[ "$notes" == *"$text"* ]] || { echo "missing: $text in: $notes"; return 1; }
   done
   # A folder without tests, and one whose tests are all listed, need no note.

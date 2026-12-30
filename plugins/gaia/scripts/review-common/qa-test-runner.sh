@@ -2714,13 +2714,19 @@ _pytest_command() {
 
 # ask_pytest PATHS — from which of these listed Python files, whose names can be a test,
 # does the project's pytest call collect tests? They become tests in OTHER_TESTS. Without a
-# call that can be used they stay unclear; when it gives no answer, this returns 1 with the
-# reason in OTHER_TESTS_ERROR.
+# call that can be used they stay unclear, and with --listed-tests-only the first one is refused.
+# When it is refused or the call gives no answer, this returns 1 with the reason in
+# OTHER_TESTS_ERROR.
 ask_pytest() {
   local path plan="" call files result folder program words limit
   PY_ASKED=$'\n'"$1"
   while IFS= read -r path; do
-    [ -n "$path" ] && pick_runner "$path" || continue
+    [ -n "$path" ] || continue
+    if ! pick_runner "$path"; then
+      [ "$LISTED_ONLY" = "true" ] || continue
+      OTHER_TESTS_ERROR="listed file ${path#"$CODE_TREE"/} has a name that can be a test, and pytest cannot be asked about it: $PICK_WHY; when it is no test, give it another name, or record verdict=UNVERIFIED"
+      return 1
+    fi
     plan="$plan$PICK_FOLDER"$'\t'"$PICK_PROGRAM"$'\t'"$PICK_PY_WORDS"$'\t'"$PICK_LIMIT"$'\t'"$path"$'\n'
   done <<<"$1"
   PY_ASKED=$'\n'
@@ -2845,6 +2851,10 @@ EOF
           case "$line" in REFUSED:*) OTHER_TESTS_ERROR="listed test ${line#REFUSED:}"; return 1 ;; esac
           OTHER_TESTS="$OTHER_TESTS$line"$'\n' ;;
         ask|unclear)
+          if [ "$LISTED_ONLY:$kind:${line%%:*}" = "true:ask:REFUSED" ] && ! _in_fixture_folder "$path"; then
+            OTHER_TESTS_ERROR="listed test ${line#REFUSED:}"
+            return 1
+          fi
           UNCLEAR_FILES="${UNCLEAR_FILES:+$UNCLEAR_FILES, }$path"
           case "$kind:$line" in *:REFUSED:*) ;; ask:*) _in_fixture_folder "$path" || maybe="$maybe$line"$'\n' ;; esac ;;
       esac
