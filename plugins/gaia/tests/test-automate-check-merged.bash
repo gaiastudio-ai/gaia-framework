@@ -284,6 +284,15 @@ _config_js() { # _config_js <tier_1 command> [line of a stack]...
   } > "$CONFIG"
 }
 
+# A project config with a Go and a TypeScript stack.
+_whole_project_tier() { # _whole_project_tier <tier command> [extra tier line]
+  { printf 'project_path: tree\ntest_execution:\n  tier_1:\n    placement: local\n    command: "%s"\n    timeout_seconds: 60\n' "$1"
+    [ -z "${2:-}" ] || printf '    %s\n' "$2"
+    printf 'stacks:\n  - name: api\n    language: go\n    paths: ["api/**"]\n    test_cmd: "cd api && go test ./..."\n'
+    printf '  - name: web\n    language: typescript\n    paths: ["web/**"]\n    test_cmd: "cd web && npx vitest run"\n'
+  } > "$CONFIG"
+}
+
 # _refuses <text>...: nothing ran, no usable evidence, and the report has the texts.
 _refused() {
   # Every line returns by itself: behind || or && bash does not stop at one.

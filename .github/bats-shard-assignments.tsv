@@ -344,6 +344,7 @@
 2	verdict-resolver-parameterized.bats	2
 2	version-bump.bats	3
 2	worktree-git-push.bats	1
+3	qa-run-file-list-entries.bats	196
 3	E74-S7-mobile-static-adapters.bats	4
 3	E77-S15-plugin-qa-nfr-sub-rubrics.bats	4
 3	action-skill-contract.bats	1
@@ -685,6 +686,7 @@
 4	vcp-rc-02-06-readiness-conflicts.bats	1
 4	verify-pr-merged-gh-api.bats	4
 4	write-val-envelope.bats	3
+5	qa-run-other-runners.bats	212
 5	E74-S10-test-mobile-e2e.bats	1
 5	E74-S9-mobile-dynamic-adapters.bats	2
 5	E77-S4-rubric-loader-regression.bats	4
@@ -873,7 +875,6 @@
 1	qa-tests-map-integration-ref.bats	5
 1	qa-runner-direct-parity.bats	4
 1	ac-coverage-evidence.bats	10
-1	qa-run-other-runners.bats	280
 4	register-carry-gate.bats	6
 2	macos-bash32-job.bats	28
 6	ci-setup-docs-only.bats	16
