@@ -95,7 +95,7 @@ When the checkout is a subdirectory of a non-git project root, `--project-root` 
    - Whether a workflow runs for a pull request to a branch is read from its triggers. When that is not certain and the job has a required name, the status is unknown: `unknown (main, could be: test, depends on the trigger)`.
      - `pull_request` and `pull_request_target` run when their branch filter fits the branch. With only the type `closed` they do not count.
      - `pull_request_review` runs for every branch.
-     - `push` counts when it runs for every branch, or for every branch except named ones, because it then runs for the branch the pull request comes from. A push only to the target branch itself, or only for tags, does not count. A push to other chosen branches is not certain.
+     - `push` counts when it runs for every branch, or for every branch except named ones, because it then runs for the branch the pull request comes from. A push only to the target branch itself does not count. A push to other chosen branches or for tags is not certain: a tag can be on the last commit of the pull request.
      - `merge_group`, `deployment`, `deployment_status` and events the skill does not know are not certain.
      - All other events, such as `schedule`, `workflow_dispatch` and `release`, do not count: GitHub does not evaluate their checks for a pull request.
      - A path filter does not change the answer. When it leaves out a workflow with a required check, the pull request waits for that check.
@@ -127,9 +127,9 @@ When the checkout is a subdirectory of a non-git project root, `--project-root` 
 - `--required-checks staging=-` -- read names from stdin (one branch only).
 - `--required-workflow main=.github/workflows/scan.yml@42` -- a workflow that a rule requires as a whole; `@42` is the id of its repository and may be left out. Repeatable.
 - `--other-app-check main=license` -- a required check that must come from another app than GitHub Actions. Repeatable.
-- `--required-checks-stdin` -- read `<branch><TAB><name>` lines from stdin (multi-branch). A line with an empty name makes the named branch unknown. Any non-blank line without a TAB is refused (exit 2).
+- `--required-checks-stdin` -- read `<branch><TAB><name>` lines from stdin (multi-branch). A line with an empty or unusable name makes the named branch unknown. A non-blank line without a TAB, or without a branch in front of it, is refused (exit 2).
 
-`--required-checks` is repeatable (one per branch). A branch must not appear in both `--required-checks` and `--required-checks-stdin`. Missing, unreadable, or empty input is NOT "none": the status is unknown for that branch with a warning on stderr.
+`--required-checks` is repeatable (one per branch). A branch must not appear in both `--required-checks` and `--required-checks-stdin`. Missing, unreadable, or empty input is NOT "none": the status is unknown for that branch with a warning on stderr. So is a list with a line that is not a check name: one with a TAB or another control character, or text that is not UTF-8. A byte order mark at the start is ignored.
 
 ### Reading required checks from GitHub (read-only)
 

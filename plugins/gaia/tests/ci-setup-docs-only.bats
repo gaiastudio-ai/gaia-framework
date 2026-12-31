@@ -3865,8 +3865,8 @@ YAMLEOF
 )"
   _plant_workflow "list.yml" "$(printf 'name: list\non: push\njobs: [a]\n')"
   _document 'lint'
-  # It runs only for a push to main itself, never for a pull request.
-  _expect lint "non-blocking"
+  # The tag v1 can be on the last commit of the pull request.
+  _expect lint "unknown (main, could be: lint, depends on the trigger)"
   grep -qF 'push [main] tags: v1' "$(_art)"
   grep -qF 'unknown (not a workflow)' "$(_art)"
 }
@@ -4239,7 +4239,7 @@ _triggers() {
   [ "$status" -eq 0 ]
   _expect stag "blocking (staging), non-blocking (main)"
   _expect prod "non-blocking (staging), blocking (main)"
-  _expect rel "non-blocking"
+  _expect rel "unknown (main, could be: test, depends on the trigger), unknown (staging, could be: test, depends on the trigger)"
   [ -z "$(_unmatched "$(_art)")" ]
 }
 
@@ -4335,9 +4335,11 @@ blocking~{push: {branches: ["**"]}}
 blocking~{push: {branches: ["**", "!main", "!bot/**"], tags: ["!**"]}}
 blocking~{push: {branches-ignore: [main, "bot/**"]}}
 non-blocking~{push: {branches: [main]}}
-non-blocking~{push: {tags: ["v*"]}}
-non-blocking~{push: {tags-ignore: ["v*"]}}
-non-blocking~{push: {tags: ["v*"], paths: ["src/**"]}}
+unknown~{push: {tags: ["v*"]}}
+unknown~{push: {tags-ignore: ["v*"]}}
+unknown~{push: {tags: ["v*"], paths: ["src/**"]}}
+unknown~{push: {branches: [main], tags: ["v*"]}}
+unknown~{push: {branches: [main], tags-ignore: ["v*"]}}
 unknown~{push: {branches: [staging]}}
 unknown~{push: {branches: [main, "feature/**"]}}
 unknown~{push: {branches: ["*"]}}
@@ -5314,4 +5316,105 @@ YAMLEOF
 )"
   _document 'x'
   [ "$(_secrets)" = "CALL_IF EXPRESSION JOB_IF STEP_IF " ]
+}
+
+@test "trigger: a check that only a tag push reports is unknown, other jobs are not" {
+  _plant_workflow "c.yml" "$(printf 'on: {push: {tags: ["v*"]}}\njobs:\n  rel: {name: test, runs-on: x, steps: []}\n  other: {runs-on: x, steps: []}\n')"
+  _document 'test'
+  _expect rel "unknown (main, could be: test, depends on the trigger)"
+  _expect other "non-blocking"
+  _listed test "unknown"
+}
+
+# ===========================================================================
+# A list of required checks that cannot be used is unknown, never "none"
+# ===========================================================================
+
+# _names FORMAT -- write the document with a names file for main made by printf.
+_names() {
+  # shellcheck disable=SC2059
+  printf "$1" > "$TEST_TMP/names.txt"
+  run _run_gen --docs-only --project-root "$SCRATCH_ROOT" --repo-root "$SCRATCH_REPO" \
+    --required-checks "main=$TEST_TMP/names.txt"
+}
+
+# _lines FORMAT -- the same with lines for --required-checks-stdin.
+_lines() {
+  # shellcheck disable=SC2059
+  run _run_gen --docs-only --project-root "$SCRATCH_ROOT" --repo-root "$SCRATCH_REPO" \
+    --required-checks-stdin < <(printf "$1")
+}
+
+@test "required checks: a byte order mark is not part of the first name" {
+  _plant_workflow "ci.yml" "$(_simple_workflow)"
+  _names '\357\273\277build\n'
+  [ "$status" -eq 0 ]
+  _expect build "blocking (main)"
+  _expect lint "non-blocking"
+  _lines '\357\273\277main\tbuild\n'
+  [ "$status" -eq 0 ]
+  _expect build "blocking (main)"
+  _expect lint "non-blocking"
+  # Nothing but the mark is an empty list.
+  _names '\357\273\277\n'
+  [[ "$output" == *"source for branch 'main' is empty"* ]]
+  _expect build "unknown"
+}
+
+@test "required checks: a line that is no check name makes the branch unknown" {
+  _plant_workflow "ci.yml" "$(_simple_workflow)"
+  local _text
+  # A branch and a name in a file of names, a zero byte, another control
+  # character, UTF-16 with and without its mark, and Latin-1.
+  for _text in 'lint\nmain\tbuild\n' 'lint\nbui\000ld\n' 'lint\nbu\033ild\n' \
+    '\377\376b\000u\000i\000l\000d\000\n\000' 'b\000u\000i\000l\000d\000\n\000' 'lint\ngeb\344ude\n'; do
+    _names "$_text"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"WARNING"*"branch 'main'"*"not a check name"* ]] || { printf 'no warning: %s\n' "$_text" >&2; return 1; }
+    _expect build "unknown" || { printf 'names: %s\n' "$_text" >&2; return 1; }
+    _expect lint "unknown"
+  done
+  for _text in 'main\t  \nmain\tlint\n' 'main\tlint\nmain\tbui\000ld\n' 'main\tlint\nmain\tgeb\344ude\n' 'main\ta\tb\n'; do
+    _lines "$_text"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"WARNING"*"makes branch unknown: main"* ]] || { printf 'no warning: %s\n' "$_text" >&2; return 1; }
+    _expect build "unknown" || { printf 'lines: %s\n' "$_text" >&2; return 1; }
+  done
+}
+
+@test "required checks: one bad line leaves the other branches as they are" {
+  _plant_workflow "ci.yml" "$(_simple_workflow)"
+  _lines 'main\tlint\nstaging\t \n'
+  [ "$status" -eq 0 ]
+  _expect lint "blocking (main), unknown (staging)"
+  _expect build "non-blocking (main), unknown (staging)"
+}
+
+@test "required checks: a line without a usable branch is refused, nothing is written" {
+  _plant_workflow "ci.yml" "$(_simple_workflow)"
+  local _text
+  for _text in 'main\tlint\n\tbuild\n' 'main\tlint\n  \tbuild\n' 'main\tlint\nmain \tbuild\n' \
+    'm\000a\000i\000n\000\t\000b\000\n\000'; do
+    _lines "$_text"
+    [ "$status" -eq 2 ] || { printf 'not refused: %s\n' "$_text" >&2; return 1; }
+    [[ "$output" == *"every non-blank line must be <branch><TAB><name>"* ]]
+    [ ! -e "$(_art)" ]
+  done
+}
+
+@test "required checks: names with other letters, spaces and signs stay usable" {
+  _plant_workflow "a.yml" "$(printf 'on: pull_request\njobs:\n  a: {name: "gebäude / 🎉 (x)", runs-on: x, steps: []}\n')"
+  _names 'gebäude / 🎉 (x)\r\n\r\n'
+  [ "$status" -eq 0 ]
+  _expect a "blocking (main)"
+  _plant_workflow "a.yml" "$(_wf_job a empty)"
+  _names 'empty\n'
+  _expect a "blocking (main)"
+}
+
+@test "default mode: a variable DOCS_ONLY of the caller changes nothing" {
+  run env DOCS_ONLY=1 "$GENERATOR" --provider github-actions --stack node --project-root "$SCRATCH_ROOT"
+  [ "$status" -eq 0 ]
+  [ -f "$SCRATCH_ROOT/.github/workflows/gaia-pre-merge.yml" ]
+  [ ! -e "$(_art)" ]
 }

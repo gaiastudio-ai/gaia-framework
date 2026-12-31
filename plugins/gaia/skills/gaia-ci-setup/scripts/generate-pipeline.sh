@@ -468,6 +468,7 @@ EOF
 # Wrapped in a function for sourced-mode testability.
 # ---------------------------------------------------------------------------
 _parse_args() {
+  DOCS_ONLY=0
   PROVIDER=""
   STACK=""
   PROJECT_ROOT=""
@@ -834,8 +835,9 @@ def trigger_names:
 #   pull_request, pull_request_target   the branch filter and the types decide
 #   pull_request_review                 yes, it has no branch filter
 #   push                                it runs for the branch the changes come
-#       from: yes when it runs for every branch, no when it runs only for tags or
-#       for the target branch itself, else maybe
+#       from: yes when it runs for every branch, no when it runs only for the
+#       target branch itself, else maybe.  A tag can be on the last commit of the
+#       pull request, so a push for tags is maybe
 #   merge_group, deployment, deployment_status   maybe: the file does not show
 #       whether there is a merge queue or a deployment
 #   events that GitHub does not evaluate for a pull request   no
@@ -923,14 +925,15 @@ def push_filter($branch):
   elif has("branches") then
     (.branches | filter_list) as $list |
     if $list == null then "maybe"
-    elif all($list[]; . == $branch and (test("[*?+\\[\\]\\\\!]") | not)) then "no"
+    elif all($list[]; . == $branch and (test("[*?+\\[\\]\\\\!]") | not)) then
+      if has("tags") or has("tags-ignore") then "maybe" else "no" end
     elif ($list | rindex(["**"])) as $all |
          $all != null and all($list[$all + 1:][]; test("^![^*?+\\[\\]\\\\!]")) then "yes"
     else "maybe" end
   elif has("branches-ignore") then
     (.["branches-ignore"] | filter_list) as $list |
     if $list != null and all($list[]; test("^[^*?+\\[\\]\\\\!]")) then "yes" else "maybe" end
-  elif has("tags") or has("tags-ignore") then "no"
+  elif has("tags") or has("tags-ignore") then "maybe"
   else "yes" end;
 
 # One event with its settings $set.  A path filter is not looked at: a required
@@ -1446,6 +1449,18 @@ promo_section($pc) + "\n\n" +
  else "Workflow files not read: " + ($files_not_read | join(", ")) + ".\n" end)
 JQEOF
 
+# What the text of required checks can hold.  A list that cannot be used is
+# unknown: a name that is left out or misread would make a job non-blocking.
+# _rc_text turns zero bytes into a control character, bash would drop them.
+# jq turns bytes that are not UTF-8 into U+FFFD.
+# shellcheck disable=SC2016
+_JQ_RC_USABLE='
+  def text_lines: ltrimstr("\ufeff") | split("\n") | map(select(test("^\\s*$") | not));
+  def usable_name: (test("^\\s*$") or test("[\u0000-\u001f\u007f\ufffd]")) | not;
+  def usable_branch: . != "" and (test("[\\s\u0000-\u001f\u007f\ufffd]") | not);
+'
+_rc_text() { tr -d '\r' | tr '\000' '\001'; }
+
 # ---------------------------------------------------------------------------
 # _build_rc_json — build required-checks JSON array from parsed CLI args.
 # Reads _RC_ENTRIES (array of branch=source strings) and _STDIN_CHECKS.
@@ -1469,6 +1484,20 @@ _build_rc_json() {
     fi
   }
 
+  # _rc_read_names BRANCH WHAT END — one name per line from stdin.  WHAT and END
+  # are the start and the end of a warning.
+  _rc_read_names() {
+    local _read
+    _read="$(_rc_text | jq -R -s -r "$_JQ_RC_USABLE"'text_lines |
+      if . == [] then "\tempty" elif all(.[]; usable_name) then join("\n") else "\tbad" end')"
+    # A usable name holds no TAB.
+    case "$_read" in
+      $'\tempty') _warn "required-checks $2 is empty$3"; _rc_add "$1" "unknown" ;;
+      $'\tbad')   _warn "required-checks $2 has a line that is not a check name$3"; _rc_add "$1" "unknown" ;;
+      *)          _rc_add "$1" "known" "$_read" ;;
+    esac
+  }
+
   # Process --required-checks entries from the indexed array.
   local _i=0
   while [ "$_i" -lt "${_RC_ENTRY_COUNT:-0}" ]; do
@@ -1482,52 +1511,33 @@ _build_rc_json() {
     elif [ "$_source" = "unknown" ]; then
       _rc_add "$_branch" "unknown"
     elif [ "$_source" = "-" ]; then
-      local _stdin_names
-      _stdin_names="$(cat | tr -d '\r' | grep -v '^[[:space:]]*$' || true)"
-      if [ -z "$_stdin_names" ]; then
-        _warn "required-checks stdin for branch '$_branch' is empty"
-        _rc_add "$_branch" "unknown"
-      else
-        _rc_add "$_branch" "known" "$_stdin_names"
-      fi
+      _rc_read_names "$_branch" "stdin for branch '$_branch'" ""
     elif [ ! -f "$_source" ] || [ ! -r "$_source" ]; then
       _warn "required-checks source for branch '$_branch' is missing or unreadable: $_source"
       _rc_add "$_branch" "unknown"
     else
-      local _content
-      _content="$(tr -d '\r' < "$_source" | grep -v '^[[:space:]]*$' || true)"
-      if [ -z "$_content" ]; then
-        _warn "required-checks source for branch '$_branch' is empty: $_source"
-        _rc_add "$_branch" "unknown"
-      else
-        _rc_add "$_branch" "known" "$_content"
-      fi
+      _rc_read_names "$_branch" "source for branch '$_branch'" ": $_source" < "$_source"
     fi
   done
 
   # Process --required-checks-stdin: group lines by branch.
   if [ "${_STDIN_CHECKS:-0}" -eq 1 ]; then
     local _stdin_raw
-    _stdin_raw="$(tr -d '\r' || true)"
+    _stdin_raw="$(_rc_text)"
     if [ -z "$(printf '%s' "$_stdin_raw" | grep -v '^[[:space:]]*$' || true)" ]; then
       _warn "required-checks-stdin: no usable input lines"
     else
       # Parse stdin into JSON, handling bad lines and empty names.
       local _stdin_json
-      _stdin_json="$(printf '%s' "$_stdin_raw" | jq -R -s '
-        split("\n") | map(select(length > 0 and (test("^\\s*$") | not))) |
-        # Partition: lines with TAB vs without
-        (map(select(contains("\t")))) as $tab_lines |
-        (map(select(contains("\t") | not)) |
-         map(select(length > 0))
-        ) as $bad_lines |
-        # Among TAB lines: separate valid (non-empty name) from empty-name
-        ($tab_lines |
-         map(split("\t") | {branch: .[0], name: (.[1:] | join("\t"))}) |
-         map(select(.branch != ""))
+      _stdin_json="$(printf '%s' "$_stdin_raw" | jq -R -s "$_JQ_RC_USABLE"'
+        text_lines |
+        # A line needs a TAB and a branch in front of it.
+        map(select((contains("\t") and (split("\t")[0] | usable_branch)) | not)) as $bad_lines |
+        (. - $bad_lines |
+         map(split("\t") | {branch: .[0], name: (.[1:] | join("\t"))})
         ) as $parsed |
-        ($parsed | map(select(.name == "")) | [.[].branch] | unique) as $empty_name_branches |
-        ($parsed | map(select(.name != "")) |
+        ($parsed | map(select(.name | usable_name | not)) | [.[].branch] | unique) as $unusable_branches |
+        ($parsed | map(select(.name | usable_name)) |
          # Order-preserving grouping (group_by sorts alphabetically).
          reduce .[] as $item ({order: [], map: {}};
            if .map[$item.branch] then
@@ -1538,15 +1548,15 @@ _build_rc_json() {
            end
          ) | [.order[] as $b | .map[$b]]
         ) as $grouped |
-        # Branches with any empty-name line become unknown; branches
-        # that appear ONLY with empty names still need an entry.
+        # A branch with any unusable name becomes unknown, also when it
+        # has no other line.
         # Collect all branch names in input order from $parsed.
         ($parsed | reduce .[] as $p ([];
           if any(. == $p.branch) then . else . + [$p.branch] end
         )) as $all_branches |
         ([$all_branches[] as $b |
           ($grouped | map(select(.branch == $b)) | first // null) as $g |
-          if ($b | IN($empty_name_branches[])) then
+          if ($b | IN($unusable_branches[])) then
             {branch: $b, state: "unknown", names: []}
           elif $g then
             {branch: $b, state: "known", names: $g.names}
@@ -1555,21 +1565,20 @@ _build_rc_json() {
           end
         ]) as $entries |
         {entries: $entries, bad_lines: $bad_lines,
-         empty_name_branches: $empty_name_branches}
+         unusable_branches: $unusable_branches}
       ')"
 
-      # Lines without TAB: refuse the entire input.
+      # A line without TAB or branch: refuse the entire input.
       local _bl
       _bl="$(printf '%s' "$_stdin_json" | jq -r '.bad_lines[]' 2>/dev/null || true)"
       if [ -n "$_bl" ]; then
         _die "required-checks-stdin: every non-blank line must be <branch><TAB><name>" 2
       fi
 
-      # Empty-name branches: warn
-      local _enb
-      _enb="$(printf '%s' "$_stdin_json" | jq -r '.empty_name_branches[]' 2>/dev/null || true)"
-      if [ -n "$_enb" ]; then
-        _warn "required-checks-stdin: empty check name makes branch unknown: $(printf '%s' "$_enb" | tr '\n' ' ')"
+      local _unusable
+      _unusable="$(printf '%s' "$_stdin_json" | jq -r '.unusable_branches | join(" ")' 2>/dev/null || true)"
+      if [ -n "$_unusable" ]; then
+        _warn "required-checks-stdin: an empty or unusable check name makes branch unknown: $_unusable"
       fi
 
       # Check for branch overlap with --required-checks.
