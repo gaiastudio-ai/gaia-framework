@@ -2211,21 +2211,14 @@ _block_fill_and_run() {
   grep -q "$fpath" "$base/../../.github/scripts/macos-bash32-tests.txt" || {
     printf '%s not in macos-bash32-tests.txt\n' "$fpath" >&2; return 1
   }
-  # Must be in the macos-bash32-suites job specifically (echo group + bats).
-  # Extract only that job: from "  macos-bash32-suites:" to the next
-  # two-space-indented job name line.
-  local ci="$base/../../.github/workflows/plugin-ci.yml"
-  local job_body
-  job_body="$(awk '
-    /^  macos-bash32-suites:/ { found = 1; next }
-    found && /^  [a-zA-Z][a-zA-Z0-9_-]*:/ { exit }
-    found { print }
-  ' "$ci")"
-  [ -n "$job_body" ] || {
-    printf 'could not extract macos-bash32-suites job from plugin-ci.yml\n' >&2; return 1
+  # Must appear in the checker's --print output (what the macOS jobs actually run).
+  local check="$base/../../.github/scripts/check-macos-bash32-tests.sh"
+  [ -x "$check" ] || { printf 'checker not found\n' >&2; return 1; }
+  local printed
+  printed="$(bash "$check" --print)" || {
+    printf 'check-macos-bash32-tests.sh --print failed\n' >&2; return 1
   }
-  case "$job_body" in *"echo \"::group::$fpath\""*)
-    ;; *) printf 'group label %s not in macos-bash32-suites job\n' "$fpath" >&2; return 1;; esac
-  case "$job_body" in *"bats $fpath"*)
-    ;; *) printf 'bats %s not in macos-bash32-suites job\n' "$fpath" >&2; return 1;; esac
+  grep -qxF "$fpath" <<< "$printed" || {
+    printf '%s not in --print output (whole line)\n' "$fpath" >&2; return 1
+  }
 }

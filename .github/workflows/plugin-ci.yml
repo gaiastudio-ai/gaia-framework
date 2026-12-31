@@ -1177,23 +1177,36 @@ jobs:
   # ---------- macOS bash 3.2 with real BSD tools ----------
   #
   # Three jobs. Two do the work on macOS, the third is the required check:
-  #   macos-bash32-suites  every test file except the 50 race runs
+  #   macos-bash32-suites  every test file except the 50 race runs, in two parts
+  #                        of about the same time
   #   macos-bash32-race    the 50 race runs, 25 in each of two parts
   #   macos-bash32         runs no tests; successful only when the others are
   #
   # Every test file that runs here is recorded in
-  # .github/scripts/macos-bash32-tests.txt. When you add or remove a line that
-  # runs one, change that list too: macos-bash32-job.bats compares both.
+  # .github/scripts/macos-bash32-tests.txt. When you add or remove a line of the
+  # table below, change that list too: macos-bash32-job.bats compares both.
   # The steps before the tests are the same in both macOS jobs, and the same
-  # test compares them.
+  # test compares them. macos-bash32-part.sh explains the table and its columns.
   macos-bash32-suites:
-    name: macos-bash32-suites
+    name: macos-bash32-suites (${{ matrix.part }})
     needs: [diff-classify]
     # Gate on diff-classify: skip for docs-only changes.
     if: needs.diff-classify.outputs.change_type != 'docs-only'
     runs-on: macos-latest
     timeout-minutes: 70
+    strategy:
+      # One failed part must not cancel the other.
+      fail-fast: false
+      matrix:
+        # Another part: add its number here, the table is divided again.
+        part: [1, 2]
     steps:
+      # Before everything else: the time limit of the job counts from here.
+      - name: Store the start time
+        run: |
+          echo "MACOS_PART_START=$(date +%s)" >> "$GITHUB_ENV"
+          echo "MACOS_PART_TIMES=$RUNNER_TEMP/macos-part-times.tsv" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4.2.2
 
       - name: Report platform and bash version
@@ -1264,248 +1277,65 @@ jobs:
           # the Linux CI environment.
           python3 -m pip install --break-system-packages PyYAML jsonschema 2>/dev/null || true
 
-      - name: Run shell bats suites under macOS bash 3.2
+      - name: Run the test files of this part
         env:
-          BATS_FILTER_TAGS: '!hardware-dependent'
+          PART: ${{ matrix.part }}
+          PARTS: ${{ strategy.job-total }}
         run: |
-          set -euo pipefail
+          bash .github/scripts/macos-bash32-part.sh run "$PART" "$PARTS" <<'TESTS'
+          # seconds flock test [filter]
+          459 -       plugins/gaia/tests/qa-run-file-list-entries.bats
+          403 -       component:scripts-lib
+          398 -       plugins/gaia/tests/test-automate-check-merged.bats
+          385 -       plugins/gaia/tests/qa-run-other-runners.bats
+          305 -       component:scripts-sprint
+          302 -       plugins/gaia/tests/listed-bats-file-executed.bats
+          272 -       plugins/gaia/tests/test-automate-check-merged-go.bats
+          150 with    plugins/gaia/tests/findings-register.bats
+          138 -       plugins/gaia/tests/register-carry-gate.bats
+          100 -       plugins/gaia/tests/qa-tests-map-integration-ref.bats
+          93  -       plugins/gaia/tests/test-automate-phase2.bats
+          86  -       plugins/gaia/tests/scanner-report-check.bats
+          80  -       plugins/gaia/tests/macos-bash32-job.bats
+          73  -       plugins/gaia/tests/ci-setup-docs-only.bats
+          62  -       plugins/gaia/tests/review-report-rounds.bats
+          55  -       plugins/gaia/tests/qa-tests-phase3a-collect.bats
+          53  -       plugins/gaia/tests/review-gate-proof-of-execution.bats
+          51  -       plugins/gaia/tests/test-automate-check-worktree.bats
+          50  -       plugins/gaia/tests/scanner-evidence.bats
+          49  -       plugins/gaia/tests/review-packet-builder.bats
+          47  -       plugins/gaia/tests/qa-tests-several-stacks.bats
+          35  -       plugins/gaia/tests/sprint-review-changed-suites.bats
+          24  -       plugins/gaia/tests/ac-coverage-evidence.bats
+          20  -       plugins/gaia/tests/discovery-firewall.bats
+          17  without plugins/gaia/tests/lock-helper.bats reaper rename-and-verify|two-reaper serialisation|reaper delayed-rm overlap regression
+          17  -       plugins/gaia/tests/qa-tests-test-ac-map.bats
+          13  -       plugins/gaia/tests/no-leaked-ids-in-changed-files.bats
+          12  -       tests/skills/bash32-portability-lint.bats
+          10  -       plugins/gaia/tests/cluster-1/resolve-config-batch-cache.bats
+          10  -       plugins/gaia/tests/test-review-evidence-contract.bats
+          8   -       plugins/gaia/tests/cluster-7/generate-frontmatter.bats
+          8   -       plugins/gaia/tests/cluster-7/validate-frontmatter.bats
+          6   -       plugins/gaia/tests/qa-runner-direct-parity.bats
+          6   -       plugins/gaia/tests/sprint-progress-snapshot-bash32.bats
+          4   -       plugins/gaia/tests/skill-argument-placeholders.bats
+          3   -       plugins/gaia/test/scripts/e28-s126-dead-reference-scan.bats
+          3   -       plugins/gaia/tests/cluster-7/scaffold-story.bats
+          3   -       plugins/gaia/tests/cluster-7/validate-canonical-filename.bats
+          2   -       plugins/gaia/tests/cluster-7/next-story-id.bats
+          2   -       plugins/gaia/tests/cluster-7/slugify.bats
+          2   -       plugins/gaia/tests/cluster-7/validate-ac-format.bats
+          2   with    plugins/gaia/tests/lock-helper.bats flock identity check yields VERIFIED
+          1   -       plugins/gaia/tests/issue-1129-1304-portability-version.bats
+          TESTS
 
-          # Run the shell-script component test partitions on macOS with the
-          # system bash 3.2 and BSD tools. These are the same partitions the
-          # selective-tests workflow runs on Linux (scripts-lib, scripts-sprint),
-          # plus the portability-specific suites and the lint test suite.
-          # The full suite (7600+ tests) would be too expensive on macOS; the
-          # component partitions cover the script-testing surface (~100 tests).
-
-          echo "::group::scripts-lib component tests"
-          bash plugins/gaia/scripts/run-component-tests.sh scripts-lib
-          echo "::endgroup::"
-
-          echo "::group::scripts-sprint component tests"
-          bash plugins/gaia/scripts/run-component-tests.sh scripts-sprint
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/sprint-progress-snapshot-bash32.bats"
-          bats plugins/gaia/tests/sprint-progress-snapshot-bash32.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/issue-1129-1304-portability-version.bats"
-          bats plugins/gaia/tests/issue-1129-1304-portability-version.bats
-          echo "::endgroup::"
-
-          echo "::group::tests/skills/bash32-portability-lint.bats"
-          bats tests/skills/bash32-portability-lint.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/qa-tests-phase3a-collect.bats"
-          bats plugins/gaia/tests/qa-tests-phase3a-collect.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/qa-tests-several-stacks.bats"
-          bats plugins/gaia/tests/qa-tests-several-stacks.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/qa-tests-test-ac-map.bats"
-          bats plugins/gaia/tests/qa-tests-test-ac-map.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/qa-tests-map-integration-ref.bats"
-          bats plugins/gaia/tests/qa-tests-map-integration-ref.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/ac-coverage-evidence.bats"
-          bats plugins/gaia/tests/ac-coverage-evidence.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/no-leaked-ids-in-changed-files.bats"
-          bats plugins/gaia/tests/no-leaked-ids-in-changed-files.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/review-gate-proof-of-execution.bats"
-          bats plugins/gaia/tests/review-gate-proof-of-execution.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/test-review-evidence-contract.bats"
-          bats plugins/gaia/tests/test-review-evidence-contract.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/test-automate-check-merged.bats"
-          bats plugins/gaia/tests/test-automate-check-merged.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/test-automate-check-merged-go.bats"
-          bats plugins/gaia/tests/test-automate-check-merged-go.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/qa-run-other-runners.bats"
-          bats plugins/gaia/tests/qa-run-other-runners.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/qa-run-file-list-entries.bats"
-          bats plugins/gaia/tests/qa-run-file-list-entries.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/test-automate-check-worktree.bats"
-          bats plugins/gaia/tests/test-automate-check-worktree.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/qa-runner-direct-parity.bats"
-          bats plugins/gaia/tests/qa-runner-direct-parity.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/test-automate-phase2.bats"
-          bats plugins/gaia/tests/test-automate-phase2.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/listed-bats-file-executed.bats"
-          bats plugins/gaia/tests/listed-bats-file-executed.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/cluster-7/generate-frontmatter.bats"
-          bats plugins/gaia/tests/cluster-7/generate-frontmatter.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/cluster-7/next-story-id.bats"
-          bats plugins/gaia/tests/cluster-7/next-story-id.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/cluster-7/scaffold-story.bats"
-          bats plugins/gaia/tests/cluster-7/scaffold-story.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/cluster-7/slugify.bats"
-          bats plugins/gaia/tests/cluster-7/slugify.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/cluster-7/validate-ac-format.bats"
-          bats plugins/gaia/tests/cluster-7/validate-ac-format.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/cluster-7/validate-canonical-filename.bats"
-          bats plugins/gaia/tests/cluster-7/validate-canonical-filename.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/cluster-7/validate-frontmatter.bats"
-          bats plugins/gaia/tests/cluster-7/validate-frontmatter.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/cluster-1/resolve-config-batch-cache.bats"
-          # Wall-clock benchmark excluded; --filter-tags is explicit because
-          # bats does not read BATS_FILTER_TAGS from the environment.
-          bats --filter-tags '!hardware-dependent' plugins/gaia/tests/cluster-1/resolve-config-batch-cache.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/review-packet-builder.bats"
-          bats plugins/gaia/tests/review-packet-builder.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/scanner-evidence.bats"
-          bats plugins/gaia/tests/scanner-evidence.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/scanner-report-check.bats"
-          bats plugins/gaia/tests/scanner-report-check.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/test/scripts/e28-s126-dead-reference-scan.bats"
-          bats plugins/gaia/test/scripts/e28-s126-dead-reference-scan.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/ci-setup-docs-only.bats"
-          bats plugins/gaia/tests/ci-setup-docs-only.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/register-carry-gate.bats"
-          bats plugins/gaia/tests/register-carry-gate.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/review-report-rounds.bats"
-          bats plugins/gaia/tests/review-report-rounds.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/skill-argument-placeholders.bats"
-          bats plugins/gaia/tests/skill-argument-placeholders.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/macos-bash32-job.bats"
-          bats plugins/gaia/tests/macos-bash32-job.bats
-          echo "::endgroup::"
-
-          echo "::group::plugins/gaia/tests/sprint-review-changed-suites.bats"
-          bats plugins/gaia/tests/sprint-review-changed-suites.bats
-          echo "::endgroup::"
-
-          # --- Lock helper reaper overlap regression ---
-          # Must run under native macOS bash 3.2 + BSD tools, with NO skips.
-          # The GAIA_CI_MACOS_BASH32 env var is set so tests can assert the
-          # interpreter and tools at runtime (local runs on bash 5 are not
-          # broken because the assertions only fire when the flag is set).
-
-          export GAIA_CI_MACOS_BASH32=1
-          bats plugins/gaia/tests/discovery-firewall.bats
-
-          echo "::group::lock-helper reaper regression tests (no flock)"
-          # Confirm flock is absent at this point (fallback-only evidence).
-          if command -v flock >/dev/null 2>&1; then
-            echo "::error::flock is unexpectedly available before brew install"
-            exit 1
-          fi
-          _lh_out="$(bats --tap -f 'reaper rename-and-verify|two-reaper serialisation|reaper delayed-rm overlap regression' \
-            plugins/gaia/tests/lock-helper.bats 2>&1)"
-          echo "$_lh_out"
-          # Fail if any test skipped or zero tests ran.
-          if echo "$_lh_out" | grep -qE '# skip|^ok .* # skip'; then
-            echo "::error::lock-helper reaper tests must not skip on macOS bash 3.2"
-            exit 1
-          fi
-          _lh_plan="$(echo "$_lh_out" | grep '^1\.\.' | head -1)"
-          _lh_n="${_lh_plan#1..}"
-          if [ -z "$_lh_n" ] || [ "$_lh_n" -eq 0 ] 2>/dev/null; then
-            echo "::error::lock-helper reaper tests: zero tests executed"
-            exit 1
-          fi
-          echo "::endgroup::"
-
-          echo "Disposition: fallback-only macOS bash 3.2 checks completed."
-
-      - name: Install util-linux flock for flock identity verification
-        run: brew install util-linux
-
-      - name: Flock identity check under macOS bash 3.2 with BSD tools
+      - name: Warn when this part needs more than 60 percent of its time
+        if: always()
         env:
-          GAIA_CI_MACOS_BASH32: '1'
-        run: |
-          set -euo pipefail
-
-          # Expose ONLY the brew-installed flock, not the rest of util-linux.
-          _flock_bin="$(brew --prefix util-linux)/bin/flock"
-          _flock_dir="$(mktemp -d)"
-          ln -s "$_flock_bin" "$_flock_dir/flock"
-          export PATH="$_flock_dir:$PATH"
-
-          echo "flock path: $(command -v flock)"
-          echo "bash version: $(/bin/bash -c 'echo $BASH_VERSION')"
-
-          _vt_out="$(bats --tap -f 'flock identity check yields VERIFIED' \
-            plugins/gaia/tests/lock-helper.bats 2>&1)"
-          echo "$_vt_out"
-
-          # Assert: non-zero plan, no skips.
-          _vt_plan="$(echo "$_vt_out" | grep '^1\.\.' | head -1)"
-          _vt_n="${_vt_plan#1..}"
-          if [ -z "$_vt_n" ] || [ "$_vt_n" -eq 0 ] 2>/dev/null; then
-            echo "::error::flock identity VERIFIED test: zero tests executed"
-            exit 1
-          fi
-          if echo "$_vt_out" | grep -qE '# skip|^ok .* # skip'; then
-            echo "::error::flock identity VERIFIED test must not skip"
-            exit 1
-          fi
-          if echo "$_vt_out" | grep -q '^not ok'; then
-            echo "::error::flock identity VERIFIED test failed"
-            exit 1
-          fi
-          echo "Disposition: flock identity VERIFIED under macOS bash 3.2."
+          PART_NAME: macos-bash32-suites (${{ matrix.part }})
+          # The same number as timeout-minutes.
+          LIMIT: '70'
+        run: bash .github/scripts/macos-bash32-part.sh time "$PART_NAME" "$LIMIT"
 
   macos-bash32-race:
     name: macos-bash32-race (${{ matrix.part }})
@@ -1521,6 +1351,12 @@ jobs:
         # Parts times RACE_RUNS below must stay 50.
         part: [1, 2]
     steps:
+      # Before everything else: the time limit of the job counts from here.
+      - name: Store the start time
+        run: |
+          echo "MACOS_PART_START=$(date +%s)" >> "$GITHUB_ENV"
+          echo "MACOS_PART_TIMES=$RUNNER_TEMP/macos-part-times.tsv" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4.2.2
 
       - name: Report platform and bash version
@@ -1611,6 +1447,7 @@ jobs:
             exit 1
           fi
 
+          bash .github/scripts/macos-bash32-part.sh note start plugins/gaia/tests/concurrent-sprint-lifecycle-scoped.bats
           echo "::group::mixed parallel race under bash 3.2, part $RACE_PART"
           for _run in $(seq 1 "$RACE_RUNS"); do
             _mp_t0="$(date +%s)"
@@ -1641,7 +1478,16 @@ jobs:
             echo "run $_run/$RACE_RUNS: ${_mp_dur}s ok"
           done
           echo "::endgroup::"
+          bash .github/scripts/macos-bash32-part.sh note end plugins/gaia/tests/concurrent-sprint-lifecycle-scoped.bats
           echo "$RACE_RUNS/$RACE_RUNS mixed parallel race runs passed in part $RACE_PART."
+
+      - name: Warn when this part needs more than 60 percent of its time
+        if: always()
+        env:
+          PART_NAME: macos-bash32-race (${{ matrix.part }})
+          # The same number as timeout-minutes.
+          LIMIT: '70'
+        run: bash .github/scripts/macos-bash32-part.sh time "$PART_NAME" "$LIMIT"
 
   # The required check. It must always run: GitHub counts a required job that
   # was skipped as passed, so a skip here would let a failed part through.
