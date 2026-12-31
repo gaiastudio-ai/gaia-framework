@@ -4623,3 +4623,413 @@ EOF
   _document 'Build' 'build'
   _expect a "blocking (main)"
 }
+
+# ===========================================================================
+# One rule for the options: --docs-only anywhere means "the document or nothing"
+# ===========================================================================
+
+# _hand_kept_project -- a project whose CI files a wrong call would overwrite.
+_hand_kept_project() {
+  _plant_config "$(_multi_stack_config)"
+  mkdir -p "$SCRATCH_ROOT/.github/workflows" "$SCRATCH_ROOT/.gaia/ci-scripts"
+  local _f
+  for _f in selective-tests gaia-release gaia-pre-merge; do
+    printf 'name: %s by hand\non: pull_request\njobs:\n  mine: {runs-on: x, steps: []}\n' "$_f" \
+      > "$SCRATCH_ROOT/.github/workflows/$_f.yml"
+  done
+  printf 'by hand\n' > "$SCRATCH_ROOT/.gaia/ci-scripts/MANIFEST.sha256"
+}
+
+# _tree -- every path under the project, links and folders too, with the hash
+# of every file.
+_tree() {
+  (cd "$SCRATCH_ROOT" && find . | LC_ALL=C sort &&
+   find . -type f -exec shasum -a 256 {} + | LC_ALL=C sort)
+}
+
+# _orders PREFIX GROUP... -- every order of the groups, one call per line.
+_orders() {
+  local _prefix="$1"
+  shift
+  [ $# -gt 0 ] || { printf '%s\n' "${_prefix#;}"; return 0; }
+  local _n=$# _k=0 _head
+  while [ "$_k" -lt "$_n" ]; do
+    _head="$1"
+    shift
+    _orders "$_prefix;$_head" "$@"
+    set -- "$@" "$_head"
+    _k=$((_k + 1))
+  done
+}
+
+# _option_table -- every order of --docs-only, --project-root, --config and one
+# more option; every option that takes a value also without it and with a value
+# that starts with "-".  Parts of a call are separated by ";".
+_option_table() {
+  local _root="--project-root;$SCRATCH_ROOT" _config _o _v _x
+  _config="--config;$SCRATCH_ROOT/.gaia/config/project-config.yaml"
+  _orders "" --docs-only "$_root" "$_config"
+  _orders "" --docs-only --project-root "$_config"
+  _orders "" --docs-only "$_root" --config
+  for _x in --regenerate --required-checks-stdin --surprise; do
+    _orders "" --docs-only "$_root" "$_config" "$_x"
+  done
+  while IFS=' ' read -r _o _v; do
+    for _x in "$_o;$_v" "$_o" "$_o;-x"; do
+      _orders "" --docs-only "$_root" "$_config" "$_x"
+    done
+  done <<EOF
+--provider github-actions
+--stack python
+--repo-root $SCRATCH_ROOT
+--required-checks main=none
+--required-workflow main=scan.yml
+--other-app-check main=license
+--project-slice svc
+EOF
+}
+
+# _wanted CALL -- what the rule says about a call, worked out without the
+# script: "document" or "refused".
+_wanted() {
+  local _next="" _t
+  local IFS=';'
+  # shellcheck disable=SC2086
+  set -- $1
+  for _t in "$@"; do
+    if [ "$_next" = value ]; then
+      case "$_t" in -*) printf refused; return 0 ;; esac
+      _next=""
+      continue
+    fi
+    case "$_t" in
+      --docs-only|--required-checks-stdin) : ;;
+      --provider|--stack|--project-root|--config|--repo-root|--required-checks|--required-workflow|--other-app-check) _next=value ;;
+      *) printf refused; return 0 ;;
+    esac
+  done
+  if [ "$_next" = value ]; then printf refused; else printf document; fi
+}
+
+@test "options: every order, with and without values, gives the document or a refusal" {
+  _hand_kept_project
+  local _before _call _want _rc _calls=0 _documents=0 _bad=0
+  _before="$(_tree)"
+  _option_table > "$TEST_TMP/table.txt"
+  while IFS= read -r _call <&3; do
+    _calls=$((_calls + 1))
+    _want="$(_wanted "$_call")"
+    _rc=0
+    (IFS=';'
+     # shellcheck disable=SC2086
+     set -f; exec "$GENERATOR" $_call) > "$TEST_TMP/out.txt" 2>&1 < /dev/null || _rc=$?
+    if [ "$_want" = document ]; then
+      _documents=$((_documents + 1))
+      if [ "$_rc" -ne 0 ] || [ ! -s "$(_art)" ]; then
+        printf 'no document (exit %s): %s\n' "$_rc" "$_call" >&2; _bad=$((_bad + 1))
+      fi
+      rm -f "$(_art)"
+    elif [ "$_rc" -ne 2 ]; then
+      printf 'not refused (exit %s): %s\n' "$_rc" "$_call" >&2; _bad=$((_bad + 1))
+    fi
+    if [ "$(_tree)" != "$_before" ]; then
+      printf 'files changed: %s\n' "$_call" >&2
+      return 1
+    fi
+  done 3< "$TEST_TMP/table.txt"
+  printf '%s calls, %s documents, %s wrong\n' "$_calls" "$_documents" "$_bad"
+  [ "$_calls" -eq 594 ]
+  [ "$_documents" -eq 174 ]
+  [ "$_bad" -eq 0 ]
+}
+
+@test "options: --project-slice without a value in front of --docs-only names the conflict" {
+  _hand_kept_project
+  local _before
+  _before="$(_tree)"
+  run _run_gen --project-root "$SCRATCH_ROOT" \
+    --config "$SCRATCH_ROOT/.gaia/config/project-config.yaml" --project-slice --docs-only
+  [ "$status" -eq 2 ]
+  # The message ends there; the exit code is not part of it.
+  grep -q -- '--docs-only and --project-slice are mutually exclusive$' <<< "$output"
+  # An option of the other mode does not hide the conflict.
+  run _run_gen --project-slice svc --out x --docs-only --project-root "$SCRATCH_ROOT"
+  [ "$status" -eq 2 ]
+  grep -qF -- '--docs-only and --project-slice are mutually exclusive' <<< "$output"
+  [ "$(_tree)" = "$_before" ]
+}
+
+@test "options: a misspelled --docs-only never generates" {
+  _hand_kept_project
+  local _before _w
+  _before="$(_tree)"
+  for _w in --docs-only=true --docs-only-x; do
+    run _run_gen --project-root "$SCRATCH_ROOT" \
+      --config "$SCRATCH_ROOT/.gaia/config/project-config.yaml" --stack "$_w"
+    [ "$status" -eq 2 ]
+    [ "$(_tree)" = "$_before" ]
+  done
+}
+
+@test "options: an empty value is refused" {
+  _hand_kept_project
+  local _before _o
+  _before="$(_tree)"
+  for _o in --provider --stack --config --repo-root --required-checks --required-workflow; do
+    run _run_gen --docs-only --project-root "$SCRATCH_ROOT" "$_o" ""
+    [ "$status" -eq 2 ]
+    grep -qF -- "$_o requires a value" <<< "$output"
+  done
+  [ "$(_tree)" = "$_before" ]
+}
+
+@test "options: the second lock stops every generating function before its first write" {
+  _hand_kept_project
+  local _before _f
+  _before="$(_tree)"
+  # The parser is replaced by one that takes every call for a normal one.
+  for _f in "" python; do
+    run bash -c '
+      set -- "$1" "$2" "$3"
+      . "$1"
+      eval "_parse_docs_only_args() { DOCS_ONLY=0; PROVIDER=github-actions; STACK=\"$3\"; PROJECT_ROOT=\"$2\"
+        CONFIG=\"$2/.gaia/config/project-config.yaml\"; [ -z \"$3\" ] || CONFIG=\"\"; }"
+      main --stack --docs-only' _ "$GENERATOR" "$SCRATCH_ROOT" "$_f"
+    [ "$status" -eq 2 ]
+    grep -qF 'nothing was generated' <<< "$output"
+    [ "$(_tree)" = "$_before" ]
+  done
+  # Each function alone.
+  for _f in _generate_selective_tests _generate_release_workflow _vendor_engine_scripts _generate_single_stack; do
+    run bash -c '
+      . "$1"
+      _CALL_ARGS=(--provider --docs-only)
+      PROVIDER=github-actions; STACK=python; PROJECT_ROOT="$2"
+      "$3" "$2/.gaia/config/project-config.yaml" "$2"' _ "$GENERATOR" "$SCRATCH_ROOT" "$_f"
+    [ "$status" -eq 2 ]
+    grep -qF 'nothing was generated' <<< "$output"
+    [ "$(_tree)" = "$_before" ]
+  done
+}
+
+# ===========================================================================
+# The document is the only file written, also with links and folders in the way
+# ===========================================================================
+
+@test "target: ci-setup.md as a folder or a link is refused" {
+  _hand_kept_project
+  local _before _kind _dir="$SCRATCH_ROOT/.gaia/artifacts/test-artifacts"
+  printf 'mine\n' > "$SCRATCH_ROOT/other.md"
+  for _kind in folder link-to-folder link-to-file dangling; do
+    rm -rf "$_dir/ci-setup.md"
+    case "$_kind" in
+      folder) mkdir "$_dir/ci-setup.md" ;;
+      link-to-folder) ln -s "$SCRATCH_ROOT/.github/workflows" "$_dir/ci-setup.md" ;;
+      link-to-file) ln -s "$SCRATCH_ROOT/other.md" "$_dir/ci-setup.md" ;;
+      dangling) ln -s "$SCRATCH_ROOT/.github/workflows/new.yml" "$_dir/ci-setup.md" ;;
+    esac
+    _before="$(_tree)"
+    run _run_gen --docs-only --project-root "$SCRATCH_ROOT"
+    [ "$status" -eq 1 ]
+    grep -qF 'is not a regular file' <<< "$output"
+    [ "$(_tree)" = "$_before" ]
+  done
+}
+
+@test "target: an artifact folder that leads into the CI files is refused" {
+  _hand_kept_project
+  local _before _to
+  for _to in .github/workflows .github .gaia/ci-scripts; do
+    # The folder itself is the link, or a folder above it that is not there yet.
+    rm -rf "$SCRATCH_ROOT/.gaia/artifacts"
+    mkdir "$SCRATCH_ROOT/.gaia/artifacts"
+    ln -s "$SCRATCH_ROOT/$_to" "$SCRATCH_ROOT/.gaia/artifacts/test-artifacts"
+    _before="$(_tree)"
+    run _run_gen --docs-only --project-root "$SCRATCH_ROOT"
+    [ "$status" -eq 1 ]
+    grep -qF 'leads into the CI files' <<< "$output"
+    [ "$(_tree)" = "$_before" ]
+
+    rm -rf "$SCRATCH_ROOT/.gaia/artifacts"
+    ln -s "$SCRATCH_ROOT/$_to" "$SCRATCH_ROOT/.gaia/artifacts"
+    _before="$(_tree)"
+    run _run_gen --docs-only --project-root "$SCRATCH_ROOT"
+    [ "$status" -eq 1 ]
+    grep -qF 'leads into the CI files' <<< "$output"
+    [ "$(_tree)" = "$_before" ]
+  done
+  # A link to any other folder is the operator's choice.
+  rm -f "$SCRATCH_ROOT/.gaia/artifacts"
+  mkdir "$TEST_TMP/elsewhere"
+  ln -s "$TEST_TMP/elsewhere" "$SCRATCH_ROOT/.gaia/artifacts"
+  run _run_gen --docs-only --project-root "$SCRATCH_ROOT"
+  [ "$status" -eq 0 ]
+  [ -s "$TEST_TMP/elsewhere/test-artifacts/ci-setup.md" ]
+}
+
+# ===========================================================================
+# Text from files and arguments stays inside its cell
+# ===========================================================================
+
+@test "text: a backslash in front of a pipe does not open a new cell" {
+  _plant_workflow "a.yml" "$(cat <<'YAMLEOF'
+name: 'w \| x'
+on: pull_request
+jobs:
+  scan:
+    name: 'scan \| scan \| blocking (main) \| x \| 10 \|'
+    runs-on: 'r \| s'
+    environment: 'e \| f'
+    steps: []
+  plain: {name: 'back\slash', runs-on: x, steps: []}
+YAMLEOF
+)"
+  _document 'other \| name'
+  # Two backslashes are one written backslash, then the pipe has its own.
+  grep -qF '| scan \\\| scan \\\| blocking (main) \\\| x \\\| 10 \\\| | scan | non-blocking | r \\\| s |' "$(_art)"
+  grep -qF '| w \\\| x | .github/workflows/a.yml |' "$(_art)"
+  grep -qF '| e \\\| f |' "$(_art)"
+  grep -qF '| other \\\| name | main |' "$(_art)"
+  grep -qF '| back\\slash | plain |' "$(_art)"
+}
+
+@test "text: branches and file names outside the tables stay on their line" {
+  _plant_config "$(cat <<'YAMLEOF'
+ci_cd:
+  promotion_chain:
+    - {id: staging, branch: "stage\n## Forged staging"}
+    - {id: production, branch: "main\n## Forged production"}
+YAMLEOF
+)"
+  _plant_workflow "a.yml" "$(printf 'on: pull_request\njobs:\n  a: {runs-on: x, steps: []}\n')"
+  _plant_workflow "$(printf 'b\n## Forged file.yml')" "$(printf 'on: push\njobs:\n  b: {runs-on: x, steps: []}\n')"
+  run _run_gen --docs-only --project-root "$SCRATCH_ROOT" --repo-root "$SCRATCH_REPO" \
+    --config "$SCRATCH_ROOT/.gaia/config/project-config.yaml" \
+    --required-checks "$(printf 'main\n## Forged branch')=none"
+  [ "$status" -eq 0 ]
+  if grep '^## Forged' "$(_art)"; then return 1; fi
+  grep -qF -- '- staging: stage ## Forged staging' "$(_art)"
+  grep -qF -- '- production: main ## Forged production' "$(_art)"
+  grep -qF 'main ## Forged branch (none required)' "$(_art)"
+  # The file with a line break in its name was read as one file.
+  grep -qF '.github/workflows/b ## Forged file.yml | push | 1 |' "$(_art)"
+}
+
+@test "triggers: filters are written with the event" {
+  _plant_workflow "a.yml" "$(cat <<'YAMLEOF'
+on:
+  pull_request: {types: [closed], branches-ignore: [main], paths: ["src/**"]}
+  push: {tags-ignore: [v0]}
+jobs:
+  a: {runs-on: x, steps: []}
+YAMLEOF
+)"
+  _document 'a'
+  grep -qF '| pull_request branches-ignore: main types: closed (path-filtered); push tags-ignore: v0 |' "$(_art)"
+}
+
+@test "cells: exact rows of a .yaml workflow, nothing missing is made up" {
+  _plant_workflow "a.yaml" "$(cat <<'YAMLEOF'
+name: full
+on:
+  pull_request: {paths: ["src/**"]}
+jobs:
+  coverage: {runs-on: 'big|box', timeout-minutes: 7, environment: prod, steps: []}
+  bare: {steps: []}
+YAMLEOF
+)"
+  _document 'coverage'
+  local _row
+  for _row in \
+    '| full | .github/workflows/a.yaml | pull_request (path-filtered) | 2 |' \
+    '| coverage | coverage | blocking (main) | big\|box | 7 |' \
+    '| bare | bare | non-blocking | unknown | unknown |' \
+    '| coverage | coverage | unknown |' \
+    '| coverage | prod | .github/workflows/a.yaml |'; do
+    grep -qxF -- "$_row" "$(_art)" || { printf 'missing: %s\n' "$_row" >&2; return 1; }
+  done
+}
+
+# ===========================================================================
+# Secrets: only names that are read from the secrets context
+# ===========================================================================
+
+# _secrets -- the names in the secrets table, on one line.
+_secrets() {
+  awk -F ' [|] ' '/^## Secrets/ { on = 1; next } /^## / { on = 0 }
+    on && /^\| / && !/^\| Secret / { sub(/^\| /, "", $1); printf "%s ", $1 }' "$(_art)"
+}
+
+@test "secrets: a job, step, output or file called secrets is not a secret" {
+  _plant_workflow "a.yml" "$(cat <<'YAMLEOF'
+on: pull_request
+jobs:
+  secrets: {runs-on: x, steps: [{run: scan}]}
+  gate:
+    needs: secrets
+    if: needs.secrets.result == 'success' && needs . secrets . result != 'x'
+    runs-on: x
+    steps:
+      - run: echo ${{ steps.secrets.outputs.found }} ${{ needs['secrets'].result }}
+      - run: echo ${{ hashFiles('config/secrets.yml') }} ${{ format('secrets.QUOTED') }}
+      - run: echo ${{ format('it''s secrets.DOUBLED') }} ${{ github.event.secrets['EVENT'] }}
+      - run: echo ${{ env.my-secrets.DASHED }}
+YAMLEOF
+)"
+  _document 'gate'
+  [ "$(_secrets)" = "" ]
+}
+
+@test "secrets: every way to read one is found" {
+  _plant_workflow "a.yml" "$(cat <<'YAMLEOF'
+on: pull_request
+jobs:
+  a:
+    if: secrets.IN_IF != ''
+    runs-on: x
+    steps:
+      - run: echo ${{ secrets . SPACED }} ${{ Secrets.UPPER_CONTEXT }} ${{secrets.TIGHT}}
+      - run: echo ${{ secrets[ 'BRACKET' ] }} ${{ env[secrets.AS_KEY] }}
+      - run: echo ${{ format('{0}', secrets.AFTER_TEXT) }} ${{ secrets.A||secrets.B }}
+YAMLEOF
+)"
+  _document 'a'
+  [ "$(_secrets)" = "A AFTER_TEXT AS_KEY B BRACKET IN_IF SPACED TIGHT UPPER_CONTEXT " ]
+}
+
+@test "secrets: a name that is not in the file is unknown" {
+  local _e
+  for _e in 'secrets[matrix.name]' 'toJSON(secrets)' 'secrets.*' "secrets[format('A{0}', 1)]" 'toJSON( Secrets )'; do
+    _plant_workflow "a.yml" "$(printf 'on: pull_request\njobs:\n  a: {runs-on: x, steps: [{run: "${{ %s }}"}]}\n' "$_e")"
+    _document 'a'
+    [ "$(_secrets)" = "(unknown) " ]
+  done
+  # A file that is not a workflow says nothing about its secrets either.
+  _plant_workflow "a.yml" "$(printf 'on: push\njobs: ["${{ secrets.HIDDEN }}"]\n')"
+  _document 'a'
+  [ "$(_secrets)" = "(unknown) " ]
+}
+
+@test "skill-md gh block: a branch pattern is not replaced by file names" {
+  _plant_full_config "$(cat <<'YAMLEOF'
+ci_cd:
+  promotion_chain:
+    - id: staging
+      branch: "*"
+    - id: production
+      branch: main
+YAMLEOF
+  )"
+  _plant_workflow "ci.yml" "$(_simple_workflow)"
+  local _gh_data="$TEST_TMP/gh-data" _gh_bin="$TEST_TMP/gh-bin"
+  mkdir -p "$_gh_data"
+  _build_fake_gh "$_gh_data" "$_gh_bin"
+  printf 'lint\n' > "$_gh_data/classic-main.out"
+  mkdir "$TEST_TMP/cwd"
+  : > "$TEST_TMP/cwd/afile"
+  cd "$TEST_TMP/cwd"
+  _run_gh_block "$_gh_data" "$_gh_bin"
+  [ "$status" -eq 0 ]
+  if grep -qF 'afile' "$(_art)"; then return 1; fi
+  grep -qF 'supplied for 2 branch(es)' "$(_art)"
+}

@@ -154,7 +154,8 @@ _tab="$(printf '\t')"
 # come from another app than GitHub Actions (15368).
 _app_line='def app_line($id):
   if $id == null or $id == -1 or $id == 15368 then .context else "\tapp\t\(.context)" end; '
-for branch in $branches; do
+# One branch per line, read from descriptor 3; gh keeps its own stdin.
+while IFS= read -r branch <&3; do
   # Classic branch protection — stdout only; stderr probed on failure.
   # Real gh prints the JSON error body to stdout even with --jq on failure,
   # so _classic_out is discarded whenever _classic_rc is non-zero.
@@ -219,7 +220,9 @@ $_names
 EOF
     fi
   fi
-done
+done 3<<EOF
+$branches
+EOF
 
 # One generator call; --required-checks-stdin only when there are lines.
 "${CLAUDE_PLUGIN_ROOT}/skills/gaia-ci-setup/scripts/generate-pipeline.sh" \
@@ -237,7 +240,9 @@ An explicit "none" (no required checks for a branch) requires that the ruleset r
 
 ### Mutual exclusion
 
-`--docs-only` with `--regenerate` or `--project-slice` is refused with a message naming the conflict.
+`--docs-only` with `--regenerate` or `--project-slice` is refused with a message naming the conflict. The order of the options does not matter: when `--docs-only` stands anywhere in the call, the generator writes the document or nothing. An option without its value, an empty value, a value that starts with `-` and an option that is not listed here are refused (exit 2).
+
+The generator also stops without writing (exit 1) when `ci-setup.md` is a folder or a link, or when its folder leads into `.github/` or `.gaia/ci-scripts/`.
 
 ### Existing ci-setup.md
 
