@@ -132,7 +132,14 @@ with the commit under review. The states are `scanned`, `scanned without call an
   its first try and the report comes from a second one that cannot tell whether
   vulnerable code is ever called. Say so in the report, for the scan and for
   each of its findings. Severity and blocking stay as they are. Only a
-  disposition with a reason in the findings register sets such a finding aside.
+  disposition with a reason in the findings register sets such a finding aside:
+
+  ```bash
+  ${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh set-disposition \
+    --story "$STORY_KEY" --id <RF-n> --disposition resolved --reason "<why>"
+  ```
+
+  Without a reason the command is refused.
 - Name the lock files that were scanned (`scan.lockfiles_scanned` in the
   manifest) and any build file the scanner does not read
   (`scan.lockfiles_not_supported`).

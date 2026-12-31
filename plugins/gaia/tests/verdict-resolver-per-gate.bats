@@ -115,10 +115,15 @@ _register() { "$REPORT_PATH" --key "$_FK" --type findings-register; }
   [ "$output" = "APPROVE" ]
 }
 
-@test "resolved blocker of the gate itself no longer requests changes" {
+@test "a blocker resolved without a reason still requests changes, with a reason no longer" {
   _add_blocker security-review "secret in config"
   local reg; reg="$(_register)"
   run "$WRITER" set-disposition --story "$_FK" --id RF-1 --disposition resolved
+  [ "$status" -eq 1 ]
+  _expect "$reg" security-review REQUEST_CHANGES
+
+  run "$WRITER" set-disposition --story "$_FK" --id RF-1 --disposition resolved \
+    --reason "secret removed and rotated"
   [ "$status" -eq 0 ]
 
   run --separate-stderr "$RESOLVER" --register "$reg" --gate security-review
@@ -308,7 +313,7 @@ _register() { "$REPORT_PATH" --key "$_FK" --type findings-register; }
   _expect "$reg" "" APPROVE;          _expect "$reg" test-review APPROVE
   _rate test-review medium --material --blocking-rationale "material risk"
   _expect "$reg" "" REQUEST_CHANGES;  _expect "$reg" test-review REQUEST_CHANGES
-  run "$WRITER" set-disposition --story "$_FK" --id RF-1 --disposition resolved
+  run "$WRITER" set-disposition --story "$_FK" --id RF-1 --disposition resolved --reason "risk removed"
   [ "$status" -eq 0 ]
   _expect "$reg" "" APPROVE;          _expect "$reg" test-review APPROVE
 }

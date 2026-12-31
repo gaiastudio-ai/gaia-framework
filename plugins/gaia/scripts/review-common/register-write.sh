@@ -9,7 +9,8 @@
 #   add            Append a finding (or merge into existing via dedup key)
 #   merge          Explicitly merge two entries
 #   resolve-severity  Record a severity resolution with rationale
-#   set-disposition   Set entry disposition (open / resolved / triage)
+#   set-disposition   Set entry disposition (open / resolved / triage); resolved
+#                  needs a reason
 #   triage-nonblocking  Auto-triage non-blocking open entries for a run
 #   findings-rows  Write triage entries as Findings rows in the story file
 #   record-run     Record a gate-run entry (with monotonic seq)
@@ -17,7 +18,8 @@
 #   record-round   Record a new review round with gates, commit SHA and req version
 #   record-round-report  Record a gate's report path, hash and verdict for a round
 #   round-info     Read-only: print round status, SHA, versions, per-gate evidence
-#                  and round_ordinal, the round number a report written now gets;
+#                  the resolved findings with date, gates and reason, and
+#                  round_ordinal, the round number a report written now gets;
 #                  --field prints one checked value. Exit 1 only when no round is
 #                  recorded, 2 on every error
 #   complete-round Complete a round after all gates pass
@@ -176,6 +178,21 @@ _rw_validate_disposition() {
     open|resolved|triage) return 0 ;;
     *) _rw_die 1 "unknown disposition: $1" ;;
   esac
+}
+
+# Validate the reason for resolving a finding: not blank, one line without
+# control characters, at most 500 characters.
+_rw_validate_reason() {
+  local reason="$1" visible length nbsp=$'\302\240'
+  case "$reason" in
+    *[[:cntrl:]]*) _rw_die 1 "set-disposition: --reason must be a single line without control characters" ;;
+  esac
+  visible="${reason//[[:space:]]/}"
+  visible="${visible//$nbsp/}"
+  [ -n "$visible" ] || _rw_die 1 "set-disposition: resolved requires --reason: say why the finding no longer counts"
+  # Count characters, not bytes: leave out the second and later bytes.
+  length="$(printf '%s' "$reason" | tr -d '\200-\277' | wc -c | tr -d ' ')"
+  [ "$length" -le 500 ] || _rw_die 1 "set-disposition: --reason has $length characters, at most 500 characters are allowed"
 }
 
 # Validate gate for record-run.
@@ -1058,7 +1075,7 @@ _rw_dedup_merge() {
   local cur_disp
   cur_disp="$(yq ".entries[$idx].disposition" "$tmp" 2>/dev/null)" || cur_disp=""
   if [ "$cur_disp" = "resolved" ]; then
-    yq -i ".entries[$idx].disposition = \"open\"" "$tmp"
+    yq -i ".entries[$idx].disposition = \"open\" | del(.entries[$idx].resolution)" "$tmp"
     # Record reopen in history.
     export _RW_REOPEN_TIMESTAMP="$_RW_TIMESTAMP"
     export _RW_REOPEN_GATE="$gate"
@@ -1185,7 +1202,7 @@ _rw_cmd_merge() {
   src_disp="$(yq ".entries[$src_idx].disposition" "$tmp" 2>/dev/null)" || src_disp=""
   tgt_disp="$(yq ".entries[$tgt_idx].disposition" "$tmp" 2>/dev/null)" || tgt_disp=""
   if [ "$tgt_disp" = "resolved" ] && [ "$src_disp" != "resolved" ]; then
-    yq -i ".entries[$tgt_idx].disposition = \"open\"" "$tmp"
+    yq -i ".entries[$tgt_idx].disposition = \"open\" | del(.entries[$tgt_idx].resolution)" "$tmp"
   fi
 
   # Archive severity_resolution when present, so the verdict-resolver uses the
@@ -1352,7 +1369,7 @@ _rw_cmd_resolve_severity() {
 # ---------------------------------------------------------------------------
 
 _rw_cmd_set_disposition() {
-  local key="" entry_id="" disposition="" owner="" priority=""
+  local key="" entry_id="" disposition="" owner="" priority="" reason="" have_reason=0
 
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -1361,6 +1378,7 @@ _rw_cmd_set_disposition() {
       --disposition) [ "$#" -ge 2 ] || _rw_die 1 "--disposition requires a value"; disposition="$2"; shift 2 ;;
       --owner) [ "$#" -ge 2 ] || _rw_die 1 "--owner requires a value"; owner="$2"; shift 2 ;;
       --priority) [ "$#" -ge 2 ] || _rw_die 1 "--priority requires a value"; priority="$2"; shift 2 ;;
+      --reason) [ "$#" -ge 2 ] || _rw_die 1 "--reason requires a value"; reason="$2"; have_reason=1; shift 2 ;;
       *) _rw_die 1 "set-disposition: unknown argument: $1" ;;
     esac
   done
@@ -1375,6 +1393,13 @@ _rw_cmd_set_disposition() {
   if [ "$disposition" = "triage" ]; then
     [ -n "$owner" ] || _rw_die 1 "set-disposition: triage requires --owner"
     [ -n "$priority" ] || _rw_die 1 "set-disposition: triage requires --priority"
+  fi
+
+  # A resolved finding no longer blocks, so the register must say why.
+  if [ "$disposition" = "resolved" ]; then
+    _rw_validate_reason "$reason"
+  elif [ "$have_reason" -eq 1 ]; then
+    _rw_die 1 "set-disposition: --reason goes with --disposition resolved only"
   fi
 
   local reg_path
@@ -1412,6 +1437,27 @@ _rw_cmd_set_disposition() {
   fi
 
   yq -i ".entries[$idx].disposition = \"${disposition}\"" "$tmp"
+  if [ "$disposition" = "resolved" ]; then
+    # The gates are those that raised or rated the finding. The history keeps
+    # the reason when the finding is reopened.
+    export _RW_RES_REASON="$reason" _RW_RES_AT
+    _RW_RES_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    yq -i "
+      .entries[$idx].resolution = {
+        \"reason\": strenv(_RW_RES_REASON),
+        \"at\": strenv(_RW_RES_AT),
+        \"gates\": ([(.entries[$idx].originating_gates // [])[], (.entries[$idx].gate_ratings[].gate)] | unique)
+      } |
+      .entries[$idx].history += [{
+        \"at\": strenv(_RW_RES_AT),
+        \"gate\": (.entries[$idx].resolution.gates | join(\",\")),
+        \"action\": \"resolved\",
+        \"note\": strenv(_RW_RES_REASON)
+      }]" "$tmp"
+    unset _RW_RES_REASON _RW_RES_AT
+  else
+    yq -i "del(.entries[$idx].resolution)" "$tmp"
+  fi
   if [ -n "$owner" ]; then
     export _RW_OWNER="$owner"
     yq -i ".entries[$idx].owner = strenv(_RW_OWNER)" "$tmp"
@@ -2126,6 +2172,22 @@ _rw_cmd_round_info() {
   exit 0
 }
 
+# One line per resolved finding of the register, whatever round resolved it:
+#   resolved_finding <id> <date> <gate,gate> <reason>
+# A register of an older version has no date and no reason.
+_rw_resolved_finding_lines() {
+  local json lines
+  json="$(yq -o=json '[.entries[] | select(.disposition == "resolved")]' "$1" 2>/dev/null)" \
+    || _rw_die 2 "round-info: failed to read the resolved findings"
+  lines="$(printf '%s' "$json" | jq -r '
+    def oneline: tostring | gsub("[\u0000-\u001f\u007f]+"; " ");
+    .[] | "resolved_finding \(.id) \(.resolution.at // "none") "
+      + ((.resolution.gates // .originating_gates // []) | if length == 0 then "none" else join(",") end)
+      + " \(.resolution.reason // "no reason recorded")" | oneline')" \
+    || _rw_die 2 "round-info: failed to read the resolved findings"
+  [ -z "$lines" ] || printf '%s\n' "$lines"
+}
+
 # The lines of round-info. Exit 3: no round is recorded; 1 or 2: an error.
 _rw_round_info_lines() {
   local key="" run_id="" field="" report_type=""
@@ -2175,6 +2237,7 @@ _rw_round_info_lines() {
     for _g in $_RW_CANONICAL_GATES; do
       printf 'last_completed_run %s none\n' "$_g"
     done
+    _rw_resolved_finding_lines "$reg_path"
     exit 3
   fi
 
@@ -2213,6 +2276,7 @@ _rw_round_info_lines() {
       for _g in $_RW_CANONICAL_GATES; do
         printf 'last_completed_run %s none\n' "$_g"
       done
+      _rw_resolved_finding_lines "$reg_path"
       exit 3
     fi
     _rw_require_integer "$_latest_idx" "latest round index"
@@ -2282,6 +2346,7 @@ _rw_round_info_lines() {
       printf 'last_completed_run %s none\n' "$_g"
     fi
   done
+  _rw_resolved_finding_lines "$reg_path"
 
   exit 0
 }
@@ -4111,6 +4176,7 @@ Usage:
       --severity <sev> --blocking <true|false> --rationale <text>
   register-write.sh set-disposition --story <key> --id <RF-n>
       --disposition <open|resolved|triage> [--owner <name>] [--priority <p>]
+      [--reason <text>]   (required for resolved, one line, at most 500 characters)
   register-write.sh triage-nonblocking --story <key> --run-id <id>
   register-write.sh findings-rows --story <key> --run-id <id>
   register-write.sh record-run --story <key> --run-id <id> --gate <gate>
