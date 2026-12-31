@@ -1177,7 +1177,7 @@ jobs:
   # ---------- macOS bash 3.2 with real BSD tools ----------
   #
   # Three jobs. Two do the work on macOS, the third is the required check:
-  #   macos-bash32-suites  every test file except the 50 race runs, in two parts
+  #   macos-bash32-suites  every test file except the 50 race runs, in three parts
   #                        of about the same time
   #   macos-bash32-race    the 50 race runs, 25 in each of two parts
   #   macos-bash32         runs no tests; successful only when the others are
@@ -1195,11 +1195,11 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 70
     strategy:
-      # One failed part must not cancel the other.
+      # One failed part must not cancel the others.
       fail-fast: false
       matrix:
         # Another part: add its number here, the table is divided again.
-        part: [1, 2]
+        part: [1, 2, 3]
     steps:
       # Before everything else: the time limit of the job counts from here.
       - name: Store the start time

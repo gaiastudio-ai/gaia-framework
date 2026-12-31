@@ -112,7 +112,7 @@ bash-3.2-sensitive tests on a macOS runner with the system `/bin/bash`
 
 | Job | What it runs | Time limit |
 |-----|--------------|------------|
-| `macos-bash32-suites` (parts 1 and 2) | Every macOS test file except the race runs, each in exactly one part | 70 min each |
+| `macos-bash32-suites` (parts 1 to 3) | Every macOS test file except the race runs, each in exactly one part | 70 min each |
 | `macos-bash32-race` (parts 1 and 2) | The mixed parallel race test, 25 runs in each part, 50 in total | 70 min each |
 | `macos-bash32` | No tests. Successful only when all parts succeeded, or when the change is docs-only | 5 min |
 
@@ -132,8 +132,8 @@ bash-3.2-sensitive tests on a macOS runner with the system `/bin/bash`
   `--print` to see what the jobs run.  Run it again after merging `staging`.
 - A part that needs more than 60 percent of its limit ends with a warning that
   names its three longest test files.  The warning does not change the result.
-- When a part gets close to its time limit, add a third one: change
-  `part: [1, 2]` in `macos-bash32-suites` to `part: [1, 2, 3]`.  Do not raise
+- When a part gets close to its time limit, add another one: change
+  `part: [1, 2, 3]` in `macos-bash32-suites` to `part: [1, 2, 3, 4]`.  Do not raise
   the limit.
 
 ## How to add new bats fixtures
