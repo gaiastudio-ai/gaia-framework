@@ -22,23 +22,17 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
   `.venv/bin/pytest`, with folders and `-c`); every other form is refused with a
   way out. pytest is not installed for you. The project's own call runs, with only
   the tests of the listed file, so pytest itself decides about settings and collected files.
-- For a listed `tests.py`, `test.py` or Python file with `_test` or `.test`, or
-  `_spec` or `.spec` at the end, in its name, pytest is asked whether it holds
-  tests. When it cannot be asked or gives no answer, the local QA run stops
-  (exit 3) if the text of the file defines tests, imports them by name or with a
-  star import from the project (`from app.cases import *`), or cannot be read.
-  Every other Python file counts as a source.
-- The evidence names listed Python files whose text defines tests under another
-  name or that are not found, and listed folders, or names without their ending,
-  whose tests did not run, also in a story with only `.bats` files. An entry such
-  as `app/*.py`, or `app/test_*` when it hides a test, is named there too; beside
-  Go, vitest, jest or pytest tests the local QA run refuses it.
-  `--check-merged` refuses patterns of test names and only names `app/*.py`; like
-  the QA run it refuses `app/*` or `app/test_*` beside such tests when it hides one.
-  An entry can stay silent when a folder in it has a blank, a comma, a quote or a
-  round or curly bracket in its name, when `?` stands for a letter such as `ü`, when
-  a file such as `tests.py` there only imports its tests, or when the folder lies
-  outside the project folder.
+- pytest is asked about every other listed Python file, and what it collects runs.
+  A name that can be a test (`tests.py`, `test.py`, `_test` or `.test` in the
+  name, `_spec` or `.spec` at its end) needs its answer: without one the run stops
+  (exit 3), also for a script such as `run_tests.py` and in a story with only
+  `.bats` files. Name a pytest command that the check can use, or record
+  UNVERIFIED. A file such as `check_login.py` is only named then.
+- `app/test_*.py` is refused, and so are `app/test_*` and `app/test_login` when
+  they stand for a test that did not run. Other patterns are refused beside Go, vitest, jest
+  or pytest tests (`--check-merged` only names `app/*.py`), and named beside
+  `.bats` files. A folder is only named. The QA skill page lists the entries that
+  can stay silent.
   The first path of a line of the File List is an entry; a missing file that only
   a remark behind it names is noted, not refused.
 - A note says when `PYTEST_ADDOPTS` is set and not passed on, and the
@@ -57,9 +51,9 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
 - `review-gate.sh` refuses a PASSED for QA Tests when a listed Go, vitest, jest or
   pytest file was not part of the run, had all its tests skipped, or skipped a
   test in the run, and when no test ran at all. A Go, vitest, jest or pytest file,
-  or a pattern such as `app/*.py`, that came into the File List after the run is
-  refused by name: run the tests again. A folder, a pattern without a file ending
-  or a test of another kind that came later is not noticed. Evidence taken over
+  or an entry such as `app/*.py` or `app/test_*`, that came into the File List
+  after the run is refused by name: run the tests again. A folder or a test of
+  another kind that came later is not noticed. Evidence taken over
   from CI has only totals and is not asked per file.
 - A listed shell file (`.sh`, `.bash`) of a test folder counts as a helper, also
   by `--check-merged`: a note names it. Before, `--check-merged` refused names

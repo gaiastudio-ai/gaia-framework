@@ -336,6 +336,11 @@ _path_without() {
   done
 }
 
+# What ran before is put aside, so that a loop can see what its next run does.
+_ran_anew() {
+  mv "$RAN" "$(mktemp -d "$TEST_TMP/ran.XXXXXX")/" && mkdir "$RAN"
+}
+
 _result() { grep -F '**Result:**' "$(_report)"; }
 
 # _private_outputs: every temporary file the check removes with rm is readable for its

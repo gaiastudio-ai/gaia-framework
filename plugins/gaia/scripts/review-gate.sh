@@ -1334,12 +1334,13 @@ _assert_evidence_ran_tests() {
 
 # What the evidence does not prove, one line for each file. The runner reads the File List
 # and knows which entries are tests; it is only asked about them when the story names any
-# Go, Python, TypeScript or JavaScript file. Without jq it still names the listed tests.
+# Go, Python, TypeScript or JavaScript file, a pattern or a path without an ending. Without jq
+# it still names the listed tests.
 # Usage: _unproven_tests <evidence file> <story file> <repo> <sha>
 _unproven_tests() {
   local config args=()
   # Results of CI (ci_source) are totals of the whole suite at that commit, without files.
-  if grep -E '[.{,](py|go|[cm]?[jt]sx?)([^A-Za-z0-9_]|$)' "$2" >/dev/null 2>&1 && ! jq -e '.ci_source | type == "object"' "$1" >/dev/null 2>&1; then
+  if grep -E '[.{,](py|go|[cm]?[jt]sx?)([^A-Za-z0-9_]|$)|/([A-Za-z0-9_-]+([^A-Za-z0-9_./-]|$)|[^ /]*[*?{])' "$2" >/dev/null 2>&1 && ! jq -e '.ci_source | type == "object"' "$1" >/dev/null 2>&1; then
     args=(--story-file "$2" --code-tree "${3:-.}")
     config="$(_resolve_config_path "${3:-.}")" || config=""
     [ -z "$config" ] || args+=(--config "$config")

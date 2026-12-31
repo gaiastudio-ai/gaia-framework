@@ -849,7 +849,8 @@ EOF
   _story '- `tests/listed.bats`' '- `src/gen.py`' '- `tests/check_load.py`' '- `tests/test-data.py`' '- `src/open.e2e.py`'
   _qa_passes
   _qa_is '[.suites[].name] == ["tier_1"] and .diagnostics == [] and (.suites[0].files[0] | has("part_of_run") | not)'
-  [ ! -e "$RAN/py.log" ]
+  # Pytest was only asked, once, and gave no answer.
+  [ "$(grep -c -- ' --collect-only' "$RAN/py.log")" -eq 1 ] && [ "$(wc -l < "$RAN/py.log")" -eq 1 ]
 }
 
 @test "pytest: a file named like a spec is run or refused, in the qa run and in check-merged" {
@@ -920,13 +921,12 @@ EOF
   grep -F '**Note:**' "$(_report)" | grep -F 'not clear whether they are tests: tests/login_spec.py, tests/fixtures/tests.py;' || { cat "$(_report)"; return 1; }
 }
 
-@test "pytest: the qa run refuses a file whose name can be a test and whose text defines tests when pytest cannot be asked" {
+@test "pytest: the qa run refuses a file whose name can be a test when pytest cannot be asked" {
   _py_project
   local path command
   _py_file app/tests.py 'fail test_login'
   _py_file app/api_tests.py '=async def test_login(): assert False'
-  _py_file app/login_spec.py '=class LoginChecks(unittest.TestCase): pass'
-  _py_file app/more_tests.py '=class TestLogin(Base): pass'
+  _py_file app/login_spec.py '=X = 1'
   _py_file app/login.test.py 'fail test_login'
   _py_file app/login.tests.py 'fail test_login'
   # It leads to a pipe: nobody can say what it holds.
@@ -934,7 +934,7 @@ EOF
   ln -s "$TEST_TMP/pipe" "$TREE/app/test.py"
   _commit names
   _config_js 'bats tests/' '  - {name: py, language: python, paths: ["app/**"], test_cmd: "uv run pytest"}'
-  for path in app/tests.py app/api_tests.py app/login_spec.py app/more_tests.py app/login.test.py app/login.tests.py app/test.py; do
+  for path in app/tests.py app/api_tests.py app/login_spec.py app/login.test.py app/login.tests.py app/test.py; do
     _story '- `tests/listed.bats`' "- \`$path\`"
     _qa_refuses "$path" 'pytest cannot be asked' 'a pytest command that this check can use' 'verdict=UNVERIFIED' || { echo "$path"; return 1; }
     [[ "$output" != *'another name'* ]] || { echo "$output"; return 1; }
@@ -949,35 +949,6 @@ EOF
   # It does not exist.
   _story '- `tests/listed.bats`' '- `app/gone/tests.py`'
   _qa_refuses app/gone/tests.py 'not found in the reviewed commit' 'correct the path in the File List'
-}
-
-@test "pytest: a source whose name can be a test stops no qa run when pytest cannot be asked, and the evidence names it" {
-  _py_project
-  _py_file tools/open_spec.py '=# used by the tests of the latest build' '=import testtools' '=from tests.data import path' '=def open_spec(path): return path'
-  _py_file app/tests.py 'fail test_login'
-  _py_file app/test_broken.py '=import not_there'
-  _commit source
-  local command
-  # Not followed, no command, and a call that gives no answer.
-  for command in 'uv run pytest' '' 'pytest'; do
-    _config_js 'bats tests/' ${command:+"  - {name: py, language: python, paths: [\"app/**\", \"tools/**\"], test_cmd: \"$command\"}"}
-    _story '- `tests/listed.bats`' '- `tools/open_spec.py`'
-    _qa_passes || { echo "$command"; return 1; }
-    _qa_is '([.suites[].files[].file | sub(".*/"; "")] == ["listed.bats"])
-      and any(.diagnostics[]; contains("not clear whether they are tests: tools/open_spec.py"))' || { echo "$command"; return 1; }
-    # --check-merged takes only the answer of pytest and refuses the file still.
-    _check; _exit_is 3 || { echo "$command"; return 1; }
-  done
-  rm "$RAN/listed"
-  _story '- `tests/listed.bats`' '- `tools/open_spec.py`' '- `app/tests.py`'
-  _qa_refuses 'app/tests.py: the project' 'does not say whether it holds tests'
-  [[ "$output" != *open_spec.py* ]] || { echo "$output"; return 1; }
-  # Pytest answers, and does not take the file for a test: the evidence says it.
-  git -C "$TREE" rm -q app/test_broken.py
-  _commit answer
-  _story '- `tests/listed.bats`' '- `app/tests.py`'
-  _qa_passes
-  _qa_is 'any(.diagnostics[]; contains("not clear whether they are tests: app/tests.py"))'
 }
 
 @test "pytest: the check-merged report names the tests that the settings leave out" {
@@ -1046,7 +1017,7 @@ EOF
   [[ "$(_result)" == *'TESTS PASSED'* ]] || return 1
   grep -F '**Note:**' "$(_report)" | grep -F "$note; a test needs a name that says so, such as test_add.py" || { cat "$(_report)"; return 1; }
   ! grep -F 'add.test.ts' "$(_report)" || return 1
-  [ ! -e "$RAN/py.log" ]
+  ! grep -v -- ' --collect-only' "$RAN/py.log" || return 1
   # The name that is proposed fits the kind of the files.
   printf 'x\n' > "$TREE/tests/seed.ts"
   _commit seed

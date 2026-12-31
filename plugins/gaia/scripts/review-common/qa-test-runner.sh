@@ -979,6 +979,7 @@ _listed_mentions() {
     }
     function mentions(text, code,    n, m, i, j, k, c, base, t, w, part, piece, alone) {
       if (!code) gsub(/\]\(/, " ", text)     # link: its text and its target
+      if (E == "" && code && text ~ /[()]/ && index(text, "/")) print "PATH\t" role() "\t" text
       n = split(text, part, /[ \t]+/)
       for (i = 1; i <= n; i++) {
         w = part[i]
@@ -1403,6 +1404,13 @@ _PROGRAM_ENDINGS="$_PROGRAM_ENDINGS .dart .rb .php .rs .ex .exs .lua .c .cc .cpp
 
 _in_test_folder() { case "/$1" in */tests/*|*/test/*|*/__tests__/*|*/spec/*|*/specs/*|*/e2e/*) return 0 ;; esac; return 1; }
 
+# Python files with a clear test name have a runner. These names can be tests by the settings
+# of the project: only the answer of pytest counts for them, never their text.
+_asked_name() { case "${1##*/}" in test.py|tests.py|*[._]test*.py|*[._]spec.py) return 0 ;; esac; return 1; }
+
+# _names_tests ENTRY — does the last part of this entry of the File List say that it stands for tests?
+_names_tests() { case "/${1##*/}" in *[!A-Za-z]test*|*[!A-Za-z]spec*) return 0 ;; esac; return 1; }
+
 # _unknown_test_kind PATH TREE — for a file no known runner fits: print "test" when it is
 # clearly a test, "ask" when pytest has to say it, "unclear" when it could be one, or nothing.
 # Clearly a test is a file
@@ -1415,15 +1423,17 @@ _in_test_folder() { case "/$1" in */tests/*|*/test/*|*/__tests__/*|*/spec/*|*/sp
 #     text defines tests. A shell file (.sh, .bash) of a test folder is always unclear.
 # Other program files of a test folder are unclear. Data files, type
 # declarations, fixtures, mocks and helpers are no tests. A Python file under any other
-# name is unclear when its text defines tests, in any folder; pytest is not asked about it.
+# name is unclear when its text defines tests or cannot be read (a link can lead to a pipe),
+# in any folder: that only decides about a note.
 _unknown_test_kind() {
   local name="${1##*/}" stem ending defines=""
   ending=".${name##*.}" stem="${name%.*}"
-  # Python files with a clear test name have a runner. These names can be tests by the
-  # settings of the project, so pytest is asked; every other Python file counts as a source.
+  ! _asked_name "$1" || { printf 'ask'; return 0; }
   case "$name" in
-    test.py|tests.py|*[._]test*.py|*[._]spec.py) printf 'ask'; return 0 ;;
-    *.py) _defines_no_test "$2/$1" || printf 'unclear'; return 0 ;;
+    *.py)
+      { [ -f "$2/$1" ] && [ -r "$2/$1" ] && ! LC_ALL=C grep -qE $'^(\357\273\277)?[[:space:]]*((async[[:space:]]+)?def[[:space:]]+test|class[[:space:]]+Test)|^[^#]*TestCase' "$2/$1"; } \
+        || printf 'unclear'
+      return 0 ;;
     *.t) printf 'unclear'; return 0 ;;
   esac
   case "$ending" in
@@ -2750,56 +2760,27 @@ _pytest_command() {
   [ "$3" = "-" ] || printf ' %s' "$3"
 }
 
-# _defines_no_test FILE — true only when the text of this Python file can be read and has
-# no "def test", "async def test", "class Test" or TestCase. Only a regular file is read: a
-# link can lead to a pipe or a device.
-_defines_no_test() {
-  [ -f "$1" ] && [ -r "$1" ] || return 1
-  LC_ALL=C grep -qE '^[[:space:]]*((async[[:space:]]+)?def[[:space:]]+test|class[[:space:]]+Test)|^[^#]*TestCase' "$1"
-  [ $? -eq 1 ]
-}
-
-# _holds_no_test FILE — _defines_no_test, and the file brings in no tests either: no name that
-# starts with test or Test by "from ... import" (but "testing", a common module), and no
-# star import that is relative or whose first part is a folder or file of the commit.
-_holds_no_test() {
-  local modules
-  _defines_no_test "$1" || return 1
-  modules="$(LC_ALL=C awk '
-    { sub(/^\357\273\277/, ""); sub(/\r$/, ""); sub(/#.*/, ""); line = line $0 }
-    sub(/\\$/, " ", line) || line ~ /(^|[;:])[ \t]*from[^()]*import[ \t]*\([^)]*$/ { line = line " "; next }
-    { n = split(line, part, /[;:]/); line = ""
-      for (i = 1; i <= n; i++) {
-        s = part[i]; gsub(/[ \t]*\.[ \t]*/, ".", s)
-        if (!match(s, /^[ \t]*from[ \t]*[^ \t]+[ \t]*import[ \t(*]/)) continue
-        names = substr(s, RSTART + RLENGTH - 1); sub(/^[ \t]*from[ \t]*/, "", s); gsub(/[()]/, " ", names)
-        if (names ~ /\*/) { sub(/[. \t].*/, "", s); print (s == "" ? "." : s) }
-        k = split(names, name, ",")
-        for (j = 1; j <= k; j++) { w = split(name[j], word, " "); if (word[w] ~ /^[Tt]est/ && word[w] != "testing") print "." }
-      } }' "$1")" || return 1
-  [ -n "$modules" ] || return 0
-  git -C "$(dirname "$1")" -c core.quotePath=false ls-files --full-name :/ 2>/dev/null | MODULES="$modules" awk -F / '
-    BEGIN { n = split(ENVIRON["MODULES"], m, "\n"); for (i = 1; i <= n; i++) want[m[i]] = 1; if ("." in want) found = 1 }
-    { for (i = 1; i < NF; i++) if (($i in want) && /\.py$/) found = 1; name = $NF; sub(/\.py$/, "", name); if (name in want) found = 1 }
-    END { exit found || !NR }'
-}
-
-# ask_pytest PATHS — from which of these listed Python files, whose names can be a test,
-# does the project's pytest call collect tests? They become tests in OTHER_TESTS. When no
-# call can be used or the call gives no answer, this returns 1 with the reason in
-# OTHER_TESTS_ERROR; only without --listed-tests-only a file that surely holds no test
-# stays unclear instead.
+# ask_pytest PATHS — from which of these listed Python files does the project's pytest call
+# collect tests? They become tests in OTHER_TESTS. When no call can be used or the call gives
+# no answer, a file whose name can be a test is refused: this returns 1 with the reason in
+# OTHER_TESTS_ERROR. The call for other files is looked up once per folder; without an answer
+# they stay as they are.
 ask_pytest() {
-  local path plan="" call files result folder program words limit unknown
+  local path plan="" known=$'\n' call files result folder program words limit unknown tab=$'\t'
   PY_ASKED=$'\n'"$1"
   while IFS= read -r path; do
     [ -n "$path" ] || continue
-    if ! pick_runner "$path"; then
-      [ "$LISTED_ONLY" = "true" ] || ! _holds_no_test "$path" || continue
+    folder="${path%/*}" call="" PICK_WHY="the run was started without --code-tree"
+    if ! _asked_name "$path" && [[ "$known" == *$'\n'"$folder$tab"* ]]; then
+      call="${known#*$'\n'"$folder$tab"}" call="${call%%$'\n'*}"
+    elif [ -n "$CODE_TREE" ] && pick_runner "$path"; then
+      call="$PICK_FOLDER$tab$PICK_PROGRAM$tab$PICK_PY_WORDS$tab$PICK_LIMIT"
+    elif _asked_name "$path"; then
       OTHER_TESTS_ERROR="listed file ${path#"$CODE_TREE"/} has a name that can be a test, and pytest cannot be asked about it: $PICK_WHY; name a pytest command that this check can use, or record verdict=UNVERIFIED"
       return 1
     fi
-    plan="$plan$PICK_FOLDER"$'\t'"$PICK_PROGRAM"$'\t'"$PICK_PY_WORDS"$'\t'"$PICK_LIMIT"$'\t'"$path"$'\n'
+    known="$known$folder$tab$call"$'\n'
+    [ -z "$call" ] || plan="$plan$call$tab$path"$'\n'
   done <<<"$1"
   PY_ASKED=$'\n'
   while IFS= read -r call; do
@@ -2810,9 +2791,9 @@ ask_pytest() {
     run_with_timeout "$(_pytest_command "$folder" "$program" "$words" "$files" "$result" --collect-only)" "$limit" </dev/null
     unknown=""
     [ "$(tail -n 1 "$result")" = "end" ] || while IFS= read -r path; do
-      [ "$LISTED_ONLY" = "false" ] && _holds_no_test "$path" || unknown="${unknown:+$unknown, }${path#"$CODE_TREE"/}"
+      ! _asked_name "$path" || unknown="${unknown:+$unknown, }${path#"$CODE_TREE"/}"
     done <<<"$files"
-    [ -z "$unknown" ] || OTHER_TESTS_ERROR="listed file $unknown: the project's own pytest command does not say whether it holds tests; run it with --collect-only, repair what it reports, and run this check again"
+    [ -z "$unknown" ] || OTHER_TESTS_ERROR="listed file $unknown: the project's own pytest command does not say whether it holds tests; run it with --collect-only, repair what it reports, and run this check again, or record verdict=UNVERIFIED"
     while IFS= read -r path; do
       grep -qxF -- "holds $path" "$result" || continue
       OTHER_TESTS="$OTHER_TESTS$path"$'\n' PY_ASKED="$PY_ASKED$path"$'\n'
@@ -2836,13 +2817,13 @@ _noticed_pattern() {
 
 # _find_hidden_tests FILES — the entries of the File List without a file ending that hold
 # a test which is not in FILES (absolute paths, one per line): a folder, a pattern such
-# as "app/test_*", or a name such as "app/test_login". A pattern goes to LISTED_GLOBS, the
-# rest to LISTED_PATTERNS. Reads the variables of collect_other_tests.
+# as "app/test_*", or a name such as "app/test_login". A folder, or a name that is itself a
+# file, goes to LISTED_PATTERNS, the rest to LISTED_GLOBS. Reads the variables of collect_other_tests.
 _find_hidden_tests() {
   local mentions path name re file files
   [ -n "${_run_commit:-}" ] || return 0
   mentions="$(_listed_mentions "$STORY_FILE" "" \
-    | awk -F '\t' '$1 == "PATH" && ($2 == "e" || $3 ~ /\/$/) && !seen[$3]++ { print $3 }')" || return 0
+    | awk -F '\t' '($1 == "PATH" || $1 == "SPAN" && index($3, "/")) && ($2 == "e" || $3 ~ /\/$/) && !seen[$3]++ { print $3 }')" || return 0
   files="$(git -C "$_project_path" -c core.quotePath=false ls-files 2>/dev/null \
     | grep -E '\.bats$|_test\.go$|(^|/)(test_[^/]*|tests?|[^/]*[._]test[^/]*|[^/]*[._]spec)\.py$|\.(test|spec)\.[cm]?[jt]sx?$' \
     | grep -vxF -- "${1//"$_project_path"\//}")" || return 0
@@ -2855,12 +2836,11 @@ _find_hidden_tests() {
     re="$(printf '%s\n%s\n' "$name" "${name#"$_product_prefix"/}" | sed -e 's/[].+^$()|\\[]/\\&/g' -e 's/?/[^\/]/g' \
       -e $'s/\\*\\*\\/*/\001/g' -e 's/\*/[^\/]*/g' -e $'s/\001/.*/g' -e '/{/s/,/|/g' -e 's/{/(/g' -e 's/}/)/g' -e "s#.*#^&$re#")"
     while IFS= read -r file; do
-      # A script such as run_tests.py that defines no test hides nothing.
-      [ -n "$file" ] && { [ -n "$(_fitting_runners "$file")" ] || ! _defines_no_test "$_project_path/$file"; } || continue
+      [ -n "$file" ] || continue
       case "$path:$file" in
         *[*?\{]*:*) ! _in_fixture_folder "$file" || continue; LISTED_GLOBS="${LISTED_GLOBS:-}$path"$'\n' ;;
         *:"$name"/*|*:"${name#"$_product_prefix"/}"/*) LISTED_PATTERNS="${LISTED_PATTERNS:-}, $name/ (a folder with tests)" ;;
-        *) LISTED_PATTERNS="${LISTED_PATTERNS:-}, $name (a test without its ending)" ;;
+        *) if [ -f "$_project_path/${name#"$_product_prefix"/}" ]; then LISTED_PATTERNS="${LISTED_PATTERNS:-}, $name (a test without its ending)"; else LISTED_GLOBS="${LISTED_GLOBS:-}$path"$'\n'; fi ;;
       esac
       break
     done <<<"$(grep -E -- "$re" <<<"$files" 2>/dev/null)"
@@ -2873,7 +2853,7 @@ _find_hidden_tests() {
 # as part of the reviewed commit. Reads _project_path, _run_commit and
 # _product_prefix. Tests of an unknown kind are in the list too, so that
 # plan_runners refuses them; UNCLEAR_FILES gets the files that could be a test,
-# LISTED_GLOBS the entries that are a pattern, one per line, and LISTED_PATTERNS what
+# LISTED_GLOBS the entries that stand for files, one per line, and LISTED_PATTERNS what
 # else names no file here, with the reason. For --unproven-tests everything that a run
 # names in its evidence is in OTHER_TESTS.
 collect_other_tests() {
@@ -2956,29 +2936,29 @@ EOF
             *.d.ts|*.d.[mc]ts) continue ;;
             *[*?\{]*)
               # --check-merged refuses only a pattern that stands for the name of a test.
-              case "$LISTED_ONLY:/${path##*/}" in
-                false:*|*[!A-Za-z]test*|*[!A-Za-z]spec*) LISTED_GLOBS="$LISTED_GLOBS$path"$'\n' ;;
-                *) LISTED_PATTERNS="$LISTED_PATTERNS, $path (a pattern)" ;;
-              esac
+              if [ "$LISTED_ONLY" = "false" ] || _names_tests "$path"; then LISTED_GLOBS="$LISTED_GLOBS$path"$'\n'
+              else LISTED_PATTERNS="$LISTED_PATTERNS, $path (a pattern)"; fi
               continue ;;
           esac ;;
       esac
       [ "$ending" != .go ] || continue
       kind="$(_unknown_test_kind "$path" "$_project_path")"
+      # Pytest is asked about every Python file; the gate counts those that can be a test.
+      case "$UNPROVEN:$ending:$kind:$line" in
+        *:REFUSED:*) ;;
+        false:.py:*|true:.py:ask:*|true:.py:unclear:*) _in_fixture_folder "$path" || maybe="$maybe$line"$'\n' ;;
+      esac
       case "$kind" in
         test)
           case "$line" in REFUSED:*) OTHER_TESTS_ERROR="listed test ${line#REFUSED:}"; return 1 ;; esac
           OTHER_TESTS="$OTHER_TESTS$line"$'\n' ;;
         ask|unclear)
-          # A script in another folder of the repository that holds no test stops nothing.
-          if [ "$kind:${line%%:*}" = "ask:REFUSED" ] && ! _in_fixture_folder "$path" \
-              && ! _holds_no_test "$(git -C "$_project_path" rev-parse --show-toplevel 2>/dev/null)/$path"; then
+          if [ "$kind:${line%%:*}" = "ask:REFUSED" ] && ! _in_fixture_folder "$path"; then
             OTHER_TESTS_ERROR="listed test ${line#REFUSED:}"
             return 1
           fi
           case "$kind:$line" in unclear:REFUSED:*.py:*) LISTED_PATTERNS="$LISTED_PATTERNS, $path (not found)"; continue ;; esac
-          UNCLEAR_FILES="${UNCLEAR_FILES:+$UNCLEAR_FILES, }$path"
-          case "$UNPROVEN:$kind:$line" in *:REFUSED:*) ;; *:ask:*|true:*.py) _in_fixture_folder "$path" || maybe="$maybe$line"$'\n' ;; esac ;;
+          UNCLEAR_FILES="${UNCLEAR_FILES:+$UNCLEAR_FILES, }$path" ;;
       esac
     done <<EOF
 $lines
@@ -2986,7 +2966,7 @@ EOF
   done
   if [ "$UNPROVEN" = "true" ]; then
     OTHER_TESTS="$OTHER_TESTS$maybe$LISTED_GLOBS"
-  elif [ -n "$maybe" ] && [ -n "$CODE_TREE" ]; then
+  elif [ -n "$maybe" ]; then
     ask_pytest "$maybe"
   fi
 }
@@ -3439,7 +3419,8 @@ _skip_from_run() {
 # "in suite NAME". For .bats files the gate itself asks per file, because a record of a
 # macOS run can stand in for them. A Go file without a test of its own only has to be
 # compiled into the run. With --story-file and --code-tree also each test file of another
-# runner that the File List names now and the evidence does not have.
+# runner that the File List names now and the evidence does not have, and each entry that
+# stands for a test without a result.
 if [ "$UNPROVEN" = "true" ]; then
   [ -n "$EVIDENCE_ARG" ] || die "--unproven-tests requires --evidence"
   if [ -n "$STORY_FILE" ] && [ -n "$CODE_TREE" ]; then
@@ -3447,6 +3428,11 @@ if [ "$UNPROVEN" = "true" ]; then
     _product_prefix="$(_last_folder "$(_config_project_path)")"
     _run_commit="$(_reviewed_commit "$_project_path" "$COMMIT_ARG")" || _run_commit=""
     collect_other_tests 2>/dev/null || printf 'of the File List (%s)\n' "$OTHER_TESTS_ERROR"
+    LISTED_GLOBS=""
+    # A test with a result, or with a note that it did not run, is not hidden.
+    _find_hidden_tests "$OTHER_TESTS$(jq -r '"\(.code_tree // "")/" as $tree | (.suites[].files[]?.file | ltrimstr($tree)),
+      (.diagnostics[]? | select(startswith("not run, ")) | sub("^[^:]*: "; "") | split("; ")[0] | split(", ")[])' "$EVIDENCE_ARG" 2>/dev/null)"
+    OTHER_TESTS="$OTHER_TESTS$LISTED_GLOBS"
     while IFS= read -r _line; do
       [ -n "$_line" ] || continue
       _line="${_line#"$CODE_TREE"/}"
@@ -4001,12 +3987,15 @@ EOF
 fi
 
 # A story that lists a test of another runner than bats: every listed file gets
-# its runner now, so that one file without a runner stops the whole run. A pattern can
-# hide such a file; beside .bats files only, the evidence names it.
+# its runner now, so that one file without a runner stops the whole run. An entry that stands
+# for files can hide such a file: beside .bats files only, the evidence names a pattern whose
+# name does not speak of tests, and everything else is refused.
 [ "$REQUIRE_SCOPE" = "false" ] || _find_hidden_tests "$_SCOPED_FILE_PATHS"$'\n'"$OTHER_TESTS"
 while IFS= read -r _line; do
   [ -n "$_line" ] || continue
-  [ -z "$OTHER_TESTS" ] || refuse_unscoped "listed entry $_line is a pattern, not a file name; list every file it stands for"
+  case "$_line" in *[*?\{]*) _kind="a pattern" ;; *) _kind="a test without its ending" ;; esac
+  { [ -z "$OTHER_TESTS" ] && [ "$_kind" = "a pattern" ] && ! _names_tests "$_line"; } \
+    || refuse_unscoped "listed entry $_line is $_kind, not a file name; list every file it stands for"
   LISTED_PATTERNS="${LISTED_PATTERNS:-}, $_line (a pattern)"
 done <<<"$(sort -u <<<"${LISTED_GLOBS:-}")"
 if [ -n "$OTHER_TESTS" ]; then

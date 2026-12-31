@@ -29,82 +29,94 @@ load 'test-automate-check-merged.bash'
   _qa_is '.diagnostics == [] and .suites[0].pass_count == 2'
 }
 
-@test "pytest: an ordinary script whose name can be a test stops no qa run, and the evidence names it" {
+@test "pytest: a file whose name can be a test needs the answer of pytest, whatever its text says" {
   _py_project
-  _py_file scripts/run_tests.py '=import sys' '=tests = sys.argv[1:]' '=test_dir = "tests"'
-  _py_file tools/open_spec.py '=from os.path import *' '=from pkg import testing' '=# def test_old' '=class LatestSpec: pass'
-  _py_file tools/ab.test.py '=X = 1'
+  _py_file app/cases.py 'fail test_red'
+  _py_file app/tests.py '=from app.cases import *'
+  _py_file app/k/login_tests.py '=import app.cases as cases' '=test_red = cases.test_red'
+  _py_file scripts/run_tests.py '=import sys' '=tests = sys.argv[1:]'
+  _py_file tools/open_spec.py '=X = 1'
   _bats_file open_spec true
-  _commit scripts
+  _py_file app/broken/test_broken.py '=import not_there'
+  _commit names
+  local command path text
+  # No command, one that is not followed, and a call that gives no answer.
+  for command in '' 'uv run pytest' 'pytest'; do
+    _config_js 'bats tests/' ${command:+"  - {name: py, language: python, paths: [\"**\"], test_cmd: \"$command\"}"}
+    text='pytest cannot be asked'; [ "$command" != pytest ] || text='does not say whether it holds tests'
+    for path in app/tests.py app/k/login_tests.py scripts/run_tests.py tools/open_spec.py; do
+      _story '- `tests/listed.bats`' "- \`$path\`"
+      _qa_refuses "listed file $path" "$text" 'verdict=UNVERIFIED' || { echo "$command $path"; return 1; }
+    done
+    _check; _exit_is 3 || return 1
+  done
+  # Without the folder of the code nothing can be asked either.
   _config_js 'bats tests/'
-  local path
-  for path in scripts/run_tests.py tools/ab.test.py; do
+  sed "s|^project_path: .*|project_path: $TREE|" "$CONFIG" > "$TEST_TMP/abs.yaml"
+  run bash "$RUNNER" --story-key "$KEY" --workdir "$OUT/qa" --config "$TEST_TMP/abs.yaml" --context local --story-file "$STORY" --require-story-scope
+  _exit_is 3
+  [[ "$output" == *'--code-tree'* ]] || { echo "$output"; return 1; }
+  # Pytest answers: a file without a test goes on and is named.
+  git -C "$TREE" rm -qr app/broken
+  _commit answer
+  _config_js 'bats tests/' '  - {name: py, language: python, paths: ["**"], test_cmd: "pytest"}'
+  for path in scripts/run_tests.py app/tests.py; do
     _story '- `tests/listed.bats`' "- \`$path\`"
     _qa_passes || { echo "$path"; return 1; }
     _qa_is "([.suites[].files[].file | sub(\".*/\"; \"\")] == [\"listed.bats\"]) and any(.diagnostics[]; contains(\"not clear whether they are tests: $path;\"))" || { echo "$path"; return 1; }
   done
-  # The .bats file of such a source runs, as for every other source; the source itself never does.
+  # The .bats file of such a source runs, as for every other source.
   _story '- `tools/open_spec.py`'
   _qa_passes
   _qa_is '[.suites[].files[].file | sub(".*/"; "")] == ["open_spec.bats"]'
 }
 
-@test "pytest: a file whose name can be a test and that imports its tests is refused when pytest cannot be asked" {
+@test "pytest: a listed file of any other name runs when pytest collects a test from it" {
   _py_project
-  local n=0 text command path
-  _py_file app/cases.py 'fail test_red'
-  mkdir "$TREE/app/k0"; printf '\357\273\277from app.cases import *\n' > "$TREE/app/k0/tests.py"
-  _py_file app/broken/test_broken.py '=import not_there'
-  # Tests by name: one line, brackets, "as", a condition, a line that goes on, no blanks.
-  for text in 'from app.cases import test_red' $'from app.cases import (\n    other,  # (one)\n    test_red,\n)' 'from app.cases import red as test_red' \
-      'from app.cases import other, TestLogin' $'try:\n    from .cases import test_red\nexcept ImportError: pass' $'from app.cases \\\n    import other, \\\n    test_red' \
-      'import os; from app.cases import(test_red)' $'from app.cases import \\\r\n    test_red\r' \
-      'from app.cases import *' $'from app.cases import (  \n    *)' 'from .cases import*' 'from . import *' 'from ..other import *' 'from app . cases import *' 'from cases import *' 'from app.gone import *  # made by a build' \
-      $'"""Which names to import (all of them.\n"""\nfrom app.cases import (test_red)'; do
-    n=$((n + 1))
-    _py_file "app/k$n/tests.py" "=$text"
+  _py_file app/check_login.py '=def check_red(): assert False' 'fail test_red'
+  _py_file app/check_disk.py 'pass test_disk'
+  _py_file app/calc.py '=X = 1'
+  _py_file app/sub/calc.py '=X = 1'
+  _py_file app/fixtures/check_old.py 'fail test_old'
+  printf '[pytest]\npython_files = check_*.py test_*.py\n' > "$TREE/pytest.ini"
+  _commit names
+  _config_js 'bats tests/' '  - {name: py, language: python, paths: ["**"], test_cmd: "pytest"}'
+  local first
+  for first in '- `tests/listed.bats`' '- `tests/test_sum.py`'; do
+    _ran_anew
+    _story "$first" '- `app/calc.py`' '- `app/check_login.py`' '- `app/sub/calc.py`' '- `app/check_disk.py`' '- `app/fixtures/check_old.py`'
+    _qa; _exit_is 0 || return 1
+    _qa_is '[.suites[] | select(.name == "pytest") | .files[] | [(.file | sub(".*/"; "")), .fail_count]] | contains([["check_login.py", 1], ["check_disk.py", 0]])' || return 1
+    _qa_is '.diagnostics | any(contains("calc.py") or contains("check_login")) | not' || return 1
+    # A file of a fixture folder is never run.
+    _qa_is 'any(.diagnostics[]; contains("not clear whether they are tests: app/fixtures/check_old.py;"))' || return 1
+    _qa_row_refused || return 1
+    # One question for all files of one call.
+    [ "$(grep -c -- ' --collect-only' "$RAN/py.log")" -eq 1 ] || { cat "$RAN/py.log"; return 1; }
   done
-  _commit imports
-  # A command that is not followed, and a call that gives no answer.
-  for command in 'uv run pytest' 'pytest'; do
-    _config_js 'bats tests/' "  - {name: py, language: python, paths: [\"app/**\"], test_cmd: \"$command\"}"
-    text='pytest cannot be asked'; [ "$command" != pytest ] || text='does not say whether it holds tests'
-    for path in $(seq 0 "$n"); do
-      # One of each kind is enough for the second command.
-      case "$command:$path" in pytest:1|pytest:9|uv*) ;; *) continue ;; esac
-      _story '- `tests/listed.bats`' "- \`app/k$path/tests.py\`"
-      _qa_refuses "app/k$path/tests.py" "$text" || { cat "$TREE/app/k$path/tests.py"; return 1; }
-    done
-    _check; _exit_is 3
-  done
-  # Pytest answers: it decides alone.
-  git -C "$TREE" rm -qr app/broken
-  _commit answer
-  _story '- `tests/listed.bats`' '- `app/k1/tests.py`'
+  _check
+  [ "$status" -eq 2 ] || { echo "$status $output"; return 1; }
+  _story '- `tests/listed.bats`' '- `app/check_disk.py`'
   _qa_passes
-  _qa_is 'any(.diagnostics[]; contains("not clear whether they are tests: app/k1/tests.py"))'
+  # Pytest cannot be asked, or gives no answer: a note, and the run goes on.
+  _story '- `tests/listed.bats`' '- `app/check_login.py`'
+  _config_js 'bats tests/'
+  _qa_passes
+  _qa_is 'any(.diagnostics[]; contains("not clear whether they are tests: app/check_login.py;"))'
+  _py_file tests/test_broken.py '=import not_there'
+  _commit broken
+  _config_js 'bats tests/' '  - {name: py, language: python, paths: ["**"], test_cmd: "pytest"}'
+  _qa_passes
+  _qa_is 'any(.diagnostics[]; contains("not clear whether they are tests: app/check_login.py;"))'
+  # The other file has a name that can be a test: it alone is refused.
+  _py_file app/tests.py 'fail test_red'
+  _commit asked
+  _story '- `tests/listed.bats`' '- `app/check_login.py`' '- `app/tests.py`'
+  _ran_anew
+  _qa_refuses 'listed file app/tests.py: the project'
 }
 
-@test "pytest: a script whose name can be a test and that imports no tests stops no qa run" {
-  _py_project
-  local n=0 text path
-  _py_file app/cases.py 'fail test_red'
-  mkdir -p "$TREE/docs/html"; echo x > "$TREE/docs/html/index.txt"
-  for text in 'from os.path import *' 'from html import *' 'from sqlalchemy import testing' 'import testing, app.cases' 'import app.test_cases as test_cases' $'test_dir = "x"\ntests = test_dir' \
-      'from tests.data import path' 'from app.cases import test_red as red' 'from app.cases import latest, contest' '# from app.cases import *' $'"""Taken from the old app: import test_red"""'; do
-    n=$((n + 1))
-    _py_file "tools/k$n/run_tests.py" "=$text"
-  done
-  _commit scripts
-  _config_js 'bats tests/' '  - {name: py, language: python, paths: ["tools/**"], test_cmd: "uv run pytest"}'
-  for path in $(seq "$n"); do
-    _story '- `tests/listed.bats`' "- \`tools/k$path/run_tests.py\`"
-    _qa_passes || { cat "$TREE/tools/k$path/run_tests.py"; return 1; }
-    _qa_is "any(.diagnostics[]; contains(\"not clear whether they are tests: tools/k$path/run_tests.py;\"))" || return 1
-  done
-}
-
-@test "qa run: a pattern in the File List is refused beside tests of other runners, and named beside bats files" {
+@test "qa run: a pattern in the File List is refused beside tests of other runners, and beside bats files when it is one of test names" {
   _py_project
   _py_file app/test_red.py 'fail test_red'
   _py_file src/sum.py '=X = 1'
@@ -128,9 +140,14 @@ load 'test-automate-check-merged.bash'
     rm -f "$RAN"/*
     _story '- `src/sum.py`' "- \`$entry\`"
     _qa_refuses "$entry" 'is a pattern' || { echo "$entry"; return 1; }
+    _ran_anew
     _story '- `tests/listed.bats`' "- \`$entry\`"
-    _qa_passes || { echo "$entry"; return 1; }
-    jq -e --arg entry "$entry (a pattern)" 'any(.diagnostics[]; contains($entry))' "$(_qa_evidence)" || { echo "$entry"; return 1; }
+    case "$entry" in
+      'app/*.py'|*.go|'web/*.ts')
+        _qa_passes || { echo "$entry"; return 1; }
+        jq -e --arg entry "$entry (a pattern)" 'any(.diagnostics[]; contains($entry))' "$(_qa_evidence)" || { echo "$entry"; return 1; } ;;
+      *) _qa_refuses "$entry" 'is a pattern' || { echo "$entry"; return 1; } ;;
+    esac
   done
   # Type declarations are never tests.
   _story '- `tests/test_sum.py`' '- `web/types/*.d.ts`'
@@ -139,14 +156,14 @@ load 'test-automate-check-merged.bash'
   _check; _exit_is 0
 }
 
-@test "qa run: an entry without a file ending that hides a test is named, and a pattern among them is refused beside other tests" {
+@test "qa run: an entry without a file ending that hides a test is refused when it stands for tests, and a folder is named" {
   _py_project
   _py_file app/test_red.py 'fail test_red'
   _py_file lib/tests.py 'fail test_lib'
   _py_file 'tools/run_tests.py' '=import sys'
   _py_file app/testdata/test_data.py 'fail test_data'
   _text() { mkdir -p "$(dirname "$TREE/$1")"; printf 'x\n' > "$TREE/$1"; }
-  _text docs/a.md; _text web/a.test.ts; _text pkg/b_test.go; _text pkg/sub/c_test.go
+  _text docs/a.md; _text web/a.test.ts; _text pkg/b_test.go; _text pkg/sub/c_test.go; _text lib/r.bats
   _commit entries
   _config_js 'bats tests/' '  - {name: py, language: python, paths: ["**"], test_cmd: "pytest"}'
   local entry line test
@@ -154,21 +171,43 @@ load 'test-automate-check-merged.bash'
     rm -f "$RAN"/*
     _story '- `tests/test_sum.py`' "- \`$entry\`"
     _qa_refuses "$entry" 'is a pattern' || { echo "$entry"; return 1; }
+    _ran_anew
+    _story '- `tests/listed.bats`' "- \`$entry\`"
+    case "$entry" in
+      # It stands for any file: named beside .bats files.
+      pkg/*) _qa_passes && jq -e --arg entry "$entry (a pattern)" 'any(.diagnostics[]; contains($entry))' "$(_qa_evidence)" || { echo "$entry"; return 1; } ;;
+      *) _qa_refuses "$entry" 'is a pattern' || { echo "$entry"; return 1; } ;;
+    esac
+  done
+  # A name without its ending.
+  for entry in app/test_red web/a.test lib/r; do
+    for test in tests/test_sum.py tests/listed.bats; do
+      _ran_anew
+      _story "- \`$test\`" "- \`$entry\`"
+      _qa_refuses "$entry" 'without its ending' 'list every file' || { echo "$test $entry"; return 1; }
+    done
+  done
+  # A file of the commit that has no ending is itself the entry.
+  _text bin/deploy; _text bin/deploy.bats
+  _commit deploy
+  for entry in bin/deploy "${TREE##*/}/bin/deploy"; do
     _story '- `tests/listed.bats`' "- \`$entry\`"
     _qa_passes || { echo "$entry"; return 1; }
-    jq -e --arg entry "$entry (a pattern)" 'any(.diagnostics[]; contains($entry))' "$(_qa_evidence)" || { echo "$entry"; return 1; }
+    _qa_is 'any(.diagnostics[]; contains("bin/deploy"))' || return 1
   done
-  # A folder or a name without its ending stops nothing.
-  for line in '- `app`' '- app' '- `app/`' '- `lib/`' '- New folder: lib/' '- `app/test_red`' '- app/test_red' '- `pkg`' '- `web/a.test`' '| **app/** | new |'; do
-    entry="$(printf '%s' "$line" | sed -E 's/^.*(app|lib|pkg|web)/\1/; s/[`|* ].*$//')"
+  # A folder stops nothing, also when its tests.py only imports.
+  _py_file more/tests.py '=from app.test_red import *'
+  _commit more
+  for line in '- `app`' '- app' '- `app/`' '- `lib/`' '- New folder: lib/' '- `more/`' '- `tools/`' '- `pkg`' '| **app/** | new |'; do
+    entry="$(printf '%s' "$line" | sed -E 's/^.*(app|lib|pkg|more|tools)/\1/; s/[`|* ].*$//')"
     for test in tests/test_sum.py tests/listed.bats; do
       _story "- \`$test\`" "$line"
       _qa_passes || { echo "$line"; return 1; }
       jq -e --arg entry "${entry%/}" 'any(.diagnostics[]; startswith("not run, because the File List names no single file") and contains($entry))' "$(_qa_evidence)" || { echo "$test $line"; return 1; }
     done
   done
-  # Nothing is hidden: no test there, only a script, a fixture, or a test that ran.
-  for entry in 'docs/*' 'docs' 'tools/' 'tools/run_*' 'app/testdata/*' 'tests/test_s*' 'app/*/' 'gone/*'; do
+  # Nothing is hidden: no test there, only a fixture, or a test that ran.
+  for entry in 'docs/*' 'docs' 'app/testdata/*' 'tests/test_s*' 'app/*/' 'gone/*'; do
     _story '- `tests/test_sum.py`' "- \`$entry\`"
     _qa_passes || { echo "$entry"; return 1; }
     _qa_is 'any(.diagnostics[]; contains("names no single file")) | not' || { echo "$entry"; return 1; }
@@ -205,23 +244,30 @@ load 'test-automate-check-merged.bash'
   _qa_refuses 'is a pattern'
 }
 
-@test "qa run: a folder with brackets in its name is named when a test there did not run" {
+@test "qa run: a folder with brackets or a blank in its name is named when a test there did not run" {
   _py_project
   _py_file 'app/[slug]/test_red.py' 'fail test_red'
+  _py_file 'app/(auth)/test_in.py' 'fail test_in'
+  _py_file 'my app/test_my.py' 'fail test_my'
   _js_file 'web/app/[id]/page.test.tsx' 'fail page'
   _commit brackets
   _config_js 'bats tests/' '  - {name: py, language: python, paths: ["**"], test_cmd: "pytest"}'
   local entry test
-  for entry in 'app/[slug]/' 'app/[slug]' 'app/[slug]/test_red' 'web/app/[id]/'; do
+  for entry in 'app/[slug]/' 'app/[slug]' 'web/app/[id]/' 'app/(auth)/' 'app/(auth)' 'my app/'; do
     for test in tests/listed.bats tests/test_sum.py; do
       _story "- \`$test\`" "- \`$entry\`"
       _qa_passes || { echo "$entry"; return 1; }
       jq -e --arg entry "${entry%/}" 'any(.diagnostics[]; startswith("not run, because the File List names no single file") and contains($entry))' "$(_qa_evidence)" || { echo "$test $entry"; return 1; }
     done
   done
-  rm -f "$RAN"/*
-  _story '- `tests/test_sum.py`' '- `app/[slug]/test_*`'
-  _qa_refuses 'app/[slug]/test_*' 'is a pattern'
+  for entry in 'app/[slug]/test_*' 'app/[slug]/test_red' 'app/(auth)/test_*' 'my app/test_*' 'my app/test_my'; do
+    _ran_anew
+    _story '- `tests/listed.bats`' "- \`$entry\`"
+    _qa_refuses "listed entry $entry is" || { echo "$entry"; return 1; }
+  done
+  # A command names no entry.
+  _story '- `tests/listed.bats`' '- `make -C app all`'
+  _qa_passes
 }
 
 @test "qa run: a shell file of a test folder is a helper: it is named and stops nothing" {
@@ -244,24 +290,19 @@ load 'test-automate-check-merged.bash'
   _qa_refuses scripts/login_test.sh 'no test runner is known'
 }
 
-@test "qa run: a script of another folder of the repository whose name can be a test is named and stops nothing" {
+@test "qa run: a script of another folder of the repository whose name can be a test is refused" {
   mkdir -p "$TREE/product/tests" "$TREE/tools"
   printf '@test "a" { true; }\n' > "$TREE/product/tests/a.bats"
   printf 'import sys\n' > "$TREE/tools/run_tests.py"
   printf 'def test_red():\n    assert False\n' > "$TREE/tools/api_tests.py"
-  printf 'from tools.api_tests import *\n' > "$TREE/tools/star_tests.py"
   _commit folders
   _config_js 'bats tests/'
   TREE="$TREE/product"
-  _story '- `tests/a.bats`' '- `tools/run_tests.py`'
-  _qa_passes
-  _qa_is 'any(.diagnostics[]; contains("not clear whether they are tests: tools/run_tests.py"))'
-  _story '- `tests/a.bats`' '- `tools/api_tests.py`'
-  _qa; _exit_is 3
-  _story '- `tests/a.bats`' '- `tools/star_tests.py`'
-  _qa; _exit_is 3
-  _story '- `tests/a.bats`' '- `tools/gone_tests.py`'
-  _qa; _exit_is 3
+  local path
+  for path in run_tests api_tests gone_tests; do
+    _story '- `tests/a.bats`' "- \`tools/$path.py\`"
+    _qa_refuses "tools/$path.py" || return 1
+  done
 }
 
 @test "qa run: the first path of a line is an entry, and a missing name in a remark behind it is not refused" {
@@ -298,12 +339,14 @@ load 'test-automate-check-merged.bash'
   _py_project
   local path
   for path in app/LoginTest.py app/login_Test.py app/Tests.py tools/check_login.py tests/fixtures/check.py; do _py_file "$path" 'fail test_red'; done
+  # Some editors put a mark in front of the first line.
+  printf '\357\273\277def test_red(): assert False\n' > "$TREE/app/marked.py"
   _py_file app/test_old.py 'pass test_old'
   _commit names
   git -C "$TREE" rm -q app/test_old.py
   _commit deleted
   _config_js 'bats tests/' '  - {name: py, language: python, paths: ["**"], test_cmd: "pytest"}'
-  for path in app/LoginTest.py app/login_Test.py app/Tests.py tools/check_login.py tests/fixtures/check.py 'tests/check_gone.py (not found)' 'app/test_old.py (deleted)'; do
+  for path in app/LoginTest.py app/login_Test.py app/Tests.py tools/check_login.py tests/fixtures/check.py app/marked.py 'tests/check_gone.py (not found)' 'app/test_old.py (deleted)'; do
     _story '- `tests/listed.bats`' "- \`${path%% *}\`"
     _qa_passes || { echo "$path"; return 1; }
     jq -e --arg path "$path" 'any(.diagnostics[]; startswith("not run, ") and contains($path))' "$(_qa_evidence)" || { echo "$path"; return 1; }
@@ -315,15 +358,28 @@ load 'test-automate-check-merged.bash'
   _py_file 'app/my_test tool.py' 'fail test_red'
   _py_file app/tests.py 'fail test_red'
   _py_file app/LoginTest.py 'fail test_red'
+  _py_file app/test_r.py 'fail test_red'
+  mkdir "$TREE/bin"; echo x > "$TREE/bin/a.bats"
   _commit late
   _config_js 'bats tests/' '  - {name: py, language: python, paths: ["**"], test_cmd: "pytest"}'
   local path
-  for path in 'app/my_test tool.py' app/tests.py app/LoginTest.py 'app/*.py' 'app/tests.{py,pyi}'; do
+  for path in 'app/my_test tool.py' app/tests.py app/LoginTest.py 'app/*.py' 'app/tests.{py,pyi}' 'app/test_*' 'app/test_r' 'app/*' 'bin/a'; do
     _story '- `tests/listed.bats`'
     _qa_passes || return 1
     _story '- `tests/listed.bats`' "- \`$path\`"
     _qa_row_refused "$path" || { echo "$path"; return 1; }
   done
+  # A pattern whose tests all ran hides nothing.
+  _story '- `tests/listed.bats`'
+  _qa_passes
+  _story '- `tests/listed.bats`' '- `tests/list*`'
+  _qa_gate PASSED; _exit_is 0
+  # The test it stands for is named by a note of its own.
+  _config_js 'pytest'
+  _story '- `tests/test_sum.py`' '- `tests/l*`'
+  _qa_passes
+  _qa_is 'any(.diagnostics[]; startswith("not run, because no test command") and contains("tests/listed.bats"))'
+  _config_js 'bats tests/' '  - {name: py, language: python, paths: ["**"], test_cmd: "pytest"}'
   # Headings and code blocks are read as the runner reads them.
   _story '- `tests/listed.bats`'
   _qa_passes
@@ -369,6 +425,7 @@ load 'test-automate-check-merged.bash'
 @test "gate: a listed test of any runner that has no result in the evidence backs no PASSED" {
   _js_project
   _go_project
+  _py_project
   _whole_project_tier 'bats tests/'
   _js_file web/src/later.test.ts 'fail breaks'
   _js_file web/src/later.spec.ts 'fail breaks'
@@ -388,6 +445,7 @@ load 'test-automate-check-merged.bash'
   _py_file app/tests.py 'fail test_l'
   _py_file app/open_spec.py '=x = 1'
   _commit asked
+  printf '  - {name: py, language: python, paths: ["app/**"], test_cmd: "pytest"}\n' >> "$CONFIG"
   for first in '- `tests/listed.bats`' '- `api/calc/plain_test.go`'; do
     _story "$first" '- `app/open_spec.py`'
     _qa_passes || return 1
