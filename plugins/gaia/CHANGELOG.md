@@ -28,6 +28,9 @@ The format is based on [Keep a Changelog](https:/keepachangelog.com/en/1.1.0).
 
 ### Fixed
 
+- (review-security) A folder whose lock file osv-scanner cannot read is no longer left out without a message. `uv.lock`, `bun.lock`, `Podfile.lock`, `Package.resolved` and similar files now make the scanner evidence incomplete, and the message names the file and the way out, for example an exported `requirements.txt` beside `uv.lock`. This can stop a review that passed before. `npm-shrinkwrap.json`, `gems.locked`, `requirements*.txt` and `*-requirements.txt` are now scanned
+- (accessibility) A pa11y report counts only when each entry has the code, type and message that pa11y writes
+- (findings-register) `resolve-severity` checks its rationale like the reason of a resolved finding: one line, at most 500 characters, not blank. Both now refuse hidden and control characters. A merge keeps the reasons and the history of the entry that goes away
 - (qa-tests, test-automate) At the time limit the test command is ended with all its child processes, also those that ignore the first signal. A `.bats` run that reaches its limit now always records exit code 124; before it was 143 on hosts with the `timeout` command
 - (qa-tests, test-automate) When the time limit was used up between two `.bats` files, `--check-merged` could report that the tests passed although the last file was never started. It now gives no evidence for a PASSED and names the limit, the setting and the files that were not started
 - (qa-tests, test-automate) On a host without a `timeout` command, such as macOS, the time limit of a test tier now ends the tests. Before, only the outer shell ended, the tests kept running in the background and the evidence did not say that the time was up. The evidence now has `timeout: true` and exit code 124

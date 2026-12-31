@@ -180,19 +180,31 @@ _rw_validate_disposition() {
   esac
 }
 
-# Validate the reason for resolving a finding: not blank, one line without
-# control characters, at most 500 characters.
+# Validate the reason for resolving a finding or for its new severity: not
+# blank, one line of UTF-8 without control and hidden characters, at most 500
+# characters. Two arguments follow the text: the option and what requires it.
 _rw_validate_reason() {
-  local reason="$1" visible length nbsp=$'\302\240'
+  local reason="$1" option="$2" what="$3" hex length
   case "$reason" in
-    *[[:cntrl:]]*) _rw_die 1 "set-disposition: --reason must be a single line without control characters" ;;
+    *[[:cntrl:]]*) _rw_die 1 "$option must be a single line without control characters" ;;
   esac
-  visible="${reason//[[:space:]]/}"
-  visible="${visible//$nbsp/}"
-  [ -n "$visible" ] || _rw_die 1 "set-disposition: resolved requires --reason: say why the finding no longer counts"
+  # Look at the bytes, one " xx" each: that is the same in every bash and locale.
+  hex="$(printf '%s' "$reason" | od -An -v -tx1 | tr -s ' \n' ' ' | sed 's/ $//')"
+  if [ -n "$hex" ] && ! grep -qE '^( [0-7][0-9a-f]| [cd][0-9a-f] [89ab][0-9a-f]| e[0-9a-f]( [89ab][0-9a-f]){2}| f[0-7]( [89ab][0-9a-f]){3})+$' <<< "$hex"; then
+    _rw_die 1 "$option must be UTF-8 text"
+  fi
+  # C1 controls, soft hyphen, zero width space, direction marks, line and
+  # paragraph separators, word joiner and its neighbours, byte order mark, tags.
+  # The two joiners e2 80 8c and e2 80 8d are part of real words and signs.
+  if grep -qE ' c2 [89][0-9a-f]| c2 ad| d8 9c| e2 80 (8[bef]|a[89a-e])| e2 81 (a[0-9a-f])| ef bb bf| f3 a0 8[01]' <<< "$hex"; then
+    _rw_die 1 "$option must be a single line without hidden characters"
+  fi
+  # Blank: spaces of any width, the joiners and the filler letters.
+  hex="$(sed -E 's/ 20| c2 a0| e1 9a 80| e2 80 (8[0-9a-d]|af)| e2 81 9f| e3 80 80| e1 85 (9f|a0)| e3 85 a4| ef be a0//g' <<< "$hex")"
+  [ -n "$hex" ] || _rw_die 1 "$what"
   # Count characters, not bytes: leave out the second and later bytes.
   length="$(printf '%s' "$reason" | tr -d '\200-\277' | wc -c | tr -d ' ')"
-  [ "$length" -le 500 ] || _rw_die 1 "set-disposition: --reason has $length characters, at most 500 characters are allowed"
+  [ "$length" -le 500 ] || _rw_die 1 "$option has $length characters, at most 500 characters are allowed"
 }
 
 # Validate gate for record-run.
@@ -1188,6 +1200,25 @@ _rw_cmd_merge() {
     i=$(( i + 1 ))
   done
 
+  # Keep the reasons and the history of the source, which is removed below.
+  export _RW_MERGE_FROM="$source_id" _RW_MERGE_AT
+  _RW_MERGE_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  yq -i "
+    .entries[$tgt_idx].history = ((.entries[$tgt_idx].history // [])
+      + ((.entries[$src_idx].history // []) | map({\"merged_from\": strenv(_RW_MERGE_FROM)} + .)))" "$tmp"
+  if [ "$(yq ".entries[$src_idx] | has(\"severity_resolution\")" "$tmp")" = "true" ]; then
+    yq -i "
+      .entries[$tgt_idx].history += [{
+        \"merged_from\": strenv(_RW_MERGE_FROM),
+        \"at\": strenv(_RW_MERGE_AT),
+        \"gate\": \"merge\",
+        \"action\": \"severity_resolution_archived\",
+        \"note\": \"severity_resolution of the merged entry\",
+        \"archived_resolution\": .entries[$src_idx].severity_resolution
+      }]" "$tmp"
+  fi
+  unset _RW_MERGE_FROM _RW_MERGE_AT
+
   # Set survivor ID.
   export _RW_SURVIVOR_ID="$survivor_id"
   yq -i ".entries[$tgt_idx].id = strenv(_RW_SURVIVOR_ID)" "$tmp"
@@ -1203,6 +1234,17 @@ _rw_cmd_merge() {
   tgt_disp="$(yq ".entries[$tgt_idx].disposition" "$tmp" 2>/dev/null)" || tgt_disp=""
   if [ "$tgt_disp" = "resolved" ] && [ "$src_disp" != "resolved" ]; then
     yq -i ".entries[$tgt_idx].disposition = \"open\" | del(.entries[$tgt_idx].resolution)" "$tmp"
+  elif [ "$tgt_disp" = "resolved" ]; then
+    # Both are resolved. The reason of the target stays; an entry of an older
+    # version has none and takes that of the source. The gates of both count.
+    if [ -z "$(yq ".entries[$tgt_idx].resolution.reason // \"\"" "$tmp")" ] \
+       && [ -n "$(yq ".entries[$src_idx].resolution.reason // \"\"" "$tmp")" ]; then
+      yq -i ".entries[$tgt_idx].resolution = .entries[$src_idx].resolution" "$tmp"
+    fi
+    if [ "$(yq ".entries[$tgt_idx] | has(\"resolution\")" "$tmp")" = "true" ]; then
+      yq -i ".entries[$tgt_idx].resolution.gates = ([(.entries[$tgt_idx].resolution.gates // [])[],
+        (.entries[$src_idx].resolution.gates // [])[], (.entries[$tgt_idx].originating_gates // [])[]] | unique | sort)" "$tmp"
+    fi
   fi
 
   # Archive severity_resolution when present, so the verdict-resolver uses the
@@ -1278,14 +1320,8 @@ _rw_cmd_resolve_severity() {
   [ -n "$entry_id" ] || _rw_die 1 "resolve-severity: --id is required"
   [ -n "$severity" ] || _rw_die 1 "resolve-severity: --severity is required"
   [ -n "$blocking" ] || _rw_die 1 "resolve-severity: --blocking is required"
-  [ -n "$rationale" ] || _rw_die 1 "resolve-severity: --rationale is required (non-empty)"
-
-  # Trim whitespace from rationale.
-  local trimmed
-  trimmed="$(printf '%s' "$rationale" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-  if [ -z "$trimmed" ]; then
-    _rw_die 1 "resolve-severity: rationale must be non-empty (got only whitespace)"
-  fi
+  _rw_validate_reason "$rationale" "resolve-severity: --rationale" \
+    "resolve-severity: requires --rationale: say why the severity changes"
 
   _rw_validate_key "$key"
   severity="$(_rw_normalise_severity "$severity")"
@@ -1397,7 +1433,8 @@ _rw_cmd_set_disposition() {
 
   # A resolved finding no longer blocks, so the register must say why.
   if [ "$disposition" = "resolved" ]; then
-    _rw_validate_reason "$reason"
+    _rw_validate_reason "$reason" "set-disposition: --reason" \
+      "set-disposition: resolved requires --reason: say why the finding no longer counts"
   elif [ "$have_reason" -eq 1 ]; then
     _rw_die 1 "set-disposition: --reason goes with --disposition resolved only"
   fi
@@ -2180,7 +2217,7 @@ _rw_resolved_finding_lines() {
   json="$(yq -o=json '[.entries[] | select(.disposition == "resolved")]' "$1" 2>/dev/null)" \
     || _rw_die 2 "round-info: failed to read the resolved findings"
   lines="$(printf '%s' "$json" | jq -r '
-    def oneline: tostring | gsub("[\u0000-\u001f\u007f]+"; " ");
+    def oneline: tostring | gsub("[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u206f\ufeff]+"; " ");
     .[] | "resolved_finding \(.id) \(.resolution.at // "none") "
       + ((.resolution.gates // .originating_gates // []) | if length == 0 then "none" else join(",") end)
       + " \(.resolution.reason // "no reason recorded")" | oneline')" \

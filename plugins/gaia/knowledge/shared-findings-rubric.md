@@ -139,8 +139,8 @@ automatic semantic dedup is not promised.
 
 When an entry's `gate_ratings` differ in severity or blocking and no
 `severity_resolution` exists, the entry is an **unresolved disagreement**. The
-`resolve-severity` subcommand records a resolution with a mandatory non-empty
-rationale, writing the resolved severity and blocking values to both the
+`resolve-severity` subcommand records a resolution with a mandatory rationale
+(the same rules as for the reason of a resolved finding), writing the resolved severity and blocking values to both the
 `severity_resolution` block and the entry's top level.
 
 An unresolved disagreement is treated as blocking if any gate rated it blocking
@@ -155,9 +155,10 @@ register-write.sh set-disposition --story <key> --id <RF-n> \
   --disposition resolved --reason "<why the finding no longer counts>"
 ```
 
-The reason is one line of at most 500 characters. Without it the command is
-refused and the register stays as it is. The entry keeps the reason, the date
-and the gates that raised it in `resolution`, and `round-info` prints them as
+The reason is one line of at most 500 characters, without hidden or control
+characters. Without it the command is refused and the register stays as it is.
+The entry keeps the reason, the date and the gates that raised it in
+`resolution`, and `round-info` prints them as
 `resolved_finding <id> <date> <gates> <reason>`. When the finding is opened
 again, `resolution` is removed and the reason stays in the history. A register
 written by an older version may hold resolved entries without a reason; they

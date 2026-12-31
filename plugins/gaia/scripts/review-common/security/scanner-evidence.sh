@@ -17,7 +17,10 @@
 #             output.
 #     scan:   null, or for osv-scanner {call_analysis: default|off,
 #             first_failure: null|{exit_code, detail}, lockfiles_expected,
-#             lockfiles_scanned, lockfiles_not_supported}. "off" means that
+#             lockfiles_scanned, lockfiles_not_supported, remedies}. A remedy
+#             is the way out for a lock file that the scanner does not read;
+#             lockfiles_not_supported are those that another file stands in
+#             for. "off" means that
 #             the first try failed and the report comes from a second one
 #             without call analysis.
 #             error also stands beside adapters when the run stopped before
@@ -614,7 +617,12 @@ for _adapter_name in "${_scanner_set[@]}"; do
         printf ' — %s' "$(printf '%s' "$_error_json" | jq -r '.detail')" >&2
       fi
       printf '\n' >&2
-      printf '  remediation: install %s, set brownfield.tools.runner: docker, change tools.<category>.provider, or turn scanner-first off with review.scanner_first_enabled: false\n' "$_adapter_name" >&2
+      _remedies="$(jq -r '.scan.remedies? // [] | .[]' "$_record" 2>/dev/null)" || _remedies=""
+      if [ -n "$_remedies" ]; then
+        printf '%s\n' "$_remedies" | sed 's/^/  remediation: /' >&2
+      else
+        printf '  remediation: install %s, set brownfield.tools.runner: docker, change tools.<category>.provider, or turn scanner-first off with review.scanner_first_enabled: false\n' "$_adapter_name" >&2
+      fi
       ;;
   esac
 
