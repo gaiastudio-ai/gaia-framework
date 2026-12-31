@@ -598,6 +598,7 @@ phase-4b-cross-stack.bats	2
 phase-4b-reconciliation.bats	2
 phase-derivation.bats	5
 phase-exit-gate.bats	1
+phase-parallel-orchestrator-admission-cleanup.bats	4
 phase-parallel-orchestrator-next-fix.bats	5
 phase-parallel-orchestrator.bats	130
 phase-persistence.bats	6

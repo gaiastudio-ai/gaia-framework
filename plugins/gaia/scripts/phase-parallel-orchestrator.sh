@@ -716,7 +716,7 @@ _ppo_is_bogus_slug_branch() {
   local middle="${b#feat/}"
   middle="${middle%-slug}"
   [ -n "$middle" ] || return 1
-  # A story key (e.g. K1, E9-S4) has NO lowercase letters. A real slug
+  # A story key (e.g. K1) has NO lowercase letters. A real slug
   # appended to a key (e.g. "K1-handle-a") DOES have lowercase. This
   # distinguishes feat/K1-slug (bogus: middle=K1, no lowercase) from
   # feat/K1-handle-a-slug (real: middle=K1-handle-a, has lowercase).

@@ -31,6 +31,7 @@ setup() {
   for v in HOME TMPDIR PROJECT_ROOT; do
     case "${!v}" in /?*) ;; *) printf '%s is not absolute\n' "$v" >&2; return 1 ;; esac
   done
+  _provide_flock
 }
 
 teardown() {
@@ -69,46 +70,37 @@ _mk_yaml() {
   printf '%s' "$out"
 }
 
-# _ensure_flock — the admission lock and plan's preflight both need flock.
-# Prints a directory that has one: the real binary, or (macOS ships none) a
-# minimal python3 stand-in. Returns 1 only when neither is available.
-_ensure_flock() {
-  if command -v flock >/dev/null 2>&1; then
-    dirname "$(command -v flock)"
-    return 0
-  fi
-  command -v python3 >/dev/null 2>&1 || return 1
-  local dir="$FX/flock-bin"
-  mkdir -p "$dir"
-  cat > "$dir/flock" <<'FLOCKSHIM'
-#!/usr/bin/env python3
-"""Minimal flock(1) stand-in for the descriptor form: flock [-x] [-n] [-u] [-w secs] FD.
-Anything else (the command form) exits non-zero, so a caller probing for -w
-support falls back to the -n form this does support."""
-import sys, fcntl, time
-args = sys.argv[1:]
-unlock = False; wait = None; fd = None; i = 0
-while i < len(args):
-    a = args[i]
-    if a == "-u": unlock = True
-    elif a in ("-x", "-n"): pass
-    elif a == "-w": i += 1; wait = float(args[i])
-    elif a.isdigit(): fd = int(a)
-    else: sys.exit(64)
-    i += 1
-if fd is None: sys.exit(64)
-try:
-    if unlock: fcntl.flock(fd, fcntl.LOCK_UN); sys.exit(0)
-    deadline = time.monotonic() + (wait if wait else 0)
-    while True:
-        try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB); sys.exit(0)
-        except BlockingIOError: pass
-        if time.monotonic() >= deadline: sys.exit(1)
-        time.sleep(0.05)
-except OSError: sys.exit(1)
-FLOCKSHIM
-  chmod +x "$dir/flock"
-  printf '%s' "$dir"
+# _provide_flock — parallel mode refuses to start without a flock command, and
+# macOS ships none. The real one is used when there is one; otherwise a stand-in
+# that always succeeds. That is enough here: every test admits from one process
+# at a time, so nothing competes for the lock, and no test has to be skipped.
+_provide_flock() {
+  command -v flock >/dev/null 2>&1 && return 0
+  mkdir -p "$FX/flock-bin"
+  printf '#!/bin/sh\nexit 0\n' > "$FX/flock-bin/flock"
+  chmod +x "$FX/flock-bin/flock"
+  export PATH="$FX/flock-bin:$PATH"
+}
+
+# _path_without_flock — print a folder with every command of PATH but flock.
+_path_without_flock() {
+  local farm="$FX/no-flock" dir
+  mkdir -p "$farm"
+  while IFS= read -r -d : dir; do
+    case "$dir" in /*) ln -s "$dir"/* "$farm/" 2>/dev/null || true ;; esac
+  done <<<"$PATH:"
+  rm -f "$farm/flock"
+  printf '%s' "$farm"
+}
+
+# _admit_one — plan without a session variable, then admit one story with the
+# path given. Sets SESS to the session dir.
+_admit_one() {
+  local repo yaml
+  repo="$(_mk_repo "$FX/repo")"
+  yaml="$(_mk_yaml "$FX/sprint.yaml" "E900-S1:1:Alpha feature")"
+  SESS="$(sed -n 's/^session=//p' <<<"$("$BASH" "$ORCH" plan --repo "$repo" --yaml "$yaml" --slots 2 2>/dev/null)")"
+  [ -n "$SESS" ]
 }
 
 # _fail_admission <session> <repo> <yaml> [spawn body] — plan, then next with a
@@ -143,8 +135,6 @@ _locked() { [[ "$(git -C "$1" worktree list --porcelain)" == *"worktree $2"$'\n'
 }
 
 @test "next without a session variable dispatches through the real library and registers under the session dir" {
-  local flock_dir; flock_dir="$(_ensure_flock)" || skip "no flock and no python3 to provide one"
-  export PATH="$flock_dir:$PATH"
   local repo yaml out sess
   repo="$(_mk_repo "$FX/repo")"
   yaml="$(_mk_yaml "$FX/sprint.yaml" "E900-S1:1:Alpha feature")"
@@ -159,8 +149,6 @@ _locked() { [[ "$(git -C "$1" worktree list --porcelain)" == *"worktree $2"$'\n'
 }
 
 @test "record without a session variable finishes: outcome recorded, teammate shut down" {
-  local flock_dir; flock_dir="$(_ensure_flock)" || skip "no flock and no python3 to provide one"
-  export PATH="$flock_dir:$PATH"
   local repo yaml out sess rc=0
   repo="$(_mk_repo "$FX/repo")"
   yaml="$(_mk_yaml "$FX/sprint.yaml" "E900-S1:1:Alpha feature" "E900-S2:1:Beta feature")"
@@ -187,13 +175,43 @@ _locked() { [[ "$(git -C "$1" worktree list --porcelain)" == *"worktree $2"$'\n'
   _hasnt "$out" "running story=E900-S2"
 }
 
+@test "a re-queue without a session variable shuts the teammate down and the story runs again" {
+  local out rc=0
+  _admit_one
+  _has "$(GAIA_SESSION_DIR="$SESS" "$BASH" "$ORCH" next 2>&1)" "dispatch story=E900-S1"
+  [ -f "$SESS/registry/tm-bash-dev-E900-S1" ]
+
+  out="$("$BASH" -c '. "$1"; _ppo_requeue E900-S1; echo finished' _ "$ORCH" 2>&1)" || rc=$?
+  [ "$rc" -eq 0 ] || { printf 're-queue rc=%s:\n%s\n' "$rc" "$out" >&2; return 1; }
+  _has "$out" "finished"
+  [ ! -f "$SESS/registry/tm-bash-dev-E900-S1" ]
+  _hasnt "$("$BASH" "$ORCH" status 2>&1)" "running story=E900-S1"
+  _has "$("$BASH" "$ORCH" next 2>&1)" "dispatch story=E900-S1"
+}
+
+@test "the exit trap without a session variable shuts the live teammate down and finishes" {
+  local out
+  _admit_one
+  # One process, as in a real run: the trap only shuts down its own teammates.
+  out="$("$BASH" -c '
+    . "$1"
+    GAIA_SESSION_DIR="$2"; ppo_next
+    unset GAIA_SESSION_DIR
+    [ ! -f "$2/registry/tm-bash-dev-E900-S1" ] || echo registered
+    trap "ppo_shutdown_live_teammates; echo trap finished" EXIT
+    exit 0
+  ' _ "$ORCH" "$SESS" 2>&1)" || true
+  _has "$out" "registered"
+  _has "$out" "trap finished"
+  [ ! -f "$SESS/registry/tm-bash-dev-E900-S1" ] \
+    || { printf 'teammate still registered:\n%s\n' "$out" >&2; return 1; }
+}
+
 # ---------------------------------------------------------------------------
 # Admission-failure cleanup
 # ---------------------------------------------------------------------------
 
 @test "admission failure leaves a pre-existing locked worktree and a sibling's worktree untouched" {
-  local flock_dir; flock_dir="$(_ensure_flock)" || skip "no flock and no python3 to provide one"
-  export PATH="$flock_dir:$PATH"
   local repo yaml out wt sib before_wt before_sib
   repo="$(_mk_repo "$FX/repo")"
   yaml="$(_mk_yaml "$FX/sprint.yaml" "E900-S1:1:Alpha feature" "E900-S2:1:Beta feature")"
@@ -216,8 +234,6 @@ _locked() { [[ "$(git -C "$1" worktree list --porcelain)" == *"worktree $2"$'\n'
 }
 
 @test "a created-by-admission marker left by an earlier run does not let a pre-existing worktree be removed" {
-  local flock_dir; flock_dir="$(_ensure_flock)" || skip "no flock and no python3 to provide one"
-  export PATH="$flock_dir:$PATH"
   local repo yaml out wt
   repo="$(_mk_repo "$FX/repo")"
   yaml="$(_mk_yaml "$FX/sprint.yaml" "E900-S1:1:Alpha feature")"
@@ -235,8 +251,6 @@ _locked() { [[ "$(git -C "$1" worktree list --porcelain)" == *"worktree $2"$'\n'
 }
 
 @test "a worktree this admission created but that holds uncommitted work is kept and reported" {
-  local flock_dir; flock_dir="$(_ensure_flock)" || skip "no flock and no python3 to provide one"
-  export PATH="$flock_dir:$PATH"
   local repo yaml out wt
   repo="$(_mk_repo "$FX/repo")"
   yaml="$(_mk_yaml "$FX/sprint.yaml" "E900-S1:1:Alpha feature")"
@@ -249,8 +263,6 @@ _locked() { [[ "$(git -C "$1" worktree list --porcelain)" == *"worktree $2"$'\n'
 }
 
 @test "a clean worktree this admission created is still removed, and the session dir survives" {
-  local flock_dir; flock_dir="$(_ensure_flock)" || skip "no flock and no python3 to provide one"
-  export PATH="$flock_dir:$PATH"
   local repo yaml out wt sess="$FX/sess"
   repo="$(_mk_repo "$FX/repo")"
   yaml="$(_mk_yaml "$FX/sprint.yaml" "E900-S1:1:Alpha feature")"
@@ -264,8 +276,6 @@ _locked() { [[ "$(git -C "$1" worktree list --porcelain)" == *"worktree $2"$'\n'
 }
 
 @test "plan keeps a bogus-slug worktree that holds uncommitted work" {
-  local flock_dir; flock_dir="$(_ensure_flock)" || skip "no flock and no python3 to provide one"
-  export PATH="$flock_dir:$PATH"
   local repo yaml out wt
   repo="$(_mk_repo "$FX/repo")"
   yaml="$(_mk_yaml "$FX/sprint.yaml" "E900-S1:1:Alpha feature")"
@@ -275,4 +285,24 @@ _locked() { [[ "$(git -C "$1" worktree list --porcelain)" == *"worktree $2"$'\n'
   out="$(GAIA_SESSION_DIR="$FX/sess" "$BASH" "$ORCH" plan --repo "$repo" --yaml "$yaml" --slots 2 2>&1)"
   [ -f "$wt/draft.txt" ] || { printf 'dirty bogus-slug worktree removed:\n%s\n' "$out" >&2; return 1; }
   _has "$out" "event=worktree_preserved_dirty branch=feat/E900-S1-slug path=$wt"
+}
+
+@test "without flock the run is sequential and existing worktrees stay untouched" {
+  local repo yaml out wt farm rc=0
+  repo="$(_mk_repo "$FX/repo")"
+  yaml="$(_mk_yaml "$FX/sprint.yaml" "E900-S1:1:Alpha feature")"
+  wt="$FX/.gaia-worktrees/E900-S1"
+  git -C "$repo" worktree add -q "$wt" -b feat/E900-S1-alpha-feature
+  git -C "$repo" worktree lock "$wt"
+  farm="$(_path_without_flock)"
+  [ -x "$farm/git" ] && [ ! -e "$farm/flock" ]
+
+  out="$(PATH="$farm" GAIA_SESSION_DIR="$FX/sess" "$BASH" "$ORCH" plan --repo "$repo" --yaml "$yaml" --slots 2 2>&1)"
+  _has "$out" "mode=sequential reason=flock-unavailable"
+  _has "$out" "event=sequential story=E900-S1"
+  # next cannot take its lock either and refuses; it must not admit anything.
+  out="$(PATH="$farm" GAIA_SESSION_DIR="$FX/sess" "$BASH" "$ORCH" next 2>&1)" || rc=$?
+  [ "$rc" -ne 0 ] || { printf 'next did not refuse:\n%s\n' "$out" >&2; return 1; }
+  _hasnt "$out" "dispatch story="
+  [ -d "$wt" ] && _locked "$repo" "$wt"
 }
