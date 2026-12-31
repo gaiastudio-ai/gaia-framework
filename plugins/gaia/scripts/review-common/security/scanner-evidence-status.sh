@@ -65,21 +65,24 @@ command -v jq >/dev/null 2>&1 || { printf '%s: jq is needed\n' "$ME" >&2; exit 1
 IMPL="${IMPLEMENTATION_ARTIFACTS:-$GAIA_ARTIFACTS_DIR/implementation-artifacts}"
 [ -d "$IMPL" ] || { printf '%s: no story folder: %s\n' "$ME" "$IMPL" >&2; exit 1; }
 
+# _other_story <manifest> <key>: the manifest names another story.
+_other_story() { jq -e --arg k "$2" '(.story // $k) != $k' "$1" >/dev/null 2>&1; }
+
 # _newest_manifest <story folder> <key>: path of the manifest that counts, or
 # nothing. Rounds are ordered by the time in their name; when one has none, by
-# the time of the file.
+# the time of the file. Older layouts keep several stories in one folder, so
+# evidence that names another story never counts.
 _newest_manifest() {
   local dir="$1" key="$2" m run stamp all_stamped=true stamped=""
   local found=()
   if [ -n "$RUN_ID" ]; then
     m="$dir/scanner-evidence/$RUN_ID/evidence-manifest.json"
-    [ ! -f "$m" ] || printf '%s\n' "$m"
+    if [ -f "$m" ] && ! _other_story "$m" "$key"; then printf '%s\n' "$m"; fi
     return 0
   fi
   for m in "$dir"/scanner-evidence/*/evidence-manifest.json; do
     [ -f "$m" ] || continue
-    # Older layouts keep several stories in one folder.
-    if jq -e --arg k "$key" '(.story // $k) != $k' "$m" >/dev/null 2>&1; then continue; fi
+    ! _other_story "$m" "$key" || continue
     found+=("$m")
     run="${m%/evidence-manifest.json}"
     run="${run##*/}"
@@ -181,7 +184,7 @@ if [ -n "$STORY" ]; then
   exit 0
 fi
 
-{ grep -rlE '^\| *Security Review *\| *PASSED *\|' "$IMPL" --include='*.md' 2>/dev/null || true; } | sort \
+{ grep -rlE '^\| *Security Review *\| *(- *)?(\[[xX]\] *)?PASSED *\|' "$IMPL" --include='*.md' 2>/dev/null || true; } | sort \
   | while IFS= read -r file; do
       # The story key from the frontmatter; other files with such a table
       # (summaries, reports) have none.

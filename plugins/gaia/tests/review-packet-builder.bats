@@ -21,6 +21,7 @@ setup() {
 
   # Disable worktree / parallel env that leaks from the host session
   unset GAIA_WORKTREE_MODE GAIA_PARALLEL_EXECUTION
+  unset GAIA_CUSTOM_DIR GAIA_SCANNER_RECORD_OUT
 
   # Per-test temp
   WORKDIR="$TEST_TMP/work"
