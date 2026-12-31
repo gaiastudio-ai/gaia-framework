@@ -685,8 +685,12 @@ COMMANDS
   _not_eligible
 }
 
-@test "check-merged: a listed Python test is refused in every form of line" {
+@test "check-merged: a listed Python test that no test command runs is refused in every form of line" {
   _js_project
+  _py_file tests/test_a.py 'pass test_a'
+  _py_file tests/helper.py '=x = 1'
+  _py_file tests/conftest.py '=x = 1'
+  _commit python
   local line
   for line in '- `tests/test_a.py`' '| tests/test_a.py | new |' '- `tests/test_a.py tests/helper.py`' '- `pytest tests/test_a.py -q tests/conftest.py`'; do
     _story '- `tests/listed.bats`' "$line"
@@ -1370,18 +1374,18 @@ LIST
 
 @test "check-merged: what the File List names without a single test file is a note in the report" {
   _js_project
-  mkdir -p "$TREE/more" "$TREE/app" "$TREE/t" "$TREE/plain"
+  mkdir -p "$TREE/more" "$TREE/app/tests" "$TREE/t" "$TREE/plain"
   _js_file more/b.test.ts 'pass b'
-  printf 'x\n' > "$TREE/app/tests.py"
+  printf 'def test_a(): pass\n' > "$TREE/app/tests/check_a.py"
   printf 'x\n' > "$TREE/t/x.t"
   printf 'x\n' > "$TREE/plain/a.txt"
   _commit more
-  _story '- `web/src/add.test.ts`, all of `more/*.test.ts` too' '- `more/` (new tests)' '- `plain/`' '- `web/src/`' '- `app/tests.py`' '- `t/x.t`'
+  _story '- `web/src/add.test.ts`, all of `more/*.test.ts` too' '- `more/` (new tests)' '- `plain/`' '- `web/src/`' '- `app/tests/check_a.py`' '- `t/x.t`'
   _check
   _exit_is 0
   local text notes
   notes="$(grep -F '**Note:**' "$(_report)")"
-  for text in 'more/*.test.ts' 'more/ ' 'app/tests.py' 't/x.t'; do
+  for text in 'more/*.test.ts' 'more/ ' 'app/tests/check_a.py' 't/x.t'; do
     [[ "$notes" == *"$text"* ]] || { echo "missing: $text in: $notes"; return 1; }
   done
   # A folder without tests, and one whose tests are all listed, need no note.
@@ -2029,7 +2033,7 @@ _text_file() {
 _unknown_kinds() {
   _js_project
   local entry
-  local names='lib/foo_test.rb lib/foo_spec.rb src/FooTest.java src/FooIT.kt web/src/foo.e2e.ts app/foo_test.dart tests/shell/test-login.sh tests/test_login.sh'
+  local names='lib/foo_test.rb lib/foo_spec.rb src/FooTest.java src/FooIT.kt web/src/foo.e2e.ts app/foo_test.dart scripts/login_test.sh'
   names="$names web/src/login-test.ts web/src/login.tests.ts web/src/login_tests.js web/src/login-spec.tsx web/src/login.specs.mjs"
   for entry in $names; do _text_file "$entry" 'x'; done
   _text_file web/src/__tests__/calc.ts "import { it } from 'vitest'" "it('adds', () => {})"
@@ -2056,14 +2060,14 @@ _unknown_kinds_in_other_lines() {
 
 @test "check-merged: a listed file that is clearly a test but has no known runner is refused by name" {
   _together '_unknown_kinds lib/foo_test.rb lib/foo_spec.rb src/FooTest.java src/FooIT.kt' \
-    '_unknown_kinds web/src/foo.e2e.ts app/foo_test.dart tests/shell/test-login.sh tests/test_login.sh' \
+    '_unknown_kinds web/src/foo.e2e.ts app/foo_test.dart scripts/login_test.sh' \
     '_unknown_kinds web/src/__tests__/calc.ts web/tests/flow.ts tests/Login.java' \
     '_unknown_kinds web/src/login-test.ts web/src/login.tests.ts web/src/login_tests.js web/src/login-spec.tsx web/src/login.specs.mjs web/src/login.integration.ts' _unknown_kinds_in_other_lines
 }
 
 @test "check-merged: helpers and fixtures are not refused, and what is unclear is named in the report" {
   local entry
-  local unclear='tests/seed.ts src/__tests__/setup.ts tests/run-all.sh'
+  local unclear='tests/seed.ts src/__tests__/setup.ts tests/run-all.sh tests/shell/test-login.sh tests/test_login.sh'
   local quiet='tests/test_helper.bash tests/fixtures/foo_test.rb tests/types.d.ts tests/data_test.json scripts/test-env.sh scripts/load-spec.sh scripts/run-tests.sh src/latest.ts src/test-env.ts src/Latest.java'
   for entry in $unclear $quiet; do _text_file "$entry" 'export const x = 1'; done
   _commit helpers
@@ -2273,7 +2277,7 @@ _red_before_the_limit() {
   printf 'x\n' > "$TREE/tests/test_a.py"
   printf 'x\n' > "$TREE/tests/a_spec.rb"
   _commit other
-  _config_js 'pytest && rspec'
+  _config_js 'pytest -k x && rspec'
   _pick tests/test_a.py
   _exit_is 3
   [[ "$output" == *"tests/test_a.py"*"pytest"* ]] || return 1

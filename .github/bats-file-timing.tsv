@@ -523,6 +523,7 @@ lifecycle-event.bats	2
 lifecycle-immutability.bats	5
 lint-bats-script-refs.bats	1
 lint-pack.bats	21
+listed-bats-file-executed.bats	162
 load-stack-persona-units.bats	1
 load-stack-persona.bats	1
 load-taxonomy.bats	1
@@ -629,6 +630,8 @@ promotion-chain-guard.bats	1
 promotion-trigger.bats	2
 publish-adapters.bats	3
 publish-gate-release-commit.bats	3
+qa-run-file-list-entries.bats	196
+qa-run-other-runners.bats	212
 quality-gates.bats	7
 reconcile-cross-stack.bats	1
 reconcile-stale-graph.bats	2
