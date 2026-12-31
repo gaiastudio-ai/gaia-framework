@@ -1345,6 +1345,10 @@ jobs:
           bats plugins/gaia/tests/qa-run-file-list-entries.bats
           echo "::endgroup::"
 
+          echo "::group::plugins/gaia/tests/file-list-test-lines.bats"
+          bats plugins/gaia/tests/file-list-test-lines.bats
+          echo "::endgroup::"
+
           echo "::group::plugins/gaia/tests/test-automate-check-worktree.bats"
           bats plugins/gaia/tests/test-automate-check-worktree.bats
           echo "::endgroup::"

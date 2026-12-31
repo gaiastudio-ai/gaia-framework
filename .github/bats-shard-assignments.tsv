@@ -259,6 +259,7 @@
 2	evidence-judgment-parity.bats	2
 2	expected-report-vocabulary.bats	1
 2	file-list-diff-check.bats	7
+1	file-list-test-lines.bats	40
 2	fixture-analyzer.bats	1
 2	frontmatter-lib.bats	1
 2	gaia-config-sprint-review.bats	3
