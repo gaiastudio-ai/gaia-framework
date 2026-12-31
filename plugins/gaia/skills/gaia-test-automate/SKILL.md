@@ -249,6 +249,8 @@ Add `--scaffold` for scaffold mode. Three arguments are required to record the R
 
 Phase 2 checks these three when it writes the row, after the tests have run. If a listed test file already exists, it needs `--commit` and `--repo` before it writes anything, and stops without them. If one is missing, or `review-gate.sh` refuses the row, Phase 2 prints the reason, exits non-zero and leaves the row unchanged. The test files, the evidence and the updated plan are kept. A plan with no tests, or a run where every test is skipped, is always refused a PASSED.
 
+**The two lists of the plan.** `analyzed_sources` and `proposed_tests` may be written in any valid YAML form. Phase 2 reads every entry or stops with `plan_unreadable`, names the list and the reason, and writes nothing. It stops when the frontmatter is not valid YAML, when a value is not a list, when an entry lacks `path`, `sha256` or `test_file`, and for keys that are there twice, YAML aliases and control characters in a path. An empty or missing list is allowed. It needs `yq` (version 4) and `jq`.
+
 **Which tests can back a PASSED.** Only tests that are part of the reviewed commit. What Phase 2 does with a file the plan lists:
 
 | Listed test file | Phase 2 | Can back a PASSED |
