@@ -27,12 +27,14 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
   name, `_spec` or `.spec` at its end) needs its answer: without one the run stops
   (exit 3), also for a script such as `run_tests.py` and in a story with only
   `.bats` files. Name a pytest command that the check can use, or record
-  UNVERIFIED. A file such as `check_login.py` is only named then.
+  UNVERIFIED. A file such as `check_login.py` then stops nothing; the evidence
+  names it when its text defines tests.
 - `app/test_*.py` is refused, and so are `app/test_*` and `app/test_login` when
   they stand for a test that did not run. Other patterns are refused beside Go, vitest, jest
   or pytest tests (`--check-merged` only names `app/*.py`), and named beside
-  `.bats` files. A folder is only named. The QA skill page lists the entries that
-  can stay silent.
+  `.bats` files. A folder stops nothing. Some forms can stay silent although a test
+  did not run, such as `app/test_[ab]` or `app/test_a:3`; the QA skill page lists
+  them. List the test files themselves.
   The first path of a line of the File List is an entry; a missing file that only
   a remark behind it names is noted, not refused.
 - A note says when `PYTEST_ADDOPTS` is set and not passed on, and the
@@ -52,8 +54,9 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
   pytest file was not part of the run, had all its tests skipped, or skipped a
   test in the run, and when no test ran at all. A Go, vitest, jest or pytest file,
   or an entry such as `app/*.py` or `app/test_*`, that came into the File List
-  after the run is refused by name: run the tests again. A folder or a test of
-  another kind that came later is not noticed. Evidence taken over
+  after the run is refused by name: run the tests again. The gate can miss a folder,
+  a test of another kind, or a file such as `check_login.py` that only imports its
+  tests, when it came later. Evidence taken over
   from CI has only totals and is not asked per file.
 - A listed shell file (`.sh`, `.bash`) of a test folder counts as a helper, also
   by `--check-merged`: a note names it. Before, `--check-merged` refused names
