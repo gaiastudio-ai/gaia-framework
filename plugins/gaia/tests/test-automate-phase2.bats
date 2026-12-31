@@ -2614,6 +2614,8 @@ _assert_stops() {
     _write_plan_lists "$story_key" '[]' "$text"
     _run_listed "$story_key" --report "$FIXTURE_REPORT_PATH"
     [ "$status" -eq 0 ] || { echo "$label: exit $status"; return 1; }
+    # From the second run on the evidence can lie in another folder.
+    P2P_EVIDENCE="$(printf '%s\n' "$output" | sed -n 's/.*evidence file written to \(.*\) (bridge_status.*/\1/p')"
     [ "$(jq -r '[.suites[].name] | join(" ")' "$P2P_EVIDENCE")" = "a.test.bats b.test.bats" ] \
       || { echo "$label: not every file ran"; return 1; }
     [ "$(extract_rg_cell "$FIXTURE_STORY_PATH" "Test Automation" 3)" = "FAILED" ] \
@@ -2652,6 +2654,8 @@ FORMS
   _setup_plan_lists "$story_key" unchanged
   _write_plan_lists "$story_key" $'\n  - path: SRC_A\n    sha256: "sha256:HASH_A"\n    last_modified: 2026-01-01T00:00:00Z' \
     $'\n  - test_file: TEST_A'
+  # Below the frontmatter any character is allowed.
+  printf 'one\rtwo \xc2\x85 \xef\xbb\xbf \f\n' >> "$P2P_PLAN"
   _run_listed "$story_key" --report "$FIXTURE_REPORT_PATH"
   [ "$status" -eq 0 ]
   [[ "$output" == *"all analyzed_sources[] SHA-256 checksums match"* ]] || false
@@ -2692,8 +2696,10 @@ document line with a comment|more than one YAML document|[]|\n  - test_file: TES
 path with a line break|proposed_tests[0].test_file holds a control character|[]|\n  - test_file: \x7c\n      TEST_A\n      TEST_B
 source path with a line break|analyzed_sources[0].path holds a control character|[{"path":"SRC_A\\nSRC_B","sha256":"HASH_A"}]|[]
 escaped NUL in a path|proposed_tests[0].test_file holds a control character|[]|[{"test_file":"TEST_A\\0"}]
+first of the upper control characters in a path|proposed_tests[0].test_file holds a control character|[]|[{"test_file":"TEST_A\\x80"}]
+last of the upper control characters in a source path|analyzed_sources[0].path holds a control character|[{"path":"SRC_A\\x9f","sha256":"HASH_A"}]|[]
 FORMS
-  [ "$n" -eq 24 ]
+  [ "$n" -eq 26 ]
 }
 
 @test "a_plan_whose_frontmatter_is_not_plain_yaml_stops" {
@@ -2715,6 +2721,74 @@ entry behind an empty key|holds a key that is empty|[]|\n  - test_file: TEST_A\n
 tag outside the lists|more[1].note has a YAML tag (!x)|[]\nmore: [1, {note: !x text}]|[{"test_file":"TEST_A"}]
 FORMS
   [ "$n" -eq 7 ]
+}
+
+# Helper: put TEXT at the start of the frontmatter and take the source list out.
+# \r, \xNN and the like are resolved; SOURCES is a list with a changed source.
+_put_first() {
+  local list="analyzed_sources: [{\"path\":\"$TEST_TMP/src/two.sh\",\"sha256\":\"0000\"}]" text
+  text="${1//SOURCES/$list}"
+  { printf -- '---\n%b' "$text"; sed -e 1d -e '/^analyzed_sources: /d' "$P2P_PLAN"; } > "$TEST_TMP/plan.new"
+  mv "$TEST_TMP/plan.new" "$P2P_PLAN"
+}
+
+@test "a_source_list_behind_an_odd_line_end_or_start_is_never_passed_over" {
+  local story_key="E$((900))-S$((81))" label want text n=0
+  _setup_plan_lists "$story_key" lineends
+  while IFS='|' read -r label want text; do
+    n=$((n + 1))
+    _write_plan_lists "$story_key" '[]' '[{"test_file":"TEST_A"}]'
+    _put_first "$text"
+    grep -q 'two.sh' "$P2P_PLAN" || { echo "$label: no source in the plan"; return 1; }
+    _assert_stops "$story_key" "$label" "$want"
+  done <<'FORMS'
+return in the first comment|plan_unreadable — line 2 of the plan holds a carriage return|# note\rSOURCES\n
+return in the second comment|plan_unreadable — line 3 of the plan holds a carriage return|# one\n# two\rSOURCES\n
+return after an empty line|plan_unreadable — line 3 of the plan holds a carriage return|\n  # note\rSOURCES\n
+two returns before the line feed|plan_unreadable — line 2 of the plan holds a carriage return|# note\r\r\nSOURCES\n
+return in a later comment|plan_unreadable — line 3 of the plan holds a carriage return|other: 1\n# note\rSOURCES\n
+next line character|plan_unreadable — line 2 of the plan holds the line break U+0085|# note\xc2\x85SOURCES\n
+line separator|plan_unreadable — line 2 of the plan holds the line break U+2028|# note\xe2\x80\xa8SOURCES\n
+paragraph separator|plan_unreadable — line 2 of the plan holds the line break U+2029|# note\xe2\x80\xa9SOURCES\n
+form feed|plan_unreadable — line 2 of the plan holds a control character|# note\fSOURCES\n
+byte order mark before the list|plan_unreadable — line 2 of the plan holds a byte order mark|\xef\xbb\xbfSOURCES\n
+document line with a comment|more than one YAML document|--- # note\nSOURCES\n
+document end|more than one YAML document|# note\n...\nSOURCES\n
+YAML directive|cannot be read as YAML|%YAML 1.1\nSOURCES\n
+comment with a line feed|plan_drift|# note\nSOURCES\n
+comment with a Windows line end|plan_drift|# note\r\nSOURCES\r\n
+empty lines and comments|plan_drift|\n\n# one\n\n  # two\nSOURCES\n
+FORMS
+  [ "$n" -eq 16 ]
+}
+
+@test "a_test_list_behind_an_odd_line_end_is_never_passed_over" {
+  local story_key="E$((900))-S$((82))"
+  _setup_plan_lists "$story_key" lineendtest
+  _write_plan_lists "$story_key" '[]' '[{"test_file":"TEST_A"}]'
+  # The second list with the failing test is hidden from the check for equal keys too.
+  _put_first "# note\rproposed_tests: [{\"test_file\":\"$P2P_ALLOW/b.test.bats\"}]\n"
+  _assert_stops "$story_key" "hidden test list" "plan_unreadable" "line 2 of the plan"
+}
+
+@test "a_plan_that_does_not_begin_with_its_frontmatter_stops" {
+  local story_key="E$((900))-S$((83))" label first n=0
+  _setup_plan_lists "$story_key" begin
+  while IFS='|' read -r label first; do
+    n=$((n + 1))
+    _write_plan_lists "$story_key" '[{"path":"SRC_A","sha256":"HASH_A"}]' '[{"test_file":"TEST_A"}]'
+    # A reader sees the first block, with the failing test; the run took the second.
+    { printf '%b\nproposed_tests: [{"test_file":"%s"}]\n' "$first" "$P2P_ALLOW/b.test.bats"
+      cat "$P2P_PLAN"; } > "$TEST_TMP/plan.new"
+    mv "$TEST_TMP/plan.new" "$P2P_PLAN"
+    _assert_stops "$story_key" "$label" "plan_unreadable" "line 1 of the plan is not ---"
+  done <<'FORMS'
+byte order mark|\xef\xbb\xbf---
+document line with a comment|--- # plan
+text|Plan
+empty line|\n---x
+FORMS
+  [ "$n" -eq 4 ]
 }
 
 @test "the_lists_come_from_the_text_that_was_approved" {
