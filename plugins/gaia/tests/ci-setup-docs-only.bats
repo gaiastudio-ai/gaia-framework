@@ -3008,6 +3008,9 @@ YAMLEOF
   local _script="$TEST_TMP/invoke-block.sh"
   printf '#!/bin/bash\nset -euo pipefail\n%s\n' "$_block" > "$_script"
   chmod +x "$_script"
+  # Neither the project configuration nor a workflow file may change.
+  { _snap "$SCRATCH_REPO/.github"; _snap "$SCRATCH_ROOT/.gaia/config"; } > "$TEST_TMP/before"
+  grep -qF 'project-config.yaml' "$TEST_TMP/before"
 
   run env \
     CLAUDE_PLUGIN_ROOT="$BATS_TEST_DIRNAME/.." \
@@ -3017,10 +3020,10 @@ YAMLEOF
   [ "$status" -eq 0 ]
 
   [ -f "$(_art)" ]
-  # Promotion chain from config appears in the document.
-  grep -qF 'staging' "$(_art)"
-  grep -qF 'main' "$(_art)"
-  grep -q 'Promotion chain' "$(_art)"
+  # The chain can only come from the configuration.
+  grep -qxF '| staging | staging |' "$(_art)"
+  grep -qxF '| production | main |' "$(_art)"
+  { _snap "$SCRATCH_REPO/.github"; _snap "$SCRATCH_ROOT/.gaia/config"; } | diff "$TEST_TMP/before" -
 }
 
 # --- Plural word matching in stage kind table --------------------------------
@@ -4359,11 +4362,26 @@ blocking~{pull_request: {branches: [main], paths: ["src/**", "!src/x/**"]}}
 blocking~{push: {paths: ["src/**"]}}
 non-blocking~{pull_request: {branches: [staging], paths: ["src/**"]}}
 non-blocking~{push: {branches: [main], paths: ["src/**"]}}
-unknown~{pull_request: {paths-ignore: ["**"]}}
-unknown~{pull_request: {paths: ["!src/**"]}}
-unknown~{pull_request: {paths: []}}
-unknown~{pull_request: {paths: ["src/**"], paths-ignore: ["docs/**"]}}
 EOF
+}
+
+@test "trigger: no form of a path filter changes the answer" {
+  local _p _k
+  # Every sign of the pattern grammar, alone and next to others, and forms that
+  # GitHub may refuse: the check does not report then, and the merge waits too.
+  for _p in '["**"]' '["**/*"]' '["*"]' '["**.md"]' '["**/*.md"]' '["**/README.md"]' '["*.md"]' \
+    '["docs/**"]' '["docs/**", "**/README.md"]' '["**/docs/**"]' '["src/?.c"]' '["a+/b"]' '["v[0-9]/**"]' \
+    '["[ab]**"]' '["!src/**"]' '["**", "!src/**"]' '["src/**", "!**.md"]' '["a\\*b"]' '"**.md"' '[]' '[1]' 'null'; do
+    for _k in paths paths-ignore; do
+      printf 'blocking~{pull_request: {%s: %s}}\n' "$_k" "$_p"
+      printf 'blocking~{push: {%s: %s}}\n' "$_k" "$_p"
+      printf 'non-blocking~{pull_request: {branches: [staging], %s: %s}}\n' "$_k" "$_p"
+      printf 'non-blocking~{push: {branches: [main], %s: %s}}\n' "$_k" "$_p"
+      printf 'unknown~{pull_request: {branches: ["**/x", "m**/"], %s: %s}}\n' "$_k" "$_p"
+    done
+  done > "$TEST_TMP/filters"
+  printf 'blocking~{pull_request: {paths: ["src/**"], paths-ignore: ["**.md"]}}\n' >> "$TEST_TMP/filters"
+  _triggers < "$TEST_TMP/filters"
 }
 
 @test "trigger: a merge queue alone is unknown, next to a pull request it changes nothing" {
@@ -4950,6 +4968,22 @@ YAMLEOF
   done
 }
 
+@test "cells: the stage rows name the lint and build jobs" {
+  _plant_workflow "a.yml" "$(printf 'on: pull_request\njobs:\n  lint: {runs-on: x, steps: []}\n  build: {runs-on: x, steps: []}\n')"
+  _document 'lint'
+  grep -qxF -- '| lint | lint | unknown |' "$(_art)"
+  grep -qxF -- '| build | build | unknown |' "$(_art)"
+}
+
+@test "certain: a name of 100 characters is sure, one of 101 is not" {
+  local _n
+  _n="$(awk 'BEGIN { for (i = 0; i < 100; i++) printf "n" }')"
+  _plant_workflow "a.yml" "$(printf 'on: pull_request\njobs:\n  a: {name: %s, runs-on: x, steps: []}\n  b: {name: %sn, runs-on: x, steps: []}\n' "$_n" "$_n")"
+  _document "$_n" "${_n}n"
+  _expect a "blocking (main)"
+  _reason b "(long name, GitHub may shorten it)"
+}
+
 # ===========================================================================
 # Secrets: only names that are read from the secrets context
 # ===========================================================================
@@ -5008,6 +5042,22 @@ YAMLEOF
   _plant_workflow "a.yml" "$(printf 'on: push\njobs: ["${{ secrets.HIDDEN }}"]\n')"
   _document 'a'
   [ "$(_secrets)" = "(unknown) " ]
+}
+
+@test "skill-md gh block: every branch of the promotion chain is read" {
+  _plant_full_config "$(printf 'ci_cd:\n  promotion_chain:\n    - {id: dev, branch: dev}\n    - {id: staging, branch: staging}\n    - {id: production, branch: main}\n')"
+  _plant_workflow "ci.yml" "$(printf 'on: pull_request\njobs:\n  a: {runs-on: x, steps: []}\n  b: {runs-on: x, steps: []}\n  c: {runs-on: x, steps: []}\n')"
+  local _gh_data="$TEST_TMP/gh-data" _gh_bin="$TEST_TMP/gh-bin"
+  mkdir -p "$_gh_data"
+  _build_fake_gh "$_gh_data" "$_gh_bin"
+  printf 'a\n' > "$_gh_data/classic-dev.out"
+  printf 'b\n' > "$_gh_data/classic-staging.out"
+  printf 'c\n' > "$_gh_data/classic-main.out"
+  _run_gh_block "$_gh_data" "$_gh_bin"
+  [ "$status" -eq 0 ]
+  _expect a "blocking (dev), non-blocking (staging), non-blocking (main)"
+  _expect b "non-blocking (dev), blocking (staging), non-blocking (main)"
+  _expect c "non-blocking (dev), non-blocking (staging), blocking (main)"
 }
 
 @test "skill-md gh block: a branch pattern is not replaced by file names" {

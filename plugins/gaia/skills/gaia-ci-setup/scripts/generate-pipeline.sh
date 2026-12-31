@@ -905,17 +905,6 @@ def branch_filter($branch):
     end
   else "yes" end;
 
-# A path filter that some change can pass.
-def path_filter:
-  if has("paths") and has("paths-ignore") then "maybe"
-  elif has("paths") then
-    (.paths | filter_list) as $list |
-    if $list == null or all($list[]; startswith("!")) then "maybe" else "yes" end
-  elif has("paths-ignore") then
-    (.["paths-ignore"] | filter_list) as $list |
-    if $list == null or any($list[]; startswith("!") or startswith("**")) then "maybe" else "yes" end
-  else "yes" end;
-
 def type_filter:
   if has("types") | not then "yes"
   else
@@ -942,19 +931,20 @@ def push_filter($branch):
   elif has("tags") or has("tags-ignore") then "no"
   else "yes" end;
 
-# One event with its settings $set.
+# One event with its settings $set.  A path filter is not looked at: a required
+# check that it leaves out stays pending, so the merge waits for it all the same.
 def event_runs($event; $set; $branch):
   ($set // {}) as $c |
   def only($allowed): ($c | type) == "object" and all($c | keys[]; one_of($allowed));
   if $event | one_of(other_events) then "no"
   elif $event == "pull_request" or $event == "pull_request_target" then
     if only(["branches", "branches-ignore", "paths", "paths-ignore", "types"]) then
-      every([$c | branch_filter($branch), path_filter, type_filter])
+      every([$c | branch_filter($branch), type_filter])
     else "maybe" end
   elif $event == "pull_request_review" and only(["types"]) then "yes"
   elif $event == "push" and
        only(["branches", "branches-ignore", "tags", "tags-ignore", "paths", "paths-ignore"]) then
-    every([$c | push_filter($branch), path_filter])
+    $c | push_filter($branch)
   else "maybe" end;
 
 # The value of "on" in ., for one branch.  A workflow_call runs when its caller
