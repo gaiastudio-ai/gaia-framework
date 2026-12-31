@@ -7,8 +7,7 @@
 #   - extract_frontmatter
 #   - fm_value
 #   - fm_nested_value
-#   - fm_array
-#   - json_array_field
+#   - _p2_read_lists
 #   - sha256_of
 #   - normalize_path
 #
@@ -43,7 +42,7 @@ _load_phase2_functions() {
   # Extract function definitions by matching "name() {" at column 0.
   # Uses a brace-depth counter to handle nested braces correctly.
   eval "$(awk '
-    /^(extract_frontmatter|fm_value|fm_nested_value|fm_array|json_array_field|sha256_of|normalize_path)\(\)/ {
+    /^(extract_frontmatter|fm_value|fm_nested_value|_p2_read_lists|sha256_of|normalize_path)\(\)/ {
       printing = 1
       depth = 0
     }
@@ -146,48 +145,27 @@ phase: "approved"'
 }
 
 # ---------------------------------------------------------------------------
-# fm_array
+# _p2_read_lists
 # ---------------------------------------------------------------------------
 
-@test "fm_array: extracts inline JSON array" {
+@test "_p2_read_lists: gives the same lists for one line and for a block list" {
   _load_phase2_functions
-  local fm='analyzed_sources: [{"path":"a.sh","sha256":"abc123"}]'
-  result="$(fm_array "$fm" "analyzed_sources")"
-  [[ "$result" == *'"path"'* ]]
-  [[ "$result" == *'"sha256"'* ]]
+  local f="$TEST_TMP/plan.md" want='{"analyzed_sources":[{"path":"a, b.sh","sha256":"ab1"}],"proposed_tests":[{"test_file":"x[1].bats"},{"test_file":"y.bats"}]}'
+  printf '%s\n' '---' 'analyzed_sources: [{"path":"a, b.sh","sha256":"ab1"}]' \
+    'proposed_tests: [{"test_file":"x[1].bats"},{"test_file":"y.bats"}]' '---' > "$f"
+  [ "$(_p2_read_lists "$f")" = "$want" ]
+  printf '%s\n' '---' 'proposed_tests:' '- test_file: x[1].bats # first' "- 'test_file': y.bats" \
+    'analyzed_sources:' '  - path: "a, b.sh"' '    sha256: ab1' '---' '- test_file: body.bats' > "$f"
+  [ "$(_p2_read_lists "$f")" = "$want" ]
 }
 
-@test "fm_array: returns empty for missing key" {
+@test "_p2_read_lists: a missing or empty list is an empty list" {
   _load_phase2_functions
-  local fm="other_key: value"
-  result="$(fm_array "$fm" "analyzed_sources")"
-  [ -z "$result" ]
-}
-
-@test "fm_array: handles empty inline array" {
-  _load_phase2_functions
-  local fm='analyzed_sources: []'
-  result="$(fm_array "$fm" "analyzed_sources")"
-  [ "$result" = "[]" ]
-}
-
-# ---------------------------------------------------------------------------
-# json_array_field
-# ---------------------------------------------------------------------------
-
-@test "json_array_field: extracts path field from JSON array" {
-  _load_phase2_functions
-  local json='[{"path":"/src/a.sh","sha256":"abc"},{"path":"/src/b.sh","sha256":"def"}]'
-  result="$(json_array_field "$json" "path")"
-  [[ "$result" == *"/src/a.sh"* ]]
-  [[ "$result" == *"/src/b.sh"* ]]
-}
-
-@test "json_array_field: returns empty for missing field" {
-  _load_phase2_functions
-  local json='[{"path":"/a.sh"}]'
-  result="$(json_array_field "$json" "nonexistent")"
-  [ -z "$result" ]
+  local f="$TEST_TMP/plan.md" want='{"analyzed_sources":[],"proposed_tests":[]}' text
+  for text in 'other: 1' 'proposed_tests: []' $'proposed_tests:\nanalyzed_sources: ~'; do
+    printf -- '---\n%s\n---\n' "$text" > "$f"
+    [ "$(_p2_read_lists "$f")" = "$want" ]
+  done
 }
 
 # ---------------------------------------------------------------------------
@@ -264,4 +242,13 @@ phase: "approved"'
   _load_phase2_functions
   result="$(normalize_path "/usr/local/bin/tool")"
   [ "$result" = "/usr/local/bin/tool" ]
+}
+
+@test "normalize_path: a name with a bracket or star is no file pattern" {
+  _load_phase2_functions
+  mkdir -p "$TEST_TMP/here"
+  cd "$TEST_TMP/here"
+  : > d1
+  result="$(normalize_path "/a/d[1]/*")"
+  [ "$result" = "/a/d[1]/*" ]
 }
