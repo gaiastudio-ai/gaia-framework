@@ -501,23 +501,32 @@ steps_after_gaia:
 
 The `gaia_auto_rename_migration` helper at `${CLAUDE_PLUGIN_ROOT}/scripts/lib/auto-rename-migration.sh` is **decision-driven** — it consumes a per-file decision from the env-var `GAIA_MIGRATE_DECISION_{basename_with_underscores}` (e.g., `GAIA_MIGRATE_DECISION_ci_yml=y`). The production caller (the LLM running `/gaia-config-ci --regenerate`) is responsible for the interactive orchestration:
 
-1. **Pre-flight enumerate.** Source the helper and call `gaia_auto_rename_migration` with no decisions set — it will list candidates and (default-to-skip) write `.gaia/memory/.config-stale` for each. Read the candidates from its messages (`deferred migration for <file>`), not from a listing with `*.yml`, which leaves out names that start with a dot. Tell the user about every file it reports as `not renamed`: `.yaml` files, links and other files the migration leaves alone.
+1. **Pre-flight enumerate.** Source the helper and call `gaia_auto_rename_migration` with no decisions set — it will list candidates and (default-to-skip) write `.gaia/memory/.config-stale` for each. Read the candidates from its messages (`deferred migration for <file>`), not from a listing with `*.yml`, which leaves out names that start with a dot. Tell the user about every file it reports as `not renamed`: `.yaml` files, links and other files the migration leaves alone. Lines with `NAME TAKEN` say which new name exists already, for `user-` and for `gaia-`; the run then ends with exit code 3, and nothing is renamed. That is no error but a question for the user (step 3).
 2. **Per-file `AskUserQuestion`.** For EACH candidate, dispatch `AskUserQuestion` with the canonical three options:
    - **`y` — gaia-rename + overlays** — managed by GAIA; you keep custom logic via overlay stubs.
    - **`n` — user-rename** — file is yours; GAIA will never modify it again.
    - **`s` — skip-all** — defer the decision; `.gaia/memory/.config-stale` is written and `/gaia-help` will surface the deferred migration.
-3. **Set decision env-var + re-invoke.** Export `GAIA_MIGRATE_DECISION_{basename_with_underscores}=<choice>` for each resolved decision (every character except letters, digits and `_` becomes `_`: `.my ci.yml` gives `_my_ci_yml`), then re-invoke `gaia_auto_rename_migration` to execute the renames + backups.
-4. **Y-branch regen step.** AFTER the helper renames a file to `gaia-{base}.yml`, the orchestrator MUST re-enter Sub-flow C for that file: generate the canonical body (Sub-flow C step 1), stitch overlays (step 2), apply `template_overrides` (step 4), prepend header (step 5). The helper itself does NOT regenerate the body — it only renames + scaffolds the empty overlay stubs.
+3. **A taken name: ask before the first rename.** When a new name for the chosen prefix is reported as `NAME TAKEN`, dispatch a second `AskUserQuestion` for this file. Show both names as the message gives them, the file to be renamed and the entry that is in the way, and offer:
+   - **Another new name** — the free name from the line `choose:`, or one that the user types. It begins with the prefix of the decision (`gaia-` for `y`, `user-` for `n`), ends in `.yml` and holds no slash and no control character. Export it as `GAIA_MIGRATE_NEW_NAME_{basename_with_underscores}=<file name>` beside the decision.
+   - **Leave the file as it is** — the decision becomes `s`.
+
+   Never offer to write over the existing file, and never move or delete it to make room.
+4. **Set decision env-var + re-invoke.** Export `GAIA_MIGRATE_DECISION_{basename_with_underscores}=<choice>` for each resolved decision (every character except letters, digits and `_` becomes `_`: `.my ci.yml` gives `_my_ci_yml`), then re-invoke `gaia_auto_rename_migration` to execute the renames + backups. Exit code 0: every file was handled as decided. 3: a new name is taken or cannot be used (`NAME TAKEN`, `NAME REFUSED`); ask step 3 for the files in the last line, `NOT RENAMED`, and call again. 1: a file could not be backed up, renamed or marked; tell the user the reason from the message. In both cases the other files were handled and the named ones are unchanged.
+5. **Y-branch regen step.** AFTER the helper renames a file to `gaia-{base}.yml` (or to the other `gaia-` name that the user chose), the orchestrator MUST re-enter Sub-flow C for that file: generate the canonical body (Sub-flow C step 1), stitch overlays (step 2), apply `template_overrides` (step 4), prepend header (step 5). The helper itself does NOT regenerate the body — it only renames + scaffolds the empty overlay stubs.
 
 ### Three branches (helper-level behavior)
 
-- **(y)** Rename to `gaia-{base}.yml` + scaffold empty overlay stubs (`gaia-{base}.user-jobs.yml`, `gaia-{base}.user-steps.yml`). **Body regen is the orchestrator's responsibility** (see step 4 of the orchestration contract above) — the helper does NOT call back into the canonical template generator.
+- **(y)** Rename to `gaia-{base}.yml` + scaffold empty overlay stubs (`gaia-{base}.user-jobs.yml`, `gaia-{base}.user-steps.yml`). **Body regen is the orchestrator's responsibility** (see step 5 of the orchestration contract above) — the helper does NOT call back into the canonical template generator.
 - **(n)** Rename to `user-{base}.yml` (byte-identical content; the file is now user-owned).
 - **(s)** Skip-all — leave the file untouched and write `.gaia/memory/.config-stale`. The deferred migration is surfaced by `/gaia-help`.
 
+### Nothing is written over
+
+A file is not renamed when its new name is taken, and no file is written for it. Taken means: the workflow folder has an entry with this name, be it a file, a folder or a link, or another file of the same run gets the name. Names that differ only in capital and small letters count as the same on every computer. For `gaia-{base}.yml` the two overlay names count as well. The other files of the run are renamed as decided. With another new name, the overlay files are named after it.
+
 ### Backup contract
 
-Backup-first BEFORE any rename: `.gaia-backup/ci-regen-{ISO-8601-timestamp}/` at PROJECT_ROOT (NOT under `.gaia/`), mode 0755, files mode 0644, sha256-verified byte-identical copy of every file the migration is about to mutate.
+Backup-first BEFORE any rename: `.gaia-backup/ci-regen-{ISO-8601-timestamp}/` at PROJECT_ROOT (NOT under `.gaia/`), mode 0755, files mode 0644, sha256-verified byte-identical copy of every file the migration is about to mutate. Every run has a folder of its own; a second run in the same second gets one that ends in `-2`. When a backup cannot be written or checked, for example because `shasum` is missing, this file is not renamed and the message says why. The backup holds only files that were to be renamed: files that were in the way are not touched and not in it.
 
 ### Non-interactive guard
 
