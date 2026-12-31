@@ -155,8 +155,9 @@ register-write.sh set-disposition --story <key> --id <RF-n> \
   --disposition resolved --reason "<why the finding no longer counts>"
 ```
 
-The reason is one line of at most 500 characters, without hidden or control
-characters. Without it the command is refused and the register stays as it is.
+The reason is one line of at most 500 characters with at least one letter or
+digit, without hidden or control characters. Without it the command is refused
+and the register stays as it is.
 The entry keeps the reason, the date and the gates that raised it in
 `resolution`, and `round-info` prints them as
 `resolved_finding <id> <date> <gates> <reason>`. When the finding is opened

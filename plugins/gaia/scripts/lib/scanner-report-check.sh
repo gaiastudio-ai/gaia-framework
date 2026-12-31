@@ -15,6 +15,41 @@
 # Longest part of a tool's error output that is kept, in bytes.
 _SCANNER_ERROR_MAX=1000
 
+# scanner_jq <jq arguments>
+# Like jq, but the values of --arg and --argjson reach it by file. Linux allows
+# 128 KB for one argument, and a report, its findings or a list of files can be
+# longer. Use it for every value that grows with the report or the project. The
+# first argument that is no option is the program.
+scanner_jq() {
+  local dir name i=0 rc=0 program="" unpack="" args=()
+  dir="$(mktemp -d "${TMPDIR:-/tmp}/scanner-jq-XXXXXX")" || return 1
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --arg|--argjson)
+        i=$((i + 1))
+        name="$2"
+        # printf is part of the shell, so the limit does not apply to it.
+        printf '%s' "$3" > "$dir/$i" || rc=1
+        if [ "$1" = "--arg" ]; then
+          args+=(--rawfile "$name" "$dir/$i")
+        else
+          args+=(--slurpfile "$name" "$dir/$i")
+          unpack="${unpack}(if (\$${name} | length) == 1 then \$${name}[0]"
+          unpack="$unpack else error(\"$name is not one JSON value\") end) as \$${name} | "
+        fi
+        shift 3 ;;
+      --rawfile|--slurpfile) args+=("$1" "$2" "$3"); shift 3 ;;
+      -*) args+=("$1"); shift ;;
+      *)
+        if [ -z "$program" ]; then program="$1"; args+=("$unpack$1"); else args+=("$1"); fi
+        shift ;;
+    esac
+  done
+  [ "$rc" -ne 0 ] || jq "${args[@]}" || rc=$?
+  rm -rf "${dir:?}"
+  return "$rc"
+}
+
 # scanner_report_valid <tool> <file>
 # 0 when the file holds exactly one JSON document of the shape this tool
 # writes. An empty list is valid: it is what a clean scan leaves behind.
@@ -84,11 +119,18 @@ scanner_judge() {
 }
 
 # scanner_error_tail <file>: the last part of an error output on one line,
-# without colour codes and control characters.
+# without colour codes, control characters and hidden characters.
 scanner_error_tail() {
-  local esc; esc="$(printf '\033')"
+  local esc c1 hidden
+  esc="$(printf '\033')"
+  # The bytes of U+0080 to U+009F, and of the soft hyphen, the zero width space,
+  # direction marks, line and paragraph separators, word joiner and its
+  # neighbours, byte order mark and tags.
+  c1="$(printf '\302[\200-\237]')"
+  hidden="$(printf '\302\255|\330\234|\342\200[\213\216\217\250-\256]|\342\201[\240-\257]')"
+  hidden="$hidden|$(printf '\357\273\277|\363\240[\200\201][\200-\277]')"
   [ -r "$1" ] || return 0
-  LC_ALL=C sed "s/${esc}\[[0-9;]*[A-Za-z]//g" "$1" 2>/dev/null \
+  LC_ALL=C sed -E -e "s/${esc}\[[0-9;]*[A-Za-z]//g" -e "s/${c1}|${hidden}/ /g" "$1" 2>/dev/null \
     | LC_ALL=C tr -d '\000' \
     | LC_ALL=C tr -s '\001-\040\177' ' ' \
     | LC_ALL=C tail -c "$_SCANNER_ERROR_MAX" \
@@ -108,7 +150,7 @@ scanner_detail() {
 scanner_record() {
   [ -n "${GAIA_SCANNER_RECORD_OUT:-}" ] || return 0
   local scan="${3:-/dev/null}"
-  jq -nc --argjson rc "$1" --arg detail "$2" --slurpfile scan "$scan" \
+  scanner_jq -nc --argjson rc "$1" --arg detail "$2" --slurpfile scan "$scan" \
     '{error: (if $detail == "" then null else {exit_code: $rc, detail: $detail} end),
       scan: ($scan[0] // null)}' > "$GAIA_SCANNER_RECORD_OUT"
 }

@@ -722,12 +722,12 @@ _scanned()  { jq -r '.adapters[0].scan.lockfiles_scanned | join(" ")' "$M"; }
   has "$(jq -r '.adapters[0].error.detail' "$M")" "app/build.gradle" "reason"
 }
 
-@test "scanner report check: a build file next to a readable lock file is named, not refused" {
-  _lock "$REPO" build.gradle; _lock "$REPO" go.mod; _lock "$REPO" go.sum
+@test "scanner report check: a build file next to a lock file of its own kind is named, not refused" {
+  _lock "$REPO" build.gradle; _lock "$REPO" gradle.lockfile; _lock "$REPO" go.mod; _lock "$REPO" go.sum
   _set osv-scanner 0 "$(_clean_report osv-scanner)"
   _collect mixed osv-scanner
   same "$ERC" 0 "exit code of the evidence run: $EERR"
-  same "$(_expected)" "go.mod package-lock.json" "expected lock files"
+  same "$(_expected)" "go.mod gradle.lockfile package-lock.json" "expected lock files"
   same "$(jq -c '.adapters[0].scan.lockfiles_not_supported' "$M")" '["build.gradle"]' "not supported"
   _packet mixed
   has "$PTEXT" "build.gradle" "not supported file in the packet"
@@ -864,6 +864,78 @@ NAMES
     has "$(_osv_names)" "web/uv.lock" "uv.lock beside $beside: reason"
     same "$(_scanned)" "web/$beside" "uv.lock beside $beside: scanned"
   done
+}
+
+@test "scanner report check: a lock file of another kind does not stand in for a Gradle build file" {
+  _no_root_lock
+  local f beside
+  for f in build.gradle build.gradle.kts; do
+    # A frontend, a Maven build, scripts, and another build file.
+    for beside in package-lock.json pom.xml requirements.txt npm-shrinkwrap.json; do
+      rm -rf "${REPO:?}/app"
+      _lock "$REPO/app" "$f"; _lock "$REPO/app" "$beside"
+      printf 'app/%s\n' "$beside" > "$LIST"
+      _set osv-scanner 0 "$(_clean_report osv-scanner)"
+      _collect "g-$f-$beside" osv-scanner
+      same "$ERC" 2 "$f beside $beside: exit code of the evidence run"
+      has "$(_osv_names)" "not scanned: app/$f" "$f beside $beside: reason"
+      has "$EERR" "Put a gradle.lockfile" "$f beside $beside: file to add"
+      has "$EERR" "gradle dependencies --write-locks" "$f beside $beside: command"
+      # The way out works.
+      _lock "$REPO/app" gradle.lockfile
+      _collect "o-$f-$beside" osv-scanner
+      same "$ERC" 0 "$f beside $beside with gradle.lockfile: $EERR"
+      has " $(_scanned) " " app/gradle.lockfile " "$f beside $beside: scanned"
+    done
+  done
+}
+
+@test "scanner report check: a file that is not read needs a read file of its kind, for chosen pairs" {
+  _no_root_lock
+  # The two files and what stops the run: neither is replaced by another kind.
+  local a b stops rest
+  while read -r a b stops; do
+    rm -rf "${REPO:?}/p"
+    _lock "$REPO/p" "$a"; _lock "$REPO/p" "$b"
+    printf 'p/%s\n' "$a" > "$LIST"
+    _set osv-scanner 0 "$(_clean_report osv-scanner)"
+    _adapter osv-scanner
+    if [ "$stops" = - ]; then
+      same "$ARC" 0 "$a and $b: exit code: $AERR"
+    else
+      same "$ARC" 1 "$a and $b: exit code"
+      rest="${AERR#*lock files not scanned: }"
+      same "${rest%%: *}" "$(printf 'p/%s\n' ${stops//,/ } | tr '\n' ' ' | sed 's/ $//')" "$a and $b: files not scanned"
+    fi
+  done <<'PAIRS'
+packages.config packages.lock.json -
+packages.config pom.xml packages.config
+bun.lock yarn.lock -
+bun.lock npm-shrinkwrap.json bun.lock
+deno.lock package-lock.json deno.lock
+go.sum go.mod -
+go.sum Cargo.lock go.sum
+build.gradle buildscript-gradle.lockfile -
+build.gradle build.gradle.kts build.gradle,build.gradle.kts
+build.gradle uv.lock build.gradle,uv.lock
+uv.lock poetry.lock -
+uv.lock dev-requirements.txt uv.lock
+Podfile.lock Package.resolved Package.resolved,Podfile.lock
+paket.lock packages.config packages.config,paket.lock
+pixi.lock requirements.txt pixi.lock
+PAIRS
+}
+
+@test "scanner report check: a lock file covered by a .gitignore rule is named with the cause" {
+  printf 'package-lock.json\n' > "$REPO/.gitignore"
+  # The tool leaves the file out and finds nothing else.
+  echo repo > "$ST/omit"
+  _set osv-scanner 128
+  printf 'No package sources found, --help for usage information.\n' > "$ST/osv-scanner.err"
+  _collect ignored osv-scanner
+  same "$ERC" 2 "exit code of the evidence run"
+  has "$(_osv_names)" "not scanned: package-lock.json" "reason"
+  has "$EERR" "package-lock.json: a .gitignore rule covers this file" "cause"
 }
 
 @test "scanner report check: a lock file that is not read by its name does not hide the one above it" {
@@ -1061,6 +1133,116 @@ _refused_list() {
   done
 }
 
+# _big_report <adapter>: the findings report with 2000 findings, over 1 MB.
+_big_report() {
+  local many='[range(2000)] as $n | (("Zeile \u00e4\u20ac " * 60)) as $t'
+  case "$1" in
+    osv-scanner) many="$many | .results[0].packages[0].vulnerabilities |= (.[0] as \$v | [\$n[] | . as \$i | \$v | .id = \"GHSA-\(\$i)\" | .details = \$t])" ;;
+    semgrep) many="$many | .results |= (.[0] as \$v | [\$n[] | . as \$i | \$v | .start.line = \$i | .extra.lines = \$t])" ;;
+    gitleaks) many="$many | .[0] as \$v | [\$n[] | . as \$i | \$v | .StartLine = \$i | .Description = \$t]" ;;
+    pa11y-a11y) many="$many | .[0] as \$v | [\$n[] | . as \$i | \$v | .context = \"\(\$i) \(\$t)\"]" ;;
+    checkov) many="$many | .results.failed_checks |= (.[0] as \$v | [\$n[] | . as \$i | \$v | .check_id = \"CKV_\(\$i)\" | .guideline = \$t])" ;;
+    owasp-dependency-check) many="$many | .dependencies[0].vulnerabilities |= (.[0] as \$v | [\$n[] | . as \$i | \$v | .name = \"CVE-\(\$i)\" | .description = \$t])" ;;
+  esac
+  _findings_report "$1" | jq "$many"
+}
+
+@test "scanner report check: a report over 1 MB with 2000 findings arrives complete for each adapter" {
+  local a want n
+  for a in $ALL_ADAPTERS; do
+    _big_report "$a" > "$W/big.json"
+    [ "$(wc -c < "$W/big.json")" -gt 1000000 ] || oops "$a: the report is too small"
+    _set "$a" "$(_findings_rc "$a")"
+    cp "$W/big.json" "$ST/$(_tool "$a").out"
+    _adapter "$a"
+    same "$ARC" 0 "$a: exit code: $(printf '%s' "$AERR" | head -c 300)"
+    want=2000; [ "$a" != pa11y-a11y ] || want=0
+    n="$(jq '.findings | length' "$W/frag.json")"
+    same "$n" "$want" "$a: findings"
+    same "$(jq -r '.status' "$W/frag.json")" passed "$a: status"
+    if [ "$a" != owasp-dependency-check ]; then
+      # Every character of the report, without the line break at its end.
+      printf '%s' "$(cat "$W/big.json")" > "$W/want.json"
+      jq -j '.raw' "$W/frag.json" | cmp - "$W/want.json" || oops "$a: raw report"
+    fi
+  done
+}
+
+@test "scanner report check: a report over 1 MB reaches manifest, register and packet" {
+  # Few findings, long texts: the register takes one call for each finding.
+  _findings_report osv-scanner | jq '.results[0].packages[0].vulnerabilities |= (.[0] as $v
+    | [$v, ($v | .id = "GHSA-2"), ($v | .id = "GHSA-3")] | map(.details = ("text " * 80000)))' > "$W/big.json"
+  [ "$(wc -c < "$W/big.json")" -gt 1000000 ] || oops "the report is too small"
+  _set osv-scanner 1; cp "$W/big.json" "$ST/osv-scanner.out"
+  _collect big osv-scanner
+  same "$ERC" 0 "exit code of the evidence run: $(printf '%s' "$EERR" | head -c 300)"
+  same "$(jq -r '.complete' "$M")" true "complete"
+  same "$(yq '.entries | length' "$STORY/reviews/findings-register-$KEY.yaml")" 3 "register entries"
+  _status --story "$KEY" --run-id big
+  same "$(_state)" scanned "status"
+  _packet big
+  same "$PRC" 0 "packet: $PLOG"
+  [ "$(wc -c < "$W/packet.md")" -gt 1000000 ] || oops "the packet does not hold the report"
+  has "$(tail -c 400 "$W/packet.md")" "text text" "end of the report in the packet"
+}
+
+@test "scanner report check: a long list of lock files or a long error output stays a readable result" {
+  _no_root_lock
+  # The names of the lock files that were left out are over 128 KB long.
+  local long i err; long="$(printf '%0200d' 0)"
+  : > "$LIST"
+  for i in $(seq 1 330); do
+    mkdir -p "$REPO/$long/$long$i"; printf '{}\n' > "$REPO/$long/$long$i/uv.lock"
+    printf '%s/%s%s/uv.lock\n' "$long" "$long" "$i" >> "$LIST"
+  done
+  _lock "$REPO/a"; printf 'a/package-lock.json\n' >> "$LIST"
+  _set osv-scanner 0 "$(_clean_report osv-scanner)"
+  _collect long osv-scanner
+  same "$ERC" 2 "exit code of the evidence run"
+  same "$(jq '.adapters[0].scan.lockfiles_expected | length' "$M")" 331 "expected lock files"
+  same "$(jq '.adapters[0].error.detail | length > 131072' "$M")" true "reason"
+  # An adapter of the project whose error output is as long.
+  mkdir -p "$W/own"; cp "$AD/semgrep/adapter.json" "$W/own/adapter.json"
+  printf '#!/usr/bin/env bash\nhead -c 200000 /dev/zero | tr "\\0" x >&2\nexit 3\n' > "$W/own/run.sh"; chmod +x "$W/own/run.sh"
+  err="$(bash "$REAL_SCRIPTS/tool-availability-probe.sh" --adapter-dir "$W/own" --file-list "$LIST" 2>/dev/null)" || true
+  same "$(printf '%s' "$err" | jq -r '"\(.state) \(.failure_kind) \(.error_detail | length)"')" "ran_and_errored runtime_crash 200000" "probe"
+}
+
+@test "scanner report check: a finding on an old line stays marked in a story with thousands of changes" {
+  _branch
+  seq 1 9000 > "$REPO/src/big.py"; _commit
+  git -C "$REPO" checkout -q main; git -C "$REPO" merge -q story; git -C "$REPO" checkout -q story
+  awk 'NR % 2 { print "new " $0; next } { print }' "$REPO/src/big.py" > "$W/big.py"; cp "$W/big.py" "$REPO/src/big.py"; _commit
+  _set semgrep 0 '{"results":[{"check_id":"old","path":"src/big.py","start":{"line":2},"end":{"line":2},"extra":{"severity":"ERROR","message":"m"}},{"check_id":"new","path":"src/big.py","start":{"line":3},"end":{"line":3},"extra":{"severity":"ERROR","message":"m"}}],"errors":[]}'
+  _collect lines semgrep
+  same "$ERC" 0 "exit code of the evidence run: $EERR"
+  same "$(jq -c '[.findings[] | [.id, .in_diff]]' "$STORY/scanner-evidence/lines/semgrep.json")" '[["old",false],["new",true]]' "marks"
+  same "$(yq '.entries | length' "$STORY/reviews/findings-register-$KEY.yaml")" 1 "register entries"
+}
+
+@test "scanner report check: scanner_jq gives what jq gives, also for odd values" {
+  local v
+  # shellcheck source=/dev/null
+  . "$CHECK_LIB"
+  for v in '' ' ' '-n' '--arg' "it's \"x\" \\ \$y" $'two\nlines\n' 'ä€😀' '$v[0]'; do
+    same "$(scanner_jq -nc --arg v "$v" --argjson o '{"a":[1,null]}' 'def f: .; {v:$v, o:$o} | f')" \
+         "$(jq -nc --arg v "$v" --argjson o '{"a":[1,null]}' 'def f: .; {v:$v, o:$o} | f')" "value $v"
+  done
+  same "$(printf '[1]' | scanner_jq -c --argjson n null '. + [$n]')" '[1,null]' "input and null"
+  ! scanner_jq -nc --argjson n '' '$n' 2>/dev/null || oops "an empty JSON value was accepted"
+  ! scanner_jq -nc --argjson n '1 2' '$n' 2>/dev/null || oops "two JSON values were accepted"
+  same "$(find "$TMPDIR" -maxdepth 1 -name 'scanner-jq-*' 2>/dev/null | wc -l | tr -d ' ')" 0 "files left behind"
+}
+
+@test "scanner report check: the error output of a tool is shown without hidden characters" {
+  local c
+  for c in '\302\233' '\302\200' '\302\255' '\342\200\213' '\342\200\256' '\342\201\246' '\357\273\277' '\363\240\201\201'; do
+    _set semgrep 2; printf "bad${c}rule ä€\n" > "$ST/semgrep.err"
+    _adapter semgrep
+    has "$AERR" "bad rule ä€" "error output with $c"
+  done
+}
+
 @test "scanner report check: a checkov report for several file types is valid" {
   local one; one="$(_findings_report checkov)"
   _set checkov 0 "[$one,$one]"
@@ -1097,6 +1279,15 @@ _refused_list() {
   : > "$ST/osv-scanner.calls"
   _collect again osv-scanner
   [ ! -s "$ST/osv-scanner.calls" ] || oops "good evidence was scanned again"
+}
+
+@test "scanner report check: old evidence without the scanned lock files is not used again" {
+  _old_evidence "$KEY" older "$OLD_CLEAN"
+  _set osv-scanner 0 "$(_clean_report osv-scanner)"
+  _collect older osv-scanner
+  [ -s "$ST/osv-scanner.calls" ] || oops "evidence that does not say what was scanned was used again"
+  same "$ERC" 0 "exit code: $EERR"
+  same "$(_scanned)" "package-lock.json" "scanned"
 }
 
 @test "scanner report check: a skipped scanner is used again, a scanner added later is run" {

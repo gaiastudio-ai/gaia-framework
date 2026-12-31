@@ -231,6 +231,8 @@ done
 c=\$(cat "$counter"); c=\$((c + 1)); printf '%s\n' "\$c" > "$counter"
 frag='{"name":"osv-scanner","status":"passed","findings":[]}'
 if [ -n "\$OUTPUT" ]; then printf '%s\n' "\$frag" > "\$OUTPUT"; else printf '%s\n' "\$frag"; fi
+# Like the real adapter, it says what was scanned.
+printf '{"error":null,"scan":{"lockfiles_scanned":["go.mod"]}}\n' > "\$GAIA_SCANNER_RECORD_OUT"
 exit 0
 SH
   chmod +x "$STUB_ADAPTERS/osv-scanner/run.sh"
@@ -1357,6 +1359,17 @@ YAML
   # The dup must be gone.
   local dup_count; dup_count="$(printf '%s' "$output" | jq '[.findings[] | select(.package == "alpha" and .id == "GHSA-1234")] | length')"
   [ "$dup_count" -eq 0 ]
+}
+
+@test "scanner evidence: dep-audit drops a repeated advisory also beside a report with 6000 findings" {
+  local ev_dir="$WORK_TMP/evidence/run3" proj="$WORK_TMP/proj3"
+  mkdir -p "$ev_dir" "$proj"; printf '{}\n' > "$proj/package.json"
+  jq -nc '{name:"osv-scanner",status:"passed",findings:[range(6000) | {id:"GHSA-aaaa-bbbb-\(.)",package:"package-\(.)"}]}' > "$ev_dir/osv-scanner.json"
+  printf '{"adapters":[{"name":"osv-scanner","state":"available","fragment":"osv-scanner.json"}]}\n' > "$ev_dir/evidence-manifest.json"
+  GAIA_DEP_AUDIT_FINDINGS='[{"id":"GHSA-aaaa-bbbb-5999","package":"package-5999"},{"id":"GHSA-new","package":"package-1"}]' \
+    run "$PLUGIN_DIR/scripts/review-common/security/dep-audit-subroutine.sh" --target "$proj" --evidence-dir "$ev_dir"
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s' "$output" | jq -r '[.findings[].id] | join(" ")')" = "GHSA-new" ]
 }
 
 @test "scanner evidence: dep-audit sub-routine keeps all findings without evidence dir" {

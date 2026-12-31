@@ -396,11 +396,12 @@ HIDDEN='\302\233 \302\200 \302\237 \302\205 \342\200\213 \342\200\216 \342\200\2
   done
 }
 
-@test "a reason of only blank characters is refused, also for a new severity" {
+@test "a reason without a letter or digit is refused, also for a new severity" {
   local c text
   _one_finding
-  for c in ' ' '\302\240' '\343\200\200' '\342\200\200' '\342\200\212' '\342\200\257' '\342\201\237' '\341\232\200' '\342\200\214' '\342\200\215' '\343\205\244'; do
-    text="$(printf "$c $c")"
+  for c in ' ' '\302\240' '\343\200\200' '\342\200\200' '\342\200\212' '\342\200\257' '\342\201\237' '\341\232\200' '\342\200\214' '\342\200\215' '\343\205\244' \
+           '\341\205\237' '\341\205\240' '\357\276\240' '\342\240\200' '\357\270\217' '\341\240\216' '.' '-' '???' '\314\201' '\360\237\221\215'; do
+    text="$(printf -- "$c $c")"
     _resolve --reason "$text"; _refused "reason of only $c" "requires --reason"
     run "$SCRIPT" resolve-severity --story "$_FK" --id RF-1 --severity low --blocking false --rationale "$text"
     _refused "rationale of only $c" "requires --rationale"
@@ -413,7 +414,7 @@ HIDDEN='\302\233 \302\200 \302\237 \302\205 \342\200\213 \342\200\216 \342\200\2
   local r
   # A joined emoji, Persian with a joiner, wide blanks between words.
   for r in "$(printf 'ok \360\237\221\251\342\200\215\360\237\222\273')" "$(printf '\331\205\333\214\342\200\214\330\256')" \
-           "$(printf '\344\277\256\343\200\200\346\255\243')" "Käse – “fixed” ½"; do
+           "$(printf '\344\277\256\343\200\200\346\255\243')" "7" "$(printf '\331\243')" "$(printf '\340\244\225')" "Käse – “fixed” ½"; do
     rm -f "${REG:-$TEST_TMP/none}"
     _one_finding
     run "$SCRIPT" resolve-severity --story "$_FK" --id RF-1 --severity low --blocking false --rationale "$r"

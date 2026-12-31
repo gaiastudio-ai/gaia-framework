@@ -134,7 +134,7 @@ if [ -n "$problem" ]; then
 fi
 scanner_record "$rc" "$detail"
 
-fragment="$(jq -nc \
+fragment="$(scanner_jq -nc \
   --arg name "checkov" \
   --argjson findings "$findings" \
   --arg raw "$raw" \

@@ -177,6 +177,10 @@ _check_reusable() {
   # The same scanners as configured now.
   local m_set; m_set="$(jq -r '.adapters[].name' "$manifest_file" 2>/dev/null | sort)" || return 1
   [ "$m_set" = "$(printf '%s\n' "${_scanner_set[@]}" | sort)" ] || return 1
+  # An older version did not record which lock files were scanned, so a folder
+  # that it left out is not noticed. Scan again.
+  ! jq -e '.adapters[] | select(.name == "osv-scanner" and .state == "available" and .scan == null)' \
+    "$manifest_file" >/dev/null 2>&1 || return 1
   # Verify every fragment hash.
   local frag_name frag_sha256 frag_state
   while IFS=$'\t' read -r frag_name frag_sha256 frag_state; do
@@ -279,7 +283,7 @@ trap _cleanup EXIT
 _stop_incomplete() {
   local manifest tmp
   mkdir -p "$EVIDENCE_DIR"
-  manifest="$(jq -nc \
+  manifest="$(scanner_jq -nc \
     --argjson version 1 \
     --arg story "$STORY_KEY" \
     --arg run_id "$RUN_ID" \
@@ -435,7 +439,7 @@ _mark_in_diff() {
   local frag="$1" out
   [ -n "$_changed_ranges_json" ] || return 0
   jq -e '(.findings // []) | any(.path? != null and .path != "" and .line? != null)' "$frag" >/dev/null 2>&1 || return 0
-  out="$(jq -c --argjson ranges "$_changed_ranges_json" '
+  out="$(scanner_jq -c --argjson ranges "$_changed_ranges_json" '
     .findings |= map(
       if (.path? // "") != "" and .line? != null then
         ((.path | sub("^\\./"; ""))) as $p
@@ -599,7 +603,7 @@ for _adapter_name in "${_scanner_set[@]}"; do
     if [ -z "$_error_json" ] || [ "$_error_json" = "null" ]; then
       printf '%s' "$_probe_json" | jq -r '.error_detail // ""' > "$_probe_err" 2>/dev/null || true
       _detail="$(scanner_error_tail "$_probe_err")"
-      _error_json="$(jq -nc --arg d "${_detail:-$_failure_kind}" '{exit_code: null, detail: $d}')"
+      _error_json="$(scanner_jq -nc --arg d "${_detail:-$_failure_kind}" '{exit_code: null, detail: $d}')"
     fi
   fi
   jq -e . "$_record" >/dev/null 2>&1 || printf 'null\n' > "$_record"
@@ -627,7 +631,7 @@ for _adapter_name in "${_scanner_set[@]}"; do
   esac
 
   # Append to adapters array.
-  adapters_json="$(printf '%s' "$adapters_json" | jq -c \
+  adapters_json="$(printf '%s' "$adapters_json" | scanner_jq -c \
     --arg name "$_adapter_name" \
     --arg category "$_category" \
     --arg state "$_state" \
@@ -669,7 +673,7 @@ if [ -n "$_se_parse_errors" ]; then
   exit_code=2
 fi
 
-manifest="$(jq -nc \
+manifest="$(scanner_jq -nc \
   --argjson version 1 \
   --arg story "$STORY_KEY" \
   --arg run_id "$RUN_ID" \

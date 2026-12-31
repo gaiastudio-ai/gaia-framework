@@ -180,9 +180,10 @@ _rw_validate_disposition() {
   esac
 }
 
-# Validate the reason for resolving a finding or for its new severity: not
-# blank, one line of UTF-8 without control and hidden characters, at most 500
-# characters. Two arguments follow the text: the option and what requires it.
+# Validate the reason for resolving a finding or for its new severity: at
+# least one letter or digit, one line of UTF-8 without control and hidden
+# characters, at most 500 characters. Two arguments follow the text: the option
+# and what requires it.
 _rw_validate_reason() {
   local reason="$1" option="$2" what="$3" hex length
   case "$reason" in
@@ -199,9 +200,10 @@ _rw_validate_reason() {
   if grep -qE ' c2 [89][0-9a-f]| c2 ad| d8 9c| e2 80 (8[bef]|a[89a-e])| e2 81 (a[0-9a-f])| ef bb bf| f3 a0 8[01]' <<< "$hex"; then
     _rw_die 1 "$option must be a single line without hidden characters"
   fi
-  # Blank: spaces of any width, the joiners and the filler letters.
-  hex="$(sed -E 's/ 20| c2 a0| e1 9a 80| e2 80 (8[0-9a-d]|af)| e2 81 9f| e3 80 80| e1 85 (9f|a0)| e3 85 a4| ef be a0//g' <<< "$hex")"
-  [ -n "$hex" ] || _rw_die 1 "$what"
+  # At least one letter or digit, in any script. The four filler letters are
+  # letters for Unicode, but nobody sees them.
+  printf '%s' "$reason" | jq -Rse \
+    'test("(?![\\x{115F}\\x{1160}\\x{3164}\\x{FFA0}])[\\p{L}\\p{N}]")' >/dev/null 2>&1 || _rw_die 1 "$what"
   # Count characters, not bytes: leave out the second and later bytes.
   length="$(printf '%s' "$reason" | tr -d '\200-\277' | wc -c | tr -d ' ')"
   [ "$length" -le 500 ] || _rw_die 1 "$option has $length characters, at most 500 characters are allowed"

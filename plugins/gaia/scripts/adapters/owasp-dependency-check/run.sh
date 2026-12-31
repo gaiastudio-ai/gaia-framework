@@ -210,7 +210,7 @@ if [ -n "$problem" ]; then
 fi
 scanner_record "$rc" "$detail"
 
-fragment="$(jq -nc \
+fragment="$(scanner_jq -nc \
   --arg name "owasp-dependency-check" \
   --arg status "$status" \
   --argjson findings "$findings_json" \

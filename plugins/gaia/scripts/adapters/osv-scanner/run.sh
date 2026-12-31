@@ -63,9 +63,10 @@ _check_lib="$(cd "$(dirname "$0")" && pwd)/../../lib/scanner-report-check.sh"
 # Every lock file this adapter knows: <name> <kind of project> <how> [<way out>].
 #   read         the pinned osv-scanner finds and reads it by its name
 #   as:<format>  it reads the file when it is told the format
-#   build        a build file, not read; any lock file that is read stands in
-#   no           a lock file, not read; only a "read" one of the same kind in the
-#                same folder stands in
+#   build        a build file, not read
+#   no           a lock file, not read
+# For the last two only a "read" file of the same kind in the same folder stands
+# in. A lock file of another kind says nothing about their packages.
 # <way out> is the file to add beside it; _way_out has the text. Files of tools
 # that install no program libraries (Terraform, Helm, Nix, Bazel) are left out.
 _lock_table='
@@ -219,8 +220,7 @@ for d in "${FOUND_DIRS[@]}"; do
     stand_in=false
     case "$how" in
       as:*) AS_FORMATS+=("${how#as:}"); AS_FILES+=("$prefix$lf") ;;
-      build) case "$_nl$_found" in *"${_nl}read "*) stand_in=true ;; esac ;;
-      no) case "$_nl$_found" in *"${_nl}read $kind "*) stand_in=true ;; esac ;;
+      no|build) case "$_nl$_found" in *"${_nl}read $kind "*) stand_in=true ;; esac ;;
     esac
     if [ "$stand_in" = "false" ]; then
       printf '%s\n' "$prefix$lf" >> "$_expected"
@@ -320,14 +320,20 @@ problem="$SCANNER_PROBLEM"
 comm -23 "$_unread" "$SCAN_TMP/scanned" > "$_unread.left" && mv "$_unread.left" "$_unread"
 comm -23 "$_expected" "$SCAN_TMP/scanned" > "$SCAN_TMP/missing"
 # Without a report nothing counts as scanned. When there is nothing in the
-# folders that osv-scanner reads, that is the reason, and not a crash.
+# folders that osv-scanner reads, that is the reason, and not a crash; the same
+# when it says that it found nothing to scan.
 _readable=true
 [ "$(wc -l < "$_ways")" -lt "$(wc -l < "$_expected")" ] || _readable=false
+! grep -q '^No package sources found' "$SCAN_TMP/err" || _readable=false
 : > "$SCAN_TMP/remedy"
 if [ -s "$SCAN_TMP/missing" ] && { [ "$SCANNER_NO_REPORT" = "false" ] || [ "$_readable" = "false" ]; }; then
   problem="${problem:-exit $rc}, lock files not scanned: $(tr '\n' ' ' < "$SCAN_TMP/missing" | sed 's/ $//')"
   while IFS= read -r _path; do
     awk -v p="$_path: " 'index($0, p) == 1' "$_ways" >> "$SCAN_TMP/remedy"
+    if git check-ignore -q --no-index -- "$_path" 2>/dev/null; then
+      printf '%s: a .gitignore rule covers this file, and osv-scanner leaves such files out. %s\n' \
+        "$_path" "Take it out of .gitignore and commit it" >> "$SCAN_TMP/remedy"
+    fi
   done < "$SCAN_TMP/missing"
 fi
 
@@ -369,7 +375,7 @@ if [ -n "$problem" ]; then
   echo "run.sh: osv-scanner: $detail" >&2
 fi
 
-jq -nc --arg ca "$call_analysis" --argjson frc "$first_rc" --arg fd "$first_detail" \
+scanner_jq -nc --arg ca "$call_analysis" --argjson frc "$first_rc" --arg fd "$first_detail" \
   --rawfile exp "$_expected" --rawfile got "$SCAN_TMP/scanned" --rawfile un "$_unread" \
   --rawfile rem "$SCAN_TMP/remedy" '
   def lines: split("\n") | map(select(length > 0));
@@ -381,7 +387,7 @@ jq -nc --arg ca "$call_analysis" --argjson frc "$first_rc" --arg fd "$first_deta
    remedies: ($rem | lines)}' > "$SCAN_TMP/scan.json"
 scanner_record "$rc" "$detail" "$SCAN_TMP/scan.json"
 
-fragment="$(jq -nc \
+fragment="$(scanner_jq -nc \
   --arg name "osv-scanner" \
   --arg status "$status" \
   --argjson findings "$findings" \
