@@ -5167,7 +5167,8 @@ YAMLEOF
 
 @test "files: an extension with capital letters is named as not read" {
   local _n
-  for _n in CI.YML b.Yaml .c.YAML; do
+  # Not CI.YML: a Mac takes that and ci.yml for one file.
+  for _n in A.YML b.Yaml .c.YAML; do
     rm -rf "$SCRATCH_REPO/.github/workflows"
     _plant_workflow "ci.yml" "$(_wf_job ok)"
     _plant_workflow "$_n" "$(_wf_job gone)"
