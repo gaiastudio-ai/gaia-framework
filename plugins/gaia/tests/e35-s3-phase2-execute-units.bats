@@ -7,6 +7,7 @@
 #   - extract_frontmatter
 #   - fm_value
 #   - fm_nested_value
+#   - _p2_line_problem
 #   - _p2_yaml_problem
 #   - _p2_read_lists
 #   - sha256_of
@@ -43,7 +44,7 @@ _load_phase2_functions() {
   # Extract function definitions by matching "name() {" at column 0.
   # Uses a brace-depth counter to handle nested braces correctly.
   eval "$(awk '
-    /^(extract_frontmatter|fm_value|fm_nested_value|_p2_yaml_problem|_p2_read_lists|sha256_of|normalize_path)\(\)/ {
+    /^(extract_frontmatter|fm_value|fm_nested_value|_p2_line_problem|_p2_yaml_problem|_p2_read_lists|sha256_of|normalize_path)\(\)/ {
       printing = 1
       depth = 0
     }
@@ -228,15 +229,47 @@ a list or a map|? [proposed_tests]\n: [{test_file: a}]
 a list or a map|? {proposed_tests: [{test_file: a}]}\n: 1
 is empty|proposed_tests:\n: - test_file: a
 a list or a map|other: {? {a: 1} : 2}
-is not a map|- proposed_tests: [{test_file: a}]
+cannot be read as YAML|- proposed_tests: [{test_file: a}]
 sha256 is not a text|analyzed_sources: [{path: a, sha256: 12}]
 FORMS
   [ "$n" -eq 14 ]
 }
 
+@test "_p2_read_lists: a message shows no control characters of the plan" {
+  _load_phase2_functions
+  die() { printf 'HALT: %s\n' "$*" >&2; exit 1; }
+  local f="$TEST_TMP/plan.md" want text n=0
+  while IFS='|' read -r want text; do
+    n=$((n + 1))
+    printf -- '---\n%s\nproposed_tests: []\n---\n' "$text" > "$f"
+    run _lists_of "$f"
+    [ "$status" -eq 1 ] || { echo "read: $text"; return 1; }
+    [[ "$output" == *"$want"* ]] || { echo "$text: $output"; return 1; }
+    [ "${#lines[@]}" -eq 1 ] || { echo "$text: more than one line"; return 1; }
+    [ -z "$(printf '%s' "$output" | LC_ALL=C tr -dc '\000-\037\177')" ] || { echo "$text: control character"; return 1; }
+  done <<'FORMS'
+a?[31mRED?HALT: FORGED? has a YAML tag (!x)|"a\e[31mRED\nHALT: FORGED\x9b": !x 1
+a has a YAML tag (!x?[31mRED?HALT: FORGED?)|a: !x%1B%5B31mRED%0AHALT:%20FORGED%C2%9B 1
+FORMS
+  [ "$n" -eq 2 ]
+}
+
 # ---------------------------------------------------------------------------
 # sha256_of
 # ---------------------------------------------------------------------------
+
+@test "sha256_of: a name that begins with a dash is a file, not an option or the input" {
+  _load_phase2_functions
+  mkdir -p "$TEST_TMP/dash"
+  cd "$TEST_TMP/dash" || return 1
+  local name
+  for name in - -b --help; do
+    printf 'text of %s\n' "$name" > "./$name"
+    result="$(sha256_of "$name" </dev/null)"
+    [ "${#result}" -eq 64 ] || { echo "$name: $result"; return 1; }
+    [ "$result" = "$(sha256_of "$PWD/$name")" ] || { echo "$name: other hash"; return 1; }
+  done
+}
 
 @test "sha256_of: returns correct hex digest" {
   _load_phase2_functions
