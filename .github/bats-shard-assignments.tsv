@@ -878,7 +878,7 @@
 1	ac-coverage-evidence.bats	10
 4	register-carry-gate.bats	6
 2	macos-bash32-job.bats	28
-6	ci-setup-docs-only.bats	16
+2	ci-setup-docs-only.bats	16
 6	concurrent-sprint-state.bats	35
 6	design-gate.bats	140
 6	design-record.bats	72

@@ -43,7 +43,28 @@ _ENGINE_SCRIPTS_DIR="$(cd "$_SCRIPT_DIR/../../../scripts" && pwd)"
 SCRIPT_NAME="gaia-ci-setup/generate-pipeline.sh"
 _log()  { printf 'INFO: %s: %s\n' "$SCRIPT_NAME" "$*" >&2; }
 _warn() { printf 'WARNING: %s: %s\n' "$SCRIPT_NAME" "$*" >&2; }
-_die()  { printf 'ERROR: %s: %s\n' "$SCRIPT_NAME" "$*" >&2; exit "${2:-2}"; }
+_die()  { printf 'ERROR: %s: %s\n' "$SCRIPT_NAME" "$1" >&2; exit "${2:-2}"; }
+
+# ---------------------------------------------------------------------------
+# _names_docs_only ARGS... — whether --docs-only stands anywhere in a call, also
+# in the place of a value or misspelled at its end.  Looks at the words only.
+# ---------------------------------------------------------------------------
+_names_docs_only() {
+  local _a
+  for _a in "$@"; do
+    case "$_a" in --docs-only*) return 0 ;; esac
+  done
+  return 1
+}
+
+# _refuse_when_docs_only — the second lock.  Every function that writes pipeline
+# files calls it directly before its first write.  It reads the call itself, not
+# what a parser made of it.
+_refuse_when_docs_only() {
+  if _names_docs_only ${_CALL_ARGS[@]+"${_CALL_ARGS[@]}"}; then
+    _die "--docs-only is part of this call; nothing was generated" 2
+  fi
+}
 
 # ---------------------------------------------------------------------------
 # count_config_stacks CONFIG — count stacks[] entries in a project config.
@@ -114,6 +135,7 @@ _generate_selective_tests() {
   final_branch="$(_read_final_branch "$config")"
 
   local wf_dir="$project_root/.github/workflows"
+  _refuse_when_docs_only
   mkdir -p "$wf_dir"
   local wf="$wf_dir/selective-tests.yml"
 
@@ -280,6 +302,7 @@ _generate_release_workflow() {
   local project_root="$2"
 
   local wf_dir="$project_root/.github/workflows"
+  _refuse_when_docs_only
   mkdir -p "$wf_dir"
   local wf="$wf_dir/gaia-release.yml"
 
@@ -386,6 +409,7 @@ _vendor_engine_scripts() {
   local project_root="$2"
 
   local target_dir="$project_root/.gaia/ci-scripts"
+  _refuse_when_docs_only
   mkdir -p "$target_dir"
 
   # List of engine scripts to vendor (relative to _ENGINE_SCRIPTS_DIR)
@@ -501,6 +525,7 @@ _generate_single_stack() {
   esac
 
   local WORKFLOW="$PROJECT_ROOT/.github/workflows/gaia-pre-merge.yml"
+  _refuse_when_docs_only
   mkdir -p "$(dirname "$WORKFLOW")"
 
   # Refuse to overwrite a workflow that already exists AND lacks the
@@ -626,7 +651,7 @@ _check_jq() {
 # ---------------------------------------------------------------------------
 # shellcheck disable=SC2016
 read -r -d '' _JQ_DOCS_ONLY <<'JQEOF' || true
-def esc: gsub("[|]";"\\|") | gsub("\r";" ") | gsub("\n";" ") | gsub("[`]";"\\`");
+def esc: gsub("\\\\";"\\\\") | gsub("[|]";"\\|") | gsub("\r";" ") | gsub("\n";" ") | gsub("[`]";"\\`");
 
 def has_expr: test("\\$\\{\\{");
 
@@ -681,6 +706,8 @@ def trigger_desc:
          else [] end) +
         (if $c.tags then ["tags: " + ($c.tags | name_list)]
          else [] end) +
+        [("branches-ignore", "tags-ignore", "types") as $k |
+         select($c[$k] != null) | $k + ": " + ($c[$k] | name_list)] +
         (if ($c | has("paths")) or ($c | has("paths-ignore")) then ["(path-filtered)"]
          else [] end)
        ) | join(" ")
@@ -777,19 +804,20 @@ def expressions:
   [.. | strings | scan(expr_re)] +
   [.. | objects | select(has("if")) | .["if"] | select(type == "string")];
 
-# Extract secret names from expression contexts only.
-def extract_secrets:
+# Every use of the secrets context, as {name}; the name is null when it is not in
+# the file, such as secrets[matrix.name] or toJSON(secrets).  Spaces and quoted
+# text are taken out from left to right, so neither a text with this word nor a
+# job, step or output called "secrets" counts.
+def secret_uses:
   [expressions[] |
-   ([scan("(?<![a-zA-Z0-9_])secrets\\.([A-Za-z_][A-Za-z0-9_]*)") | .[0]] +
-    [scan("(?<![a-zA-Z0-9_])secrets\\[\\s*['\"]([^'\"]+)['\"]\\s*\\]") | .[0]]) | .[]
-  ] | unique;
+   gsub("(?<text>'[^']*')|\\s+"; .text // "") |
+   match("'[^']*'|(?<![a-z0-9_.-])(?<use>secrets)(?![a-z0-9_-])(?:\\.(?<a>[a-z_][a-z0-9_-]*)|\\['(?<b>[^']+)'\\]|\\[\"(?<c>[^\"]+)\"\\])?"; "gi") |
+   [.captures[] | {key: .name, value: .string}] | from_entries |
+   select(.use != null) | {name: (.a // .b // .c)}];
 
-# Whether a secret is used by a name that is not in the file, such as
-# secrets[matrix.name] or toJSON(secrets).
-def has_computed_secret:
-  any(expressions[];
-    gsub("\\[\\s*['\"][^'\"]*['\"]\\s*\\]"; ".name") | gsub("'[^']*'"; "") |
-    test("(?<![a-zA-Z0-9_.-])secrets(?!\\s*\\.\\s*[A-Za-z_]|[a-zA-Z0-9_-])"));
+def extract_secrets: [secret_uses[].name | values] | unique;
+
+def has_computed_secret: secret_uses | any(.name == null);
 
 # ---- Process a single workflow into a model ---------------------------------
 def trigger_names:
@@ -877,17 +905,6 @@ def branch_filter($branch):
     end
   else "yes" end;
 
-# A path filter that some change can pass.
-def path_filter:
-  if has("paths") and has("paths-ignore") then "maybe"
-  elif has("paths") then
-    (.paths | filter_list) as $list |
-    if $list == null or all($list[]; startswith("!")) then "maybe" else "yes" end
-  elif has("paths-ignore") then
-    (.["paths-ignore"] | filter_list) as $list |
-    if $list == null or any($list[]; startswith("!") or startswith("**")) then "maybe" else "yes" end
-  else "yes" end;
-
 def type_filter:
   if has("types") | not then "yes"
   else
@@ -914,19 +931,20 @@ def push_filter($branch):
   elif has("tags") or has("tags-ignore") then "no"
   else "yes" end;
 
-# One event with its settings $set.
+# One event with its settings $set.  A path filter is not looked at: a required
+# check that it leaves out stays pending, so the merge waits for it all the same.
 def event_runs($event; $set; $branch):
   ($set // {}) as $c |
   def only($allowed): ($c | type) == "object" and all($c | keys[]; one_of($allowed));
   if $event | one_of(other_events) then "no"
   elif $event == "pull_request" or $event == "pull_request_target" then
     if only(["branches", "branches-ignore", "paths", "paths-ignore", "types"]) then
-      every([$c | branch_filter($branch), path_filter, type_filter])
+      every([$c | branch_filter($branch), type_filter])
     else "maybe" end
   elif $event == "pull_request_review" and only(["types"]) then "yes"
   elif $event == "push" and
        only(["branches", "branches-ignore", "tags", "tags-ignore", "paths", "paths-ignore"]) then
-    every([$c | push_filter($branch), path_filter])
+    $c | push_filter($branch)
   else "maybe" end;
 
 # The value of "on" in ., for one branch.  A workflow_call runs when its caller
@@ -1266,13 +1284,13 @@ def promo_section($pc):
        ((.id // "") | tostring | test("^(staging|stage)$"; "i")) or
        ((.name // "") | tostring | test("^(staging|stage)$"; "i"))
      )] | if length > 0 then
-       "- staging: " + (.[0].branch // "unknown" | tostring) else
+       "- staging: " + (.[0].branch // "unknown" | tostring | esc) else
        "- staging: unknown" end) + "\n" +
     ([$pc[] | select(
        ((.id // "") | tostring | test("^(production|prod)$"; "i")) or
        ((.name // "") | tostring | test("^(production|prod)$"; "i"))
      )] | if length > 0 then
-       "- production: " + (.[0].branch // "unknown" | tostring) else
+       "- production: " + (.[0].branch // "unknown" | tostring | esc) else
        "- production: unknown" end) + "\n" +
     "- rollback: unknown"
   end;
@@ -1356,7 +1374,7 @@ stage_jobs($wfs; "coverage") as $cov_jobs |
   (if .secrets_computed then
      "| (unknown) | " + ($wf.rel | esc) + " (computed name) |"
    else empty end),
-  (if .error == "parse error" then
+  (if .error then
      "| (unknown) | " + ($wf.rel | esc) + " (file could not be read) |"
    else empty end)
  ] | unique | join("\n")) as $secrets_rows |
@@ -1372,7 +1390,7 @@ stage_jobs($wfs; "coverage") as $cov_jobs |
   "Required checks supplied for " + ($rcs | length | tostring) + " branch(es): " +
   ([$rcs[] |
     ((.names | length) + (.apps | length)) as $n | (.workflows | length) as $w |
-    .branch + " (" +
+    (.branch | esc) + " (" +
     (if .state == "unknown" then "unknown"
      elif $n > 0 then ($n | tostring) + " required check" + (if $n != 1 then "s" else "" end)
      elif $w > 0 then "no required checks"
@@ -1419,7 +1437,7 @@ promo_section($pc) + "\n\n" +
 "Monitoring: unknown.\nFailure alerts: unknown.\nStatus badge: unknown.\n\n" +
 "## Pipeline Config\n\n" +
 "Documentation-only mode -- no pipeline files were generated or modified.\n" +
-"Workflow files read: " + $wl + ".\n"
+"Workflow files read: " + ($wl | esc) + ".\n"
 JQEOF
 
 # ---------------------------------------------------------------------------
@@ -1611,22 +1629,39 @@ _docs_only_generate() {
     _die "no .github/workflows directory found at $_repo_root" 1
   fi
 
+  # The document must be a plain file, or not there yet, and its folder must not
+  # lead into the CI files.  A folder that is not there yet is made below the
+  # nearest one that is.
+  local _art_dir="$PROJECT_ROOT/.gaia/artifacts/test-artifacts"
+  local _art="$_art_dir/ci-setup.md"
+  if [ -L "$_art" ] || { [ -e "$_art" ] && [ ! -f "$_art" ]; }; then
+    _die "$_art is not a regular file; move it away first" 1
+  fi
+  local _near="$_art_dir" _real _ci
+  while [ ! -d "$_near" ]; do _near="$(dirname "$_near")"; done
+  _real="$(CDPATH="" cd "$_near" && pwd -P)"
+  for _ci in "$_repo_root/.github" "$PROJECT_ROOT/.github" \
+             "$_repo_root/.gaia/ci-scripts" "$PROJECT_ROOT/.gaia/ci-scripts"; do
+    [ -d "$_ci" ] || continue
+    case "$_real/" in
+      "$(CDPATH="" cd "$_ci" && pwd -P)"/*) _die "$_art_dir leads into the CI files ($_real)" 1 ;;
+    esac
+  done
+
   # Collect workflow files into an array before creating any directories.
-  local _wf_files=""
+  local _wf_files=() _wf_count=0
   local _pf
   for _pf in "$_wf_dir"/*.yml "$_wf_dir"/*.yaml; do
     [ -f "$_pf" ] || continue
-    _wf_files="${_wf_files:+${_wf_files}
-}${_pf}"
+    _wf_files[_wf_count]="$_pf"
+    _wf_count=$((_wf_count + 1))
   done
-  if [ -z "$_wf_files" ]; then
+  if [ "$_wf_count" -eq 0 ]; then
     _die "no workflow files found in $_wf_dir" 1
   fi
 
-  # Artifact path and temp files (created only after all pre-checks).
-  local _art_dir="$PROJECT_ROOT/.gaia/artifacts/test-artifacts"
+  # Artifact folder and temp files (created only after all pre-checks).
   mkdir -p "$_art_dir"
-  local _art="$_art_dir/ci-setup.md"
   _DOCS_TMP=""
   _DOCS_JSONL=""
   _DOCS_JSONL="$(mktemp)"
@@ -1638,9 +1673,9 @@ _docs_only_generate() {
 
   # Convert each workflow to JSON (single walk).
   local _wf_list="" _f
-  while IFS= read -r _f; do
+  for _f in "${_wf_files[@]}"; do
     local _wf_base _wf_rel
-    _wf_base="$(basename "$_f")"
+    _wf_base="${_f##*/}"
     _wf_rel=".github/workflows/$_wf_base"
     _wf_list="${_wf_list:+${_wf_list}, }${_wf_rel}"
     # Read twice: once as it is, once with every number as the text in the file.
@@ -1657,9 +1692,7 @@ _docs_only_generate() {
       jq -c -n --arg f "$_wf_base" --arg r "$_wf_rel" \
         '{file:$f,rel:$r,data:null,error:"parse error"}' >> "$_DOCS_JSONL"
     fi
-  done <<EOF
-$_wf_files
-EOF
+  done
 
   # Build promotion-chain JSON from config
   local _pc_json="[]"
@@ -1688,7 +1721,13 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
-# _parse_docs_only_args — parser for the --docs-only code path.
+# _parse_docs_only_args — the only parser for a call that names --docs-only.
+#
+# One rule for every option, in every order:
+#   - the options in the first list below take a value, the others take none
+#   - a value is never empty and never starts with "-"
+#   - an option without its value, or one that is not listed, is refused
+#   - --regenerate or --project-slice anywhere in the call is a conflict
 # ---------------------------------------------------------------------------
 _parse_docs_only_args() {
   PROVIDER=""
@@ -1697,8 +1736,6 @@ _parse_docs_only_args() {
   CONFIG=""
   REPO_ROOT=""
   DOCS_ONLY=0
-  _REGENERATE=0
-  _PROJECT_SLICE=0
   _RC_ENTRIES=()
   _RC_ENTRY_COUNT=0
   _RULE_KINDS=()
@@ -1707,29 +1744,32 @@ _parse_docs_only_args() {
   _STDIN_CHECKS=0
   _STDIN_SOURCE=0
 
+  # Conflicts come first, so that no other mistake in the call hides them.
+  local _a
+  for _a in "$@"; do
+    case "$_a" in
+      --regenerate|--regenerate=*)
+        _die "--docs-only and --regenerate are mutually exclusive" 2 ;;
+      --project-slice|--project-slice=*)
+        _die "--docs-only and --project-slice are mutually exclusive" 2 ;;
+    esac
+  done
+
   while [ $# -gt 0 ]; do
     case "$1" in
-      --provider)
-        [ $# -ge 2 ] || _die "--provider requires a value" 2
-        PROVIDER="$2"; shift 2 ;;
-      --stack)
-        [ $# -ge 2 ] || _die "--stack requires a value" 2
-        STACK="$2"; shift 2 ;;
-      --project-root)
-        [ $# -ge 2 ] || _die "--project-root requires a value" 2
-        PROJECT_ROOT="$2"; shift 2 ;;
-      --config)
-        [ $# -ge 2 ] || _die "--config requires a value" 2
-        CONFIG="$2"; shift 2 ;;
-      --repo-root)
-        [ $# -ge 2 ] || _die "--repo-root requires a value" 2
-        REPO_ROOT="$2"; shift 2 ;;
+      --provider|--stack|--project-root|--config|--repo-root|--required-checks|--required-workflow|--other-app-check)
+        case "${2:-}" in
+          ""|-*) _die "$1 requires a value" 2 ;;
+        esac ;;
+    esac
+    case "$1" in
+      --provider)     PROVIDER="$2"; shift 2 ;;
+      --stack)        STACK="$2"; shift 2 ;;
+      --project-root) PROJECT_ROOT="$2"; shift 2 ;;
+      --config)       CONFIG="$2"; shift 2 ;;
+      --repo-root)    REPO_ROOT="$2"; shift 2 ;;
       --docs-only)    DOCS_ONLY=1; shift ;;
-      --regenerate)   _REGENERATE=1; shift ;;
-      --project-slice) _PROJECT_SLICE=1
-        if [ $# -ge 2 ]; then shift 2; else shift; fi ;;
       --required-checks)
-        [ $# -ge 2 ] || _die "--required-checks requires a value" 2
         local _rcval="$2"
         # Validate format: must contain =
         case "$_rcval" in
@@ -1746,7 +1786,6 @@ _parse_docs_only_args() {
       --required-checks-stdin)
         _STDIN_CHECKS=1; shift ;;
       --required-workflow|--other-app-check)
-        [ $# -ge 2 ] || _die "$1 requires a value" 2
         case "$2" in
           =*|*=) _die "$1 value must be <branch>=<value> (got: $2)" 2 ;;
           *=*) : ;;
@@ -1779,12 +1818,6 @@ EOF
   done
 
   # Conflict checks before anything is read or written.
-  if [ "$DOCS_ONLY" -eq 1 ] && [ "$_REGENERATE" -eq 1 ]; then
-    _die "--docs-only and --regenerate are mutually exclusive" 2
-  fi
-  if [ "$DOCS_ONLY" -eq 1 ] && [ "$_PROJECT_SLICE" -eq 1 ]; then
-    _die "--docs-only and --project-slice are mutually exclusive" 2
-  fi
   if [ "$_STDIN_CHECKS" -eq 1 ] && [ "$_STDIN_SOURCE" -gt 0 ]; then
     _die "stdin can be read once; use --required-checks-stdin for multi-branch piping or --required-checks <branch>=- for a single branch, not both" 2
   fi
@@ -1806,28 +1839,11 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
-# _has_docs_only_flag — pre-scan argv for --docs-only without consuming args.
-# Skips value tokens after known argument-taking flags.  Guarded against
-# a flag at the end of argv without a value (never shift past $#).
-# ---------------------------------------------------------------------------
-_has_docs_only_flag() {
-  while [ $# -gt 0 ]; do
-    case "$1" in
-      --provider|--stack|--project-root|--config|--repo-root|--required-checks|--required-workflow|--other-app-check)
-        if [ $# -ge 2 ]; then shift 2; else shift; fi ;;
-      --docs-only) return 0 ;;
-      *) shift ;;
-    esac
-  done
-  return 1
-}
-
-# ---------------------------------------------------------------------------
 # main — entry point
 # ---------------------------------------------------------------------------
 main() {
-  # Pre-scan argv for --docs-only to select the parser.
-  if _has_docs_only_flag "$@"; then
+  _CALL_ARGS=("$@")
+  if _names_docs_only "$@"; then
     _parse_docs_only_args "$@"
   else
     _parse_args "$@"

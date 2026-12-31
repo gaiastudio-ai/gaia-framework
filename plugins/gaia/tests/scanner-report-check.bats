@@ -129,6 +129,9 @@ _no_root_lock() { rm -f "${REPO:?}/package-lock.json"; }
 #   <tool>.2.rc / .2.err / ...  the same for the second call, when present
 #   <tool>.calls                one line per call with its arguments
 #   omit                        folder whose lock file osv-scanner leaves out
+#   reads                       one more file name that osv-scanner reads
+# Like the real tool, osv-scanner finds lock files by their name, reads others
+# only with --lockfile <format>:<path>, and leaves no report without any.
 _write_stand_in() {
   { printf '#!/usr/bin/env bash\nS="%s"\n' "$ST"; cat <<'SH'
 tool="${0##*/}"
@@ -159,9 +162,22 @@ n="$(wc -l < "$S/$tool.calls" | tr -d ' ')"
 p="$S/$tool"
 [ "$n" -ge 2 ] && [ -f "$S/$tool.2.rc" ] && p="$S/$tool.2"
 if [ "$tool" = osv-scanner ]; then
-  dirs=0
+  dirs=0; before=""; seen="$S/osv-scanner.seen"; : > "$seen"
+  names='package-lock\.json|yarn\.lock|pnpm-lock\.yaml|go\.mod|Cargo\.lock|Gemfile\.lock|composer\.lock|poetry\.lock|Pipfile\.lock|requirements\.txt|pom\.xml|(buildscript-)?gradle\.lockfile|conan\.lock|mix\.lock|packages\.lock\.json|pdm\.lock|pubspec\.lock|renv\.lock'
+  [ -f "$S/reads" ] && names="$names|$(cat "$S/reads")"
   for a in "$@"; do
-    if [ "$dirs" = 0 ]; then [ "$a" = -- ] && dirs=1; continue; fi
+    if [ "$dirs" = 0 ]; then
+      [ "$a" = -- ] && dirs=1
+      if [ "$before" = --lockfile ]; then
+        f="${a#*:}"
+        [ -z "$ws" ] || case "$f" in /workspace/*) ;; *) echo "not in the container: $f" >&2; exit 127 ;; esac
+        case "$f" in /workspace/*) t="$ws${f#/workspace}" ;; *) t="$f"; f="$PWD/$f" ;; esac
+        [ -f "$t" ] || { echo "no such file: $f" >&2; exit 127; }
+        printf 'Scanned %s file as a %s and found 2 packages\n' "$f" "${a%%:*}" | tee -a "$seen" >&2
+      fi
+      before="$a"
+      continue
+    fi
     case "$a" in
       /workspace*) d="$ws${a#/workspace}" ;;
       *) d="$(cd "$a" && pwd)" ;;
@@ -172,9 +188,13 @@ if [ "$tool" = osv-scanner ]; then
         continue
       fi
       [ -n "$ws" ] && f="/workspace${f#"$ws"}"
-      printf 'Scanned %s file and found 1 package\n' "$f" >&2
-    done < <(find "$d" -type f | grep -E '/(package-lock\.json|go\.mod|(buildscript-)?gradle\.lockfile|conan\.lock|mix\.lock|packages\.lock\.json|pdm\.lock|pubspec\.lock|renv\.lock)$' | sort)
+      printf 'Scanned %s file and found 1 package\n' "$f" | tee -a "$seen" >&2
+    done < <(find "$d" -type f | grep -E "/($names)\$" | sort)
   done
+  if [ ! -s "$seen" ] && [ ! -f "$S/omit" ] && [ "$(cat "$p.rc")" = 0 ] && [ "$dirs" = 1 ]; then
+    echo 'No package sources found, --help for usage information.' >&2
+    exit 128
+  fi
 fi
 if [ "$tool" = gitleaks ]; then
   while [ "$#" -gt 0 ]; do
@@ -395,6 +415,14 @@ _state() { printf '%s\n' "$SOUT" | cut -f2; }
   _set semgrep 0 '{"results":["x"]}';     _adapter semgrep;     _must_fail "semgrep"
   _set gitleaks 1 '["x"]';                _adapter gitleaks;    _must_fail "gitleaks"
   _set checkov 0 '{"results":{"failed_checks":["x"]}}'; _adapter checkov; _must_fail "checkov"
+  local bad rc
+  for bad in '["x"]' '[1]' '[null]' '[[]]' '[{}]' '[{"code":1,"type":"error","message":"m"}]' \
+             '[{"code":"c","type":"error"}]' '[{"code":"c","message":"m"}]' \
+             '[{"code":"c","type":"error","message":"m"},"x"]' "$(_findings_report gitleaks)"; do
+    for rc in 0 2; do
+      _set pa11y-a11y "$rc" "$bad"; _adapter pa11y-a11y; _must_fail "pa11y, exit $rc, report $bad"
+    done
+  done
   _set owasp-dependency-check 0 '{"dependencies":["x"]}'; _adapter owasp-dependency-check; _must_fail "owasp-dependency-check"
 }
 
@@ -727,7 +755,8 @@ _scanned()  { jq -r '.adapters[0].scan.lockfiles_scanned | join(" ")' "$M"; }
 @test "scanner report check: every lock file that the pinned osv-scanner reads is scanned" {
   _no_root_lock
   local n
-  for n in gradle.lockfile buildscript-gradle.lockfile conan.lock mix.lock packages.lock.json pdm.lock pubspec.lock renv.lock; do
+  for n in package-lock.json yarn.lock pnpm-lock.yaml go.mod Cargo.lock Gemfile.lock composer.lock \
+           poetry.lock Pipfile.lock requirements.txt pom.xml gradle.lockfile buildscript-gradle.lockfile conan.lock mix.lock packages.lock.json pdm.lock pubspec.lock renv.lock; do
     rm -rf "${REPO:?}/app"
     _lock "$REPO/app" "$n"
     printf 'app/%s\n' "$n" > "$LIST"
@@ -739,13 +768,181 @@ _scanned()  { jq -r '.adapters[0].scan.lockfiles_scanned | join(" ")' "$M"; }
   done
 }
 
+@test "scanner report check: a lock file with another name is scanned in its known format" {
+  _no_root_lock
+  local n fmt mode
+  while read -r n fmt; do
+    rm -rf "${REPO:?}/my app"
+    _lock "$REPO/my app" "$n"
+    printf 'my app/%s\n' "$n" > "$LIST"
+    for mode in native container; do
+      _set osv-scanner 0 "$(_clean_report osv-scanner)"
+      _adapter osv-scanner "$mode"
+      same "$ARC" 0 "$n, $mode: $AERR"
+      has "$(cat "$ST/osv-scanner.calls")" "$fmt:" "$n, $mode: format"
+    done
+    _set osv-scanner 0 "$(_clean_report osv-scanner)"
+    _collect "as-$n" osv-scanner
+    same "$ERC" 0 "$n: exit code of the evidence run: $EERR"
+    same "$(_expected)" "my app/$n" "$n: expected"
+    same "$(_scanned)" "my app/$n" "$n: scanned"
+  done <<'NAMES'
+npm-shrinkwrap.json package-lock.json
+gems.locked Gemfile.lock
+requirements-dev.txt requirements.txt
+requirements_test.txt requirements.txt
+dev-requirements.txt requirements.txt
+NAMES
+}
+
+_osv_names() { jq -r '.adapters[0].error.detail' "$M"; }
+
+@test "scanner report check: a lock file that osv-scanner does not read makes the evidence incomplete" {
+  _no_root_lock
+  _lock "$REPO/a"
+  local n i=0
+  local names="uv.lock pylock.toml bun.lock bun.lockb deno.lock pixi.lock conda-lock.yml Podfile.lock Package.resolved
+    Cartfile.resolved paket.lock packages.config rebar.lock cabal.project.freeze stack.yaml.lock cpanfile.snapshot
+    luarocks.lock Manifest.toml shard.lock nimble.lock go.sum"
+  printf 'a/package-lock.json\n' > "$LIST"
+  for n in $names; do
+    i=$((i + 1)); _lock "$REPO/d$i" "$n"; printf 'd%s/%s\n' "$i" "$n" >> "$LIST"
+  done
+  _set osv-scanner 0 "$(_clean_report osv-scanner)"
+  _collect unread osv-scanner
+  same "$ERC" 2 "exit code of the evidence run"
+  same "$(jq -r '.complete' "$M")" false "complete"
+  same "$(_scanned)" "a/package-lock.json" "scanned"
+  i=0
+  for n in $names; do
+    i=$((i + 1))
+    has " $(_expected) " " d$i/$n " "expected"
+    has "$EERR" "d$i/$n: osv-scanner does not read" "message for $n"
+  done
+}
+
+@test "scanner report check: a project with only a uv or bun lock file is told the way out, and it works" {
+  _no_root_lock
+  local n export cmd
+  while read -r n export cmd; do
+    rm -rf "${REPO:?}/web"
+    _lock "$REPO/web" "$n"
+    printf 'web/%s\n' "$n" > "$LIST"
+    _set osv-scanner 0 "$(_clean_report osv-scanner)"
+    _collect "alone-$n" osv-scanner
+    same "$ERC" 2 "$n: exit code of the evidence run"
+    has "$(_osv_names)" "web/$n" "$n: reason"
+    has "$EERR" "$export" "$n: file to add"
+    has "$EERR" "$cmd" "$n: command"
+    lacks "$EERR" "provider" "$n: advice that does not help"
+    _status --story "$KEY"
+    same "$(_state)" "failed scan" "$n: status"
+    _lock "$REPO/web" "$export"
+    _collect "out-$n" osv-scanner
+    same "$ERC" 0 "$n with $export: exit code of the evidence run: $EERR"
+    same "$(_scanned)" "web/$export" "$n with $export: scanned"
+    same "$(jq -r '.adapters[0].scan.lockfiles_not_supported | join(" ")' "$M")" "web/$n" "$n: named as not read"
+    _packet "out-$n"
+    has "$PTEXT" "web/$n" "$n: named in the packet"
+  done <<'NAMES'
+uv.lock requirements.txt uv export --format requirements-txt
+bun.lock yarn.lock bun install --yarn
+bun.lockb yarn.lock bun install --yarn
+NAMES
+}
+
+@test "scanner report check: only a full lock file of the same kind stands in for one that is not read" {
+  _no_root_lock
+  local beside
+  for beside in package-lock.json requirements-dev.txt go.mod; do
+    rm -rf "${REPO:?}/web"
+    _lock "$REPO/web" uv.lock; _lock "$REPO/web" "$beside"
+    printf 'web/uv.lock\n' > "$LIST"
+    _set osv-scanner 0 "$(_clean_report osv-scanner)"
+    _collect "beside-$beside" osv-scanner
+    same "$ERC" 2 "uv.lock beside $beside: exit code of the evidence run"
+    has "$(_osv_names)" "web/uv.lock" "uv.lock beside $beside: reason"
+    same "$(_scanned)" "web/$beside" "uv.lock beside $beside: scanned"
+  done
+}
+
+@test "scanner report check: a lock file that is not read by its name does not hide the one above it" {
+  _lock "$REPO/docs" requirements-dev.txt
+  _lock "$REPO/py" uv.lock
+  _touch docs/x.md py/x.py
+  printf 'docs/x.md\n' > "$LIST"
+  _set osv-scanner 0 "$(_clean_report osv-scanner)"
+  _collect above osv-scanner
+  same "$ERC" 0 "exit code of the evidence run: $EERR"
+  same "$(_scanned)" "docs/requirements-dev.txt package-lock.json" "scanned"
+  printf 'py/x.py\n' > "$LIST"
+  _collect above2 osv-scanner
+  same "$ERC" 2 "exit code with uv.lock"
+  same "$(_expected)" "package-lock.json py/uv.lock" "expected with uv.lock"
+}
+
+@test "scanner report check: a newer osv-scanner that reads a uv.lock is taken at its word" {
+  _no_root_lock
+  _lock "$REPO/web" uv.lock
+  echo 'uv\.lock' > "$ST/reads"
+  printf 'web/uv.lock\n' > "$LIST"
+  _set osv-scanner 0 "$(_clean_report osv-scanner)"
+  _collect newer osv-scanner
+  same "$ERC" 0 "exit code of the evidence run: $EERR"
+  same "$(_scanned)" "web/uv.lock" "scanned"
+  _lock "$REPO/web" requirements.txt
+  _collect newer2 osv-scanner
+  same "$(jq -c '.adapters[0].scan.lockfiles_not_supported' "$M")" '[]' "not read"
+}
+
+@test "scanner report check: a lock file without a way out names the switch and what it turns off" {
+  _no_root_lock
+  _lock "$REPO/ios" Podfile.lock
+  printf 'ios/Podfile.lock\n' > "$LIST"
+  _set osv-scanner 0 "$(_clean_report osv-scanner)"
+  _collect pods osv-scanner
+  same "$ERC" 2 "exit code of the evidence run"
+  has "$EERR" "ios/Podfile.lock" "file"
+  has "$EERR" "review.scanner_first_enabled: false turns off every scanner" "switch"
+}
+
+@test "scanner report check: a Flutter project stops only when a story changes the iOS part" {
+  _no_root_lock
+  _lock "$REPO" pubspec.lock; _lock "$REPO/ios" Podfile.lock
+  _touch lib/a.dart ios/Runner/App.swift
+  _set osv-scanner 0 "$(_clean_report osv-scanner)"
+  printf 'lib/a.dart\npubspec.lock\n' > "$LIST"
+  _collect dart osv-scanner
+  same "$ERC" 0 "Dart change: exit code of the evidence run: $EERR"
+  same "$(_scanned)" "pubspec.lock" "Dart change: scanned"
+  printf 'lib/a.dart\nios/Runner/App.swift\n' > "$LIST"
+  _collect ios osv-scanner
+  same "$ERC" 2 "iOS change: exit code of the evidence run"
+  same "$(_scanned)" "pubspec.lock" "iOS change: scanned"
+  has "$(_osv_names)" "not scanned: ios/Podfile.lock" "iOS change: reason"
+}
+
+@test "scanner report check: a project's own older adapter that says passed without a report is refused" {
+  local own="$W/.gaia/custom/adapters/osv-scanner"
+  mkdir -p "$own"
+  cp "$AD/osv-scanner/adapter.json" "$own/adapter.json"
+  { printf '#!/usr/bin/env bash\nwhile [ "$#" -gt 0 ]; do [ "$1" = --output ] && out="$2"; shift; done\n'
+    printf "printf '%%s\\n' '%s' > \"\$out\"\n" "$OLD_CRASH"; } > "$own/run.sh"
+  chmod +x "$own/run.sh"
+  _collect own osv-scanner
+  same "$(jq -r '.status' "$STORY/scanner-evidence/own/osv-scanner.json")" passed "the older adapter ran"
+  same "$ERC" 2 "exit code of the evidence run"
+  same "$(jq -r '.complete' "$M")" false "complete"
+  same "$(jq -r '.adapters[0].failure_kind' "$M")" no_valid_report "failure kind"
+}
+
 @test "scanner report check: a story without a lock file is still skipped" {
   _no_root_lock
   _set osv-scanner 0
   _collect nolock osv-scanner
   same "$ERC" 0 "exit code of the evidence run: $EERR"
   same "$(jq -r '.adapters[0].state' "$M")" not_applicable "state"
-  same "$(jq -r '.adapters[0].skip_reason' "$M")" "no lockfiles found" "reason"
+  same "$(jq -r '.adapters[0].skip_reason' "$M")" "no known lock file found" "reason"
   [ ! -f "$ST/osv-scanner.calls" ] || oops "the tool was started"
 }
 
@@ -1015,7 +1212,7 @@ E999-S8${TAB}failed scan" "list"
   _collect part semgrep osv-scanner
   _status --story "$KEY"
   same "$(_state)" "scanned" "state"
-  has "$(printf '%s\n' "$SOUT" | cut -f3)" "osv-scanner skipped: no lockfiles found" "detail"
+  has "$(printf '%s\n' "$SOUT" | cut -f3)" "osv-scanner skipped: no known lock file found" "detail"
 }
 
 @test "scanner evidence status: the newest round counts, or the one asked for" {
