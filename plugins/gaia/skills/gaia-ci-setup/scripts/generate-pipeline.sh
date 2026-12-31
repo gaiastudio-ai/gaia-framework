@@ -644,9 +644,9 @@ _check_jq() {
 
 # ---------------------------------------------------------------------------
 # jq program that builds the data model and renders ci-setup.md.
-# Input: { workflows: [{file,rel,data,error?}...],
+# Input: { workflows: [{file,rel,data,error?,unread?}...], unread says why,
 #           required_checks: [{branch,state,names,workflows,apps}...],
-#           promo_chain: [...], wf_list: "..." }
+#           promo_chain: [...], folders: ["<path>"...] }
 # Output: the full markdown document as a string.
 # ---------------------------------------------------------------------------
 # shellcheck disable=SC2016
@@ -799,10 +799,12 @@ def subst_matrix($combo; $unset):
   gsub("(?<all>\\$\\{\\{\\s*matrix(\\.(?<a>[A-Za-z_][A-Za-z0-9_-]*)|\\[\\s*'(?<b>[^']*)'\\s*\\])\\s*\\}\\})";
     $values[.a // .b | ascii_downcase] // $unset // .all);
 
-# Texts that are evaluated as expressions: every ${{ }} and every "if".
+# Texts of a workflow that are evaluated as expressions: every ${{ }}, and the
+# "if" of a job or a step.  Any other key called "if" is an input, a variable or
+# a matrix key.
 def expressions:
   [.. | strings | scan(expr_re)] +
-  [.. | objects | select(has("if")) | .["if"] | select(type == "string")];
+  [.jobs[] | objects | .["if"], (.steps | arrays | .[] | objects | .["if"]) | strings];
 
 # Every use of the secrets context, as {name}; the name is null when it is not in
 # the file, such as secrets[matrix.name] or toJSON(secrets).  Spaces and quoted
@@ -1018,7 +1020,7 @@ def job_checks($name; $runner; $matrix; $combos; $caller):
 def process_workflow($rcs):
   if .error then
     { file, rel, name: .file,
-      triggers: "unknown (parse error)",
+      triggers: ("unknown (" + .error + ")"),
       jobs: [], secrets: [], error: .error }
   elif .data == null or (.data | type) != "object" or (.data.jobs | type) != "object" then
     { file, rel,
@@ -1299,7 +1301,9 @@ def promo_section($pc):
 [.required_checks[] |
  .by_key = (reduce .names[] as $n ({}; .[$n | key] += [$n]))] as $rcs |
 .promo_chain as $pc |
-.wf_list as $wl |
+([.workflows[] | select(.unread == null) | .rel | esc]) as $files_read |
+([.workflows[] | select(.unread != null) | (.rel | esc) + " (" + .unread + ")"] +
+ [.folders[] | esc + " (a folder)"]) as $files_not_read |
 
 [.workflows[] | process_workflow($rcs)] as $read |
 # Every caller is known when every file was read and every job that calls a
@@ -1437,7 +1441,9 @@ promo_section($pc) + "\n\n" +
 "Monitoring: unknown.\nFailure alerts: unknown.\nStatus badge: unknown.\n\n" +
 "## Pipeline Config\n\n" +
 "Documentation-only mode -- no pipeline files were generated or modified.\n" +
-"Workflow files read: " + ($wl | esc) + ".\n"
+"Workflow files read: " + (if $files_read == [] then "none" else $files_read | join(", ") end) + ".\n" +
+(if $files_not_read == [] then ""
+ else "Workflow files not read: " + ($files_not_read | join(", ")) + ".\n" end)
 JQEOF
 
 # ---------------------------------------------------------------------------
@@ -1648,16 +1654,27 @@ _docs_only_generate() {
     esac
   done
 
-  # Collect workflow files into an array before creating any directories.
-  local _wf_files=() _wf_count=0
-  local _pf
-  for _pf in "$_wf_dir"/*.yml "$_wf_dir"/*.yaml; do
-    [ -f "$_pf" ] || continue
+  # Collect the workflow files into arrays before creating any directories.
+  # A folder is no workflow file; it is only named.
+  if [ ! -r "$_wf_dir" ] || [ ! -x "$_wf_dir" ]; then
+    _die "$_wf_dir cannot be read" 1
+  fi
+  # shellcheck source=../../../scripts/lib/workflow-files.sh disable=SC1091
+  . "$_ENGINE_SCRIPTS_DIR/lib/workflow-files.sh"
+  local _wf_files=() _wf_kinds=() _wf_count=0 _folders="[]" _folder_names=""
+  local _kind _pf
+  while IFS= read -r -d '' _kind && IFS= read -r -d '' _pf; do
+    if [ "$_kind" = "folder" ]; then
+      _folder_names="$_folder_names; ${_pf##*/} ($(gaia_workflow_kind_text folder))"
+      _folders="$(printf '%s' "$_folders" | jq -c --arg r ".github/workflows/${_pf##*/}" '. + [$r]')"
+      continue
+    fi
     _wf_files[_wf_count]="$_pf"
+    _wf_kinds[_wf_count]="$_kind"
     _wf_count=$((_wf_count + 1))
-  done
+  done < <(gaia_workflow_files "$_wf_dir")
   if [ "$_wf_count" -eq 0 ]; then
-    _die "no workflow files found in $_wf_dir" 1
+    _die "no workflow files found in $_wf_dir$_folder_names" 1
   fi
 
   # Artifact folder and temp files (created only after all pre-checks).
@@ -1672,12 +1689,18 @@ _docs_only_generate() {
   trap 'rm -f "${_DOCS_TMP:-}" "${_DOCS_JSONL:-}" 2>/dev/null; trap - HUP;  kill -HUP  $$' HUP
 
   # Convert each workflow to JSON (single walk).
-  local _wf_list="" _f
+  local _f _n=0
   for _f in "${_wf_files[@]}"; do
-    local _wf_base _wf_rel
+    local _wf_base _wf_rel _why
     _wf_base="${_f##*/}"
     _wf_rel=".github/workflows/$_wf_base"
-    _wf_list="${_wf_list:+${_wf_list}, }${_wf_rel}"
+    _why="$(gaia_workflow_kind_text "${_wf_kinds[$_n]}")"
+    _n=$((_n + 1))
+    if [ -n "$_why" ]; then
+      jq -c -n --arg f "$_wf_base" --arg r "$_wf_rel" --arg w "$_why" \
+        '{file:$f,rel:$r,data:null,error:("not read: " + $w),unread:$w}' >> "$_DOCS_JSONL"
+      continue
+    fi
     # Read twice: once as it is, once with every number as the text in the file.
     local _d _raw _line=""
     if _d="$(yq -o=json '.' "$_f" 2>/dev/null)" &&
@@ -1690,7 +1713,7 @@ _docs_only_generate() {
       printf '%s\n' "$_line" >> "$_DOCS_JSONL"
     else
       jq -c -n --arg f "$_wf_base" --arg r "$_wf_rel" \
-        '{file:$f,rel:$r,data:null,error:"parse error"}' >> "$_DOCS_JSONL"
+        '{file:$f,rel:$r,data:null,error:"parse error",unread:"parse error"}' >> "$_DOCS_JSONL"
     fi
   done
 
@@ -1702,8 +1725,8 @@ _docs_only_generate() {
   fi
 
   # Run the jq program
-  jq -s --argjson rc "$_rc_json" --argjson pc "$_pc_json" --arg wl "$_wf_list" \
-    '{workflows:.,required_checks:$rc,promo_chain:$pc,wf_list:$wl}' \
+  jq -s --argjson rc "$_rc_json" --argjson pc "$_pc_json" --argjson fo "$_folders" \
+    '{workflows:.,required_checks:$rc,promo_chain:$pc,folders:$fo}' \
     "$_DOCS_JSONL" | jq -r "$_JQ_DOCS_ONLY" > "$_DOCS_TMP"
 
   # Fix permissions to follow umask (mktemp creates 0600).

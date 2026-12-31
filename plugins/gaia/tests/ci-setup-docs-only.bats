@@ -5083,3 +5083,235 @@ YAMLEOF
   if grep -qF 'afile' "$(_art)"; then return 1; fi
   grep -qF 'supplied for 2 branch(es)' "$(_art)"
 }
+
+# ===========================================================================
+# Every workflow file is read, or named as not read
+# ===========================================================================
+
+# _wf_job JOB [NAME] -- a workflow with one job that runs for a pull request.
+_wf_job() {
+  printf 'on: pull_request\njobs:\n  %s: {name: %s, runs-on: x, steps: []}\n' "$1" "${2:-$1}"
+}
+
+# _row TEXT -- the document has exactly this line.
+_row() {
+  grep -qxF -- "$1" "$(_art)" || { printf 'missing: %s\n' "$1" >&2; cat "$(_art)" >&2; return 1; }
+}
+
+# _not_read PATH REASON -- a file is named as not read, everywhere, and makes
+# the required check "gone" unknown.  "ci.yml" is read all the same.
+_not_read() {
+  _row "| ${1##*/} | $1 | unknown (not read: $2) | 0 |"
+  _row "| (unknown) | $1 (file could not be read) |"
+  _row "Workflow files read: .github/workflows/ci.yml."
+  _row "Workflow files not read: $1 ($2)."
+  _listed gone "unknown (a workflow file could not be read)"
+  _expect ok "blocking (main)"
+}
+
+@test "files: a name that starts with a dot is read like any other" {
+  _plant_workflow ".ci.yml" "$(cat <<'YAMLEOF'
+on: pull_request
+jobs:
+  test: {uses: ./.github/workflows/tests.yml}
+  build:
+    runs-on: x
+    environment: prod
+    steps: [{run: "echo ${{ secrets.DEPLOY_KEY }}"}]
+YAMLEOF
+)"
+  _plant_workflow "tests.yml" "$(printf 'on: workflow_call\njobs:\n  unit: {runs-on: x, steps: []}\n')"
+  _plant_workflow "..two.yaml" "$(_wf_job two)"
+  _document 'test / unit' 'build' 'two'
+  _expect unit "blocking (main)"
+  _expect build "blocking (main)"
+  _expect two "blocking (main)"
+  [ -z "$(_unmatched "$(_art)")" ]
+  _row '| DEPLOY_KEY | .github/workflows/.ci.yml |'
+  _row '| build | prod | .github/workflows/.ci.yml |'
+  if grep -q 'files not read' "$(_art)"; then return 1; fi
+}
+
+@test "files: a called workflow whose name starts with a dot is read" {
+  _plant_workflow "ci.yml" "$(printf 'on: pull_request\njobs:\n  test: {uses: ./.github/workflows/.unit.yml}\n')"
+  _plant_workflow ".unit.yml" "$(cat <<'YAMLEOF'
+on: workflow_call
+jobs:
+  unit: {runs-on: x, steps: [{run: "echo ${{ secrets.INNER }}"}]}
+YAMLEOF
+)"
+  _document 'test / unit'
+  _expect test "blocking (main)"
+  _expect unit "blocking (main)"
+  _row '| INNER | .github/workflows/.unit.yml |'
+}
+
+@test "files: a dot file alone is enough for a document" {
+  _plant_workflow ".ci.yml" "$(_wf_job only)"
+  _document 'only'
+  _expect only "blocking (main)"
+}
+
+@test "files: names with a space or a line break are read" {
+  _plant_workflow "my ci.yml" "$(_wf_job a)"
+  _plant_workflow "$(printf 'b\n.x.yaml')" "$(_wf_job b)"
+  _plant_workflow "$(printf '.c\nd.yml')" "$(_wf_job c)"
+  _document 'a' 'b' 'c'
+  _expect a "blocking (main)"
+  _expect b "blocking (main)"
+  _expect c "blocking (main)"
+  [ -z "$(_unmatched "$(_art)")" ]
+}
+
+@test "files: an extension with capital letters is named as not read" {
+  local _n
+  for _n in CI.YML b.Yaml .c.YAML; do
+    rm -rf "$SCRATCH_REPO/.github/workflows"
+    _plant_workflow "ci.yml" "$(_wf_job ok)"
+    _plant_workflow "$_n" "$(_wf_job gone)"
+    _document 'ok' 'gone'
+    _not_read ".github/workflows/$_n" "extension not in lower case"
+  done
+}
+
+@test "files: a link is named as not read, with and without its target" {
+  _plant_workflow "ci.yml" "$(_wf_job ok)"
+  _wf_job gone > "$TEST_TMP/outside.yml"
+  ln -s "$TEST_TMP/outside.yml" "$SCRATCH_REPO/.github/workflows/l.yml"
+  _document 'ok' 'gone'
+  _not_read ".github/workflows/l.yml" "a link"
+  rm "$TEST_TMP/outside.yml"
+  _document 'ok' 'gone'
+  _not_read ".github/workflows/l.yml" "a link"
+}
+
+@test "files: a file that cannot be read is named" {
+  _plant_workflow "ci.yml" "$(_wf_job ok)"
+  _plant_workflow "p.yml" "$(_wf_job gone)"
+  chmod 000 "$SCRATCH_REPO/.github/workflows/p.yml"
+  _document 'ok' 'gone'
+  if [ "$(id -u)" -eq 0 ]; then
+    # root reads every file.
+    _expect gone "blocking (main)"
+  else
+    _not_read ".github/workflows/p.yml" "no permission to read it"
+  fi
+}
+
+@test "files: a pipe is named and never opened" {
+  _plant_workflow "ci.yml" "$(_wf_job ok)"
+  local _f="$SCRATCH_REPO/.github/workflows/f.yml" _writer
+  mkfifo "$_f"
+  # Whoever opens the pipe gets an empty text instead of waiting for ever.
+  ( while : > "$_f"; do :; done ) 3>&- &
+  _writer=$!
+  _document 'ok' 'gone'
+  kill "$_writer"
+  _not_read ".github/workflows/f.yml" "not a regular file"
+}
+
+@test "files: a file that is not valid YAML is among those not read" {
+  _plant_workflow "ci.yml" "$(_wf_job ok)"
+  _plant_workflow "bad.yml" "jobs: [unclosed"
+  _document 'ok'
+  _row "Workflow files read: .github/workflows/ci.yml."
+  _row "Workflow files not read: .github/workflows/bad.yml (parse error)."
+}
+
+@test "files: a folder with the name of a workflow is named and changes nothing else" {
+  _plant_workflow "ci.yml" "$(_wf_job ok)"
+  mkdir "$SCRATCH_REPO/.github/workflows/d.yml"
+  _document 'ok' 'gone'
+  _row "Workflow files not read: .github/workflows/d.yml (a folder)."
+  _listed gone "no matching job"
+  if grep -qF 'd.yml (file could not be read)' "$(_art)"; then return 1; fi
+}
+
+@test "files: only a folder is no workflow file, and the refusal names it" {
+  mkdir "$SCRATCH_REPO/.github/workflows/d.yml"
+  printf 'x\n' > "$SCRATCH_REPO/.github/workflows/README.md"
+  run _run_gen --docs-only --project-root "$SCRATCH_ROOT" --repo-root "$SCRATCH_REPO"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"no workflow files found in $SCRATCH_REPO/.github/workflows"*"d.yml (a folder)"* ]]
+  [ ! -e "$(_art)" ]
+}
+
+@test "files: a workflow folder that cannot be read is no empty folder" {
+  local _d="$SCRATCH_REPO/.github/workflows" _mode
+  _plant_workflow "ci.yml" "$(_wf_job ok)"
+  # Without r the names are hidden, without x the files.
+  for _mode in 300 600; do
+    chmod "$_mode" "$_d"
+    run _run_gen --docs-only --project-root "$SCRATCH_ROOT" --repo-root "$SCRATCH_REPO"
+    chmod 700 "$_d"
+    # root reads every folder.
+    [ "$(id -u)" -ne 0 ] || { [ "$status" -eq 0 ]; continue; }
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"$_d cannot be read"* ]]
+    [ ! -e "$(_art)" ]
+  done
+}
+
+@test "files: only a file that is not read still gives a document" {
+  _plant_workflow "CI.YML" "$(_wf_job a)"
+  _document 'a'
+  _row "Workflow files read: none."
+  _listed a "unknown (a workflow file could not be read)"
+}
+
+@test "files: shell settings of the caller hide no file and list none twice" {
+  _plant_workflow ".a.yml" "$(_wf_job a)"
+  _plant_workflow "b.yml" "$(_wf_job b)"
+  _plant_workflow "C.YML" "$(_wf_job c)"
+  printf 'a\nb\n' > "$TEST_TMP/names"
+  run env BASHOPTS=dotglob:nocasematch:failglob "$GENERATOR" --docs-only \
+    --project-root "$SCRATCH_ROOT" --repo-root "$SCRATCH_REPO" --required-checks "main=$TEST_TMP/names"
+  [ "$status" -eq 0 ]
+  _row "Workflow files read: .github/workflows/.a.yml, .github/workflows/b.yml."
+  _row "Workflow files not read: .github/workflows/C.YML (extension not in lower case)."
+}
+
+@test "files: the shared list gives the kind of every entry" {
+  local _d="$SCRATCH_REPO/.github/workflows" _k _p _got=""
+  _plant_workflow "a.yml" ""
+  _plant_workflow "B.YML" ""
+  _plant_workflow "notes.txt" ""
+  _plant_workflow "a.yml.bak" ""
+  mkdir "$_d/c.yaml"
+  ln -s nowhere "$_d/d.yml"
+  # shellcheck disable=SC1091
+  . "$BATS_TEST_DIRNAME/../scripts/lib/workflow-files.sh"
+  # A setting of the calling shell does not hide a file.
+  local GLOBIGNORE="$_d/a.yml"
+  while IFS= read -r -d '' _k && IFS= read -r -d '' _p; do
+    _got="$_got$_k:${_p##*/} "
+  done < <(gaia_workflow_files "$_d")
+  [ "$_got" = "capitals:B.YML file:a.yml folder:c.yaml link:d.yml " ]
+}
+
+@test "secrets: a key called if that is no condition gives none" {
+  _plant_workflow "a.yml" "$(cat <<'YAMLEOF'
+on:
+  pull_request:
+  workflow_dispatch: {inputs: {if: {description: secrets.INPUT}}}
+env: {if: secrets.TOP_ENV}
+jobs:
+  if:
+    if: secrets.JOB_IF != ''
+    runs-on: x
+    env: {if: secrets.JOB_ENV}
+    strategy: {matrix: {if: [secrets.IN_LIST], include: [{if: secrets.IN_MATRIX}]}}
+    steps:
+      - if: secrets.STEP_IF != ''
+        uses: some/action@v1
+        with: {if: secrets.WITH}
+        env: {if: "${{ secrets.EXPRESSION }}"}
+  call:
+    if: ${{ secrets.CALL_IF != '' }}
+    uses: ./.github/workflows/b.yml
+    with: {if: secrets.CALL_WITH}
+YAMLEOF
+)"
+  _document 'x'
+  [ "$(_secrets)" = "CALL_IF EXPRESSION JOB_IF STEP_IF " ]
+}

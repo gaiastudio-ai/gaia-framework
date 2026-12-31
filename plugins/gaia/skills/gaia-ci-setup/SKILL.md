@@ -84,7 +84,9 @@ When the checkout is a subdirectory of a non-git project root, `--project-root` 
 
 ### What it does
 
-1. Reads every `.yml` / `.yaml` file under `<repo-root>/.github/workflows/` using yq (mikefarah v4) and jq.
+1. Reads every `.yml` / `.yaml` file in `<repo-root>/.github/workflows/` using yq (mikefarah v4) and jq, also those whose name starts with a dot: GitHub runs them too.
+   - What is not read is named with the reason under "Workflow files not read": a link, an extension with capital letters such as `.YML`, a file without read permission or that is not a regular file, and a file that is not valid YAML. Whether GitHub runs the first two is not known. Such a file counts as unknown: a required check without a matching job may be in it.
+   - A folder with such a name is named there too, but it changes no status.
 2. Extracts job names, check names (with static matrix expansion), triggers, runners, timeouts, secret references (by name only), and environment declarations.
 3. Classifies each job as blocking, non-blocking, or unknown per branch based on the required-checks input.
    - Blocking is written only when a required check has exactly a name that the job reports, in a workflow that can run for a pull request to that branch.
@@ -291,7 +293,7 @@ The CI config-resolution precedence is: `GAIA_CONFIG` → `.gaia/ci-config.yaml`
 
 ### Step 1 -- Detect CI Platform
 
-- Scan for existing CI config files in the project: `.github/workflows/`, `.gitlab-ci.yml`, `Jenkinsfile`, `.circleci/config.yml`.
+- Scan for existing CI config files in the project: `.github/workflows/` (also files whose name starts with a dot), `.gitlab-ci.yml`, `Jenkinsfile`, `.circleci/config.yml`.
 - If existing config found: warn the user and present options -- merge with existing, overwrite, or abort (AC-EC1).
 - If no config found: note that no existing CI platform was detected.
 - Ask which CI platform to use: GitHub Actions, GitLab CI, Jenkins, CircleCI, or other.
@@ -499,12 +501,12 @@ steps_after_gaia:
 
 The `gaia_auto_rename_migration` helper at `${CLAUDE_PLUGIN_ROOT}/scripts/lib/auto-rename-migration.sh` is **decision-driven** — it consumes a per-file decision from the env-var `GAIA_MIGRATE_DECISION_{basename_with_underscores}` (e.g., `GAIA_MIGRATE_DECISION_ci_yml=y`). The production caller (the LLM running `/gaia-config-ci --regenerate`) is responsible for the interactive orchestration:
 
-1. **Pre-flight enumerate.** Source the helper and call `gaia_auto_rename_migration` with no decisions set — it will list candidates and (default-to-skip) write `.gaia/memory/.config-stale` for each. Read the list of candidates from `.github/workflows/*.yml` filtered through `gaia_ci_classify == unprefixed`.
+1. **Pre-flight enumerate.** Source the helper and call `gaia_auto_rename_migration` with no decisions set — it will list candidates and (default-to-skip) write `.gaia/memory/.config-stale` for each. Read the candidates from its messages (`deferred migration for <file>`), not from a listing with `*.yml`, which leaves out names that start with a dot. Tell the user about every file it reports as `not renamed`: `.yaml` files, links and other files the migration leaves alone.
 2. **Per-file `AskUserQuestion`.** For EACH candidate, dispatch `AskUserQuestion` with the canonical three options:
    - **`y` — gaia-rename + overlays** — managed by GAIA; you keep custom logic via overlay stubs.
    - **`n` — user-rename** — file is yours; GAIA will never modify it again.
    - **`s` — skip-all** — defer the decision; `.gaia/memory/.config-stale` is written and `/gaia-help` will surface the deferred migration.
-3. **Set decision env-var + re-invoke.** Export `GAIA_MIGRATE_DECISION_{basename_with_underscores}=<choice>` for each resolved decision, then re-invoke `gaia_auto_rename_migration` to execute the renames + backups.
+3. **Set decision env-var + re-invoke.** Export `GAIA_MIGRATE_DECISION_{basename_with_underscores}=<choice>` for each resolved decision (every character except letters, digits and `_` becomes `_`: `.my ci.yml` gives `_my_ci_yml`), then re-invoke `gaia_auto_rename_migration` to execute the renames + backups.
 4. **Y-branch regen step.** AFTER the helper renames a file to `gaia-{base}.yml`, the orchestrator MUST re-enter Sub-flow C for that file: generate the canonical body (Sub-flow C step 1), stitch overlays (step 2), apply `template_overrides` (step 4), prepend header (step 5). The helper itself does NOT regenerate the body — it only renames + scaffolds the empty overlay stubs.
 
 ### Three branches (helper-level behavior)
