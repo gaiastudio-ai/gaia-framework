@@ -7,6 +7,7 @@
 #   - extract_frontmatter
 #   - fm_value
 #   - fm_nested_value
+#   - _p2_yaml_problem
 #   - _p2_read_lists
 #   - sha256_of
 #   - normalize_path
@@ -42,7 +43,7 @@ _load_phase2_functions() {
   # Extract function definitions by matching "name() {" at column 0.
   # Uses a brace-depth counter to handle nested braces correctly.
   eval "$(awk '
-    /^(extract_frontmatter|fm_value|fm_nested_value|_p2_read_lists|sha256_of|normalize_path)\(\)/ {
+    /^(extract_frontmatter|fm_value|fm_nested_value|_p2_yaml_problem|_p2_read_lists|sha256_of|normalize_path)\(\)/ {
       printing = 1
       depth = 0
     }
@@ -145,18 +146,21 @@ phase: "approved"'
 }
 
 # ---------------------------------------------------------------------------
-# _p2_read_lists
+# _p2_read_lists (with _p2_yaml_problem)
 # ---------------------------------------------------------------------------
+
+# Helper: the lists of a plan file, as phase 2 reads them.
+_lists_of() { _p2_read_lists "$(extract_frontmatter "$1")"; }
 
 @test "_p2_read_lists: gives the same lists for one line and for a block list" {
   _load_phase2_functions
   local f="$TEST_TMP/plan.md" want='{"analyzed_sources":[{"path":"a, b.sh","sha256":"ab1"}],"proposed_tests":[{"test_file":"x[1].bats"},{"test_file":"y.bats"}]}'
   printf '%s\n' '---' 'analyzed_sources: [{"path":"a, b.sh","sha256":"ab1"}]' \
     'proposed_tests: [{"test_file":"x[1].bats"},{"test_file":"y.bats"}]' '---' > "$f"
-  [ "$(_p2_read_lists "$f")" = "$want" ]
+  [ "$(_lists_of "$f")" = "$want" ]
   printf '%s\n' '---' 'proposed_tests:' '- test_file: x[1].bats # first' "- 'test_file': y.bats" \
     'analyzed_sources:' '  - path: "a, b.sh"' '    sha256: ab1' '---' '- test_file: body.bats' > "$f"
-  [ "$(_p2_read_lists "$f")" = "$want" ]
+  [ "$(_lists_of "$f")" = "$want" ]
 }
 
 @test "_p2_read_lists: a missing or empty list is an empty list" {
@@ -164,8 +168,70 @@ phase: "approved"'
   local f="$TEST_TMP/plan.md" want='{"analyzed_sources":[],"proposed_tests":[]}' text
   for text in 'other: 1' 'proposed_tests: []' $'proposed_tests:\nanalyzed_sources: ~'; do
     printf -- '---\n%s\n---\n' "$text" > "$f"
-    [ "$(_p2_read_lists "$f")" = "$want" ]
+    [ "$(_lists_of "$f")" = "$want" ]
   done
+}
+
+@test "_p2_read_lists: a tag or an alias at any place stops, an anchor changes nothing" {
+  _load_phase2_functions
+  die() { printf 'HALT: %s\n' "$*" >&2; exit 1; }
+  local f="$TEST_TMP/plan.md" mark place text n=0
+  local want='{"analyzed_sources":[{"path":"s","sha256":"1a"}],"proposed_tests":[{"test_file":"a"},{"test_file":"b"}]}'
+  # The places: name of a list, list, entry, field name, value; another key and value.
+  local plan='@1@proposed_tests: @2@[@3@{@4@test_file: @5@a}, {test_file: b}]
+@6@analyzed_sources: @7@[@8@{@9@path: @10@s, sha256: "1a"}]
+@11@other: @12@text'
+  for mark in '&m' '!x' '!' '!!null' '!!str' '!!map' '!!seq' '!<tag:yaml.org,2002:null>' '*q'; do
+    for place in 1 2 3 4 5 6 7 8 9 10 11 12; do
+      n=$((n + 1))
+      text="${plan%%@"$place"@*}$mark ${plan#*@"$place"@}"
+      text="$(printf '%s\n' "$text" | sed -e 's/@[0-9]*@//g')"
+      if [ "$mark" = '*q' ]; then
+        # An alias stands for the whole key or value.
+        text="$(printf '%s\n' "$text" | sed -E 's/\*q (\[.*\]|\{[^}]*\}|[a-z_]+)/*q /')"
+        text=$'store: &q x\n'"$text"
+      fi
+      printf -- '---\n%s\n---\n' "$text" > "$f"
+      run _lists_of "$f"
+      if [ "$mark" = '&m' ]; then
+        [ "$output" = "$want" ] || { echo "$mark at $place: $output"; echo "$text"; return 1; }
+      else
+        [ "$status" -eq 1 ] || { echo "$mark at $place: read"; echo "$text"; return 1; }
+        [[ "$output" == *"has a YAML tag"* || "$output" == *"uses a YAML alias"* ]] \
+          || { echo "$mark at $place: $output"; echo "$text"; return 1; }
+      fi
+    done
+  done
+  [ "$n" -eq 108 ]
+}
+
+@test "_p2_read_lists: a merge key or a key twice stops at any depth and in any order" {
+  _load_phase2_functions
+  die() { printf 'HALT: %s\n' "$*" >&2; exit 1; }
+  local f="$TEST_TMP/plan.md" want text n=0
+  while IFS='|' read -r want text; do
+    n=$((n + 1))
+    printf -- '---\n%b\n---\n' "$text" > "$f"
+    run _lists_of "$f"
+    [ "$status" -eq 1 ] || { echo "read: $text"; return 1; }
+    [[ "$output" == *"$want"* ]] || { echo "$text: $output"; return 1; }
+  done <<'FORMS'
+<< is a YAML merge key|<<: {proposed_tests: []}\nproposed_tests: [{test_file: a}]
+<< is a YAML merge key|proposed_tests: [{test_file: a}]\n<<: [{proposed_tests: []}, {x: 1}]
+<< is a YAML merge key|b: &b {proposed_tests: []}\nproposed_tests: [{test_file: a}]\n<<: *b
+[0].<< is a YAML merge key|proposed_tests: [{<<: {test_file: b}, test_file: a}]
+other[0].<< is a YAML merge key|other: [{<<: {a: 1}}]
+proposed_tests[0].cases[1].n is there twice|proposed_tests: [{test_file: a, cases: [1, {n: 1, "n": 2}]}]
+analyzed_sources[0].path is there twice|analyzed_sources: [{path: a, sha256: "1", 'path': b}]
+proposed_tests is there twice|proposed_tests: [{test_file: a}]\nx: 1\nproposed_tests: []
+a list or a map|? [proposed_tests]\n: [{test_file: a}]
+a list or a map|? {proposed_tests: [{test_file: a}]}\n: 1
+is empty|proposed_tests:\n: - test_file: a
+a list or a map|other: {? {a: 1} : 2}
+is not a map|- proposed_tests: [{test_file: a}]
+sha256 is not a text|analyzed_sources: [{path: a, sha256: 12}]
+FORMS
+  [ "$n" -eq 14 ]
 }
 
 # ---------------------------------------------------------------------------
