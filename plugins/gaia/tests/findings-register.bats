@@ -168,7 +168,7 @@ _write_legacy_story() {
   [ "$status" -eq 0 ]
 
   run "$SCRIPT" set-disposition --story $_FK --id RF-1 \
-    --disposition resolved
+    --disposition resolved --reason "fixed"
   [ "$status" -eq 0 ]
 
   # Re-add with same dedup key from a new gate
@@ -342,6 +342,157 @@ _write_legacy_story() {
   local owner
   owner="$(yq '.entries[0].owner' "$reg")"
   [ "$owner" = "code-review" ]
+}
+
+# ---------------------------------------------------------------------------
+# A finding is resolved only with a reason
+# ---------------------------------------------------------------------------
+
+_one_finding() {
+  # One blocking finding of two gates; sets REG and SUM (its checksum).
+  local g
+  for g in code-review qa-tests; do
+    "$SCRIPT" add --story "$_FK" --defect "blocker" --type bug --severity high \
+      --gate "$g" --dedup-key "a.sh:1:blocker"
+  done
+  REG="$("$REPORT_PATH" --key "$_FK" --type findings-register)"
+  SUM="$(cksum < "$REG")"
+}
+
+_resolve() { run "$SCRIPT" set-disposition --story "$_FK" --id RF-1 --disposition resolved "$@"; }
+
+_refused() {
+  # _refused <what> <part of the message>: exit 1, register unchanged.
+  [ "$status" -eq 1 ] || { echo "$1: exit $status: $output" >&2; return 1; }
+  grep -qF -- "$2" <<<"$output" || { echo "$1: message: $output" >&2; return 1; }
+  [ "$(cksum < "$REG")" = "$SUM" ] || { echo "$1: the register changed" >&2; return 1; }
+  [ -z "$(find "$(dirname "$REG")" -name '*.tmp.*')" ] || { echo "$1: temporary file left" >&2; return 1; }
+}
+
+@test "resolving a finding is refused without a usable reason and leaves the register unchanged" {
+  _one_finding
+  _resolve;                              _refused "no reason" "requires --reason"
+  _resolve --reason;                     _refused "option without a value" "--reason requires a value"
+  _resolve --reason "";                  _refused "empty" "requires --reason"
+  _resolve --reason "   ";               _refused "blank" "requires --reason"
+  _resolve --reason "$(printf '\302\240')"; _refused "only a no-break space" "requires --reason"
+  _resolve --reason $'one\ntwo';         _refused "two lines" "single line"
+  _resolve --reason $'one\rtwo';         _refused "carriage return" "single line"
+  _resolve --reason $'\033[31mred';      _refused "escape code" "single line"
+  _resolve --reason "$(printf '%0501d' 0)"; _refused "too long" "at most 500 characters"
+}
+
+@test "a reason of 500 characters is accepted, also when the letters need two bytes" {
+  local long
+  long="$(printf '%0500d' 0 | sed 's/0/é/g')"
+  _one_finding
+  _resolve --reason "$long"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ "$(yq '.entries[0].resolution.reason' "$REG")" = "$long" ]
+}
+
+@test "a resolved finding keeps its reason, date and gates, word for word" {
+  local reason='fixed: "a" & '"'b'"' # \n $(date) `id` {x: [1]} *y é | 100%'
+  _one_finding
+  _resolve --reason "$reason"
+  [ "$status" -eq 0 ]
+  [ "$(yq '.entries[0].disposition' "$REG")" = resolved ]
+  [ "$(yq '.entries[0].resolution.reason' "$REG")" = "$reason" ]
+  [ "$(yq '.entries[0].resolution.gates | join(",")' "$REG")" = "code-review,qa-tests" ]
+  grep -qE '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$' <<<"$(yq '.entries[0].resolution.at' "$REG")"
+  [ "$(yq '.entries[0].history[-1].action' "$REG")" = resolved ]
+  [ "$(yq '.entries[0].history[-1].note' "$REG")" = "$reason" ]
+}
+
+@test "a reason that looks like a number or a boolean stays text" {
+  local r
+  _one_finding
+  for r in 42 true null; do
+    _resolve --reason "$r"
+    [ "$status" -eq 0 ]
+    [ "$(yq '.entries[0].resolution.reason | type' "$REG")" = '!!str' ] || { echo "$r" >&2; return 1; }
+  done
+}
+
+@test "a reason is refused for the other dispositions, which work as before" {
+  _one_finding
+  run "$SCRIPT" set-disposition --story "$_FK" --id RF-1 --disposition open --reason "x"
+  _refused "open" "--reason goes with"
+  run "$SCRIPT" set-disposition --story "$_FK" --id RF-1 --disposition open
+  [ "$status" -eq 0 ]
+  "$SCRIPT" resolve-severity --story "$_FK" --id RF-1 --severity low --blocking false --rationale "minor"
+  run "$SCRIPT" set-disposition --story "$_FK" --id RF-1 --disposition triage --owner qa --priority P2
+  [ "$status" -eq 0 ]
+  [ "$(yq '.entries[0].disposition' "$REG")" = triage ]
+  [ "$(yq '.entries[0] | has("resolution")' "$REG")" = false ]
+}
+
+@test "a reopened finding has no current reason, the old one stays in its history" {
+  local how
+  for how in open add merge; do
+    rm -f "${REG:-$TEST_TMP/none}"
+    _one_finding
+    _resolve --reason "first fix"
+    [ "$status" -eq 0 ]
+    case "$how" in
+      open) "$SCRIPT" set-disposition --story "$_FK" --id RF-1 --disposition open ;;
+      add) "$SCRIPT" add --story "$_FK" --defect again --type bug --severity high --gate qa-tests --dedup-key "a.sh:1:blocker" ;;
+      merge)
+        "$SCRIPT" add --story "$_FK" --defect other --type bug --severity high --gate test-review --dedup-key "b.sh:1:x"
+        "$SCRIPT" merge --story "$_FK" --source-id RF-2 --target-id RF-1 ;;
+    esac
+    [ "$(yq '.entries[0].disposition' "$REG")" = open ] || { echo "$how: not open" >&2; return 1; }
+    [ "$(yq '.entries[0] | has("resolution")' "$REG")" = false ] || { echo "$how: reason still current" >&2; return 1; }
+    [ "$(yq '[.entries[0].history[] | select(.action == "resolved") | .note] | join(",")' "$REG")" = "first fix" ] \
+      || { echo "$how: reason lost" >&2; return 1; }
+  done
+}
+
+@test "round-info lists each resolved finding with date, gates and reason" {
+  export IMPLEMENTATION_ARTIFACTS="$TEST_TMP/.gaia/artifacts/implementation-artifacts"
+  _write_story_file "$IMPLEMENTATION_ARTIFACTS/epic-test/$_FK-test-story/story.md" "$_FK"
+  printf '\n## Acceptance Criteria\n\n- [ ] **AC1:** Given a, when b, then c.\n' \
+    >> "$IMPLEMENTATION_ARTIFACTS/epic-test/$_FK-test-story/story.md"
+  local repo="$TEST_TMP/repo" at n
+  git init -q "$repo"
+  git -C "$repo" -c user.email=a@b -c user.name=a commit -q --allow-empty -m init
+  _one_finding
+  "$SCRIPT" add --story "$_FK" --defect "still open" --type bug --severity high --gate code-review --dedup-key "c:1:c"
+  _resolve --reason "round_ordinal 9 is only text"
+  [ "$status" -eq 0 ]
+  at="$(yq '.entries[0].resolution.at' "$REG")"
+  # Before the first round, in a round, and when the only round was abandoned.
+  for n in none open abandoned; do
+    case "$n" in
+      open) "$SCRIPT" record-round --story "$_FK" --run-id round-20270101T000000Z-1 --repo "$repo" --gate code-review=first ;;
+      abandoned) "$SCRIPT" abandon-round --story "$_FK" --run-id round-20270101T000000Z-1 --reason stopped ;;
+    esac
+    run "$SCRIPT" round-info --story "$_FK"
+    if [ "$n" = open ]; then [ "$status" -eq 0 ]; else [ "$status" -eq 1 ]; fi
+    [ "$(grep '^resolved_finding ' <<<"$output")" = "resolved_finding RF-1 $at code-review,qa-tests round_ordinal 9 is only text" ] \
+      || { echo "$output" >&2; return 1; }
+  done
+  run "$SCRIPT" round-info --story "$_FK" --field round_ordinal
+  [ "$output" = 2 ]
+}
+
+@test "a register of an older version without a reason stays readable" {
+  _one_finding
+  yq -i '.entries[0].disposition = "resolved"' "$REG"
+  SUM="$(cksum < "$REG")"
+  run --separate-stderr "$RESOLVER" --register "$REG" --gate code-review
+  [ "$output" = APPROVE ]
+  run "$SCRIPT" round-info --story "$_FK"
+  [ "$status" -eq 1 ]
+  grep -qx 'resolved_finding RF-1 none code-review,qa-tests no reason recorded' <<<"$output" || { echo "$output" >&2; return 1; }
+  [ "$(cksum < "$REG")" = "$SUM" ]
+  # A reason written by hand cannot add lines of its own.
+  yq -i '.entries[0].resolution.reason = "a\nround_ordinal 9"' "$REG"
+  run "$SCRIPT" round-info --story "$_FK"
+  [ -z "$(grep '^round_ordinal 9' <<<"$output")" ]
+  grep -qx 'resolved_finding RF-1 none code-review,qa-tests a round_ordinal 9' <<<"$output" || { echo "$output" >&2; return 1; }
+  # It can still be written to.
+  "$SCRIPT" add --story "$_FK" --defect new --type bug --severity low --gate qa-tests --dedup-key "n:1:n"
 }
 
 @test "writer rejects story key containing slash or dot-dot" {
@@ -1622,7 +1773,7 @@ EOF
     --severity low --blocking false --rationale "downgraded"
   [ "$status" -eq 0 ]
   run "$SCRIPT" set-disposition --story $_FK --id RF-2 \
-    --disposition resolved
+    --disposition resolved --reason "fixed"
   [ "$status" -eq 0 ]
 
   # Merge unresolved critical source (RF-1) into resolved target (RF-2)

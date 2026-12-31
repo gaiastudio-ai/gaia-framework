@@ -116,6 +116,7 @@ entries:
     owner: <gate or assignee>
     priority: <required when disposition is triage>
     disposition: open | resolved | triage
+    resolution: {reason: <one line>, at: <iso-8601>, gates: [<gate-id>, ...]}  # present while resolved
     history: [{at: <iso-8601>, gate: <gate-id>, action: <string>, note: <string>}]
 ```
 
@@ -144,6 +145,23 @@ rationale, writing the resolved severity and blocking values to both the
 
 An unresolved disagreement is treated as blocking if any gate rated it blocking
 (fail-closed).
+
+### Resolving a Finding
+
+A resolved finding no longer blocks, so the register must say why:
+
+```bash
+register-write.sh set-disposition --story <key> --id <RF-n> \
+  --disposition resolved --reason "<why the finding no longer counts>"
+```
+
+The reason is one line of at most 500 characters. Without it the command is
+refused and the register stays as it is. The entry keeps the reason, the date
+and the gates that raised it in `resolution`, and `round-info` prints them as
+`resolved_finding <id> <date> <gates> <reason>`. When the finding is opened
+again, `resolution` is removed and the reason stays in the history. A register
+written by an older version may hold resolved entries without a reason; they
+stay valid and are shown as `no reason recorded`.
 
 ---
 
