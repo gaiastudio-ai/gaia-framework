@@ -171,7 +171,7 @@ ci-fast-feedback-cap.bats	2
 ci-junit-ingestion.bats	14
 ci-prefix-detection.bats	1
 ci-regen-helpers-coverage.bats	1
-ci-setup-docs-only.bats	52
+ci-setup-docs-only.bats	84
 ci-skip-shim-parity.bats	1
 ci-wait.bats	53
 ci-workflow-stitcher.bats	2
@@ -340,7 +340,7 @@ e34-s1-val-sidecar-writer-units.bats	1
 e34-s1-val-sidecar-writer.bats	1
 e34-s2-wire-5-commands.bats	2
 e35-s2-approval-gate-units.bats	1
-e35-s3-phase2-execute-units.bats	1
+e35-s3-phase2-execute-units.bats	3
 e36-s1-cross-retro-learning.bats	2
 e36-s2-memory-velocity-persistence.bats	4
 e36-s2-retro-sidecar-write-units.bats	1

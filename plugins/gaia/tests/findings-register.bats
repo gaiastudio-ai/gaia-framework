@@ -382,6 +382,97 @@ _refused() {
   _resolve --reason "$(printf '%0501d' 0)"; _refused "too long" "at most 500 characters"
 }
 
+# Characters that nobody sees, as bytes: not allowed in a reason.
+HIDDEN='\302\233 \302\200 \302\237 \302\205 \342\200\213 \342\200\216 \342\200\217 \342\200\250 \342\200\251 \342\200\252 \342\200\256 \342\201\240 \342\201\246 \342\201\251 \357\273\277 \363\240\201\201 \302\255'
+
+@test "a reason with a hidden or control character is refused, also for a new severity" {
+  local c text
+  _one_finding
+  for c in $HIDDEN '\233' '\303' '\377'; do
+    text="$(printf "fixed ${c}now")"
+    _resolve --reason "$text"; _refused "reason with $c" "--reason must be"
+    run "$SCRIPT" resolve-severity --story "$_FK" --id RF-1 --severity low --blocking false --rationale "$text"
+    _refused "rationale with $c" "--rationale must be"
+  done
+}
+
+@test "a reason of only blank characters is refused, also for a new severity" {
+  local c text
+  _one_finding
+  for c in ' ' '\302\240' '\343\200\200' '\342\200\200' '\342\200\212' '\342\200\257' '\342\201\237' '\341\232\200' '\342\200\214' '\342\200\215' '\343\205\244'; do
+    text="$(printf "$c $c")"
+    _resolve --reason "$text"; _refused "reason of only $c" "requires --reason"
+    run "$SCRIPT" resolve-severity --story "$_FK" --id RF-1 --severity low --blocking false --rationale "$text"
+    _refused "rationale of only $c" "requires --rationale"
+  done
+  run "$SCRIPT" resolve-severity --story "$_FK" --id RF-1 --severity low --blocking false --rationale $'one\ntwo'
+  _refused "rationale of two lines" "single line"
+}
+
+@test "a reason in any script and with joined signs is kept word for word" {
+  local r
+  # A joined emoji, Persian with a joiner, wide blanks between words.
+  for r in "$(printf 'ok \360\237\221\251\342\200\215\360\237\222\273')" "$(printf '\331\205\333\214\342\200\214\330\256')" \
+           "$(printf '\344\277\256\343\200\200\346\255\243')" "Käse – “fixed” ½"; do
+    rm -f "${REG:-$TEST_TMP/none}"
+    _one_finding
+    run "$SCRIPT" resolve-severity --story "$_FK" --id RF-1 --severity low --blocking false --rationale "$r"
+    [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+    [ "$(yq '.entries[0].severity_resolution.rationale' "$REG")" = "$r" ]
+    _resolve --reason "$r"
+    [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+    [ "$(yq '.entries[0].resolution.reason' "$REG")" = "$r" ]
+  done
+}
+
+@test "a merge keeps the reason and the history of the entry that goes away" {
+  local both
+  for both in no yes; do
+    rm -f "${REG:-$TEST_TMP/none}"
+    _one_finding
+    "$SCRIPT" add --story "$_FK" --defect other --type bug --severity critical --gate security-review --dedup-key "b.sh:1:x"
+    "$SCRIPT" resolve-severity --story "$_FK" --id RF-2 --severity high --blocking true --rationale "RATING of two"
+    "$SCRIPT" set-disposition --story "$_FK" --id RF-2 --disposition resolved --reason "REASON two"
+    [ "$both" = no ] || "$SCRIPT" set-disposition --story "$_FK" --id RF-1 --disposition resolved --reason "REASON one"
+    run "$SCRIPT" merge --story "$_FK" --source-id RF-2 --target-id RF-1
+    [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+    [ "$(yq '.entries | length' "$REG")" -eq 1 ]
+    [ "$(yq '[.entries[0].history[] | select(.action == "resolved" and .merged_from == "RF-2") | .note] | join(",")' "$REG")" = "REASON two" ] \
+      || { echo "$both: reason of the source lost" >&2; cat "$REG" >&2; return 1; }
+    [ "$(yq '[.entries[0].history[] | select(.merged_from == "RF-2") | .archived_resolution.rationale | select(. != null)] | join(",")' "$REG")" = "RATING of two" ] \
+      || { echo "$both: rationale of the source lost" >&2; return 1; }
+    [ "$(yq '.entries[0].history[-1].action' "$REG")" = merge ]
+    if [ "$both" = no ]; then
+      [ "$(yq '.entries[0].disposition' "$REG")" = open ]
+    else
+      [ "$(yq '.entries[0].disposition' "$REG")" = resolved ]
+      [ "$(yq '.entries[0].resolution.reason' "$REG")" = "REASON one" ]
+      [ "$(yq '.entries[0].resolution.gates | join(",")' "$REG")" = "code-review,qa-tests,security-review" ]
+    fi
+  done
+}
+
+@test "a merge into an entry resolved without a reason takes over the reason of the other one" {
+  _one_finding
+  _resolve --reason "old"
+  yq -i 'del(.entries[0].resolution)' "$REG"
+  "$SCRIPT" add --story "$_FK" --defect other --type bug --severity critical --gate security-review --dedup-key "b.sh:1:x"
+  "$SCRIPT" set-disposition --story "$_FK" --id RF-2 --disposition resolved --reason "REASON two"
+  run "$SCRIPT" merge --story "$_FK" --source-id RF-2 --target-id RF-1
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ "$(yq '.entries[0].resolution.reason' "$REG")" = "REASON two" ]
+  [ "$(yq '.entries[0].resolution.gates | join(",")' "$REG")" = "code-review,qa-tests,security-review" ]
+}
+
+@test "round-info prints no hidden character of a reason that an older version accepted" {
+  _one_finding
+  _resolve --reason "old"
+  _RW_T="$(printf 'a\302\233b\342\200\256c')" yq -i '.entries[0].resolution.reason = strenv(_RW_T)' "$REG"
+  run env LC_ALL=C bash -c "$(sed -n '/^_rw_resolved_finding_lines()/,/^}/p' "$SCRIPT"); _rw_resolved_finding_lines \"\$1\"" _ "$REG"
+  [ "$status" -eq 0 ]
+  grep -qF 'a b c' <<<"$output" || { printf '%s' "$output" | od -c >&2; return 1; }
+}
+
 @test "a reason of 500 characters is accepted, also when the letters need two bytes" {
   local long
   long="$(printf '%0500d' 0 | sed 's/0/é/g')"

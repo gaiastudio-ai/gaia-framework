@@ -902,14 +902,15 @@ BROKEN
   seed_per_story_fixture "$TEST_TMP" "$story_key"
 
   # Stub PATH: only a minimal stub dir; phase 2 adds the system folders itself.
-  # Link jq so the head_sha injection and evidence checks work.
-  local stub_bin_dir="$TEST_TMP/stub-bin"
+  # Link jq and yq: phase 2 reads the plan and the evidence with them.
+  local stub_bin_dir="$TEST_TMP/stub-bin" tool tool_path
   mkdir -p "$stub_bin_dir"
-  local jq_path
-  jq_path="$(command -v jq 2>/dev/null || true)"
-  if [ -n "$jq_path" ]; then
-    ln -s "$jq_path" "$stub_bin_dir/jq"
-  fi
+  for tool in jq yq; do
+    tool_path="$(command -v "$tool" 2>/dev/null || true)"
+    if [ -n "$tool_path" ]; then
+      ln -s "$tool_path" "$stub_bin_dir/$tool"
+    fi
+  done
 
   # A system folder may hold bats (the Debian and Ubuntu packages put it in
   # /usr/bin), so the PATH alone cannot make it unavailable. bash reads this
@@ -2550,4 +2551,258 @@ _assert_evidence_backs_nothing() {
   _separate_gate_call "$story_key" "Test Automation"
   [ "$status" -eq 0 ]
   cmp "$FIXTURE_STORY_PATH" "$TEST_TMP/story.phase2"
+}
+
+# ---------------------------------------------------------------------------
+# The two lists of a plan are read completely, or phase 2 stops
+# ---------------------------------------------------------------------------
+
+# Helper: write the plan again with other list texts. The words TEST_A, TEST_B,
+# SRC_A and SRC_B stand for the paths, HASH_A for the right hash of SRC_A.
+# Usage: _write_plan_lists STORY_KEY SOURCES_TEXT TESTS_TEXT
+_write_plan_lists() {
+  local text src="$2" tests="$3" name
+  for name in src tests; do
+    text="${!name}"
+    text="${text//TEST_A/$P2P_ALLOW/a.test.bats}"
+    text="${text//TEST_B/$P2P_ALLOW/b.test.bats}"
+    text="${text//SRC_A/$TEST_TMP/src/one.sh}"
+    text="${text//SRC_B/$TEST_TMP/src/two.sh}"
+    text="${text//HASH_A/$P2P_HASH_A}"
+    printf -v "$name" '%s' "$text"
+  done
+  make_plan_file "$P2P_PLAN" "$1" "plan-$$-prov" "PASSED" "plan-$$-prov" "$src" "$tests"
+}
+
+# Helper: two committed test files, the second fails; two committed sources.
+_setup_plan_lists() {
+  _setup_listed_files "$1" "$2" a.test.bats b.test.bats
+  _write_listed_test "$P2P_ALLOW/a.test.bats" 'true'
+  _write_listed_test "$P2P_ALLOW/b.test.bats" 'false'
+  echo one > "$TEST_TMP/src/one.sh"
+  echo two > "$TEST_TMP/src/two.sh"
+  P2P_HASH_A="$(sha256_of "$TEST_TMP/src/one.sh")"
+  _commit_listed_tests
+}
+
+# Helper: phase 2 stops, says all the given texts, and has written nothing.
+# Usage: _assert_stops STORY_KEY LABEL TEXT...
+_assert_stops() {
+  local story_key="$1" label="$2" text; shift 2
+  cp "$P2P_PLAN" "$TEST_TMP/plan.before"
+  cp "$FIXTURE_STORY_PATH" "$TEST_TMP/story.before"
+  _run_listed "$story_key" --report "$FIXTURE_REPORT_PATH"
+  [ "$status" -eq 1 ] || { echo "$label: exit $status"; return 1; }
+  for text in "HALT: " "$@"; do
+    [[ "$output" == *"$text"* ]] || { echo "$label: no '$text'"; return 1; }
+  done
+  [[ "$output" != *"checksums match"* || "$output" == *"proposed_tests"* ]] \
+    || { echo "$label: says that all checksums match"; return 1; }
+  cmp -s "$P2P_PLAN" "$TEST_TMP/plan.before" || { echo "$label: plan changed"; return 1; }
+  cmp -s "$FIXTURE_STORY_PATH" "$TEST_TMP/story.before" || { echo "$label: story changed"; return 1; }
+  [ ! -e "$P2P_EVIDENCE" ] || { echo "$label: evidence written"; return 1; }
+  [ -z "$(git -C "$TEST_TMP" status --porcelain -- "$P2P_ALLOW")" ] \
+    || { echo "$label: test file written"; return 1; }
+}
+
+@test "every_form_of_the_test_list_runs_every_listed_file" {
+  local story_key="E$((900))-S$((70))" label text n=0
+  _setup_plan_lists "$story_key" forms
+  while IFS='|' read -r label text; do
+    n=$((n + 1))
+    printf -v text '%b' "$text"
+    _write_plan_lists "$story_key" '[]' "$text"
+    _run_listed "$story_key" --report "$FIXTURE_REPORT_PATH"
+    [ "$status" -eq 0 ] || { echo "$label: exit $status"; return 1; }
+    [ "$(jq -r '[.suites[].name] | join(" ")' "$P2P_EVIDENCE")" = "a.test.bats b.test.bats" ] \
+      || { echo "$label: not every file ran"; return 1; }
+    [ "$(extract_rg_cell "$FIXTURE_STORY_PATH" "Test Automation" 3)" = "FAILED" ] \
+      || { echo "$label: row is not FAILED"; return 1; }
+  done <<'FORMS'
+second entry on the next line|[{"test_file":"TEST_A"},\n  {"test_file":"TEST_B"}]
+comment after the first entry|[{"test_file":"TEST_A"}, # first\n  {"test_file":"TEST_B"}]
+keys without and in single quotes|[{test_file: "TEST_A"},{'test_file': "TEST_B"}]
+one value per line|[\n  {\n    "test_file": "TEST_A"\n  },\n  {\n    "test_file": "TEST_B"\n  }\n]
+block list with Windows line ends|\r\n  - test_file: TEST_A\r\n  - "test_file": 'TEST_B'\r
+tab between the values|[{"test_file":\t"TEST_A"},\t{"test_file":\t"TEST_B"}]
+FORMS
+  [ "$n" -eq 6 ]
+}
+
+@test "a_changed_source_stops_in_every_form_of_the_source_list" {
+  local story_key="E$((900))-S$((71))" label file text n=0
+  _setup_plan_lists "$story_key" sources
+  while IFS='|' read -r label file text; do
+    n=$((n + 1))
+    printf -v text '%b' "$text"
+    _write_plan_lists "$story_key" "$text" '[{"test_file":"TEST_A"}]'
+    _assert_stops "$story_key" "$label" "plan_drift" "$file"
+  done <<'FORMS'
+second entry on the next line|MODIFIED: |[{"path":"SRC_A","sha256":"HASH_A"},\n  {"path":"SRC_B","sha256":"0000"}]
+only entry, one value per line|src/two.sh|[\n  {\n    "path": "SRC_B",\n    "sha256": "0000"\n  }\n]
+only entry of a block list|src/two.sh|\n  - path: SRC_B\n    sha256: "sha256:0000"
+last entry of a block list, comment|src/two.sh|\n  - path: SRC_A # same\n    sha256: HASH_A\n  - sha256: "0000"\n    path: SRC_B
+missing file, keys without quotes|MISSING: |[{path: "SRC_A", sha256: "HASH_A"}, {path: "SRC_B.gone", sha256: "HASH_A"}]
+FORMS
+  [ "$n" -eq 5 ]
+}
+
+@test "unchanged_sources_in_a_block_list_do_not_stop" {
+  local story_key="E$((900))-S$((72))"
+  _setup_plan_lists "$story_key" unchanged
+  _write_plan_lists "$story_key" $'\n  - path: SRC_A\n    sha256: "sha256:HASH_A"\n    last_modified: 2026-01-01T00:00:00Z' \
+    $'\n  - test_file: TEST_A'
+  _run_listed "$story_key" --report "$FIXTURE_REPORT_PATH"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"all analyzed_sources[] SHA-256 checksums match"* ]] || false
+  [ "$(extract_rg_cell "$FIXTURE_STORY_PATH" "Test Automation" 3)" = "PASSED" ]
+}
+
+@test "a_list_that_cannot_be_read_completely_stops_before_anything_is_written" {
+  local story_key="E$((900))-S$((73))" label want sources tests n=0
+  _setup_plan_lists "$story_key" unreadable
+  while IFS='|' read -r label want sources tests; do
+    n=$((n + 1))
+    printf -v sources '%b' "$sources"
+    printf -v tests '%b' "$tests"
+    _write_plan_lists "$story_key" "$sources" "$tests"
+    _assert_stops "$story_key" "$label" "plan_unreadable" "$want"
+  done <<'FORMS'
+no valid YAML|cannot be read as YAML|[]|[{"test_file":"TEST_A"}
+second list after the first|cannot be read as YAML|[]|[{"test_file":"TEST_A"}] [{"test_file":"TEST_B"}]
+tab as indentation|cannot be read as YAML|[]|\n\t- test_file: TEST_A
+tests are a text|proposed_tests is not a list|[]|"TEST_A"
+tests are a map|proposed_tests is not a list|[]|\n  test_file: TEST_A
+sources are a number|analyzed_sources is not a list|5|[]
+entry without a test_file|proposed_tests[1] has no test_file|[]|[{"test_file":"TEST_A"},{"file":"TEST_B"}]
+entry is a text|proposed_tests[1] has no test_file|[]|[{"test_file":"TEST_A"},"TEST_B"]
+empty test_file|proposed_tests[0] has no test_file|[]|[{"test_file":""}]
+test_file is a map|proposed_tests[0].test_file is not a text|[]|[{"test_file":{"test_file":"TEST_A"}}]
+second test_file deeper in the entry|proposed_tests[0] holds another test_file|[]|[{"test_file":"TEST_A","test_cases":[{"test_file":"TEST_B"}]}]
+source without a path|analyzed_sources[0] has no path|[{"sha256":"HASH_A"}]|[{"test_file":"TEST_A"}]
+source without a hash|analyzed_sources[1] has no sha256|[{"path":"SRC_A","sha256":"HASH_A"},{"path":"SRC_B"}]|[{"test_file":"TEST_A"}]
+key twice in an entry|proposed_tests[0].test_file is there twice|[]|[{"test_file":"TEST_A","test_file":"TEST_B"}]
+list twice|proposed_tests is there twice|[]|[{"test_file":"TEST_A"}]\n"proposed_tests": [{"test_file":"TEST_B"}]
+source list twice|analyzed_sources is there twice|[]\nanalyzed_sources: [{"path":"SRC_B","sha256":"0000"}]|[{"test_file":"TEST_A"}]
+alias|proposed_tests[1] uses a YAML alias|[]|\n  - &a {test_file: TEST_A}\n  - *a
+merge key|proposed_tests[1].<< is a YAML merge key|[]|\n  - &a {test_file: TEST_A}\n  - {<<: *a, name: x}
+merge key without an alias|proposed_tests[0].<< is a YAML merge key|[]|\n  - test_file: TEST_A\n    <<: {name: x}
+second document|more than one YAML document|[]|[{"test_file":"TEST_A"}]\n...\nproposed_tests: [{"test_file":"TEST_B"}]
+document line with a comment|more than one YAML document|[]|\n  - test_file: TEST_A\n--- # more\n- test_file: TEST_B
+path with a line break|proposed_tests[0].test_file holds a control character|[]|\n  - test_file: \x7c\n      TEST_A\n      TEST_B
+source path with a line break|analyzed_sources[0].path holds a control character|[{"path":"SRC_A\\nSRC_B","sha256":"HASH_A"}]|[]
+escaped NUL in a path|proposed_tests[0].test_file holds a control character|[]|[{"test_file":"TEST_A\\0"}]
+FORMS
+  [ "$n" -eq 24 ]
+}
+
+@test "a_plan_whose_frontmatter_is_not_plain_yaml_stops" {
+  local story_key="E$((900))-S$((79))" label want sources tests n=0
+  _setup_plan_lists "$story_key" notplain
+  while IFS='|' read -r label want sources tests; do
+    n=$((n + 1))
+    printf -v sources '%b' "$sources"
+    printf -v tests '%b' "$tests"
+    _write_plan_lists "$story_key" "$sources" "$tests"
+    _assert_stops "$story_key" "$label" "plan_unreadable" "$want"
+  done <<'FORMS'
+merge key hides a failing test|<< is a YAML merge key|[]|[{"test_file":"TEST_B"}]\n<<: {proposed_tests: [{"test_file":"TEST_A"}]}
+merge key hides a changed source|<< is a YAML merge key|[{"path":"SRC_B","sha256":"0000"}]\n<<: {analyzed_sources: []}|[{"test_file":"TEST_A"}]
+merge key in quotes|<< is a YAML merge key|[]|[{"test_file":"TEST_A"}]\n"<<": {proposed_tests: [{"test_file":"TEST_B"}]}
+entry with a tag holds test_file twice|proposed_tests[0] has a YAML tag (!x)|[]|[!x {"test_file":"TEST_B","test_file":"TEST_A"}]
+source list with a null tag|analyzed_sources has a YAML tag (!!null)|!!null [{"path":"SRC_B","sha256":"0000"}]|[{"test_file":"TEST_A"}]
+entry behind an empty key|holds a key that is empty|[]|\n  - test_file: TEST_A\n: - test_file: TEST_B
+tag outside the lists|more[1].note has a YAML tag (!x)|[]\nmore: [1, {note: !x text}]|[{"test_file":"TEST_A"}]
+FORMS
+  [ "$n" -eq 7 ]
+}
+
+@test "the_lists_come_from_the_text_that_was_approved" {
+  local story_key="E$((900))-S$((80))" swap="$TEST_TMP/swap.sh"
+  _setup_plan_lists "$story_key" swap
+  _write_plan_lists "$story_key" '[]' '[{"test_file":"TEST_A"}]'
+  mv "$P2P_PLAN" "$TEST_TMP/plan.other"
+  _write_plan_lists "$story_key" '[]' '[{"test_file":"TEST_A"},{"test_file":"TEST_B"}]'
+  # Another plan takes the place of the file after the approval check, when
+  # phase 2 looks for the tool that reads the lists.
+  cat > "$swap" <<'SWAP'
+unset BASH_ENV
+command() {
+  case "$*" in "-v yq") [ ! -e "$SWAP_FROM" ] || mv "$SWAP_FROM" "$SWAP_TO" ;; esac
+  builtin command "$@"
+}
+SWAP
+  SWAP_FROM="$TEST_TMP/plan.other" SWAP_TO="$P2P_PLAN" BASH_ENV="$swap" \
+    _run_listed "$story_key" --report "$FIXTURE_REPORT_PATH"
+  [ "$status" -eq 0 ]
+  [ ! -e "$TEST_TMP/plan.other" ]
+  [ "$(jq -r '[.suites[].name] | join(" ")' "$P2P_EVIDENCE")" = "a.test.bats b.test.bats" ]
+  [ "$(extract_rg_cell "$FIXTURE_STORY_PATH" "Test Automation" 3)" = "FAILED" ]
+}
+
+@test "a_plan_with_a_nul_byte_stops" {
+  local story_key="E$((900))-S$((74))"
+  _setup_plan_lists "$story_key" nulbyte
+  _write_plan_lists "$story_key" '[]' '[{"test_file":"TEST_A"},{"test_file":"TEST_B"}]'
+  # A NUL inside the second path: shell variables and some awk versions drop it.
+  LC_ALL=C awk '{ i = index($0, "/b.test.bats"); if (i) { printf "%s%c%s\n", substr($0, 1, i), 0, substr($0, i + 1) } else print }' \
+    "$P2P_PLAN" > "$TEST_TMP/plan.nul"
+  [ "$(LC_ALL=C tr -dc '\000' < "$TEST_TMP/plan.nul" | wc -c | tr -d ' ')" = "1" ]
+  mv "$TEST_TMP/plan.nul" "$P2P_PLAN"
+  _assert_stops "$story_key" "NUL byte" "plan_unreadable" "NUL byte"
+}
+
+@test "a_host_without_the_yaml_reader_stops" {
+  local story_key="E$((900))-S$((75))" no_tool="$TEST_TMP/no-tool.sh" tool
+  _setup_plan_lists "$story_key" noreader
+  _write_plan_lists "$story_key" '[]' '[{"test_file":"TEST_A"}]'
+  # bash reads this file before it runs phase 2: the tool cannot be found on any host.
+  cat > "$no_tool" <<'NOTOOL'
+unset BASH_ENV
+command() {
+  case "$*" in "-v $NO_TOOL"|"-V $NO_TOOL") return 1 ;; esac
+  builtin command "$@"
+}
+eval "$NO_TOOL() { return 127; }"
+NOTOOL
+  export BASH_ENV="$no_tool" NO_TOOL
+  for tool in yq jq; do
+    NO_TOOL="$tool"
+    _assert_stops "$story_key" "no $tool" "plan_unreadable" "$tool is not installed"
+  done
+}
+
+@test "a_path_with_a_comma_bracket_or_brace_is_used_exactly" {
+  local story_key="E$((900))-S$((76))" name
+  _setup_listed_files "$story_key" odd "b,c.test.bats" "d[1].test.bats" "e{2}.test.bats"
+  for name in "b,c" "d[1]" "e{2}"; do
+    _write_listed_test "$P2P_ALLOW/$name.test.bats" 'true'
+  done
+  _commit_listed_tests
+  _run_listed "$story_key" --report "$FIXTURE_REPORT_PATH"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '[.suites[].name] | join(" ")' "$P2P_EVIDENCE")" = "b,c.test.bats d[1].test.bats e{2}.test.bats" ]
+  [ "$(extract_rg_cell "$FIXTURE_STORY_PATH" "Test Automation" 3)" = "PASSED" ]
+  [ -z "$(git -C "$TEST_TMP" status --porcelain -- "$P2P_ALLOW")" ]
+}
+
+@test "a_new_file_with_a_comma_bracket_or_brace_is_written_under_its_full_name" {
+  local story_key="E$((900))-S$((77))"
+  _setup_listed_files "$story_key" oddnew "b,c.test.bats" "d[1].test.bats" "e{2}.test.bats"
+  _commit_listed_tests
+  _run_listed "$story_key" --report "$FIXTURE_REPORT_PATH"
+  [ "$(cd "$P2P_ALLOW" && printf '%s ' *)" = "b,c.test.bats d[1].test.bats e{2}.test.bats " ]
+}
+
+@test "a_plan_that_was_run_before_can_be_run_again" {
+  local story_key="E$((900))-S$((78))"
+  _setup_plan_lists "$story_key" again
+  _write_plan_lists "$story_key" '[]' $'\n  - test_file: TEST_A'
+  _run_listed "$story_key"
+  [ "$status" -eq 1 ]
+  _run_listed "$story_key" --report "$FIXTURE_REPORT_PATH"
+  [ "$status" -eq 0 ]
+  _run_listed "$story_key" --report "$FIXTURE_REPORT_PATH"
+  [ "$status" -eq 0 ]
+  [ "$(extract_rg_cell "$FIXTURE_STORY_PATH" "Test Automation" 3)" = "PASSED" ]
 }

@@ -103,6 +103,9 @@ scripts/review-common/security/scanner-evidence.sh \
   gave, and a remediation hint (install the tool, set
   `brownfield.tools.runner: docker`, change `tools.<category>.provider`, or
   turn scanner-first off with `review.scanner_first_enabled: false`).
+  A lock file that osv-scanner does not read, such as `uv.lock` or `bun.lock`,
+  also makes the run incomplete. The message says which exported lock file to
+  put beside it; pass that on, and do not suggest another provider instead.
   The run also stops, before any scanner starts, when a listed file does not
   exist: a scanner would leave it out without a message. The message names the
   files.
@@ -141,8 +144,11 @@ with the commit under review. The states are `scanned`, `scanned without call an
 
   Without a reason the command is refused.
 - Name the lock files that were scanned (`scan.lockfiles_scanned` in the
-  manifest) and any build file the scanner does not read
-  (`scan.lockfiles_not_supported`).
+  manifest) and any file the scanner does not read
+  (`scan.lockfiles_not_supported`). For those, another lock file beside them
+  was scanned instead; say so, and check that it is up to date. Lock files are
+  known by their name: one with an unknown name is not noticed, for example
+  `requirements/dev.txt` or the lock files of Terraform, Helm and Nix.
 
 ### Step 2 — OWASP Top 10 Scan
 

@@ -20,20 +20,23 @@
 #
 # Exit codes:
 #   0 — all steps completed successfully
-#   1 — HALT (plan_id_mismatch | plan_tamper_detected | plan_drift |
+#   1 — HALT (plan_id_mismatch | plan_tamper_detected | plan_unreadable | plan_drift |
 #       target_path_out_of_scope | missing file | clobber prevention |
 #       existing file not in commit or differs from it |
 #       missing --report/--commit/--repo | unresolvable commit |
 #       HEAD mismatch | test-file provenance refusal |
 #       review-gate.sh refusal)
 #
-# HALT taxonomy (four surfaces):
+# HALT taxonomy (five surfaces):
 #   plan_id_mismatch      — ledger plan_id differs from on-disk plan_id
 #   plan_tamper_detected  — frontmatter internal divergence or parse failure
+#   plan_unreadable       — analyzed_sources[] or proposed_tests[] cannot be
+#                           read completely, or the frontmatter is not plain YAML
 #   plan_drift            — SHA-256 mismatch on analyzed_sources[] entry
 #   target_path_out_of_scope — proposed test file outside allowlist
 #
 # Dependencies:
+#   - yq (version 4) and jq — read the two lists of the plan
 #   - review-gate.sh — ledger reads
 #   - test-env-allowlist.sh — tier-directory allowlist derivation
 #   - emit-plan-file.sh — plan-file schema
@@ -148,7 +151,7 @@ _p2_file_in_commit() {
 # Newline-separated list of files phase 2 wrote in this run.
 _P2_WRITTEN_FILES=""
 
-# ---------- YAML frontmatter parser (awk-based, no yq dependency) ----------
+# ---------- YAML frontmatter parser (awk-based, single values only) ----------
 # Extracts the YAML block between the first two --- delimiters.
 
 extract_frontmatter() {
@@ -193,53 +196,100 @@ fm_nested_value() {
   '
 }
 
-# Extract a JSON array from frontmatter. Returns the raw YAML array content
-# as JSON-ish text. For inline JSON arrays this returns them directly.
-fm_array() {
-  local fm="$1"
-  local key="$2"
-  # First try inline format: key: [...]
-  local inline
-  inline="$(printf '%s\n' "$fm" | awk -v k="$key" '
-    $0 ~ "^" k ":[[:space:]]*\\[" {
-      sub(/^[^:]+:[[:space:]]*/, "")
-      print
-      exit
-    }
-  ')"
-  if [ -n "$inline" ]; then
-    printf '%s' "$inline"
-    return
+# ---------- The two lists of the plan (yq and jq) ----------
+
+# _p2_yaml_problem TEXT — print the first reason why the frontmatter TEXT is not
+# plain YAML, or nothing. Plain means: one document that is a map, and in all of
+# it no alias, no merge key, no written tag and no key that is empty, a list or
+# a map. The two lists and all keys in them are there once; other keys may be
+# there twice, as execution_summary is after a second run. Readers differ in what they make of the rest: yq lets a merge
+# key replace a list, reads "!!null [...]" as nothing and keeps one of two equal
+# keys, without a message. So this is checked before any value is read. Only the
+# known styles pass: yq shows a node with a written tag with another style. The
+# query prints no values, so nested aliases are not expanded.
+_p2_yaml_problem() {
+  local fm="$1" raw problem
+  local query='{"nodes": [... | {"path": path, "tag": tag, "style": style}],
+    "maps": [.. | select(tag == "!!map" and (style == "" or style == "flow"))
+      | {"path": path, "keys": keys}]}'
+  if ! raw="$(printf '%s\n' "$fm" | yq -o=json -I=0 "$query" - 2>/dev/null)"; then
+    problem="$(printf '%s\n' "$fm" | yq -o=json -I=0 "$query" - 2>&1 >/dev/null \
+      | tr -d '\000-\010\013-\037' | tail -n 1)" || true
+    printf '%s\n' "the frontmatter with analyzed_sources and proposed_tests cannot be read as YAML: ${problem:0:300}"
+    return 0
   fi
-  # Fall back to block format
-  printf '%s\n' "$fm" | awk -v k="$key" '
-    $0 ~ "^" k ":" { in_arr = 1; next }
-    in_arr && /^[^ ]/ { exit }
-    in_arr { print }
-  '
+  printf '%s\n' "$raw" | jq -r -s '
+    def place:
+      reduce .[] as $p (""; if ($p | type) == "number" then . + "[\($p)]"
+                            elif . == "" then "\($p)" else . + ".\($p)" end)
+      | explode | map(if . < 32 or (. > 126 and . < 160) then 63 else . end) | implode
+      | if . == "" then "the frontmatter" else .[0:200] end;
+    if length != 1 then "the frontmatter holds more than one YAML document"
+    else .[0] | first(
+      (.nodes[0] | select(.tag != "!!map" and .tag != "" and .style != "tagged")
+        | "the frontmatter is not a map with analyzed_sources and proposed_tests"),
+      (.nodes[] | (.path | place) as $at
+        | if .tag == "" then "\($at) uses a YAML alias"
+          elif .tag == "!!merge" then "\($at) is a YAML merge key"
+          elif (.style | IN("", "flow", "double", "single", "literal", "folded"))
+            and (.tag | IN("!!map", "!!seq", "!!str", "!!int", "!!float", "!!bool", "!!null",
+                           "!!timestamp"))
+          then empty
+          else "\($at) has a YAML tag (\(.tag))" end),
+      (.maps[] | .path as $path | .keys
+        | (.[] | select(. == null or type == "object" or type == "array")
+            | "\($path | place) holds a key that is empty, a list or a map"),
+          (map(tostring) | (.[] | select(. == "<<") | "\($path + [.] | place) is a YAML merge key"),
+            (group_by(.)[] | select(length > 1) | $path + [.[0]]
+              | select(.[0] | IN("analyzed_sources", "proposed_tests")) | "\(place) is there twice"))),
+      empty)
+    end' || printf '%s\n' "analyzed_sources and proposed_tests cannot be read"
 }
 
-# ---------- JSON field extraction (minimal awk-based, no jq) ----------
-# Parse a simple JSON array of objects and extract field values.
+# _p2_read_lists FRONTMATTER — print analyzed_sources and proposed_tests of the
+# frontmatter text as one line of JSON:
+# {"analyzed_sources": [...], "proposed_tests": [...]}. A missing or empty list
+# is []. The lists are read by a YAML parser, and only from plain YAML, so an
+# entry cannot go missing. Everything else stops the run and names the place.
+_p2_read_lists() {
+  local fm="$1" tool raw lists problem
+  for tool in yq jq; do
+    command -v "$tool" >/dev/null 2>&1 \
+      || die "plan_unreadable — $tool is not installed; it is needed to read analyzed_sources and proposed_tests"
+  done
+  problem="$(_p2_yaml_problem "$fm")"
+  [ -z "$problem" ] || die "plan_unreadable — $problem"
 
-# json_array_field JSON KEY — extracts the value of KEY from each object in
-# a JSON array. Handles simple cases (strings, no nested objects).
-json_array_field() {
-  local json="$1"
-  local key="$2"
-  printf '%s' "$json" | awk -v k="\"$key\"" '
-    BEGIN { RS="[,{}\\[\\]]"; FS=":" }
-    {
-      gsub(/^[[:space:]]+|[[:space:]]+$/, "", $1)
-      if ($1 == k) {
-        val = $2
-        for (i = 3; i <= NF; i++) val = val ":" $i
-        gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)
-        gsub(/^"|"$/, "", val)
-        if (val != "") print val
-      }
-    }
-  '
+  raw="$(printf '%s\n' "$fm" | yq -o=json -I=0 \
+    '{"analyzed_sources": .analyzed_sources, "proposed_tests": .proposed_tests}' - 2>/dev/null)" \
+    || die "plan_unreadable — analyzed_sources and proposed_tests cannot be read"
+  lists="$(printf '%s\n' "$raw" | jq -c '
+    def list($key; $fields):
+      .[$key]
+      | if . == null then []
+        elif type != "array" then error("\($key) is not a list")
+        else . end
+      | . as $entries
+      | reduce range(0; length) as $i (null;
+          $entries[$i] as $e
+          | reduce $fields[] as $f (null;
+              if ($e | type) != "object" or ($e | has($f) | not) or $e[$f] == null or $e[$f] == ""
+              then error("\($key)[\($i)] has no \($f)")
+              elif ($e[$f] | type) != "string"
+              then error("\($key)[\($i)].\($f) is not a text; put it in quotes")
+              elif any($e[$f] | explode[]; . < 32 or . == 127)
+              then error("\($key)[\($i)].\($f) holds a control character")
+              elif any($e[] | .. | objects; has($f))
+              then error("\($key)[\($i)] holds another \($f) deeper in the entry")
+              else null end))
+      | $entries;
+    try {analyzed_sources: list("analyzed_sources"; ["path", "sha256"]),
+         proposed_tests: list("proposed_tests"; ["test_file"])}
+    catch {problem: .}')" \
+    || die "plan_unreadable — analyzed_sources and proposed_tests cannot be read"
+  problem="$(printf '%s\n' "$lists" | jq -r '.problem // empty')"
+  [ -z "$problem" ] || die "plan_unreadable — $problem"
+  printf '%s\n' "$lists"
 }
 
 # =========================================================================
@@ -253,7 +303,12 @@ if [ ! -f "$PLAN_PATH" ]; then
   die "plan file not found at $PLAN_PATH"
 fi
 
-# 0.2 — Parse plan frontmatter
+# Shell variables and some awk versions drop a NUL byte or the text after it.
+[ "$(tr -d '\000' < "$PLAN_PATH" | wc -c)" -eq "$(wc -c < "$PLAN_PATH")" ] \
+  || die "plan_unreadable — the plan file holds a NUL byte"
+
+# 0.2 — Parse plan frontmatter. The file is read once: the lists come from the
+# same text as the approval.
 FRONTMATTER="$(extract_frontmatter "$PLAN_PATH" 2>/dev/null || true)"
 if [ -z "$FRONTMATTER" ]; then
   die "plan_tamper_detected — cannot parse frontmatter from $PLAN_PATH"
@@ -306,50 +361,51 @@ fi
 
 info "Step 0: verdict_sources_ok — all three sources agree (plan_id=$PLAN_ID)"
 
+# Read both lists here, before anything is compared, run or written.
+PLAN_LISTS="$(_p2_read_lists "$FRONTMATTER")" || exit 1
+
 # =========================================================================
 # STEP 1 — SHA-256 drift detection on analyzed_sources[]
 # =========================================================================
 
 info "Step 1: SHA-256 drift detection"
 
-SOURCES_RAW="$(fm_array "$FRONTMATTER" "analyzed_sources")"
-
-# Parse source entries — extract path and sha256 pairs
 DRIFT_FOUND=0
 DRIFT_PATHS=""
+SOURCES_COMPARED=0
 
-if [ -n "$SOURCES_RAW" ] && [ "$SOURCES_RAW" != "[]" ]; then
-  # Extract paths and sha256 values from the JSON array
-  PATHS="$(json_array_field "$SOURCES_RAW" "path")"
-  SHAS="$(json_array_field "$SOURCES_RAW" "sha256")"
+# Two lines for each entry: path, then hash. Neither holds a line break.
+SOURCE_LINES="$(printf '%s\n' "$PLAN_LISTS" | jq -r '.analyzed_sources[] | .path, .sha256')"
+SOURCES_TOTAL="$(printf '%s\n' "$PLAN_LISTS" | jq '.analyzed_sources | length')"
 
-  if [ -n "$PATHS" ]; then
-    # Process paths and shas in parallel using paste (bash 3.2 compatible)
-    while IFS=$'\t' read -r src_path expected_sha; do
-      [ -z "$src_path" ] && continue
+if [ -n "$SOURCE_LINES" ]; then
+  while IFS= read -r src_path && IFS= read -r expected_sha; do
+    SOURCES_COMPARED=$((SOURCES_COMPARED + 1))
 
-      # Strip sha256: prefix if present
-      expected_sha="${expected_sha#sha256:}"
+    # Strip sha256: prefix if present
+    expected_sha="${expected_sha#sha256:}"
 
-      if [ ! -f "$src_path" ]; then
-        DRIFT_FOUND=1
-        DRIFT_PATHS="${DRIFT_PATHS}  - MISSING: $src_path"$'\n'
-        continue
-      fi
+    if [ ! -f "$src_path" ]; then
+      DRIFT_FOUND=1
+      DRIFT_PATHS="${DRIFT_PATHS}  - MISSING: $src_path"$'\n'
+      continue
+    fi
 
-      actual_sha="$(sha256_of "$src_path" </dev/null)"
-      if [ "$actual_sha" != "$expected_sha" ]; then
-        DRIFT_FOUND=1
-        DRIFT_PATHS="${DRIFT_PATHS}  - MODIFIED: $src_path (expected: ${expected_sha:0:12}..., actual: ${actual_sha:0:12}...)"$'\n'
-      fi
-    done < <(paste <(printf '%s\n' "$PATHS") <(printf '%s\n' "$SHAS"))
-  fi
+    actual_sha="$(sha256_of "$src_path" </dev/null)"
+    if [ "$actual_sha" != "$expected_sha" ]; then
+      DRIFT_FOUND=1
+      DRIFT_PATHS="${DRIFT_PATHS}  - MODIFIED: $src_path (expected: ${expected_sha:0:12}..., actual: ${actual_sha:0:12}...)"$'\n'
+    fi
+  done <<< "$SOURCE_LINES"
 fi
 
 if [ "$DRIFT_FOUND" -eq 1 ]; then
   die "plan_drift — source file(s) modified since Phase 1:
 ${DRIFT_PATHS}Re-run Phase 1 to regenerate the plan."
 fi
+
+[ "$SOURCES_COMPARED" -eq "$SOURCES_TOTAL" ] \
+  || die "plan_unreadable — only $SOURCES_COMPARED of $SOURCES_TOTAL analyzed_sources entries were compared"
 
 info "Step 1: all analyzed_sources[] SHA-256 checksums match"
 
@@ -387,11 +443,9 @@ if [ -z "$ALLOWLIST" ]; then
 fi
 
 # 2.3 — Extract proposed_tests from plan
-TESTS_RAW="$(fm_array "$FRONTMATTER" "proposed_tests")"
-TEST_PATHS=""
-if [ -n "$TESTS_RAW" ] && [ "$TESTS_RAW" != "[]" ]; then
-  TEST_PATHS="$(json_array_field "$TESTS_RAW" "test_file")"
-fi
+TESTS_RAW="$(printf '%s\n' "$PLAN_LISTS" | jq -c '.proposed_tests')"
+TESTS_LISTED="$(printf '%s\n' "$TESTS_RAW" | jq 'length')"
+TEST_PATHS="$(printf '%s\n' "$TESTS_RAW" | jq -r '.[].test_file')"
 
 # 2.4 — Validate each proposed test path against the allowlist
 # Pure-bash path normalization (no realpath -m dependency; works on macOS bash 3.2)
@@ -405,7 +459,9 @@ normalize_path() {
     *) path="$(pwd)/$path" ;;
   esac
 
-  # Split on / and resolve . and ..
+  # Split on / and resolve . and .. Without pathname expansion: a name with a
+  # bracket or a star stays as it is. Callers use $(...), so it ends there.
+  set -f
   local IFS='/'
   local parts=()
   local segment
@@ -529,6 +585,9 @@ if [ -n "$TEST_PATHS" ]; then
     _P2_TOTAL_FILES=$((_P2_TOTAL_FILES + 1))
   done <<< "$TEST_PATHS"
 fi
+
+[ "$_P2_TOTAL_FILES" -eq "$TESTS_LISTED" ] \
+  || die "plan_unreadable — only $_P2_TOTAL_FILES of $TESTS_LISTED proposed_tests entries were taken over"
 
 # ---------- Write generated files ----------
 _P2_KEPT_COUNT=0  # kept files (not written, in commit)
