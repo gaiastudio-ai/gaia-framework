@@ -2,11 +2,18 @@
 # scanner-findings-register.sh — write scanner findings to the findings register.
 #
 # Reads a completed scanner evidence manifest and, for each adapter fragment
-# with findings, adds a register entry via register-write.sh. Idempotent:
-# the dedup key is run_id + fragment_sha256 + finding_id, so a re-run with
-# the same evidence writes nothing new. A finding marked in_diff: false lies
-# on a line the story did not add or change; it stays in the fragment as
-# evidence but is not registered against the story.
+# with findings, adds a register entry via register-write.sh.
+#
+# Two findings are the same only when the same tool reported them in the same
+# review run for the same commit and everything it said about them is equal.
+# So findings of one rule in two places have two entries, and the same evidence
+# again writes nothing: an entry that is there already is left as it is, also
+# when it was resolved. The hash of the whole fragment is no part of the rule,
+# because a tool may write the name of a temporary folder into its report.
+#
+# A finding marked in_diff: false lies on a line the story did not add or
+# change; it stays in the fragment as evidence but is not registered against
+# the story.
 #
 # Usage:
 #   scanner-findings-register.sh --story <key> --manifest <path>
@@ -43,6 +50,7 @@ done
 [ -n "$MANIFEST_PATH" ] || die "--manifest required"
 [ -f "$MANIFEST_PATH" ] || die "manifest not found: $MANIFEST_PATH"
 [ -x "$REGISTER_WRITE" ] || die "register-write.sh not found: $REGISTER_WRITE"
+RESOLVE_PATH="$(cd "$SCRIPT_DIR/../.." && pwd)/resolve-review-report-path.sh"
 
 # Only process enabled, complete manifests.
 enabled="$(jq -r '.enabled // true' "$MANIFEST_PATH")"
@@ -55,6 +63,7 @@ if [ "$complete" != "true" ]; then
 fi
 
 run_id="$(jq -r '.run_id // ""' "$MANIFEST_PATH")"
+head_sha="$(jq -r '.head_sha // ""' "$MANIFEST_PATH")"
 evidence_dir="$(dirname "$MANIFEST_PATH")"
 
 # Map scanner severity to register severity.
@@ -68,7 +77,53 @@ _map_severity() {
 }
 
 added=0
+present=0
 pre_existing=0
+
+# sha256 of stdin.
+_sha256() {
+  if command -v shasum >/dev/null 2>&1; then shasum -a 256; else sha256sum; fi | awk '{print $1}'
+}
+
+# The entries that are there already, as one JSON object: key -> text.
+known='{}'
+_load_known() {
+  local register
+  register="$("$RESOLVE_PATH" --key "$STORY_KEY" --type findings-register)" \
+    || die "the path of the findings register of $STORY_KEY cannot be found"
+  [ -f "$register" ] || return 0
+  known="$(yq -o=json -I=0 '[.entries[] | {"key": .dedup_key, "text": .defect}]' "$register" 2>/dev/null \
+    | jq -c 'map(select((.key | type) == "string" and .key != "") | {key: .key, value: .text}) | from_entries')" \
+    || die "the findings register cannot be read: $register"
+  [ -n "$known" ] || die "the findings register cannot be read: $register"
+}
+_load_known
+
+# _is_known KEY [TEXT] — an entry with this key (and this text) is there.
+_is_known() {
+  printf '%s\n' "$known" | jq -e --arg k "$1" --arg t "${2-}" --argjson any "$([ "$#" -eq 1 ] && echo true || echo false)" \
+    'has($k) and ($any or .[$k] == $t)' >/dev/null
+}
+
+# What the register needs of a finding, one line of JSON for each. The label is
+# the id, else the rule, else the message. The text names the place, unless it
+# ends with it already, and the package.
+_FINDINGS_QUERY='
+  def text: if type == "string" then . elif . == null then "" else tostring end;
+  def line: gsub("[\\x00-\\x1f\\x7f]+"; " ");
+  .findings[]
+  | (.message | text) as $msg | (.package | text) as $pkg
+  | ((.path // .file) | text) as $file
+  | (if $file == "" then "" elif (.line | type) == "number" and .line > 0
+     then "\($file):\(.line)" else $file end) as $place
+  | {finding: ., old_id: (.id // "unknown" | text), package: $pkg,
+     severity: (.severity // "medium" | text), in_diff: (.in_diff != false),
+     message: (if .message == null then "scanner finding" else $msg end),
+     label: ([(.id | text), (.rule | text), $msg | select(. != "" and . != "unknown")]
+             | (first // "unknown") | line | .[0:120])}
+  | .text = .message
+      + (if $place == "" or (.message | endswith($place)) then "" else " at " + $place end)
+      + (if $pkg == "" then "" else " [package " + $pkg + "]" end)'
 
 # Build the osv-scanner (package, advisory) pair set for cross-adapter dedup.
 # When both osv-scanner and the dep-audit sub-routine report the same
@@ -112,20 +167,21 @@ while [ "$i" -lt "$adapter_count" ]; do
   # Read findings from the fragment.
   finding_count="$(jq '.findings | length' "$frag_path" 2>/dev/null)" || finding_count=0
   [ "$finding_count" -gt 0 ] || { i=$((i + 1)); continue; }
+  findings="$(jq -c "$_FINDINGS_QUERY" "$frag_path")" \
+    || die "the findings of $adapter_name cannot be read: $frag_path"
 
-  j=0
-  while [ "$j" -lt "$finding_count" ]; do
-    f_id="$(jq -r --argjson idx "$j" '.findings[$idx].id // "unknown"' "$frag_path")"
-    f_pkg="$(jq -r --argjson idx "$j" '.findings[$idx].package // ""' "$frag_path")"
-    f_sev="$(jq -r --argjson idx "$j" '.findings[$idx].severity // "medium"' "$frag_path")"
-    f_msg="$(jq -r --argjson idx "$j" '.findings[$idx].message // "scanner finding"' "$frag_path")"
-    f_source="$(jq -r --argjson idx "$j" '.findings[$idx].source // ""' "$frag_path")"
-    f_in_diff="$(jq -r --argjson idx "$j" '.findings[$idx].in_diff | if . == false then "false" else "true" end' "$frag_path")"
+  while IFS= read -r finding; do
+    [ -n "$finding" ] || continue
+    f_id="$(printf '%s\n' "$finding" | jq -r '.old_id')"
+    f_pkg="$(printf '%s\n' "$finding" | jq -r '.package')"
+    f_sev="$(printf '%s\n' "$finding" | jq -r '.severity')"
+    f_msg="$(printf '%s\n' "$finding" | jq -r '.message')"
+    f_text="$(printf '%s\n' "$finding" | jq -r '.text')"
+    f_label="$(printf '%s\n' "$finding" | jq -r '.label')"
 
     # Pre-existing code: the finding is outside the story's changed lines.
-    if [ "$f_in_diff" = "false" ]; then
+    if [ "$(printf '%s\n' "$finding" | jq -r '.in_diff')" = "false" ]; then
       pre_existing=$((pre_existing + 1))
-      j=$((j + 1))
       continue
     fi
 
@@ -134,34 +190,43 @@ while [ "$i" -lt "$adapter_count" ]; do
     # Cross-adapter dedup: skip dep-audit findings already in osv-scanner
     # for the same package. An advisory affecting a different package is kept.
     if [ "$adapter_name" != "osv-scanner" ] && _is_osv_dup "$f_pkg" "$f_id"; then
-      j=$((j + 1))
       continue
     fi
 
-    # Dedup key: run_id + fragment hash + finding id. This ensures
-    # idempotency on re-run with the same evidence.
-    dedup="scanner:${run_id}:${frag_sha}:${f_id}"
+    # The key holds run, commit and tool, and a hash of all the tool said about
+    # the finding, without the mark for changed lines. Without a commit the
+    # fragment stands in for it.
+    f_hash="$(printf '%s\n' "$finding" | jq -cS '.finding | del(.in_diff)' | _sha256)"
+    [ "${#f_hash}" -eq 64 ] || die "no sha256 of a finding (shasum or sha256sum is needed)"
+    dedup="scanner:${run_id}:${head_sha:-$frag_sha}:${adapter_name}:${f_label}:${f_hash}"
+
+    # Older versions gave all findings of one rule in one fragment one entry.
+    # It counts for the finding whose text it holds.
+    if _is_known "$dedup" || _is_known "scanner:${run_id}:${frag_sha}:${f_id}" "$f_msg"; then
+      present=$((present + 1))
+      continue
+    fi
 
     # Build the evidence string with the scanner source.
-    evidence_text="scanner-first evidence: ${adapter_name} finding ${f_id}"
+    evidence_text="scanner-first evidence: ${adapter_name} finding ${f_label}"
 
     _rw_rc=0
     "$REGISTER_WRITE" add \
       --story "$STORY_KEY" \
-      --defect "$f_msg" \
+      --defect "$f_text" \
       --type "security" \
       --severity "$mapped_sev" \
       --gate "security-review" \
       --evidence "$evidence_text" \
-      --dedup-key "$dedup" || _rw_rc=$?
+      --dedup-key "$dedup" </dev/null || _rw_rc=$?
     if [ "$_rw_rc" -ne 0 ]; then
-      printf 'scanner-findings-register: register-write.sh failed for %s finding %s (rc=%d)\n' "$adapter_name" "$f_id" "$_rw_rc" >&2
+      printf 'scanner-findings-register: register-write.sh failed for %s finding %s (rc=%d)\n' "$adapter_name" "$f_label" "$_rw_rc" >&2
       exit 1
     fi
 
     added=$((added + 1))
-    j=$((j + 1))
-  done
+    known="$(printf '%s\n' "$known" | jq -c --arg k "$dedup" --arg t "$f_text" '.[$k] = $t')"
+  done <<< "$findings"
 
   i=$((i + 1))
 done
@@ -170,8 +235,8 @@ if [ "$pre_existing" -gt 0 ]; then
   printf 'scanner-findings-register: skipped %d pre-existing finding(s) outside the story diff for %s (kept in the evidence fragment)\n' "$pre_existing" "$STORY_KEY" >&2
 fi
 
-if [ "$added" -gt 0 ]; then
-  printf 'scanner-findings-register: added %d finding(s) to register for %s\n' "$added" "$STORY_KEY" >&2
+if [ $((added + present)) -gt 0 ]; then
+  printf 'scanner-findings-register: added %d finding(s) to register for %s, %d already there\n' "$added" "$STORY_KEY" "$present" >&2
 fi
 
 exit 0

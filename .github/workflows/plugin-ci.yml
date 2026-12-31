@@ -1403,6 +1403,10 @@ jobs:
           bats plugins/gaia/tests/scanner-evidence.bats
           echo "::endgroup::"
 
+          echo "::group::plugins/gaia/tests/scanner-findings-register.bats"
+          bats plugins/gaia/tests/scanner-findings-register.bats
+          echo "::endgroup::"
+
           echo "::group::plugins/gaia/tests/scanner-report-check.bats"
           bats plugins/gaia/tests/scanner-report-check.bats
           echo "::endgroup::"

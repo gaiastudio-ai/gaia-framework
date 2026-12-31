@@ -114,7 +114,9 @@ findings="$(printf '%s' "$to_map" | jq -c '
     {
       id: (.check_id // "unknown"),
       severity: ((.severity // "MEDIUM") | map_sev),
-      message: (.check_id + ": " + (.name // "check failed") + " in " + (.file_path // "unknown")),
+      message: (.check_id + ": " + (.name // "check failed") + " in " + (.file_path // "unknown")
+                + (if (.file_line_range | type) == "array" and (.file_line_range[0] | type) == "number"
+                   then ":\(.file_line_range[0])" else "" end)),
       source: "checkov"
     }
   ]

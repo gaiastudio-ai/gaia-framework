@@ -135,13 +135,18 @@ raw="$(cat "$REPORT_TMP")"
 to_map="$raw"
 [ "$SCANNER_NO_REPORT" = "false" ] || to_map=""
 
-# Map gitleaks JSON into findings[].
+# Map gitleaks JSON into findings[]. The message names the file as it was
+# listed, without the scan folder, whose name is new in every scan.
 findings="$(printf '%s' "$to_map" | jq -c '
   if type == "array" then
     [.[] | {
       id: (.RuleID // "unknown"),
       severity: "high",
-      message: ((.RuleID // "leak") + " in " + (.File // "unknown") + " (redacted)"),
+      message: ((.RuleID // "leak") + " in "
+                + ([.SymlinkFile, .File, "unknown" | select(. != null and . != "")] | first
+                   | sub("^(.*/gitleaks-scan-[^/]+|/workspace)/"; ""))
+                + (if (.StartLine | type) == "number" then ":\(.StartLine)" else "" end)
+                + " (redacted)"),
       source: "gitleaks"
     }]
   else []
