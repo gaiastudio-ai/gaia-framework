@@ -4,9 +4,11 @@
 #
 # Exposes:
 #   gaia_auto_rename_migration [--force]
-#     Scans ${PROJECT_ROOT}/.github/workflows/*.yml. For each file whose
-#     prefix-detection classification is `unprefixed`, prompts the user with
-#     three branches:
+#     Scans the .yml files in ${PROJECT_ROOT}/.github/workflows, also those
+#     whose name starts with a dot. Names every other unprefixed workflow file
+#     that it does not rename (such as .yaml files and links) on stderr. For
+#     each file whose prefix-detection classification is `unprefixed`, prompts
+#     the user with three branches:
 #       (y) rename to gaia-{base}.yml + scaffold overlay stubs
 #       (n) rename to user-{base}.yml (no overlays, byte-identical content)
 #       (s) skip-all — write ${PROJECT_ROOT:+${PROJECT_ROOT%/}/}.gaia/memory/.config-stale
@@ -41,6 +43,8 @@ PROJECT_ROOT="${PROJECT_ROOT:-${CLAUDE_PROJECT_ROOT:-${PROJECT_PATH:-}}}"
 _gaia_arm_dir="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 # shellcheck disable=SC1091
 . "$_gaia_arm_dir/ci-prefix-detection.sh"
+# shellcheck disable=SC1091
+. "$_gaia_arm_dir/workflow-files.sh"
 
 # Internal: write a fresh ISO-8601 UTC timestamp to stdout (filesystem-safe).
 _gaia_arm_timestamp() {
@@ -48,10 +52,11 @@ _gaia_arm_timestamp() {
 }
 
 # Internal: convert a basename to the env-var-safe form used for the
-# GAIA_MIGRATE_DECISION_* override (e.g., ci.yml → ci_yml).
+# GAIA_MIGRATE_DECISION_* override (e.g., ci.yml → ci_yml). Every character
+# that a variable name cannot hold becomes an underscore.
 _gaia_arm_decision_env_key() {
   local base="$1"
-  printf 'GAIA_MIGRATE_DECISION_%s' "$(printf '%s' "$base" | tr '.' '_' | tr '-' '_')"
+  printf 'GAIA_MIGRATE_DECISION_%s' "$(printf '%s' "$base" | tr -c 'A-Za-z0-9_' '_')"
 }
 
 # Internal: write the `.gaia/memory/.config-stale` stale-flag marker.
@@ -176,17 +181,31 @@ gaia_auto_rename_migration() {
     return 0
   fi
 
-  # Enumerate candidate files (any *.yml under .github/workflows).
+  if [ ! -r "$workflows_dir" ] || [ ! -x "$workflows_dir" ]; then
+    printf 'auto-rename-migration.sh: %s cannot be read\n' "$workflows_dir" >&2
+    return 1
+  fi
+
+  # Enumerate candidate files: every .yml file that can be renamed safely. The
+  # others are named, so that none is passed over in silence.
   local candidates=()
-  local f
-  for f in "$workflows_dir"/*.yml; do
-    [ -f "$f" ] || continue
-    local cls
-    cls=$(gaia_ci_classify "$f")
-    if [ "$cls" = "unprefixed" ]; then
-      candidates+=("$f")
+  local f kind why
+  while IFS= read -r -d '' kind && IFS= read -r -d '' f; do
+    [ "$(gaia_ci_classify "$f")" = "unprefixed" ] || continue
+    why="$(gaia_workflow_kind_text "$kind")"
+    if [ -z "$why" ]; then
+      case "${f##*/}" in
+        *[[:cntrl:]]*) why="line break in its name" ;;
+        *.yaml)        why="extension .yaml" ;;
+      esac
     fi
-  done
+    if [ -z "$why" ]; then
+      candidates+=("$f")
+    else
+      printf 'auto-rename-migration.sh: not renamed: %s (%s)\n' \
+        "$(printf '%s' "${f##*/}" | tr '[:cntrl:]' ' ')" "$why" >&2
+    fi
+  done < <(gaia_workflow_files "$workflows_dir")
 
   if [ "${#candidates[@]}" -eq 0 ]; then
     # No candidates — already migrated or nothing to do.
