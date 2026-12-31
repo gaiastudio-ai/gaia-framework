@@ -2752,6 +2752,11 @@ line separator|plan_unreadable — line 2 of the plan holds the line break U+202
 paragraph separator|plan_unreadable — line 2 of the plan holds the line break U+2029|# note\xe2\x80\xa9SOURCES\n
 form feed|plan_unreadable — line 2 of the plan holds a control character|# note\fSOURCES\n
 byte order mark before the list|plan_unreadable — line 2 of the plan holds a byte order mark|\xef\xbb\xbfSOURCES\n
+delete character before the list|plan_unreadable — line 2 of the plan holds a control character|\x7fSOURCES\n
+U+0080 before the list|plan_unreadable — line 2 of the plan holds a control character|\xc2\x80SOURCES\n
+U+009F before the list|plan_unreadable — line 2 of the plan holds a control character|\xc2\x9fSOURCES\n
+U+FFFE before the list|plan_unreadable — line 2 of the plan holds a character that YAML does not allow|\xef\xbf\xbeSOURCES\n
+byte that is no UTF-8|plan_unreadable — line 2 of the plan is not valid UTF-8|\xffSOURCES\n
 document line with a comment|more than one YAML document|--- # note\nSOURCES\n
 document end|more than one YAML document|# note\n...\nSOURCES\n
 YAML directive|cannot be read as YAML|%YAML 1.1\nSOURCES\n
@@ -2759,7 +2764,30 @@ comment with a line feed|plan_drift|# note\nSOURCES\n
 comment with a Windows line end|plan_drift|# note\r\nSOURCES\r\n
 empty lines and comments|plan_drift|\n\n# one\n\n  # two\nSOURCES\n
 FORMS
-  [ "$n" -eq 16 ]
+  [ "$n" -eq 21 ]
+}
+
+@test "a_listed_test_behind_a_hidden_character_is_never_passed_over" {
+  local story_key="E$((900))-S$((84))" c
+  _setup_plan_lists "$story_key" hiddensign
+  for c in '\x01' '\x7f' '\xc2\x80' '\xc2\x9f' '\xef\xbf\xbf' '\xed\xa0\x80' '\xc3'; do
+    _write_plan_lists "$story_key" '[]' \
+      "$(printf '\n  - test_file: TEST_A\n  %b- test_file: TEST_B' "$c")"
+    _assert_stops "$story_key" "second entry behind $c" "plan_unreadable" " of the plan "
+  done
+}
+
+@test "a_source_list_with_a_tab_in_or_beside_its_name_is_never_passed_over" {
+  local story_key="E$((900))-S$((85))" name
+  _setup_plan_lists "$story_key" tabname
+  for name in 'analyzed_\tsources' 'analyzed_sources\t' '"analyzed_sources\\t"'; do
+    _write_plan_lists "$story_key" '[{"path":"SRC_B","sha256":"0000"}]' '[{"test_file":"TEST_A"}]'
+    { printf -- '---\n%b' "$name"; sed -n 's/^analyzed_sources//p' "$P2P_PLAN"
+      sed -e 1d -e '/^analyzed_sources/d' "$P2P_PLAN"; } > "$TEST_TMP/plan.new"
+    mv "$TEST_TMP/plan.new" "$P2P_PLAN"
+    grep -q 'two.sh' "$P2P_PLAN" || { echo "$name: no source in the plan"; return 1; }
+    _assert_stops "$story_key" "$name" "plan_unreadable — line 2 of the plan holds a tab"
+  done
 }
 
 @test "a_test_list_behind_an_odd_line_end_is_never_passed_over" {

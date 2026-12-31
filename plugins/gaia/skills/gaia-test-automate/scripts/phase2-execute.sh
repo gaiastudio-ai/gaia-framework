@@ -201,25 +201,69 @@ fm_nested_value() {
 
 # ---------- The two lists of the plan (yq and jq) ----------
 
-# _p2_line_problem FILE — FILE is "-" for the input. Print the first place where the readers of the plan
-# would not agree on its lines, or nothing. awk, the shell and jq end a line only
-# at a line feed. YAML readers also do it at a carriage return alone, some at
-# U+0085, U+2028 and U+2029, and yq drops comments at the start up to the line
-# feed, so text behind another line end could vanish. Checked are all lines up to
-# the end of the frontmatter, which begins on line 1. A Windows line end is fine.
+# _p2_line_problem — print the first place in the plan text on the input where the
+# readers of the plan would not agree on its lines or characters, or nothing. awk,
+# the shell and jq end a line only at a line feed. YAML readers also do it at a
+# carriage return alone, some at U+0085, U+2028 and U+2029, and yq drops comments
+# at the start up to the line feed, so text behind another line end could vanish.
+# yq also takes characters that YAML does not allow, and a list or an entry behind
+# one gets another name that nobody reads. So only the characters that YAML allows
+# pass, in valid UTF-8, without the three line breaks and the byte order mark.
+# Checked are all lines up to the end of the frontmatter, which begins on line 1.
+# A Windows line end is fine. od gives the bytes as numbers, so the result does
+# not depend on the awk version or the locale. The input is read to its end.
 _p2_line_problem() {
-  awk '
-    function stop(what) { print "line " NR " of the plan " what; exit }
-    { sub(/\r$/, "") }
-    index($0, "\r") { stop("holds a carriage return that is not part of a line end") }
-    index($0, "\302\205") { stop("holds the line break U+0085") }
-    index($0, "\342\200\250") { stop("holds the line break U+2028") }
-    index($0, "\342\200\251") { stop("holds the line break U+2029") }
-    NR == 1 && !/^---[ \t]*$/ { stop("is not ---, so its frontmatter does not begin there") }
-    index($0, "\357\273\277") { stop("holds a byte order mark") }
-    /[\001-\010\013\014\016-\037]/ { stop("holds a control character") }
-    NR > 1 && /^---[ \t]*$/ { exit }
-  ' "$1"
+  LC_ALL=C od -An -v -tu1 | awk '
+    function bad(what) { if (problem == "") problem = what }
+    function check(code) {
+      if (code == 133 || code == 8232 || code == 8233)
+        bad("holds the line break U+" (code == 133 ? "0085" : code == 8232 ? "2028" : "2029"))
+      else if (code == 65279) { bad("holds a byte order mark"); if (line == 1) fence = 0 }
+      else if (code < 32 || (code > 126 && code < 160)) bad("holds a control character")
+      else if (code == 65534 || code == 65535) bad("holds a character that YAML does not allow")
+    }
+    function end_line() {
+      if (more) bad("is not valid UTF-8")
+      if (size < 3) fence = 0
+      if (line == 1 && !fence && (problem == "" || problem ~ /byte order/))
+        problem = "is not ---, so its frontmatter does not begin there"
+      if (problem != "") { print "line " line " of the plan " problem; done = 1 }
+      if (line > 1 && fence) done = 1
+      line++; size = 0; fence = 1; more = 0; back = 0
+    }
+    function byte(c) {
+      if (back && c != 10) {
+        bad("holds a carriage return that is not part of a line end"); back = 0
+      }
+      if (more) {
+        if (c >= low && c <= high) {
+          code = code * 64 + c - 128; more--; low = 128; high = 191
+          if (!more) check(code)
+          return
+        }
+        bad("is not valid UTF-8"); more = 0
+      }
+      if (c == 10) { end_line(); return }
+      if (c == 13) { back = 1; return }
+      size++
+      if (size < 4 ? c != 45 : c != 32 && c != 9) fence = 0
+      low = 128; high = 191
+      if (c < 128) { if (c != 9) check(c) }
+      else if (c >= 194 && c <= 223) { more = 1; code = c - 192 }
+      else if (c >= 224 && c <= 239) {
+        more = 2; code = c - 224
+        if (c == 224) low = 160
+        if (c == 237) high = 159
+      } else if (c >= 240 && c <= 244) {
+        more = 3; code = c - 240
+        if (c == 240) low = 144
+        if (c == 244) high = 143
+      } else bad("is not valid UTF-8")
+    }
+    BEGIN { line = 1; fence = 1 }
+    !done { for (i = 1; i <= NF && !done; i++) byte($i + 0) }
+    END { if (!done && (size || more || back)) end_line() }
+  '
 }
 
 # _p2_yaml_problem TEXT — print the first reason why the frontmatter TEXT is not
@@ -230,25 +274,39 @@ _p2_line_problem() {
 # key replace a list, reads "!!null [...]" as nothing and keeps one of two equal
 # keys, without a message. So this is checked before any value is read. Only the
 # known styles pass: yq shows a node with a written tag with another style. The
-# query prints no values, so nested aliases are not expanded.
+# query prints no values, so nested aliases are not expanded. A tab in a key name or
+# right beside it is refused too: nobody sees it, and it can hide a list. yq says
+# where each key begins; the text of the plan shows what stands beside it. A tab in
+# a value and after the colon is fine.
 _p2_yaml_problem() {
   local fm="$1" raw problem
   local query='{"nodes": [... | {"path": path, "tag": tag, "style": style}],
     "maps": [.. | select(tag == "!!map" and (style == "" or style == "flow"))
-      | {"path": path, "keys": keys}]}'
+      | {"path": path, "keys": keys}],
+    "names": [... | select(is_key) | {"line": line, "column": column, "name": .}]}'
   if ! raw="$(printf '%s\n' "$fm" | yq -o=json -I=0 "$query" - 2>/dev/null)"; then
     problem="$(printf '%s\n' "$fm" | yq -o=json -I=0 "$query" - 2>&1 >/dev/null \
       | tr -d '\000-\010\013-\037' | tail -n 1)" || true
     printf '%s\n' "the frontmatter with analyzed_sources and proposed_tests cannot be read as YAML: ${problem:0:300}"
     return 0
   fi
-  printf '%s\n' "$raw" | jq -r -s '
+  { printf '%s\n' "$raw"; printf '%s\n' "$fm" | jq -R -s .; } | jq -r -s '
     def place:
       reduce .[] as $p (""; if ($p | type) == "number" then . + "[\($p)]"
                             elif . == "" then "\($p)" else . + ".\($p)" end)
       | explode | map(if . < 32 or (. > 126 and . < 160) then 63 else . end) | implode
       | if . == "" then "the frontmatter" else .[0:200] end;
-    if length != 1 then "the frontmatter holds more than one YAML document"
+    # The key begins at .column of the text line on the input.
+    def tab_beside($key):
+      (.[0:$key.column - 1] | test("\\t[ \\t]*$"))
+      or (.[$key.column - 1:]
+        | if test("^[\"\u0027]")
+          then sub("^(\"([^\"\\\\]|\\\\.)*\"|\u0027([^\u0027]|\u0027\u0027)*\u0027)"; "")
+            | test("^ *\\t")
+          else sub("(:([ \\t,\\]\\x7D]| *$)| #).*$"; "") | contains("\t") end);
+    (.[-1] | split("\n") | map(sub("\r$"; ""))) as $lines
+    | .[:-1]
+    | if length != 1 then "the frontmatter holds more than one YAML document"
     else .[0] | first(
       (.nodes[] | (.path | place) as $at
         | if .tag == "" then "\($at) uses a YAML alias"
@@ -264,6 +322,10 @@ _p2_yaml_problem() {
           (map(tostring) | (.[] | select(. == "<<") | "\($path + [.] | place) is a YAML merge key"),
             (group_by(.)[] | select(length > 1) | $path + [.[0]]
               | select(.[0] | IN("analyzed_sources", "proposed_tests")) | "\(place) is there twice"))),
+      (.names[] | . as $key
+        | select((.name | tostring | contains("\t")) or ($lines[.line - 1] | tab_beside($key)))
+        | "line \(.line) of the plan holds a tab in or beside the key "
+          + ([.name | tostring] | place)),
       empty)
     end' || printf '%s\n' "analyzed_sources and proposed_tests cannot be read"
 }
@@ -343,7 +405,8 @@ if [ -z "$FRONTMATTER" ]; then
 fi
 
 # Before any value is taken from it: every reader must see the same lines.
-LINE_PROBLEM="$(_p2_line_problem - <<< "$PLAN_TEXT")" \
+# A pipe, because bash 3.2 can lose characters in a here-string.
+LINE_PROBLEM="$(printf '%s\n' "$PLAN_TEXT" | _p2_line_problem)" \
   || die "plan_unreadable — the lines of the plan cannot be checked"
 [ -z "$LINE_PROBLEM" ] || die "plan_unreadable — $LINE_PROBLEM"
 
