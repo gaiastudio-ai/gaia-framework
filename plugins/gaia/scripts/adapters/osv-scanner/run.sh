@@ -15,6 +15,11 @@
 # also one of a kind that osv-scanner does not read. The table below says which
 # files are lock files; a file with any other name is not noticed.
 #
+# Only the JSON report shows what was scanned: --experimental-all-packages names
+# every package with its file. The error output also carries text of the scanned
+# project, so it decides nothing. A file without packages is not in the report;
+# it is scanned once alone, and only exit 128 ("no packages") counts.
+#
 # Exit codes:
 #   0   — scan completed (findings may be present), or not_applicable
 #   1   — scanner errored, left no valid report, or left out a lock file
@@ -30,6 +35,7 @@ CONFIG=""
 OUTPUT=""
 RUNTIME_PROFILE="subprocess"
 TIMEOUT=300
+SECONDS=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -59,6 +65,7 @@ _check_lib="$(cd "$(dirname "$0")" && pwd)/../../lib/scanner-report-check.sh"
 
 [ -n "$INPUT" ] || { echo "run.sh: --input required" >&2; exit 1; }
 [ -r "$INPUT" ] || { echo "run.sh: input file not readable: $INPUT" >&2; exit 1; }
+case "$TIMEOUT" in ''|*[!0-9]*) echo "run.sh: --timeout needs a number: $TIMEOUT" >&2; exit 1 ;; esac
 
 # Every lock file this adapter knows: <name> <kind of project> <how> [<way out>].
 #   read         the pinned osv-scanner finds and reads it by its name
@@ -118,6 +125,8 @@ shard.lock                  crystal   no
 nimble.lock                 nim       no
 '
 
+_nl='
+'
 SCAN_TMP="$(mktemp -d "${TMPDIR:-/tmp}/osv-scan-XXXXXX")"
 trap 'rm -rf "${SCAN_TMP:?}" 2>/dev/null || true' EXIT
 
@@ -130,7 +139,10 @@ _lock_files() {
     # shellcheck disable=SC2231  # the pattern may hold a *
     for f in "$dir"/$pattern; do
       [ -f "$f" ] || continue
+      # One line for each file: a line break in a name must not start another
+      # one. No file has the changed name, so such a file is never scanned.
       name="${f##*/}"
+      name="${name//$_nl/?}"
       case "$done_names" in *"/$name/"*) continue ;; esac
       done_names="$done_names$name/"
       printf '%s %s %s %s\n' "$how" "$kind" "${way:--}" "$name"
@@ -156,12 +168,10 @@ _way_out() {
 # For every listed file, find the nearest folder with a lock file that is read
 # by its name: its own folder or one above it. Folders on the way with another
 # known lock file count too. Each folder is kept once, in the order found.
-_nl='
-'
 _cwd="$(pwd)"
 _walked="$_nl"
 FOUND_DIRS=()
-while IFS= read -r _line; do
+while IFS= read -r _line || [ -n "$_line" ]; do
   [ -n "$_line" ] || continue
   _line="${_line#"$_cwd"/}"
   _line="${_line#./}"
@@ -205,9 +215,12 @@ fi
 _expected="$SCAN_TMP/expected"
 _unread="$SCAN_TMP/unread"
 _ways="$SCAN_TMP/ways"
+# <format> <path> of every expected file that osv-scanner can read.
+_formats="$SCAN_TMP/formats"
 : > "$_expected"
 : > "$_unread"
 : > "$_ways"
+: > "$_formats"
 SCAN_DIRS=()
 AS_FORMATS=()
 AS_FILES=()
@@ -219,7 +232,12 @@ for d in "${FOUND_DIRS[@]}"; do
     [ -n "$lf" ] || continue
     stand_in=false
     case "$how" in
-      as:*) AS_FORMATS+=("${how#as:}"); AS_FILES+=("$prefix$lf") ;;
+      read)
+        case "$lf" in *gradle.lockfile) format=gradle.lockfile ;; *) format="$lf" ;; esac
+        printf '%s %s\n' "$format" "$prefix$lf" >> "$_formats" ;;
+      as:*)
+        AS_FORMATS+=("${how#as:}"); AS_FILES+=("$prefix$lf")
+        printf '%s %s\n' "${how#as:}" "$prefix$lf" >> "$_formats" ;;
       no|build) case "$_nl$_found" in *"${_nl}read $kind "*) stand_in=true ;; esac ;;
     esac
     if [ "$stand_in" = "false" ]; then
@@ -241,47 +259,79 @@ done
 sort -u -o "$_expected" "$_expected"
 sort -u -o "$_unread" "$_unread"
 
-_run_native() {
-  if ! command -v osv-scanner >/dev/null 2>&1; then
+# Where the project lies for the scanner, and the time limit of a scan.
+_root=""
+[ "$RUNTIME_PROFILE" != "container" ] || _root="/workspace/"
+_limit=()
+
+# _osv <arguments>: one run of osv-scanner, on this computer or in the container.
+_osv() {
+  set -- scan --format json --experimental-all-packages "$@"
+  if [ "$RUNTIME_PROFILE" = "container" ]; then
+    ${_limit[@]+"${_limit[@]}"} docker run --rm --network=none \
+      -v "${_cwd}:/workspace:ro" \
+      "${GAIA_TOOLS_IMAGE:-ghcr.io/gaiastudio-ai/gaia-tools:latest}" osv-scanner "$@"
+  elif command -v osv-scanner >/dev/null 2>&1; then
+    ${_limit[@]+"${_limit[@]}"} osv-scanner "$@"
+  else
     echo "osv-scanner not found on PATH" >&2
     return 127
   fi
-  # Error output is captured separately to avoid merging progress into JSON.
-  local i=0
-  while [ "$i" -lt "${#AS_FILES[@]}" ]; do
-    set -- "$@" --lockfile "${AS_FORMATS[$i]}:${AS_FILES[$i]}"
-    i=$((i + 1))
-  done
-  osv-scanner scan "$@" --format json --recursive -- "${SCAN_DIRS[@]}"
 }
 
-_run_docker() {
-  local image="${GAIA_TOOLS_IMAGE:-ghcr.io/gaiastudio-ai/gaia-tools:latest}"
-  local targets=()
-  local t i=0
+# _scan [<extra flag>]: scan all folders. Sets rc; report and error output in
+# SCAN_TMP, apart from each other.
+_scan() {
+  local i=0 t targets=()
   while [ "$i" -lt "${#AS_FILES[@]}" ]; do
-    set -- "$@" --lockfile "${AS_FORMATS[$i]}:/workspace/${AS_FILES[$i]}"
+    set -- "$@" --lockfile "${AS_FORMATS[$i]}:$_root${AS_FILES[$i]}"
     i=$((i + 1))
   done
   for t in "${SCAN_DIRS[@]}"; do
-    if [ "$t" = "." ]; then targets+=("/workspace"); else targets+=("/workspace/$t"); fi
+    if [ -n "$_root" ] && [ "$t" = "." ]; then t="${_root%/}"; else t="$_root$t"; fi
+    targets+=("$t")
   done
-  docker run --rm --network=none \
-    -v "${_cwd}:/workspace:ro" \
-    "$image" osv-scanner scan "$@" --format json --recursive -- "${targets[@]}"
+  rc=0
+  _osv "$@" --recursive -- "${targets[@]}" > "$SCAN_TMP/report" 2> "$SCAN_TMP/err" || rc=$?
 }
 
-# _scan [<extra flag>]: one scan. Sets rc; report and error output in SCAN_TMP.
-_scan() {
-  rc=0
-  case "$RUNTIME_PROFILE" in
-    container) _run_docker "$@" > "$SCAN_TMP/report" 2> "$SCAN_TMP/err" || rc=$? ;;
-    *)         _run_native "$@" > "$SCAN_TMP/report" 2> "$SCAN_TMP/err" || rc=$? ;;
-  esac
+# _relative: paths from stdin as the file list has them.
+_relative() {
+  local p phys; phys="$(pwd -P)"
+  while IFS= read -r p; do
+    [ -z "$_root" ] || p="${p#"$_root"}"
+    p="${p#"$_cwd"/}"
+    p="${p#"$phys"/}"
+    printf '%s\n' "${p#./}"
+  done
+}
+
+# _scan_single: scan each file of the list "missing" alone. Those with exit 128
+# hold no package; their names go to the list "empty". All these scans share the
+# time limit of the adapter, less a part for writing the result.
+_scan_single() {
+  local line path left before bin="" one_rc
+  bin="$(command -v timeout || command -v gtimeout)" || bin=""
+  while IFS= read -r line; do
+    path="${line#* }"
+    grep -qxF -- "$path" "$SCAN_TMP/missing" || continue
+    left=$((10#$TIMEOUT - 10#$TIMEOUT / 20 - 1 - SECONDS))
+    if [ "$left" -le 0 ]; then _out_of_time=true; return 0; fi
+    [ -z "$bin" ] || _limit=("$bin" "$left")
+    one_rc=0
+    before="$SECONDS"
+    _osv --lockfile "${line%% *}:$_root$path" > /dev/null 2>&1 < /dev/null || one_rc=$?
+    # Without a timeout command the clock tells it.
+    [ "$SECONDS" -le "$((left + before))" ] || one_rc=124
+    case "$one_rc" in
+      128) printf '%s\n' "$path" >> "$SCAN_TMP/empty" ;;
+      124) _out_of_time=true ;;
+    esac
+  done < "$_formats"
 }
 
 _scan
-if [ "$rc" -eq 127 ] && [ ! -s "$SCAN_TMP/report" ] && grep -q '^osv-scanner not found on PATH$' "$SCAN_TMP/err"; then
+if [ -z "$_root" ] && ! command -v osv-scanner >/dev/null 2>&1; then
   echo "run.sh: osv-scanner not found on PATH" >&2
   scanner_record "$rc" "osv-scanner not found on PATH"
   exit 127
@@ -291,7 +341,7 @@ call_analysis="default"
 first_rc=null
 first_detail=""
 problem=""
-if ! scanner_judge osv-scanner "$rc" "$SCAN_TMP/report" && [ "$SCANNER_NO_REPORT" = "true" ]; then
+if ! scanner_judge osv-scanner "$rc" "$SCAN_TMP/report" && [ "$SCANNER_NO_REPORT" = "true" ] && [ "$rc" -ne 128 ]; then
   # Second try. The first failure is recorded even when this one works.
   first_rc="$rc"
   first_detail="$(scanner_detail "$SCANNER_PROBLEM" "$SCAN_TMP/err")"
@@ -301,33 +351,47 @@ if ! scanner_judge osv-scanner "$rc" "$SCAN_TMP/report" && [ "$SCANNER_NO_REPORT
 fi
 problem="$SCANNER_PROBLEM"
 
-# Which lock files were scanned. The report names only those with findings;
-# the error output has one line for each file.
-{
-  sed -n 's/^Scanned \(.*\) file\( as a [^ ]*\)\{0,1\} and found [0-9][0-9]* packages\{0,1\}$/\1/p' "$SCAN_TMP/err"
-  jq -r '.results[]? | .source.path? // empty' "$SCAN_TMP/report" 2>/dev/null || true
-} | {
-  phys="$(pwd -P)"
-  while IFS= read -r _path; do
-    [ "$RUNTIME_PROFILE" = "container" ] && _path="${_path#/workspace/}"
-    _path="${_path#"$_cwd"/}"
-    _path="${_path#"$phys"/}"
-    printf '%s\n' "${_path#./}"
-  done
-} | sort -u > "$SCAN_TMP/scanned"
+# Which lock files were scanned (see the top). A path with a line break would
+# read as two, so it does not count.
+if [ "$SCANNER_NO_REPORT" = "false" ]; then
+  jq -r '.results[].source.path? | select(type == "string" and (contains("\n") | not))' \
+    "$SCAN_TMP/report" 2>/dev/null || true
+fi | _relative | sort -u > "$SCAN_TMP/scanned"
+comm -23 "$_expected" "$SCAN_TMP/scanned" > "$SCAN_TMP/missing"
+: > "$SCAN_TMP/empty"
+_out_of_time=false
+if [ "$SCANNER_NO_REPORT" = "false" ] || [ "$rc" -eq 128 ]; then
+  _scan_single
+  sort -u -o "$SCAN_TMP/empty" "$SCAN_TMP/empty"
+  sort -u -o "$SCAN_TMP/scanned" "$SCAN_TMP/scanned" "$SCAN_TMP/empty"
+  comm -23 "$_expected" "$SCAN_TMP/scanned" > "$SCAN_TMP/missing"
+fi
+# Exit 128 leaves no report. When every file is known to hold no package, that
+# is a finished scan.
+nothing_inside=false
+if [ "$rc" -eq 128 ] && [ "$SCANNER_NO_REPORT" = "true" ] && [ ! -s "$SCAN_TMP/missing" ]; then
+  nothing_inside=true
+  problem=""
+fi
+
+# Findings that a filter file of the project took out. The numbers come from the
+# error output, so they are shown and nothing else.
+filtered="$(sed -n 's/^Filtered \([0-9]\{1,9\}\) vulnerabilit[a-z]* from output$/\1/p' "$SCAN_TMP/err" | sort -n | tail -n 1)"
+sed -n 's/^Loaded filter from: //p' "$SCAN_TMP/err" | _relative | sort -u \
+  | awk '{ printf "%s%s", (NR > 1 ? ", " : ""), $0 }' > "$SCAN_TMP/filters"
 
 # A newer osv-scanner may read more than the table says.
 comm -23 "$_unread" "$SCAN_TMP/scanned" > "$_unread.left" && mv "$_unread.left" "$_unread"
-comm -23 "$_expected" "$SCAN_TMP/scanned" > "$SCAN_TMP/missing"
 # Without a report nothing counts as scanned. When there is nothing in the
 # folders that osv-scanner reads, that is the reason, and not a crash; the same
-# when it says that it found nothing to scan.
+# when it found no package (exit 128).
 _readable=true
 [ "$(wc -l < "$_ways")" -lt "$(wc -l < "$_expected")" ] || _readable=false
-! grep -q '^No package sources found' "$SCAN_TMP/err" || _readable=false
+[ "$rc" -ne 128 ] || _readable=false
 : > "$SCAN_TMP/remedy"
 if [ -s "$SCAN_TMP/missing" ] && { [ "$SCANNER_NO_REPORT" = "false" ] || [ "$_readable" = "false" ]; }; then
   problem="${problem:-exit $rc}, lock files not scanned: $(tr '\n' ' ' < "$SCAN_TMP/missing" | sed 's/ $//')"
+  [ "$_out_of_time" = "false" ] || problem="$problem (the time limit of ${TIMEOUT}s was reached)"
   while IFS= read -r _path; do
     awk -v p="$_path: " 'index($0, p) == 1' "$_ways" >> "$SCAN_TMP/remedy"
     if git check-ignore -q --no-index -- "$_path" 2>/dev/null; then
@@ -362,7 +426,8 @@ findings="$(printf '%s' "$to_map" | jq -c --arg ca "$call_analysis" '
 ' 2>/dev/null)" || findings=""
 if [ -z "$findings" ]; then
   findings="[]"
-  [ -n "$problem" ] || problem="exit $rc, the findings in the report cannot be read"
+  [ -n "$problem" ] || [ "$nothing_inside" = "true" ] \
+    || problem="exit $rc, the findings in the report cannot be read"
 fi
 
 detail=""
@@ -377,13 +442,16 @@ fi
 
 scanner_jq -nc --arg ca "$call_analysis" --argjson frc "$first_rc" --arg fd "$first_detail" \
   --rawfile exp "$_expected" --rawfile got "$SCAN_TMP/scanned" --rawfile un "$_unread" \
-  --rawfile rem "$SCAN_TMP/remedy" '
+  --rawfile rem "$SCAN_TMP/remedy" --rawfile empty "$SCAN_TMP/empty" \
+  --argjson fn "${filtered:-0}" --arg ff "$(scanner_error_tail "$SCAN_TMP/filters")" '
   def lines: split("\n") | map(select(length > 0));
   {call_analysis: $ca,
    first_failure: (if $fd == "" then null else {exit_code: $frc, detail: $fd} end),
    lockfiles_expected: ($exp | lines),
    lockfiles_scanned: ($got | lines),
+   lockfiles_without_packages: ($empty | lines),
    lockfiles_not_supported: ($un | lines),
+   filtered: (if $fn == 0 then null else {count: $fn, by: $ff} end),
    remedies: ($rem | lines)}' > "$SCAN_TMP/scan.json"
 scanner_record "$rc" "$detail" "$SCAN_TMP/scan.json"
 
@@ -393,7 +461,9 @@ fragment="$(scanner_jq -nc \
   --argjson findings "$findings" \
   --arg raw "$raw" \
   --arg err "$detail" \
-  '{name: $name, status: $status, findings: $findings, raw: $raw}
+  --argjson raw_known "$([ "$nothing_inside" = "true" ] && echo false || echo true)" \
+  '{name: $name, status: $status, findings: $findings}
+   + (if $raw_known then {raw: $raw} else {} end)
    + (if $err == "" then {} else {error_detail: $err} end)')"
 
 if [ -n "$OUTPUT" ]; then

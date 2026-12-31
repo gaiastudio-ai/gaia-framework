@@ -195,6 +195,12 @@ scanner_scan_notes() {
       (if .first_failure != null then "first try failed: " + (.first_failure.detail // "") else empty end),
       "lock files expected: " + ((.lockfiles_expected // []) | join(", ")),
       "lock files scanned: " + ((.lockfiles_scanned // []) | join(", ")),
+      (if ((.lockfiles_without_packages // []) | length) > 0 then
+         "scanned, 0 packages: " + (.lockfiles_without_packages | join(", "))
+       else empty end),
+      (if .filtered != null then
+         "\(.filtered.count) finding\(if .filtered.count == 1 then "" else "s" end) filtered by \(.filtered.by)"
+       else empty end),
       (if ((.lockfiles_not_supported // []) | length) > 0 then
          "files the scanner does not read: " + (.lockfiles_not_supported | join(", "))
        else empty end)

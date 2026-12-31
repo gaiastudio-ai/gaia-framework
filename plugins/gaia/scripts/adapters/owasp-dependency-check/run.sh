@@ -95,6 +95,17 @@ ODC_IMAGE="${ODC_IMAGE:-owasp/dependency-check:latest}"
 DEFAULT_ROOT="$(awk 'NF > 0 { print; exit }' "$INPUT")"
 DEFAULT_ROOT_DIR="$(dirname "${DEFAULT_ROOT:-.}")"
 ODC_PROJECT_ROOT="${ODC_PROJECT_ROOT:-$DEFAULT_ROOT_DIR}"
+# docker takes a relative path for the name of a volume and makes an empty one.
+# The scan would then find nothing, because it saw nothing.
+if ! ODC_SCAN_DIR="$(CDPATH='' cd -- "$ODC_PROJECT_ROOT" 2>/dev/null && pwd)"; then
+  detail="the folder to scan does not exist: $ODC_PROJECT_ROOT"
+  echo "run.sh: owasp-dependency-check: $detail" >&2
+  scanner_record 1 "$detail"
+  fragment="$(scanner_jq -nc --arg err "$detail" \
+    '{name: "owasp-dependency-check", status: "errored", findings: [], raw: "", error_detail: $err}')"
+  if [ -n "$OUTPUT" ]; then printf '%s\n' "$fragment" > "$OUTPUT"; else printf '%s\n' "$fragment"; fi
+  exit 1
+fi
 
 # Stage an output directory for the JSON report. Use mktemp -d for portability across
 # macOS (BSD mktemp) and Linux (GNU mktemp).
@@ -106,7 +117,7 @@ ODC_CONTAINER_NAME="gaia-odc-$$-$(date +%s)"
 
 docker_args=(
   "run" "--rm" "--name" "$ODC_CONTAINER_NAME"
-  "-v" "${ODC_PROJECT_ROOT}:/src:ro"
+  "-v" "${ODC_SCAN_DIR}:/src:ro"
   "-v" "${ODC_OUTDIR}:/out"
 )
 if [ -n "${ODC_NVD_API_KEY:-}" ]; then

@@ -53,7 +53,9 @@ _check_lib="$(cd "$(dirname "$0")" && pwd)/../../lib/scanner-report-check.sh"
 
 # Read targets from the file-list line by line (bash 3.2 compat).
 TARGETS=()
-while IFS= read -r _line; do [ -n "$_line" ] && TARGETS+=("$_line"); done < "$INPUT"
+while IFS= read -r _line || [ -n "$_line" ]; do
+  [ -z "$_line" ] || TARGETS+=("$_line")
+done < "$INPUT"
 
 if [ "${#TARGETS[@]}" -eq 0 ]; then
   fragment="$(jq -nc '{name:"checkov",status:"not_applicable",reason:"no files in file list",findings:[]}')"

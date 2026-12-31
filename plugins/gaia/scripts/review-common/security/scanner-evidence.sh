@@ -17,7 +17,10 @@
 #             output.
 #     scan:   null, or for osv-scanner {call_analysis: default|off,
 #             first_failure: null|{exit_code, detail}, lockfiles_expected,
-#             lockfiles_scanned, lockfiles_not_supported, remedies}. A remedy
+#             lockfiles_scanned, lockfiles_without_packages (scanned too),
+#             lockfiles_not_supported, filtered: null|{count, by}, remedies}.
+#             "filtered" are findings that a filter file of the project took
+#             out, as the scanner says it; only for information. A remedy
 #             is the way out for a lock file that the scanner does not read;
 #             lockfiles_not_supported are those that another file stands in
 #             for. "off" means that
@@ -402,23 +405,30 @@ fi
 # same files. Only added or changed lines count; pure deletions add none.
 # Every file in the diff also gets an empty marker range (first > last), so a
 # finding is only called out-of-diff when its file is known to be in the diff.
+# The lines of a hunk are counted and passed over: an added line can read like
+# the header of another file.
 # ---------------------------------------------------------------------------
 _changed_ranges_json=""
 if [ -n "$_base" ]; then
   _ranges_rc=0
   _ranges_tsv="$(git -C "$REPO_PATH" -c core.quotePath=false diff -U0 --no-color --no-ext-diff \
       --src-prefix=a/ --dst-prefix=b/ --diff-filter=d "$_base"..HEAD 2>/dev/null | awk '
+    /^\\/ { next }
+    inside > 0 { inside--; next }
     /^\+\+\+ / {
       p = substr($0, 5)
       if (p == "/dev/null") { p = "" } else { sub(/^b\//, "", p); printf "%s\t1\t0\n", p }
       next
     }
-    /^@@ / && p != "" {
+    /^@@ / {
+      n = split($2, a, ",")
+      inside = (n > 1) ? a[2] + 0 : 1
       h = $3; sub(/^\+/, "", h)
       n = split(h, a, ",")
       first = a[1] + 0
       count = (n > 1) ? a[2] + 0 : 1
-      if (count > 0) printf "%s\t%d\t%d\n", p, first, first + count - 1
+      inside += count
+      if (count > 0 && p != "") printf "%s\t%d\t%d\n", p, first, first + count - 1
     }')" || _ranges_rc=$?
   if [ "$_ranges_rc" -eq 0 ]; then
     _changed_ranges_json="$(printf '%s\n' "$_ranges_tsv" | jq -Rsc '

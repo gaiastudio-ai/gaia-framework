@@ -2343,6 +2343,107 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# A block ends only with a reason
+# ---------------------------------------------------------------------------
+
+# _entry <gate> <state>: add a finding rated medium in one of the states plain,
+# raised, block (its own rating blocks), flag (only the entry says so, as older
+# versions wrote it), lowered or resolved.
+_entry() {
+  local n x=()
+  [ "$2" != block ] && [ "$2" != lowered ] || x=(--blocking --blocking-rationale "why block")
+  "$SCRIPT" add --story "$_FK" --defect "d $1 $2" --type security --severity medium --gate "$1" \
+    --dedup-key "$1:$2" ${x[@]+"${x[@]}"}
+  REG="$("$REPORT_PATH" --key "$_FK" --type findings-register)"
+  n="$(yq '.entries[-1].id' "$REG")"
+  case "$2" in
+    raised|resolved) "$SCRIPT" resolve-severity --story "$_FK" --id "$n" --severity high --blocking true --rationale "why raised" ;;
+    lowered) "$SCRIPT" resolve-severity --story "$_FK" --id "$n" --severity low --blocking false --rationale "why lowered" ;;
+    flag) yq -i '.entries[-1].blocking = true' "$REG" ;;
+  esac
+  [ "$2" != resolved ] || "$SCRIPT" set-disposition --story "$_FK" --id "$n" --disposition resolved --reason "done"
+}
+
+# _blocked <gate...>: exactly these of the two gates are blocked.
+_blocked() {
+  local g want
+  for g in security-review code-review; do
+    want=APPROVE
+    case " $* " in *" $g "*) want=REQUEST_CHANGES ;; esac
+    run --separate-stderr "$RESOLVER" --register "$REG" --gate "$g"
+    [ "$output" = "$want" ] || { echo "$WHAT: $g is $output, want $want" >&2; cat "$REG" >&2; return 1; }
+  done
+}
+
+@test "a merge never ends a block, and names the source in the reason" {
+  local s t src tgt sev
+  for s in raised block flag; do
+    for t in plain raised block flag; do
+      for src in RF-1 RF-2; do
+        rm -f "${REG:-$TEST_TMP/none}"
+        tgt=RF-2; [ "$src" = RF-1 ] || tgt=RF-1
+        if [ "$src" = RF-1 ]; then _entry security-review "$s"; _entry code-review "$t"
+        else _entry code-review "$t"; _entry security-review "$s"; fi
+        WHAT="$s $src into $t"
+        run "$SCRIPT" merge --story "$_FK" --source-id "$src" --target-id "$tgt"
+        [ "$status" -eq 0 ] || { echo "$WHAT: $output" >&2; return 1; }
+        if [ "$t" = plain ]; then
+          # A flag without a rating counts for the gates of its own entry only.
+          _blocked security-review
+        else
+          _blocked security-review code-review
+        fi
+        sev=medium; [ "$s" != raised ] && [ "$t" != raised ] || sev=high
+        [ "$(yq '.entries[0].severity' "$REG")" = "$sev" ] || { echo "$WHAT: severity" >&2; return 1; }
+        [ "$(yq '.entries[0].blocking' "$REG")" = true ]
+        grep -qF "merged from $src" <<<"$(yq '.entries[0].blocking_rationale' "$REG")" \
+          || { echo "$WHAT: reason" >&2; cat "$REG" >&2; return 1; }
+      done
+    done
+  done
+}
+
+@test "a block that a merge kept ends with a reason only, also after a second merge" {
+  WHAT="two merges"
+  _entry security-review raised; _entry code-review plain; _entry code-review block
+  "$SCRIPT" merge --story "$_FK" --source-id RF-1 --target-id RF-2
+  "$SCRIPT" merge --story "$_FK" --source-id RF-3 --target-id RF-1
+  [ "$(yq '.entries | length' "$REG")" -eq 1 ]
+  _blocked security-review code-review
+  WHAT="lowered with a reason"
+  "$SCRIPT" resolve-severity --story "$_FK" --id RF-1 --severity low --blocking false --rationale "why lowered"
+  _blocked
+}
+
+@test "a merge with a finding that is resolved or lowered does not name it as a blocker" {
+  local s
+  for s in resolved plain; do
+    rm -f "${REG:-$TEST_TMP/none}"; WHAT="$s"
+    _entry security-review "$s"; _entry code-review plain
+    "$SCRIPT" merge --story "$_FK" --source-id RF-1 --target-id RF-2
+    _blocked
+    [ "$(yq '.entries[0].blocking' "$REG")" = false ]
+  done
+}
+
+@test "a rating of another gate does not end a block that a severity resolution set" {
+  local s
+  for s in raised flag resolved; do
+    rm -f "${REG:-$TEST_TMP/none}"; WHAT="$s"
+    _entry security-review "$s"
+    "$SCRIPT" add --story "$_FK" --defect again --type security --severity high --gate code-review \
+      --dedup-key "security-review:$s"
+    _blocked security-review code-review
+  done
+  # A block that was lowered with a reason does not come back as a raised one.
+  rm -f "$REG"; WHAT=lowered
+  _entry security-review lowered
+  "$SCRIPT" add --story "$_FK" --defect again --type security --severity medium --gate security-review \
+    --dedup-key "security-review:lowered" --blocking --blocking-rationale "why block"
+  _blocked
+}
+
+# ---------------------------------------------------------------------------
 # merge archives severity_resolution on open and triage targets
 # ---------------------------------------------------------------------------
 

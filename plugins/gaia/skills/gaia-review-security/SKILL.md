@@ -152,6 +152,12 @@ with the commit under review. The states are `scanned`, `scanned without call an
   the same folder was scanned instead; say so, and check that it is up to date.
   Lock files are known by their name: one with an unknown name is not noticed, for example
   `requirements/dev.txt` or the lock files of Terraform, Helm and Nix.
+- When the detail says `scanned, 0 packages: <files>`, name those files too: the
+  scanner read them and found nothing in them to check.
+- When the detail says `N findings filtered by <file>`, a filter file of the
+  project (`osv-scanner.toml`) took findings out. They are not in the evidence.
+  Say so in the report, and check the file and its reasons when the story
+  changed it.
 
 ### Step 2 — OWASP Top 10 Scan
 

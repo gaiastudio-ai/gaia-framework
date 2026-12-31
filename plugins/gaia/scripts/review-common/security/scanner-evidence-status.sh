@@ -181,7 +181,7 @@ if [ -n "$STORY" ]; then
   exit 0
 fi
 
-{ grep -rlE '^\| *Security Review *\| *PASSED *\|' "$IMPL" --include='*.md' 2>/dev/null || true; } | sort \
+{ grep -rlE '^\| *Security Review *\| *(- *)?(\[[xX]\] *)?PASSED *\|' "$IMPL" --include='*.md' 2>/dev/null || true; } | sort \
   | while IFS= read -r file; do
       # The story key from the frontmatter; other files with such a table
       # (summaries, reports) have none.
