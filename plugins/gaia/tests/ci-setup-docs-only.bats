@@ -5187,6 +5187,33 @@ YAMLEOF
   _not_read ".github/workflows/l.yml" "a link"
 }
 
+@test "files: in a linked .github or workflows folder every file counts as a link" {
+  local _gh="$SCRATCH_REPO/.github" _linked
+  _plant_workflow "ci.yml" "$(_wf_job ok)"
+  _plant_workflow "B.YML" "$(_wf_job b)"
+  mkdir "$_gh/workflows/d.yml"
+  mv "$_gh" "$TEST_TMP/elsewhere"
+  for _linked in .github .github/workflows; do
+    rm -rf "$_gh"
+    case "$_linked" in
+      .github) ln -s "$TEST_TMP/elsewhere" "$_gh" ;;
+      *) mkdir "$_gh"; ln -s "$TEST_TMP/elsewhere/workflows" "$_gh/workflows" ;;
+    esac
+    _document 'ok'
+    _row "Workflow files read: none."
+    _row "Workflow files not read: .github/workflows/B.YML (a link), .github/workflows/ci.yml (a link), .github/workflows/d.yml (a folder)."
+    _listed ok "unknown (a workflow file could not be read)"
+  done
+}
+
+@test "files: a link above the repository changes nothing" {
+  _plant_workflow "ci.yml" "$(_wf_job ok)"
+  mv "$SCRATCH_REPO" "$TEST_TMP/real"
+  ln -s "$TEST_TMP/real" "$SCRATCH_REPO"
+  _document 'ok'
+  _expect ok "blocking (main)"
+}
+
 @test "files: a file that cannot be read is named" {
   _plant_workflow "ci.yml" "$(_wf_job ok)"
   _plant_workflow "p.yml" "$(_wf_job gone)"
@@ -5380,6 +5407,40 @@ _lines() {
     [[ "$output" == *"WARNING"*"makes branch unknown: main"* ]] || { printf 'no warning: %s\n' "$_text" >&2; return 1; }
     _expect build "unknown" || { printf 'lines: %s\n' "$_text" >&2; return 1; }
   done
+}
+
+@test "required checks: a file that is JSON as a whole is no list of names" {
+  _plant_workflow "ci.yml" "$(_simple_workflow)"
+  local _text
+  for _text in '["build", "lint"]\n' '[\n  "build",\n  "lint"\n]\n' '{"contexts": ["build"]}' \
+    '\357\273\277\r\n{\r\n  "contexts": []\r\n}\r\n' '[]\n' '{}\n'; do
+    _names "$_text"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"WARNING"*"branch 'main'"*"not a check name"* ]] || { printf 'no warning: %s\n' "$_text" >&2; return 1; }
+    _expect build "unknown" || { printf 'names: %s\n' "$_text" >&2; return 1; }
+    _expect lint "unknown"
+  done
+}
+
+@test "required checks: a name that only begins like JSON stays a name" {
+  _plant_workflow "a.yml" "$(cat <<'YAMLEOF'
+on: pull_request
+jobs:
+  a: {name: "[core] build", runs-on: x, steps: []}
+  b: {name: "{x} test", runs-on: x, steps: []}
+  c: {name: '"quoted"', runs-on: x, steps: []}
+  d: {name: "12", runs-on: x, steps: []}
+YAMLEOF
+)"
+  _names '[core] build\n'
+  _expect a "blocking (main)"
+  _names '{x} test\n[core] build\n'
+  _expect a "blocking (main)"
+  _expect b "blocking (main)"
+  _names '"quoted"\n'
+  _expect c "blocking (main)"
+  _names '12\n'
+  _expect d "blocking (main)"
 }
 
 @test "required checks: one bad line leaves the other branches as they are" {

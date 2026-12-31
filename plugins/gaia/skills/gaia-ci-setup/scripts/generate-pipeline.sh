@@ -1455,6 +1455,7 @@ JQEOF
 # jq turns bytes that are not UTF-8 into U+FFFD.
 # shellcheck disable=SC2016
 _JQ_RC_USABLE='
+  def is_json: ltrimstr("\ufeff") | (try (fromjson | type) catch "") | . == "array" or . == "object";
   def text_lines: ltrimstr("\ufeff") | split("\n") | map(select(test("^\\s*$") | not));
   def usable_name: (test("^\\s*$") or test("[\u0000-\u001f\u007f\ufffd]")) | not;
   def usable_branch: . != "" and (test("[\\s\u0000-\u001f\u007f\ufffd]") | not);
@@ -1488,8 +1489,9 @@ _build_rc_json() {
   # are the start and the end of a warning.
   _rc_read_names() {
     local _read
-    _read="$(_rc_text | jq -R -s -r "$_JQ_RC_USABLE"'text_lines |
-      if . == [] then "\tempty" elif all(.[]; usable_name) then join("\n") else "\tbad" end')"
+    _read="$(_rc_text | jq -R -s -r "$_JQ_RC_USABLE"'
+      if is_json then "\tbad" else text_lines |
+      if . == [] then "\tempty" elif all(.[]; usable_name) then join("\n") else "\tbad" end end')"
     # A usable name holds no TAB.
     case "$_read" in
       $'\tempty') _warn "required-checks $2 is empty$3"; _rc_add "$1" "unknown" ;;

@@ -16,7 +16,8 @@
 # Kinds:
 #   file        a regular file that can be read, .yml or .yaml in lower case
 #   capitals    an extension such as .YML; whether GitHub runs it is not known
-#   link        a symbolic link; whether GitHub follows it is not known
+#   link        a symbolic link, or a file in a folder that is one, or whose
+#               parent (.github) is one; whether GitHub follows it is not known
 #   unreadable  a regular file without read permission
 #   special     anything else that is not a regular file, such as a pipe
 #   folder      a folder; GitHub does not look for workflows in it
@@ -34,13 +35,17 @@ gaia_workflow_files() (
   shopt -s dotglob nullglob
   shopt -u failglob nocasematch nocaseglob
   LC_ALL=C
-  for path in "$1"/*; do
+  folder="${1%/}"
+  linked=0
+  if [ -L "$folder" ] || [ -L "${folder%/*}" ]; then linked=1; fi
+  for path in "$folder"/*; do
     case "$path" in
       *.[yY][mM][lL]|*.[yY][aA][mM][lL]) ;;
       *) continue ;;
     esac
     if [ -L "$path" ]; then kind="link"
     elif [ -d "$path" ]; then kind="folder"
+    elif [ "$linked" -eq 1 ]; then kind="link"
     elif [ ! -f "$path" ]; then kind="special"
     else
       case "$path" in

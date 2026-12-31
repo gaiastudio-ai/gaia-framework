@@ -85,7 +85,7 @@ When the checkout is a subdirectory of a non-git project root, `--project-root` 
 ### What it does
 
 1. Reads every `.yml` / `.yaml` file in `<repo-root>/.github/workflows/` using yq (mikefarah v4) and jq, also those whose name starts with a dot: GitHub runs them too.
-   - What is not read is named with the reason under "Workflow files not read": a link, an extension with capital letters such as `.YML`, a file without read permission or that is not a regular file, and a file that is not valid YAML. Whether GitHub runs the first two is not known. Such a file counts as unknown: a required check without a matching job may be in it.
+   - What is not read is named with the reason under "Workflow files not read": a link, an extension with capital letters such as `.YML`, a file without read permission or that is not a regular file, and a file that is not valid YAML. Whether GitHub runs the first two is not known. Such a file counts as unknown: a required check without a matching job may be in it. When `.github` or `.github/workflows` itself is a link, every file in it counts as a link.
    - A folder with such a name is named there too, but it changes no status.
 2. Extracts job names, check names (with static matrix expansion), triggers, runners, timeouts, secret references (by name only), and environment declarations.
 3. Classifies each job as blocking, non-blocking, or unknown per branch based on the required-checks input.
@@ -129,7 +129,7 @@ When the checkout is a subdirectory of a non-git project root, `--project-root` 
 - `--other-app-check main=license` -- a required check that must come from another app than GitHub Actions. Repeatable.
 - `--required-checks-stdin` -- read `<branch><TAB><name>` lines from stdin (multi-branch). A line with an empty or unusable name makes the named branch unknown. A non-blank line without a TAB, or without a branch in front of it, is refused (exit 2).
 
-`--required-checks` is repeatable (one per branch). A branch must not appear in both `--required-checks` and `--required-checks-stdin`. Missing, unreadable, or empty input is NOT "none": the status is unknown for that branch with a warning on stderr. So is a list with a line that is not a check name: one with a TAB or another control character, or text that is not UTF-8. A byte order mark at the start is ignored.
+`--required-checks` is repeatable (one per branch). A branch must not appear in both `--required-checks` and `--required-checks-stdin`. Missing, unreadable, or empty input is NOT "none": the status is unknown for that branch with a warning on stderr. So is a list with a line that is not a check name: one with a TAB or another control character, or text that is not UTF-8. A file whose whole text is a JSON array or object is no list of names either. A byte order mark at the start is ignored.
 
 ### Reading required checks from GitHub (read-only)
 

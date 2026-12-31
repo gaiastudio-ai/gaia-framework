@@ -213,6 +213,16 @@ _migrate() {
   [ ! -e "$PROJECT_ROOT/.gaia-backup" ]
 }
 
+@test "nothing in a linked workflows folder is renamed" {
+  printf 'on: push\n' > "$WORKDIR/ci.yml"
+  mv "$WORKDIR" "$TEST_TMP/elsewhere"
+  ln -s "$TEST_TMP/elsewhere" "$WORKDIR"
+  _migrate GAIA_MIGRATE_DECISION_ci_yml=n
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"not renamed: ci.yml (a link)"* ]]
+  [ -f "$TEST_TMP/elsewhere/ci.yml" ]
+}
+
 @test "files with the prefix user- or gaia- are not named again" {
   printf 'on: push\n' > "$WORKDIR/user-a.yaml"
   printf 'on: push\n' > "$WORKDIR/gaia-b.yaml"
