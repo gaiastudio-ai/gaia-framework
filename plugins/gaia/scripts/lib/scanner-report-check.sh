@@ -34,8 +34,11 @@ scanner_report_valid() {
       elif $tool == "semgrep" then
         type == "object" and (.results | type == "array"
           and all(.[]; type == "object" and (.check_id | type == "string")))
-      elif $tool == "gitleaks" or $tool == "pa11y-a11y" then
+      elif $tool == "gitleaks" then
         type == "array"
+      elif $tool == "pa11y-a11y" then
+        type == "array" and all(.[]; type == "object"
+          and all(.code, .type, .message; type == "string"))
       elif $tool == "checkov" then
         checkov_result or (type == "array" and length > 0 and all(.[]; checkov_result))
       elif $tool == "owasp-dependency-check" then
@@ -151,7 +154,7 @@ scanner_scan_notes() {
       "lock files expected: " + ((.lockfiles_expected // []) | join(", ")),
       "lock files scanned: " + ((.lockfiles_scanned // []) | join(", ")),
       (if ((.lockfiles_not_supported // []) | length) > 0 then
-         "build files the scanner does not read: " + (.lockfiles_not_supported | join(", "))
+         "files the scanner does not read: " + (.lockfiles_not_supported | join(", "))
        else empty end)
     end' 2>/dev/null || true
 }
