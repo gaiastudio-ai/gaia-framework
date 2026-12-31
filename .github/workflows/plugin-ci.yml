@@ -1284,48 +1284,48 @@ jobs:
         run: |
           bash .github/scripts/macos-bash32-part.sh run "$PART" "$PARTS" <<'TESTS'
           # seconds flock test [filter]
-          459 -       plugins/gaia/tests/qa-run-file-list-entries.bats
+          552 -       plugins/gaia/tests/qa-run-file-list-entries.bats
+          420 -       plugins/gaia/tests/test-automate-check-merged.bats
           403 -       component:scripts-lib
-          398 -       plugins/gaia/tests/test-automate-check-merged.bats
-          385 -       plugins/gaia/tests/qa-run-other-runners.bats
-          305 -       component:scripts-sprint
-          302 -       plugins/gaia/tests/listed-bats-file-executed.bats
-          272 -       plugins/gaia/tests/test-automate-check-merged-go.bats
-          150 with    plugins/gaia/tests/findings-register.bats
-          138 -       plugins/gaia/tests/register-carry-gate.bats
-          100 -       plugins/gaia/tests/qa-tests-map-integration-ref.bats
-          93  -       plugins/gaia/tests/test-automate-phase2.bats
-          86  -       plugins/gaia/tests/scanner-report-check.bats
-          80  -       plugins/gaia/tests/macos-bash32-job.bats
-          73  -       plugins/gaia/tests/ci-setup-docs-only.bats
-          62  -       plugins/gaia/tests/review-report-rounds.bats
-          55  -       plugins/gaia/tests/qa-tests-phase3a-collect.bats
-          53  -       plugins/gaia/tests/review-gate-proof-of-execution.bats
-          51  -       plugins/gaia/tests/test-automate-check-worktree.bats
-          50  -       plugins/gaia/tests/scanner-evidence.bats
-          49  -       plugins/gaia/tests/review-packet-builder.bats
-          47  -       plugins/gaia/tests/qa-tests-several-stacks.bats
-          35  -       plugins/gaia/tests/sprint-review-changed-suites.bats
+          403 -       plugins/gaia/tests/qa-run-other-runners.bats
+          303 -       plugins/gaia/tests/listed-bats-file-executed.bats
+          289 -       component:scripts-sprint
+          263 -       plugins/gaia/tests/test-automate-check-merged-go.bats
+          161 -       plugins/gaia/tests/ci-setup-docs-only.bats
+          130 -       plugins/gaia/tests/register-carry-gate.bats
+          118 with    plugins/gaia/tests/findings-register.bats
+          116 -       plugins/gaia/tests/scanner-report-check.bats
+          101 -       plugins/gaia/tests/test-automate-phase2.bats
+          94  -       plugins/gaia/tests/qa-tests-map-integration-ref.bats
+          81  -       plugins/gaia/tests/macos-bash32-job.bats
+          59  -       plugins/gaia/tests/review-report-rounds.bats
+          53  -       plugins/gaia/tests/qa-tests-phase3a-collect.bats
+          52  -       plugins/gaia/tests/review-packet-builder.bats
+          49  -       plugins/gaia/tests/test-automate-check-worktree.bats
+          46  -       plugins/gaia/tests/scanner-evidence.bats
+          44  -       plugins/gaia/tests/qa-tests-several-stacks.bats
+          44  -       plugins/gaia/tests/review-gate-proof-of-execution.bats
+          40  -       plugins/gaia/tests/sprint-review-changed-suites.bats
+          30  -       plugins/gaia/tests/discovery-firewall.bats
           24  -       plugins/gaia/tests/ac-coverage-evidence.bats
-          20  -       plugins/gaia/tests/discovery-firewall.bats
-          17  without plugins/gaia/tests/lock-helper.bats reaper rename-and-verify|two-reaper serialisation|reaper delayed-rm overlap regression
+          19  without plugins/gaia/tests/lock-helper.bats reaper rename-and-verify|two-reaper serialisation|reaper delayed-rm overlap regression
           17  -       plugins/gaia/tests/qa-tests-test-ac-map.bats
-          13  -       plugins/gaia/tests/no-leaked-ids-in-changed-files.bats
+          15  -       plugins/gaia/tests/no-leaked-ids-in-changed-files.bats
+          12  -       plugins/gaia/tests/test-review-evidence-contract.bats
           12  -       tests/skills/bash32-portability-lint.bats
-          10  -       plugins/gaia/tests/cluster-1/resolve-config-batch-cache.bats
-          10  -       plugins/gaia/tests/test-review-evidence-contract.bats
-          8   -       plugins/gaia/tests/cluster-7/generate-frontmatter.bats
-          8   -       plugins/gaia/tests/cluster-7/validate-frontmatter.bats
-          6   -       plugins/gaia/tests/qa-runner-direct-parity.bats
+          9   -       plugins/gaia/tests/cluster-7/generate-frontmatter.bats
+          9   -       plugins/gaia/tests/cluster-7/validate-frontmatter.bats
+          8   -       plugins/gaia/tests/cluster-1/resolve-config-batch-cache.bats
           6   -       plugins/gaia/tests/sprint-progress-snapshot-bash32.bats
-          4   -       plugins/gaia/tests/skill-argument-placeholders.bats
-          3   -       plugins/gaia/test/scripts/e28-s126-dead-reference-scan.bats
+          5   -       plugins/gaia/tests/qa-runner-direct-parity.bats
+          5   -       plugins/gaia/tests/skill-argument-placeholders.bats
           3   -       plugins/gaia/tests/cluster-7/scaffold-story.bats
           3   -       plugins/gaia/tests/cluster-7/validate-canonical-filename.bats
-          2   -       plugins/gaia/tests/cluster-7/next-story-id.bats
-          2   -       plugins/gaia/tests/cluster-7/slugify.bats
+          2   -       plugins/gaia/test/scripts/e28-s126-dead-reference-scan.bats
           2   -       plugins/gaia/tests/cluster-7/validate-ac-format.bats
           2   with    plugins/gaia/tests/lock-helper.bats flock identity check yields VERIFIED
+          1   -       plugins/gaia/tests/cluster-7/next-story-id.bats
+          1   -       plugins/gaia/tests/cluster-7/slugify.bats
           1   -       plugins/gaia/tests/issue-1129-1304-portability-version.bats
           TESTS
 
