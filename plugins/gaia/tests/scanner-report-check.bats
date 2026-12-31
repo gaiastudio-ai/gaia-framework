@@ -541,6 +541,42 @@ _osv_calls() { wc -l < "$ST/osv-scanner.calls" | tr -d ' '; }
   has "$PTEXT" "without types was imported" "first failure in the packet"
 }
 
+@test "scanner report check: a finding without call analysis is set aside only with a reason" {
+  local w="$REAL_SCRIPTS/review-common/register-write.sh" v="$REAL_SCRIPTS/verdict-resolver.sh"
+  local reg="$STORY/reviews/findings-register-$KEY.yaml" sum bad n=0
+  [ -x "$w" ] || oops "missing $w"
+  [ -x "$v" ] || oops "missing $v"
+  _osv_crash
+  _second 1 "$(_findings_report osv-scanner)"
+  _collect aside osv-scanner
+  same "$ERC" 0 "exit code of the evidence run: $EERR"
+  has "$(yq -r '.entries[0].defect' "$reg")" "never called" "note in the register"
+  _verdict() { "$v" --register "$reg" --gate security-review; }
+  same "$(_verdict)" REQUEST_CHANGES "verdict of the open finding"
+  sum="$(cksum < "$reg")"
+  _refuse() {
+    n=$((n + 1))
+    if "$w" "$@" > "$W/refuse.out" 2>&1; then oops "try $n was accepted: $*"; return 1; fi
+    same "$(cksum < "$reg")" "$sum" "try $n: register"
+    same "$(_verdict)" REQUEST_CHANGES "try $n: verdict"
+  }
+  _refuse set-disposition --story "$KEY" --id RF-1 --disposition resolved
+  for bad in '' '  ' $'one\ntwo'; do
+    _refuse set-disposition --story "$KEY" --id RF-1 --disposition resolved --reason "$bad"
+  done
+  for bad in '' '  '; do
+    _refuse resolve-severity --story "$KEY" --id RF-1 --severity low --blocking false --rationale "$bad"
+  done
+  # Handing it to triage does not set it aside.
+  "$w" set-disposition --story "$KEY" --id RF-1 --disposition triage --owner a --priority P2
+  same "$(_verdict)" REQUEST_CHANGES "verdict after triage"
+  "$w" set-disposition --story "$KEY" --id RF-1 --disposition resolved --reason "the package is a build tool"
+  same "$(_verdict)" APPROVE "verdict with a reason"
+  same "$(yq -r '.entries[0].resolution.reason' "$reg")" "the package is a build tool" "reason in the register"
+  same "$(yq -r '.entries[0].severity' "$reg")" high "severity"
+  has "$("$w" round-info --story "$KEY" || true)" "security-review the package is a build tool" "round info"
+}
+
 @test "scanner report check: osv-scanner exit 0 without a report is retried as well" {
   _set osv-scanner 0
   _second 0 "$(_clean_report osv-scanner)"
@@ -1105,4 +1141,5 @@ E999-S8${TAB}failed scan" "list"
   has "$s" "scanner-evidence-status.sh" "status command"
   has "$s" "no evidence" "no evidence"
   has "$s" "without call analysis" "missing call analysis"
+  has "$s" "--disposition resolved --reason" "how a finding is set aside"
 }

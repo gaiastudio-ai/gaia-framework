@@ -223,7 +223,8 @@
         <dd>
           A per-story YAML file that holds every review finding from all
           review gates in one place. Each finding has a unique ID, a severity,
-          a blocking status, and a disposition. The register is the single
+          a blocking status, and a disposition. A finding is set to resolved
+          only with a reason, which the register keeps. The register is the single
           source of truth for the verdict rule: a gate is failed only when an
           unresolved blocker exists in the register. The register writer is
           the sole sanctioned writer; the verdict resolver reads it to
