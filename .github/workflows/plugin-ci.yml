@@ -1337,6 +1337,14 @@ jobs:
           bats plugins/gaia/tests/test-automate-check-merged-go.bats
           echo "::endgroup::"
 
+          echo "::group::plugins/gaia/tests/qa-run-other-runners.bats"
+          bats plugins/gaia/tests/qa-run-other-runners.bats
+          echo "::endgroup::"
+
+          echo "::group::plugins/gaia/tests/qa-run-file-list-entries.bats"
+          bats plugins/gaia/tests/qa-run-file-list-entries.bats
+          echo "::endgroup::"
+
           echo "::group::plugins/gaia/tests/test-automate-check-worktree.bats"
           bats plugins/gaia/tests/test-automate-check-worktree.bats
           echo "::endgroup::"

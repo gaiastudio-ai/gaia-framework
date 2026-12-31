@@ -1332,6 +1332,46 @@ _assert_evidence_ran_tests() {
     || die "proof-of-execution: refusing PASSED verdict for '$gate' — the execution evidence reports no executed test in a required suite. Run the tests and re-capture evidence, or record verdict=UNVERIFIED."
 }
 
+# What the evidence does not prove, one line for each file. The runner reads the File List
+# and knows which entries are tests; it is only asked about them when the story names any
+# Go, Python, TypeScript or JavaScript file, a pattern or a path without an ending. Without jq
+# it still names the listed tests.
+# Usage: _unproven_tests <evidence file> <story file> <repo> <sha>
+_unproven_tests() {
+  local config args=()
+  # Results of CI (ci_source) are totals of the whole suite at that commit, without files.
+  if grep -E '[.{,](py|go|[cm]?[jt]sx?)([^A-Za-z0-9_]|$)|/([A-Za-z0-9_-]+([^A-Za-z0-9_./-]|$)|[^ /]*[*?{])' "$2" >/dev/null 2>&1 && ! jq -e '.ci_source | type == "object"' "$1" >/dev/null 2>&1; then
+    args=(--story-file "$2" --code-tree "${3:-.}")
+    config="$(_resolve_config_path "${3:-.}")" || config=""
+    [ -z "$config" ] || args+=(--config "$config")
+    [ -z "$4" ] || [ "$4" = "none" ] || args+=(--commit "$4")
+  elif ! grep '"part_of_run"' "$1" >/dev/null 2>&1; then
+    return 0
+  fi
+  bash "${_RG_DIR}/review-common/qa-test-runner.sh" --unproven-tests --evidence "$1" ${args[@]+"${args[@]}"} 2>/dev/null
+}
+
+# Refuse a PASSED when a Go, vitest, jest or pytest file that the story lists now has no
+# result in the evidence, when such a file has no executed test, when a test skipped itself
+# in the run, or when no test of such a run ran at all. The runner has the rule, so that
+# everyone who reads such evidence decides alike.
+# Usage: _assert_planned_tests_ran <gate row name> <evidence file> <story file> <repo> <sha>
+_assert_planned_tests_ran() {
+  local gate="$1" evidence="$2" planned unproven
+  planned="$(jq -r '[.suites[].files[]? | has("part_of_run")] | any' "$evidence" 2>/dev/null)" || planned=true
+  unproven="$(_unproven_tests "$evidence" "$3" "$4" "$5")" \
+    || die "proof-of-execution: refusing PASSED verdict for '$gate' — the per-file results of the execution evidence cannot be read. Capture the evidence again."
+  # A suite of .bats files is checked per file elsewhere, with its macOS records.
+  unproven="$(printf '%s\n' "$unproven" | sed -n 's/^of /no executed test of /p'
+    jq -r '(.diagnostics // [])[] | strings | select(startswith("skipped by the run"))' "$evidence" 2>/dev/null)" \
+    || die "proof-of-execution: refusing PASSED verdict for '$gate' — the notes (diagnostics) of the execution evidence cannot be read. Capture the evidence again."
+  if [ -n "$unproven" ]; then
+    printf '%s\n' "$unproven" | LC_ALL=C tr '\001-\010\013-\037\177' ' ' >&2
+    die "proof-of-execution: refusing PASSED verdict for '$gate' — listed test file(s) have no executed test, or a test skipped itself in the run. The lines above name each one. Run the tests and capture the evidence again, or record verdict=UNVERIFIED."
+  fi
+  [ "$planned" != "true" ] || [ "${_lbf_had_mac_records:-false}" = "true" ] || _assert_evidence_ran_tests "$gate" "$evidence"
+}
+
 # Refuse a PASSED when a listed .bats file has no executed test in the evidence,
 # unless a valid macOS CI record covers it. Called for all three test-execution
 # gates. When the story has no .bats files in its File List, this check does not
@@ -1969,6 +2009,14 @@ main() {
                   _assert_listed_bats_files_executed "$gate_name" "$execution_evidence" "$STORY_FILE" "$_lbf_repo" "$_lbf_row_sha"
                 fi
 
+                # Without jq the results of other runners than bats cannot be checked.
+                if [ "$verdict" = "PASSED" ] && [ -z "$plan_id" ] && [ "$gate_name" = "QA Tests" ] \
+                   && [ "${REVIEW_GATE_PROOF_OF_EXECUTION:-on}" != "off" ] && ! command -v jq >/dev/null 2>&1; then
+                  if grep -q '"part_of_run"' "$execution_evidence" 2>/dev/null || [ -n "$(_unproven_tests "$execution_evidence" "$STORY_FILE" "$_lbf_repo" "$_lbf_row_sha")" ]; then
+                    die "proof-of-execution: refusing PASSED verdict for '$gate_name' — jq is not on PATH, so the results of the story's Go, vitest, jest or pytest tests cannot be checked. Install jq and retry."
+                  fi
+                fi
+
                 # Ran-tests check comes after per-file: macOS records can
                 # relax it for Test Automation.
                 if [ "$verdict" = "PASSED" ] \
@@ -1977,6 +2025,9 @@ main() {
                    && command -v jq >/dev/null 2>&1; then
                   if [ "$gate_name" = "Test Automation" ] && [ "$_lbf_had_mac_records" = "false" ]; then
                     _assert_evidence_ran_tests "$gate_name" "$execution_evidence"
+                  fi
+                  if [ "$gate_name" = "QA Tests" ] && [ -z "$plan_id" ] && [ "${REVIEW_GATE_PROOF_OF_EXECUTION:-on}" != "off" ]; then
+                    _assert_planned_tests_ran "$gate_name" "$execution_evidence" "$STORY_FILE" "$_lbf_repo" "$_lbf_row_sha"
                   fi
                 fi
                 ;;

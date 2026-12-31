@@ -284,6 +284,15 @@ _config_js() { # _config_js <tier_1 command> [line of a stack]...
   } > "$CONFIG"
 }
 
+# A project config with a Go and a TypeScript stack.
+_whole_project_tier() { # _whole_project_tier <tier command> [extra tier line]
+  { printf 'project_path: tree\ntest_execution:\n  tier_1:\n    placement: local\n    command: "%s"\n    timeout_seconds: 60\n' "$1"
+    [ -z "${2:-}" ] || printf '    %s\n' "$2"
+    printf 'stacks:\n  - name: api\n    language: go\n    paths: ["api/**"]\n    test_cmd: "cd api && go test ./..."\n'
+    printf '  - name: web\n    language: typescript\n    paths: ["web/**"]\n    test_cmd: "cd web && npx vitest run"\n'
+  } > "$CONFIG"
+}
+
 # _refuses <text>...: nothing ran, no usable evidence, and the report has the texts.
 _refused() {
   # Every line returns by itself: behind || or && bash does not stop at one.
@@ -327,6 +336,11 @@ _path_without() {
   done
 }
 
+# What ran before is put aside, so that a loop can see what its next run does.
+_ran_anew() {
+  mv "$RAN" "$(mktemp -d "$TEST_TMP/ran.XXXXXX")/" && mkdir "$RAN"
+}
+
 _result() { grep -F '**Result:**' "$(_report)"; }
 
 # _private_outputs: every temporary file the check removes with rm is readable for its
@@ -342,4 +356,158 @@ _private_outputs() {
   _exit_is 0 || return 1
   [ "$(grep -c . "$TEST_TMP/modes")" -ge 1 ] || return 1
   ! grep -v '^-rw-------' "$TEST_TMP/modes" || return 1
+}
+
+# _go_file <path> <build line or -> <NAME|body, or =line>...: a Go test file.
+# "NAME|body" is a test function, "=line" is copied as it is.
+_go_file() {
+  local path="$TREE/$1" build="$2" package item; shift 2
+  mkdir -p "$(dirname "$path")"
+  package="$(basename "$(dirname "$path")")"
+  { [ "$build" = - ] || printf '%s\n\n' "$build"
+    printf 'package %s\n\nimport (\n\t"flag"\n\t"os"\n\t"os/exec"\n\t"testing"\n\t"time"\n)\n\n' "${GO_PACKAGE:-$package}"
+    printf 'var _, _, _, _, _ = flag.Lookup, os.Args, exec.Command, testing.Short, time.Now\n\n'
+    for item in "$@"; do
+      case "$item" in
+        =*) printf '%s\n' "${item#=}" ;;
+        *) printf 'func %s(t *testing.T) { os.WriteFile("%s/go-%s", nil, 0o644); %s }\n' "${item%%|*}" "$RAN" "${item%%|*}" "${item#*|}" ;;
+      esac
+    done; } > "$path"
+}
+
+# _go_module <folder>: its go.mod, written here because a committed one would be
+# taken for a module of this repository.
+_go_module() {
+  mkdir -p "$TREE/$1"
+  printf 'module example.com/%s\n\ngo 1.21\n' "$1" > "$TREE/$1/go.mod"
+}
+
+# _go_project: a module below the top of the repository. Its package calc has a
+# plain test and one behind a build tag. A missing go fails the test.
+_go_project() {
+  command -v go >/dev/null || { echo 'the go command is needed for this test'; return 1; }
+  # One build cache for all tests of this run, outside of the checkout.
+  export GOCACHE="$BATS_RUN_TMPDIR/gocache"
+  _go_module api
+  _go_file api/calc/plain_test.go - 'TestPlain|'
+  _go_file api/calc/store_test.go '//go:build integration' 'TestStore|'
+  _go_config
+  _commit go
+}
+
+_go_config() { # _go_config [limit of tier 1] [limit of tier 2]
+  { printf 'project_path: tree\ntest_execution:\n'
+    printf '  tier_1:\n    placement: local\n    command: "bats tests && go test ./..."\n    timeout_seconds: %s\n' "${1:-120}"
+    printf '  tier_2:\n    placement: ci-pre-merge\n    command: "cd api && go test -tags=integration ./..."\n    timeout_seconds: %s\n' "${2:-900}"
+  } > "$CONFIG"
+}
+
+# ---------- Python tests, run with a stand-in for pytest ----------
+
+# _py_runner [folder]: a Python with the stand-in for pytest (pytest-stand-in.py), in
+# <folder>/bin: "pytest" and "python3 -m pytest". It imports and runs the test files. No
+# real pytest is needed or used. Each call is noted in py.log.
+_py_runner() {
+  local bin="${1:-$TEST_TMP/py}/bin" python
+  python="${PY_REAL:=$(command -v python3)}" || { echo 'python3 is needed for this test'; return 1; }
+  mkdir -p "$bin"
+  cat > "$bin/pytest" <<SH
+#!/bin/sh
+printf '%s|%s|%s|%s\n' "\${PY_AS:-pytest}" "\$(pwd -P)" "\$*" "\${PYTEST_ADDOPTS-unset}" >> "$RAN/py.log"
+[ -n "\$PYTHONDONTWRITEBYTECODE" ] || { mkdir -p __pycache__; echo x > __pycache__/x; }
+exec "$python" "$BATS_TEST_DIRNAME/pytest-stand-in.py" "\$@"
+SH
+  cat > "$bin/python3" <<SH
+#!/bin/sh
+case "\$1 \$2" in
+  '-c import pytest') [ ! -e "$TEST_TMP/no-pytest" ]; exit ;;
+  '-m pytest') shift 2; PY_AS=python3 exec "$bin/pytest" "\$@" ;;
+esac
+exec "$python" "\$@"
+SH
+  chmod +x "$bin/pytest" "$bin/python3"
+}
+
+# _py_file <path> <line>...: a test file. "pass NAME", "fail NAME", "skip NAME" and "xfail
+# NAME" are tests, the last two with a mark; "NAME[text]" has a parameter; "=line" is
+# copied as it is.
+_py_file() {
+  local path="$TREE/$1" line name; shift
+  mkdir -p "$(dirname "$path")"
+  { echo 'import os, time, unittest, pytest'
+    for line in "$@"; do
+      name="${line#* }"
+      case "$line" in =*) printf '%s\n' "${line#=}"; continue ;; esac
+      case "$name" in *'['*) printf '@pytest.mark.parametrize("p", ["%s"])\n' "$(printf '%s' "${name#*[}" | sed -e 's/]$//' -e 's/"/\\"/g')"; name="${name%%[*}(p)" ;; *) name="$name()" ;; esac
+      case "$line" in
+        pass\ *) printf 'def %s: assert True\n' "$name" ;;
+        fail\ *) printf 'def %s: assert False\n' "$name" ;;
+        *) printf '@pytest.mark.%s(reason="later")\ndef %s: assert False\n' "${line%% *}" "$name" ;;
+      esac
+    done; } > "$path"
+}
+
+# _py_project [tier command]: a passing Python test; pytest is found on the PATH.
+_py_project() {
+  _py_runner
+  export PATH="$TEST_TMP/py/bin:$PATH"
+  # The runner gives its tests the PATH from before bats, where bats has one.
+  [ -z "${BATS_SAVED_PATH:-}" ] || export BATS_SAVED_PATH="$TEST_TMP/py/bin:$BATS_SAVED_PATH"
+  _py_file tests/test_sum.py 'pass test_adds' 'pass test_big[1-2]'
+  _commit python
+  _story '- `tests/test_sum.py`'
+  _config_js "${1:-pytest}"
+}
+
+# ---------- The local test run of the QA review ----------
+
+# _qa [extra args]: the call that the QA Tests page publishes.
+_qa() {
+  run bash "$RUNNER" --story-key "$KEY" --workdir "$OUT/qa" --config "$CONFIG" --context local \
+    --story-file "$STORY" --code-tree "$TREE" --require-story-scope "$@"
+}
+
+_qa_evidence() { printf '%s' "$OUT/qa/execution-evidence.json"; }
+
+# _qa_is <jq condition>: what the evidence of the QA run says.
+_qa_is() {
+  jq -e "$1" "$(_qa_evidence)" >/dev/null || { jq . "$(_qa_evidence)" >&2; return 1; }
+}
+
+_qa_gate() { # _qa_gate <verdict>
+  printf 'report\n' > "$OUT/qa/report.md"
+  run bash "$GATE" update --story "$KEY" --gate "QA Tests" --verdict "$1" \
+    --sha "$HEAD_X" --repo "$TREE" --report "$OUT/qa/report.md" --execution-evidence "$(_qa_evidence)"
+}
+
+_qa_passes() {
+  _qa; _exit_is 0 || return 1
+  _qa_gate PASSED; _exit_is 0 || return 1
+  grep -q '^| QA Tests | PASSED' "$STORY"
+}
+
+# _qa_row_refused [text]...: no PASSED from this evidence, and the row stays as it is.
+_qa_row_refused() {
+  local text
+  cp "$STORY" "$TEST_TMP/story.before"
+  _qa_gate PASSED; _exit_is 1 || return 1
+  cmp "$STORY" "$TEST_TMP/story.before" || return 1
+  for text in "$@"; do
+    [[ "$output" == *"$text"* ]] || { printf 'missing: %s\n%s\n' "$text" "$output" >&2; return 1; }
+  done
+}
+
+# _qa_refuses <text>...: exit 3, no test ran, and the row takes no PASSED. pytest may have
+# been asked which files it collects.
+_qa_refuses() {
+  local text said
+  _qa; _exit_is 3 || return 1
+  said="$output"
+  [ -z "$(ls "$RAN" | grep -vx py.log)" ] && ! grep -v -- ' --collect-only' "$RAN/py.log" 2>/dev/null \
+    || { echo "something ran: $(ls "$RAN")" >&2; return 1; }
+  _qa_is '.skipped == true and .suites == []' || return 1
+  for text in "$@"; do
+    [[ "$said" == *"$text"* ]] || { printf 'missing: %s\n%s\n' "$text" "$said" >&2; return 1; }
+  done
+  _qa_row_refused
 }
