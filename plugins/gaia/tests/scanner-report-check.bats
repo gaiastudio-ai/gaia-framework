@@ -1049,7 +1049,7 @@ _refused_list() {
     case "$a" in
       osv-scanner) want='[{"id":"GHSA-1","package":"lodash","severity":"high","message":"bad merge","source":"osv-scanner"}]' ;;
       semgrep) want='[{"id":"r1","severity":"high","message":"r1: bad at src/app.py:1","path":"src/app.py","line":1,"end_line":1,"source":"semgrep"}]' ;;
-      gitleaks) want='[{"id":"generic-key","severity":"high","message":"generic-key in src/app.py (redacted)","source":"gitleaks"}]' ;;
+      gitleaks) want='[{"id":"generic-key","severity":"high","message":"generic-key in src/app.py:1 (redacted)","source":"gitleaks"}]' ;;
       pa11y-a11y) want='[]' ;;
       checkov) want='[{"id":"CKV_1","severity":"high","message":"CKV_1: open in /m.tf","source":"checkov"}]' ;;
       owasp-dependency-check) want='[{"file":"a.jar","line":0,"severity":"error","rule":"CVE-1","message":"d","blocking":true,"cwe":"CWE-1"}]'; raw="" ;;
