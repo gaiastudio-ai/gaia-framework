@@ -151,6 +151,40 @@ phase: "approved"'
 # ---------------------------------------------------------------------------
 
 # Helper: the lists of a plan file, as phase 2 reads them.
+@test "_p2_line_problem: only the characters that YAML allows, in valid UTF-8" {
+  _load_phase2_functions
+  local c got place n=0
+  # The first and last sign of each refused range, and every kind of broken UTF-8.
+  for c in '\001' '\010' '\013' '\014' '\016' '\037' '\177' \
+           '\302\200' '\302\204' '\302\205' '\302\206' '\302\237' \
+           '\342\200\250' '\342\200\251' '\357\273\277' '\357\277\276' '\357\277\277' \
+           '\355\240\200' '\355\277\277' \
+           '\200' '\277' '\300\200' '\301\277' '\302' '\303\303\251' '\340\237\277' \
+           '\342\202' '\342\202x' \
+           '\360\217\277\277' '\360\237\230' '\364\220\200\200' \
+           '\365\200\200\200' '\370\210\200\200\200' '\376' '\377'; do
+    for place in "%blist: 1" "li%bst: 1" "list%b: 1" "a: 'x%b'" "# %b"; do
+      n=$((n + 1))
+      # shellcheck disable=SC2059
+      got="$(printf -- "---\na: 1\n$place\n---\n" "$c" | _p2_line_problem)"
+      [[ "$got" == "line 3 of the plan "* ]] || { echo "$c in '$place': '$got'"; return 1; }
+    done
+  done
+  [ "$n" -eq 175 ]
+  # Text in any language, and the signs next to the refused ones.
+  for c in '\011' ' ' '~' '\302\240' '\303\251' '\337\277' '\340\240\200' \
+           '\342\200\247' '\342\200\252' \
+           '\355\237\277' '\356\200\200' '\357\273\276' '\357\277\200' '\357\277\275' \
+           '\360\220\200\200' \
+           '\360\237\230\200' '\364\217\277\277' \
+           'عربي' '中文' 'हिन्दी' '한국어' 'Ünïcödé' '👩‍💻'; do
+    got="$(printf -- '---\r\n%b: "%b"\n# %b\n---\n' "$c" "$c" "$c" | _p2_line_problem)"
+    [ -z "$got" ] || { echo "$c is refused: $got"; return 1; }
+  done
+  # The text below the frontmatter is not checked.
+  [ -z "$(printf -- '---\na: 1\n---\n\177\377\r\n' | _p2_line_problem)" ]
+}
+
 _lists_of() { _p2_read_lists "$(extract_frontmatter "$1")"; }
 
 @test "_p2_read_lists: gives the same lists for one line and for a block list" {
