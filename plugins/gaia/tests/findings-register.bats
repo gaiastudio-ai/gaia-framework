@@ -383,7 +383,7 @@ _refused() {
 }
 
 # Characters that nobody sees, as bytes: not allowed in a reason.
-HIDDEN='\302\233 \302\200 \302\237 \302\205 \342\200\213 \342\200\216 \342\200\217 \342\200\250 \342\200\251 \342\200\252 \342\200\256 \342\201\240 \342\201\246 \342\201\251 \357\273\277 \363\240\201\201 \302\255'
+HIDDEN='\302\233 \302\200 \302\237 \302\205 \342\200\213 \342\200\216 \342\200\217 \342\200\250 \342\200\251 \342\200\252 \342\200\253 \342\200\254 \342\200\255 \342\200\256 \342\201\240 \342\201\246 \342\201\251 \357\273\277 \363\240\201\201 \302\255'
 
 @test "a reason with a hidden or control character is refused, also for a new severity" {
   local c text
@@ -2490,6 +2490,22 @@ _blocked() {
   [ "$has_sr" = "false" ] || {
     echo "severity_resolution was not archived on merge" >&2; false
   }
+}
+
+@test "merge of a triaged blocker into a resolved finding reopens it and still blocks" {
+  _one_finding
+  _resolve --reason "fixed in the parser"
+  [ "$status" -eq 0 ]
+  "$SCRIPT" add --story $_FK --defect "merge-triaged-blocker" --type security \
+    --severity high --gate security-review \
+    --blocking --blocking-rationale "High" --dedup-key "merge:triaged:b"
+  "$SCRIPT" set-disposition --story $_FK --id RF-2 --disposition triage --owner dev --priority high
+  [ "$(yq '.entries[1].disposition' "$REG")" = "triage" ]
+  "$SCRIPT" merge --story $_FK --source-id RF-2 --target-id RF-1
+  run yq '[(.entries | length), .entries[0].disposition, .entries[0].blocking] | join(" ")' "$REG"
+  [ "$output" = "1 open true" ] || { echo "$output" >&2; return 1; }
+  run --separate-stderr "$RESOLVER" --register "$REG"
+  [ "$output" = "REQUEST_CHANGES" ] || { echo "$output" >&2; return 1; }
 }
 
 @test "merge blocking entry into triage target reopens it to open" {

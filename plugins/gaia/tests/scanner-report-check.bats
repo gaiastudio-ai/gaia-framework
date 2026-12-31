@@ -43,6 +43,7 @@ lacks() {
 setup() {
   common_setup
   unset GAIA_WORKTREE_MODE GAIA_PARALLEL_EXECUTION SEMGREP_EXTRA_RULE_CONFIGS ODC_PROJECT_ROOT ODC_NVD_API_KEY
+  unset GAIA_CUSTOM_DIR GAIA_SCANNER_RECORD_OUT
   REAL_SCRIPTS="$SCRIPTS_DIR"
   EVIDENCE="$REAL_SCRIPTS/review-common/security/scanner-evidence.sh"
   STATUS_CMD="$REAL_SCRIPTS/review-common/security/scanner-evidence-status.sh"
@@ -177,7 +178,7 @@ if [ "$tool" = osv-scanner ]; then
     [ ! -f "$S/slow" ] || sleep "$(cat "$S/slow")" 3>&-
     [ -f "$f" ] || exit 127
     if [ -f "$S/omit" ] && [ "$(basename "$(dirname "$f")")" = "$(cat "$S/omit")" ]; then exit 127; fi
-    if [ -f "$S/zero" ] && printf '%s\n' "$f" | grep -qF -f "$S/zero"; then exit 128; fi
+    if [ -f "$S/zero" ] && grep -qF -f "$S/zero" <<< "$f"; then exit 128; fi
     exit 0 ;;
   esac
 fi
@@ -189,7 +190,7 @@ if [ "$tool" = osv-scanner ]; then
   dirs=0; before=""; seen="$S/osv-scanner.seen"; : > "$seen"
   # Name the file, as the real tool does, and keep those with packages.
   saw() {
-    if [ -f "$S/zero" ] && printf '%s\n' "$1" | grep -qF -f "$S/zero"; then
+    if [ -f "$S/zero" ] && grep -qF -f "$S/zero" <<< "$1"; then
       printf 'Scanned %s file%s and found 0 packages\n' "$1" "$2" >&2
     else
       printf 'Scanned %s file%s and found 1 package\n' "$1" "$2" >&2
@@ -453,6 +454,53 @@ _state() { printf '%s\n' "$SOUT" | cut -f2; }
   _set owasp-dependency-check 0 '[]'; _adapter owasp-dependency-check; _must_fail "owasp-dependency-check with a list"
 }
 
+@test "scanner report check: a report with entries of another kind is an error for each adapter" {
+  local a rc bad n=0
+  while IFS="|" read -r a bad; do
+    n=$((n + 1))
+    for rc in 0 "$(_findings_rc "$a")"; do
+      _set "$a" "$rc" "$bad"; _adapter "$a"; _must_fail "$a, exit $rc, $bad"
+      has "$AERR" "no valid report" "$a, exit $rc, $bad: reason"
+    done
+  done <<'REPORTS'
+gitleaks|[{"a":1}]
+gitleaks|[null]
+gitleaks|[{"RuleID":"r"}]
+gitleaks|[{"RuleID":1,"File":"f"}]
+gitleaks|[{"code":"c","type":"error","message":"m"}]
+owasp-dependency-check|{"dependencies":[null]}
+owasp-dependency-check|{"bomFormat":"CycloneDX","dependencies":[{"ref":"a","dependsOn":["b"]}]}
+owasp-dependency-check|{"dependencies":[{"fileName":"a.jar","vulnerabilities":[null]}]}
+owasp-dependency-check|{"dependencies":[{"fileName":"a.jar","vulnerabilities":[{"id":"x"}]}]}
+osv-scanner|{"results":[{"source":{"path":"/x"},"packages":[null]}]}
+osv-scanner|{"results":[{"source":{"path":"/x"},"packages":[{"a":1}]}]}
+osv-scanner|{"results":[{"source":{"path":"/x"},"packages":[{"package":{"name":"p"},"vulnerabilities":[null]}]}]}
+osv-scanner|{"results":[{"source":{"path":"/x"},"packages":[{"package":{"name":"p"},"vulnerabilities":[{"a":1}]}]}]}
+osv-scanner|{"results":[{"packages":[]}]}
+semgrep|{"results":[null]}
+semgrep|{"results":[{"check_id":"r"}]}
+semgrep|{"results":[{"check_id":"r","path":"p","start":{"line":1},"extra":{"message":"m"}}]}
+semgrep|{"results":[{"check_id":"r","path":"p","start":{},"extra":{"severity":"ERROR","message":"m"}}]}
+checkov|{"results":{"failed_checks":[null]}}
+checkov|{"results":{"failed_checks":[{"check_id":"CKV_1"}]}}
+checkov|[{"results":{"failed_checks":[{"a":1}]}}]
+pa11y-a11y|[null]
+REPORTS
+  same "$n" 22 "reports tried"
+}
+
+@test "scanner report check: a report without the fields that a tool may leave out is valid" {
+  local a rep
+  while IFS="|" read -r a rep; do
+    _set "$a" 0 "$rep"; _adapter "$a"
+    same "$ARC" 0 "$a, $rep: $AERR"
+  done <<'REPORTS'
+osv-scanner|{"results":[{"source":{"path":"/x","type":"lockfile"},"packages":[{"package":{"name":""},"vulnerabilities":null},{"package":{"name":"p"},"vulnerabilities":[{"id":"GO-1"}]}]}]}
+owasp-dependency-check|{"dependencies":[{"isVirtual":false,"fileName":"a.jar"},{"fileName":"b.jar","vulnerabilities":null}]}
+checkov|{"results":{"failed_checks":[{"check_id":"CKV_1","check_name":"n","severity":null,"file_path":"/m.tf"}]}}
+REPORTS
+}
+
 @test "scanner report check: a report whose findings cannot be read is an error" {
   _set osv-scanner 1 '{"results":["x"]}'; _adapter osv-scanner; _must_fail "osv-scanner"
   _set semgrep 0 '{"results":["x"]}';     _adapter semgrep;     _must_fail "semgrep"
@@ -552,6 +600,7 @@ _state() { printf '%s\n' "$SOUT" | cut -f2; }
   has "$d" TAILMARK "end of the error output"
   lacks "$d" HEADMARK "start of a long error output"
   lacks "$d" '[31m' "colour codes"
+  lacks "$d" $'\n' "line breaks"
   [ "${#d}" -le 1200 ] || oops "detail has ${#d} characters"
 }
 
@@ -712,6 +761,17 @@ _scanned()  { jq -r '.adapters[0].scan.lockfiles_scanned | join(" ")' "$M"; }
   has "$PTEXT" "b c/go.mod" "lock file without findings in the packet"
 }
 
+@test "scanner report check: a folder is inside another one only by its whole name, and each file is read once" {
+  _no_root_lock
+  _lock "$REPO/web"; _lock "$REPO/web-admin" requirements.txt
+  printf 'web/package-lock.json\nweb-admin/requirements.txt\n' > "$LIST"
+  _set osv-scanner 0 "$(_clean_report osv-scanner)"
+  _collect names osv-scanner
+  same "$ERC" 0 "exit code of the evidence run: $EERR"
+  same "$(sed -n 's/.* -- //p' "$ST/osv-scanner.calls")" "web web-admin" "folders passed to the tool"
+  lacks "$(cat "$ST/osv-scanner.calls")" "--lockfile" "a file found by its name is not given again"
+}
+
 @test "scanner report check: several folders are scanned in container mode" {
   _no_root_lock
   _lock "$REPO/a"; _lock "$REPO/b" go.mod
@@ -861,6 +921,7 @@ _osv_names() { jq -r '.adapters[0].error.detail' "$M"; }
     i=$((i + 1))
     has " $(_expected) " " d$i/$n " "expected"
     has "$EERR" "d$i/$n: osv-scanner does not read" "message for $n"
+    has "$(_osv_names)" "d$i/$n" "reason in the manifest"
   done
 }
 
@@ -1681,6 +1742,20 @@ E999-S8${TAB}failed scan" "list"
   same "$(_state)" "failed scan" "named round"
   _status --story "$KEY" --run-id round-none
   same "$(_state)" "no evidence" "round without evidence"
+}
+
+@test "scanner evidence status: evidence of another story in the same folder never counts" {
+  _old_evidence "$KEY" round-20270101T000000Z-1 "$OLD_CLEAN"
+  local d="$STORY/scanner-evidence/round-20270101T000000Z-1/evidence-manifest.json"
+  jq -c '.story = "E999-S77"' "$d" > "$W/m.json"; cp "$W/m.json" "$d"
+  _status --story "$KEY"
+  same "$(_state)" "no evidence" "newest round"
+  _status --story "$KEY" --run-id round-20270101T000000Z-1
+  same "$(_state)" "no evidence" "named round"
+  # Evidence that names no story belongs to the folder.
+  jq -c 'del(.story)' "$W/m.json" > "$d"
+  _status --story "$KEY" --run-id round-20270101T000000Z-1
+  same "$(_state)" "scanned" "evidence without a story"
 }
 
 @test "scanner evidence status: a story is shown with --story whatever its review says" {

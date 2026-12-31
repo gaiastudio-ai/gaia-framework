@@ -52,32 +52,40 @@ scanner_jq() {
 
 # scanner_report_valid <tool> <file>
 # 0 when the file holds exactly one JSON document of the shape this tool
-# writes. An empty list is valid: it is what a clean scan leaves behind.
+# writes. An empty list is valid: it is what a clean scan leaves behind. Every
+# entry must have the fields that name a finding or a scanned file. Without that
+# a list of something else would count as a scan.
 scanner_report_valid() {
   [ -r "$2" ] || return 1
   # checkov writes one result object, a list of them, or, when no file
   # matches, a short summary with counters.
   jq -s -e --arg tool "$1" '
+    def text(f): f | type == "string";
+    def entries(f): type == "array" and all(.[]; type == "object" and f);
+    def optional(f): . == null or f;
     def checkov_result:
       type == "object" and
-      ((.results | type == "object" and (.failed_checks | type == "array"))
+      ((.results | type == "object" and (.failed_checks | entries(text(.check_id) and text(.file_path))))
        or ((.passed | type == "number") and (.failed | type == "number")));
     length == 1 and (.[0] |
       if $tool == "osv-scanner" then
-        type == "object" and (.results | type == "array"
-          and all(.[]; type == "object" and (.packages | type == "array")))
+        type == "object" and (.results | entries(
+          (.source | type == "object" and text(.path))
+          and (.packages | entries((.package | type == "object" and text(.name))
+            and (.vulnerabilities | optional(entries(text(.id))))))))
       elif $tool == "semgrep" then
-        type == "object" and (.results | type == "array"
-          and all(.[]; type == "object" and (.check_id | type == "string")))
+        type == "object" and (.results | entries(text(.check_id) and text(.path)
+          and (.start | type == "object" and (.line | type == "number"))
+          and (.extra | type == "object" and text(.severity) and text(.message))))
       elif $tool == "gitleaks" then
-        type == "array"
+        entries(text(.RuleID) and text(.File))
       elif $tool == "pa11y-a11y" then
-        type == "array" and all(.[]; type == "object"
-          and all(.code, .type, .message; type == "string"))
+        entries(text(.code) and text(.type) and text(.message))
       elif $tool == "checkov" then
         checkov_result or (type == "array" and length > 0 and all(.[]; checkov_result))
       elif $tool == "owasp-dependency-check" then
-        type == "object" and (.dependencies | type == "array")
+        type == "object" and (.dependencies | entries(text(.fileName)
+          and (.vulnerabilities | optional(entries(text(.name))))))
       else false end)' "$2" >/dev/null 2>&1
 }
 

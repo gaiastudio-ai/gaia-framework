@@ -37,6 +37,7 @@ teardown_file() {
 }
 
 setup() {
+  unset GAIA_CUSTOM_DIR GAIA_SCANNER_RECORD_OUT
   WORK_TMP="${BATS_TEST_TMPDIR:-${BATS_TMPDIR:-/tmp}}/scanner-ev-$$-$BATS_TEST_NUMBER"
   mkdir -p "$WORK_TMP"
 
