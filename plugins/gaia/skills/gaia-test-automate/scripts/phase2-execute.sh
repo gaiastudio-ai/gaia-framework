@@ -31,7 +31,7 @@
 #   plan_id_mismatch      — ledger plan_id differs from on-disk plan_id
 #   plan_tamper_detected  — frontmatter internal divergence or parse failure
 #   plan_unreadable       — analyzed_sources[] or proposed_tests[] cannot be
-#                           read completely
+#                           read completely, or the frontmatter is not plain YAML
 #   plan_drift            — SHA-256 mismatch on analyzed_sources[] entry
 #   target_path_out_of_scope — proposed test file outside allowlist
 #
@@ -198,64 +198,93 @@ fm_nested_value() {
 
 # ---------- The two lists of the plan (yq and jq) ----------
 
-# _p2_read_lists PLAN — print analyzed_sources and proposed_tests of the plan
-# as one line of JSON: {"analyzed_sources": [...], "proposed_tests": [...]}.
-# A missing or empty list is []. The lists are read by a YAML parser, so the
-# form they are written in does not matter. Anything that could make an entry
-# go missing stops the run and names the list.
+# _p2_yaml_problem TEXT — print the first reason why the frontmatter TEXT is not
+# plain YAML, or nothing. Plain means: one document that is a map, and in all of
+# it no alias, no merge key, no written tag and no key that is empty, a list or
+# a map. The two lists and all keys in them are there once; other keys may be
+# there twice, as execution_summary is after a second run. Readers differ in what they make of the rest: yq lets a merge
+# key replace a list, reads "!!null [...]" as nothing and keeps one of two equal
+# keys, without a message. So this is checked before any value is read. Only the
+# known styles pass: yq shows a node with a written tag with another style. The
+# query prints no values, so nested aliases are not expanded.
+_p2_yaml_problem() {
+  local fm="$1" raw problem
+  local query='{"nodes": [... | {"path": path, "tag": tag, "style": style}],
+    "maps": [.. | select(tag == "!!map" and (style == "" or style == "flow"))
+      | {"path": path, "keys": keys}]}'
+  if ! raw="$(printf '%s\n' "$fm" | yq -o=json -I=0 "$query" - 2>/dev/null)"; then
+    problem="$(printf '%s\n' "$fm" | yq -o=json -I=0 "$query" - 2>&1 >/dev/null \
+      | tr -d '\000-\010\013-\037' | tail -n 1)" || true
+    printf '%s\n' "the frontmatter with analyzed_sources and proposed_tests cannot be read as YAML: ${problem:0:300}"
+    return 0
+  fi
+  printf '%s\n' "$raw" | jq -r -s '
+    def place:
+      reduce .[] as $p (""; if ($p | type) == "number" then . + "[\($p)]"
+                            elif . == "" then "\($p)" else . + ".\($p)" end)
+      | explode | map(if . < 32 or (. > 126 and . < 160) then 63 else . end) | implode
+      | if . == "" then "the frontmatter" else .[0:200] end;
+    if length != 1 then "the frontmatter holds more than one YAML document"
+    else .[0] | first(
+      (.nodes[0] | select(.tag != "!!map" and .tag != "" and .style != "tagged")
+        | "the frontmatter is not a map with analyzed_sources and proposed_tests"),
+      (.nodes[] | (.path | place) as $at
+        | if .tag == "" then "\($at) uses a YAML alias"
+          elif .tag == "!!merge" then "\($at) is a YAML merge key"
+          elif (.style | IN("", "flow", "double", "single", "literal", "folded"))
+            and (.tag | IN("!!map", "!!seq", "!!str", "!!int", "!!float", "!!bool", "!!null",
+                           "!!timestamp"))
+          then empty
+          else "\($at) has a YAML tag (\(.tag))" end),
+      (.maps[] | .path as $path | .keys
+        | (.[] | select(. == null or type == "object" or type == "array")
+            | "\($path | place) holds a key that is empty, a list or a map"),
+          (map(tostring) | (.[] | select(. == "<<") | "\($path + [.] | place) is a YAML merge key"),
+            (group_by(.)[] | select(length > 1) | $path + [.[0]]
+              | select(.[0] | IN("analyzed_sources", "proposed_tests")) | "\(place) is there twice"))),
+      empty)
+    end' || printf '%s\n' "analyzed_sources and proposed_tests cannot be read"
+}
+
+# _p2_read_lists FRONTMATTER — print analyzed_sources and proposed_tests of the
+# frontmatter text as one line of JSON:
+# {"analyzed_sources": [...], "proposed_tests": [...]}. A missing or empty list
+# is []. The lists are read by a YAML parser, and only from plain YAML, so an
+# entry cannot go missing. Everything else stops the run and names the place.
 _p2_read_lists() {
-  local plan="$1" tool raw lists problem
+  local fm="$1" tool raw lists problem
   for tool in yq jq; do
     command -v "$tool" >/dev/null 2>&1 \
       || die "plan_unreadable — $tool is not installed; it is needed to read analyzed_sources and proposed_tests"
   done
-  # Shell variables and some awk versions drop a NUL byte or the text after it.
-  [ "$(tr -d '\000' < "$plan" | wc -c)" -eq "$(wc -c < "$plan")" ] \
-    || die "plan_unreadable — the plan file holds a NUL byte"
+  problem="$(_p2_yaml_problem "$fm")"
+  [ -z "$problem" ] || die "plan_unreadable — $problem"
 
-  # The keys are listed separately, because JSON readers keep only the last
-  # value of a key that is there twice. An alias (yq gives it no tag) or a merge
-  # key is refused: yq versions differ in how they resolve it.
-  local query='{"top": keys,
-    "analyzed_sources": {"value": .analyzed_sources,
-      "keys": [.analyzed_sources | .. | select(tag == "!!map") | keys],
-      "tags": [.analyzed_sources | .. | tag]},
-    "proposed_tests": {"value": .proposed_tests,
-      "keys": [.proposed_tests | .. | select(tag == "!!map") | keys],
-      "tags": [.proposed_tests | .. | tag]}}'
-  if ! raw="$(extract_frontmatter "$plan" | yq -o=json -I=0 "$query" - 2>/dev/null)"; then
-    problem="$(extract_frontmatter "$plan" | yq -o=json -I=0 "$query" - 2>&1 >/dev/null | tr -d '\000-\010\013-\037' | tail -n 1)" || true
-    die "plan_unreadable — the frontmatter with analyzed_sources and proposed_tests cannot be read as YAML: ${problem:0:300}"
-  fi
-
-  lists="$(printf '%s\n' "$raw" | jq -c -s '
-    def list($doc; $key; $fields):
-      $doc[$key] as $l
-      | if ([$doc.top[] | select(. == $key)] | length) > 1 then error("\($key) is there twice")
-        elif any($l.tags[]; . == "" or test("alias|merge")) or ([$l.keys[][] | select(. == "<<")] | length) > 0
-        then error("\($key) uses a YAML alias or merge key")
-        elif any($l.keys[]; length != (unique | length)) then error("\($key) holds a key twice")
-        elif $l.value == null then []
-        elif ($l.value | type) != "array" then error("\($key) is not a list")
-        else $l.value end
+  raw="$(printf '%s\n' "$fm" | yq -o=json -I=0 \
+    '{"analyzed_sources": .analyzed_sources, "proposed_tests": .proposed_tests}' - 2>/dev/null)" \
+    || die "plan_unreadable — analyzed_sources and proposed_tests cannot be read"
+  lists="$(printf '%s\n' "$raw" | jq -c '
+    def list($key; $fields):
+      .[$key]
+      | if . == null then []
+        elif type != "array" then error("\($key) is not a list")
+        else . end
       | . as $entries
       | reduce range(0; length) as $i (null;
           $entries[$i] as $e
           | reduce $fields[] as $f (null;
-              if ($e | type) != "object" or ($e[$f] | type) != "string" or $e[$f] == ""
+              if ($e | type) != "object" or ($e | has($f) | not) or $e[$f] == null or $e[$f] == ""
               then error("\($key)[\($i)] has no \($f)")
+              elif ($e[$f] | type) != "string"
+              then error("\($key)[\($i)].\($f) is not a text; put it in quotes")
               elif any($e[$f] | explode[]; . < 32 or . == 127)
               then error("\($key)[\($i)].\($f) holds a control character")
               elif any($e[] | .. | objects; has($f))
               then error("\($key)[\($i)] holds another \($f) deeper in the entry")
               else null end))
       | $entries;
-    try
-      if length != 1 then error("the frontmatter holds more than one YAML document")
-      else .[0] as $doc
-        | {analyzed_sources: list($doc; "analyzed_sources"; ["path", "sha256"]),
-           proposed_tests: list($doc; "proposed_tests"; ["test_file"])}
-      end
+    try {analyzed_sources: list("analyzed_sources"; ["path", "sha256"]),
+         proposed_tests: list("proposed_tests"; ["test_file"])}
     catch {problem: .}')" \
     || die "plan_unreadable — analyzed_sources and proposed_tests cannot be read"
   problem="$(printf '%s\n' "$lists" | jq -r '.problem // empty')"
@@ -274,7 +303,12 @@ if [ ! -f "$PLAN_PATH" ]; then
   die "plan file not found at $PLAN_PATH"
 fi
 
-# 0.2 — Parse plan frontmatter
+# Shell variables and some awk versions drop a NUL byte or the text after it.
+[ "$(tr -d '\000' < "$PLAN_PATH" | wc -c)" -eq "$(wc -c < "$PLAN_PATH")" ] \
+  || die "plan_unreadable — the plan file holds a NUL byte"
+
+# 0.2 — Parse plan frontmatter. The file is read once: the lists come from the
+# same text as the approval.
 FRONTMATTER="$(extract_frontmatter "$PLAN_PATH" 2>/dev/null || true)"
 if [ -z "$FRONTMATTER" ]; then
   die "plan_tamper_detected — cannot parse frontmatter from $PLAN_PATH"
@@ -328,7 +362,7 @@ fi
 info "Step 0: verdict_sources_ok — all three sources agree (plan_id=$PLAN_ID)"
 
 # Read both lists here, before anything is compared, run or written.
-PLAN_LISTS="$(_p2_read_lists "$PLAN_PATH")" || exit 1
+PLAN_LISTS="$(_p2_read_lists "$FRONTMATTER")" || exit 1
 
 # =========================================================================
 # STEP 1 — SHA-256 drift detection on analyzed_sources[]
