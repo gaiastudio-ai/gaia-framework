@@ -906,6 +906,22 @@ NAMES
   has "$EERR" "review.scanner_first_enabled: false turns off every scanner" "switch"
 }
 
+@test "scanner report check: a Flutter project stops only when a story changes the iOS part" {
+  _no_root_lock
+  _lock "$REPO" pubspec.lock; _lock "$REPO/ios" Podfile.lock
+  _touch lib/a.dart ios/Runner/App.swift
+  _set osv-scanner 0 "$(_clean_report osv-scanner)"
+  printf 'lib/a.dart\npubspec.lock\n' > "$LIST"
+  _collect dart osv-scanner
+  same "$ERC" 0 "Dart change: exit code of the evidence run: $EERR"
+  same "$(_scanned)" "pubspec.lock" "Dart change: scanned"
+  printf 'lib/a.dart\nios/Runner/App.swift\n' > "$LIST"
+  _collect ios osv-scanner
+  same "$ERC" 2 "iOS change: exit code of the evidence run"
+  same "$(_scanned)" "pubspec.lock" "iOS change: scanned"
+  has "$(_osv_names)" "not scanned: ios/Podfile.lock" "iOS change: reason"
+}
+
 @test "scanner report check: a project's own older adapter that says passed without a report is refused" {
   local own="$W/.gaia/custom/adapters/osv-scanner"
   mkdir -p "$own"
