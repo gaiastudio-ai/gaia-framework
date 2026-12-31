@@ -117,7 +117,7 @@ if ! scanner_judge pa11y-a11y "$rc" "$REPORT_TMP"; then
 fi
 scanner_record "$rc" "$detail"
 
-fragment="$(jq -nc \
+fragment="$(scanner_jq -nc \
   --arg name "pa11y-a11y" \
   --arg status "$status" \
   --arg raw "$results" \

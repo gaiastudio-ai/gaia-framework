@@ -383,7 +383,7 @@ _refused() {
 }
 
 # Characters that nobody sees, as bytes: not allowed in a reason.
-HIDDEN='\302\233 \302\200 \302\237 \302\205 \342\200\213 \342\200\216 \342\200\217 \342\200\250 \342\200\251 \342\200\252 \342\200\256 \342\201\240 \342\201\246 \342\201\251 \357\273\277 \363\240\201\201 \302\255'
+HIDDEN='\302\233 \302\200 \302\237 \302\205 \342\200\213 \342\200\216 \342\200\217 \342\200\250 \342\200\251 \342\200\252 \342\200\253 \342\200\254 \342\200\255 \342\200\256 \342\201\240 \342\201\246 \342\201\251 \357\273\277 \363\240\201\201 \302\255'
 
 @test "a reason with a hidden or control character is refused, also for a new severity" {
   local c text
@@ -396,11 +396,12 @@ HIDDEN='\302\233 \302\200 \302\237 \302\205 \342\200\213 \342\200\216 \342\200\2
   done
 }
 
-@test "a reason of only blank characters is refused, also for a new severity" {
+@test "a reason without a letter or digit is refused, also for a new severity" {
   local c text
   _one_finding
-  for c in ' ' '\302\240' '\343\200\200' '\342\200\200' '\342\200\212' '\342\200\257' '\342\201\237' '\341\232\200' '\342\200\214' '\342\200\215' '\343\205\244'; do
-    text="$(printf "$c $c")"
+  for c in ' ' '\302\240' '\343\200\200' '\342\200\200' '\342\200\212' '\342\200\257' '\342\201\237' '\341\232\200' '\342\200\214' '\342\200\215' '\343\205\244' \
+           '\341\205\237' '\341\205\240' '\357\276\240' '\342\240\200' '\357\270\217' '\341\240\216' '.' '-' '???' '\314\201' '\360\237\221\215'; do
+    text="$(printf -- "$c $c")"
     _resolve --reason "$text"; _refused "reason of only $c" "requires --reason"
     run "$SCRIPT" resolve-severity --story "$_FK" --id RF-1 --severity low --blocking false --rationale "$text"
     _refused "rationale of only $c" "requires --rationale"
@@ -413,7 +414,7 @@ HIDDEN='\302\233 \302\200 \302\237 \302\205 \342\200\213 \342\200\216 \342\200\2
   local r
   # A joined emoji, Persian with a joiner, wide blanks between words.
   for r in "$(printf 'ok \360\237\221\251\342\200\215\360\237\222\273')" "$(printf '\331\205\333\214\342\200\214\330\256')" \
-           "$(printf '\344\277\256\343\200\200\346\255\243')" "Käse – “fixed” ½"; do
+           "$(printf '\344\277\256\343\200\200\346\255\243')" "7" "$(printf '\331\243')" "$(printf '\340\244\225')" "Käse – “fixed” ½"; do
     rm -f "${REG:-$TEST_TMP/none}"
     _one_finding
     run "$SCRIPT" resolve-severity --story "$_FK" --id RF-1 --severity low --blocking false --rationale "$r"
@@ -2342,6 +2343,107 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# A block ends only with a reason
+# ---------------------------------------------------------------------------
+
+# _entry <gate> <state>: add a finding rated medium in one of the states plain,
+# raised, block (its own rating blocks), flag (only the entry says so, as older
+# versions wrote it), lowered or resolved.
+_entry() {
+  local n x=()
+  [ "$2" != block ] && [ "$2" != lowered ] || x=(--blocking --blocking-rationale "why block")
+  "$SCRIPT" add --story "$_FK" --defect "d $1 $2" --type security --severity medium --gate "$1" \
+    --dedup-key "$1:$2" ${x[@]+"${x[@]}"}
+  REG="$("$REPORT_PATH" --key "$_FK" --type findings-register)"
+  n="$(yq '.entries[-1].id' "$REG")"
+  case "$2" in
+    raised|resolved) "$SCRIPT" resolve-severity --story "$_FK" --id "$n" --severity high --blocking true --rationale "why raised" ;;
+    lowered) "$SCRIPT" resolve-severity --story "$_FK" --id "$n" --severity low --blocking false --rationale "why lowered" ;;
+    flag) yq -i '.entries[-1].blocking = true' "$REG" ;;
+  esac
+  [ "$2" != resolved ] || "$SCRIPT" set-disposition --story "$_FK" --id "$n" --disposition resolved --reason "done"
+}
+
+# _blocked <gate...>: exactly these of the two gates are blocked.
+_blocked() {
+  local g want
+  for g in security-review code-review; do
+    want=APPROVE
+    case " $* " in *" $g "*) want=REQUEST_CHANGES ;; esac
+    run --separate-stderr "$RESOLVER" --register "$REG" --gate "$g"
+    [ "$output" = "$want" ] || { echo "$WHAT: $g is $output, want $want" >&2; cat "$REG" >&2; return 1; }
+  done
+}
+
+@test "a merge never ends a block, and names the source in the reason" {
+  local s t src tgt sev
+  for s in raised block flag; do
+    for t in plain raised block flag; do
+      for src in RF-1 RF-2; do
+        rm -f "${REG:-$TEST_TMP/none}"
+        tgt=RF-2; [ "$src" = RF-1 ] || tgt=RF-1
+        if [ "$src" = RF-1 ]; then _entry security-review "$s"; _entry code-review "$t"
+        else _entry code-review "$t"; _entry security-review "$s"; fi
+        WHAT="$s $src into $t"
+        run "$SCRIPT" merge --story "$_FK" --source-id "$src" --target-id "$tgt"
+        [ "$status" -eq 0 ] || { echo "$WHAT: $output" >&2; return 1; }
+        if [ "$t" = plain ]; then
+          # A flag without a rating counts for the gates of its own entry only.
+          _blocked security-review
+        else
+          _blocked security-review code-review
+        fi
+        sev=medium; [ "$s" != raised ] && [ "$t" != raised ] || sev=high
+        [ "$(yq '.entries[0].severity' "$REG")" = "$sev" ] || { echo "$WHAT: severity" >&2; return 1; }
+        [ "$(yq '.entries[0].blocking' "$REG")" = true ]
+        grep -qF "merged from $src" <<<"$(yq '.entries[0].blocking_rationale' "$REG")" \
+          || { echo "$WHAT: reason" >&2; cat "$REG" >&2; return 1; }
+      done
+    done
+  done
+}
+
+@test "a block that a merge kept ends with a reason only, also after a second merge" {
+  WHAT="two merges"
+  _entry security-review raised; _entry code-review plain; _entry code-review block
+  "$SCRIPT" merge --story "$_FK" --source-id RF-1 --target-id RF-2
+  "$SCRIPT" merge --story "$_FK" --source-id RF-3 --target-id RF-1
+  [ "$(yq '.entries | length' "$REG")" -eq 1 ]
+  _blocked security-review code-review
+  WHAT="lowered with a reason"
+  "$SCRIPT" resolve-severity --story "$_FK" --id RF-1 --severity low --blocking false --rationale "why lowered"
+  _blocked
+}
+
+@test "a merge with a finding that is resolved or lowered does not name it as a blocker" {
+  local s
+  for s in resolved plain; do
+    rm -f "${REG:-$TEST_TMP/none}"; WHAT="$s"
+    _entry security-review "$s"; _entry code-review plain
+    "$SCRIPT" merge --story "$_FK" --source-id RF-1 --target-id RF-2
+    _blocked
+    [ "$(yq '.entries[0].blocking' "$REG")" = false ]
+  done
+}
+
+@test "a rating of another gate does not end a block that a severity resolution set" {
+  local s
+  for s in raised flag resolved; do
+    rm -f "${REG:-$TEST_TMP/none}"; WHAT="$s"
+    _entry security-review "$s"
+    "$SCRIPT" add --story "$_FK" --defect again --type security --severity high --gate code-review \
+      --dedup-key "security-review:$s"
+    _blocked security-review code-review
+  done
+  # A block that was lowered with a reason does not come back as a raised one.
+  rm -f "$REG"; WHAT=lowered
+  _entry security-review lowered
+  "$SCRIPT" add --story "$_FK" --defect again --type security --severity medium --gate security-review \
+    --dedup-key "security-review:lowered" --blocking --blocking-rationale "why block"
+  _blocked
+}
+
+# ---------------------------------------------------------------------------
 # merge archives severity_resolution on open and triage targets
 # ---------------------------------------------------------------------------
 
@@ -2388,6 +2490,22 @@ EOF
   [ "$has_sr" = "false" ] || {
     echo "severity_resolution was not archived on merge" >&2; false
   }
+}
+
+@test "merge of a triaged blocker into a resolved finding reopens it and still blocks" {
+  _one_finding
+  _resolve --reason "fixed in the parser"
+  [ "$status" -eq 0 ]
+  "$SCRIPT" add --story $_FK --defect "merge-triaged-blocker" --type security \
+    --severity high --gate security-review \
+    --blocking --blocking-rationale "High" --dedup-key "merge:triaged:b"
+  "$SCRIPT" set-disposition --story $_FK --id RF-2 --disposition triage --owner dev --priority high
+  [ "$(yq '.entries[1].disposition' "$REG")" = "triage" ]
+  "$SCRIPT" merge --story $_FK --source-id RF-2 --target-id RF-1
+  run yq '[(.entries | length), .entries[0].disposition, .entries[0].blocking] | join(" ")' "$REG"
+  [ "$output" = "1 open true" ] || { echo "$output" >&2; return 1; }
+  run --separate-stderr "$RESOLVER" --register "$REG"
+  [ "$output" = "REQUEST_CHANGES" ] || { echo "$output" >&2; return 1; }
 }
 
 @test "merge blocking entry into triage target reopens it to open" {
