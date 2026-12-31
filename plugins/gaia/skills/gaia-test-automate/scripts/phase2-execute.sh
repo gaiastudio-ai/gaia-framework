@@ -274,25 +274,39 @@ _p2_line_problem() {
 # key replace a list, reads "!!null [...]" as nothing and keeps one of two equal
 # keys, without a message. So this is checked before any value is read. Only the
 # known styles pass: yq shows a node with a written tag with another style. The
-# query prints no values, so nested aliases are not expanded.
+# query prints no values, so nested aliases are not expanded. A tab in a key name or
+# right beside it is refused too: nobody sees it, and it can hide a list. yq says
+# where each key begins; the text of the plan shows what stands beside it. A tab in
+# a value and after the colon is fine.
 _p2_yaml_problem() {
   local fm="$1" raw problem
   local query='{"nodes": [... | {"path": path, "tag": tag, "style": style}],
     "maps": [.. | select(tag == "!!map" and (style == "" or style == "flow"))
-      | {"path": path, "keys": keys}]}'
+      | {"path": path, "keys": keys}],
+    "names": [... | select(is_key) | {"line": line, "column": column, "name": .}]}'
   if ! raw="$(printf '%s\n' "$fm" | yq -o=json -I=0 "$query" - 2>/dev/null)"; then
     problem="$(printf '%s\n' "$fm" | yq -o=json -I=0 "$query" - 2>&1 >/dev/null \
       | tr -d '\000-\010\013-\037' | tail -n 1)" || true
     printf '%s\n' "the frontmatter with analyzed_sources and proposed_tests cannot be read as YAML: ${problem:0:300}"
     return 0
   fi
-  printf '%s\n' "$raw" | jq -r -s '
+  { printf '%s\n' "$raw"; printf '%s\n' "$fm" | jq -R -s .; } | jq -r -s '
     def place:
       reduce .[] as $p (""; if ($p | type) == "number" then . + "[\($p)]"
                             elif . == "" then "\($p)" else . + ".\($p)" end)
       | explode | map(if . < 32 or (. > 126 and . < 160) then 63 else . end) | implode
       | if . == "" then "the frontmatter" else .[0:200] end;
-    if length != 1 then "the frontmatter holds more than one YAML document"
+    # The key begins at .column of the text line on the input.
+    def tab_beside($key):
+      (.[0:$key.column - 1] | test("\\t[ \\t]*$"))
+      or (.[$key.column - 1:]
+        | if test("^[\"\u0027]")
+          then sub("^(\"([^\"\\\\]|\\\\.)*\"|\u0027([^\u0027]|\u0027\u0027)*\u0027)"; "")
+            | test("^ *\\t")
+          else sub("(:([ \\t,\\]\\x7D]| *$)| #).*$"; "") | contains("\t") end);
+    (.[-1] | split("\n") | map(sub("\r$"; ""))) as $lines
+    | .[:-1]
+    | if length != 1 then "the frontmatter holds more than one YAML document"
     else .[0] | first(
       (.nodes[] | (.path | place) as $at
         | if .tag == "" then "\($at) uses a YAML alias"
@@ -308,6 +322,10 @@ _p2_yaml_problem() {
           (map(tostring) | (.[] | select(. == "<<") | "\($path + [.] | place) is a YAML merge key"),
             (group_by(.)[] | select(length > 1) | $path + [.[0]]
               | select(.[0] | IN("analyzed_sources", "proposed_tests")) | "\(place) is there twice"))),
+      (.names[] | . as $key
+        | select((.name | tostring | contains("\t")) or ($lines[.line - 1] | tab_beside($key)))
+        | "line \(.line) of the plan holds a tab in or beside the key "
+          + ([.name | tostring] | place)),
       empty)
     end' || printf '%s\n' "analyzed_sources and proposed_tests cannot be read"
 }

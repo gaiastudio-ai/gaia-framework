@@ -207,6 +207,43 @@ _lists_of() { _p2_read_lists "$(extract_frontmatter "$1")"; }
   done
 }
 
+@test "_p2_read_lists: a tab in or beside a key name stops, a tab elsewhere changes nothing" {
+  _load_phase2_functions
+  die() { printf 'HALT: %s\n' "$*" >&2; exit 1; }
+  local f="$TEST_TMP/plan.md" text n=0
+  local want='{"analyzed_sources":[],"proposed_tests":[{"test_file":"a"},{"test_file":"b"}]}'
+  while IFS= read -r text; do
+    n=$((n + 1))
+    printf -- '---\n# c\n%b\n---\n' "$text" > "$f"
+    run _lists_of "$f"
+    [ "$status" -eq 1 ] || { echo "$text: $output"; return 1; }
+    [[ "$output" == *"line 3 of the plan holds a tab in or beside the key"* ]] \
+      || { echo "$text: $output"; return 1; }
+  done <<'FORMS'
+proposed_\ttests: [{test_file: a}]
+proposed_tests\t: [{test_file: a}]
+proposed_tests \t : [{test_file: a}]
+"proposed_tests\t": [{test_file: a}]
+"proposed_tests\\t": [{test_file: a}]
+'proposed\t_tests': [{test_file: a}]
+"proposed_tests"\t: [{test_file: a}]
+'it''s'\t: 1
+é "x"\t: 1
+proposed_tests: [{\ttest_file: a}]
+proposed_tests: [{"n": 1,\t"test_file": a}]
+proposed_tests: [{test_file\t: a}]
+proposed_tests: [{"a\\"b"\t: 1, test_file: a}]
+other: {a: {b\t: 1}}
+? other\t
+FORMS
+  [ "$n" -eq 15 ]
+  text='title:\t"a\t: b"\t# c\t: d\r\nnote: x\ty\r\n"q": '"'\tk\t: v'"'\t\ntext: |\n  t\t: 1\n'
+  text="$text"'proposed_tests:\t[{"test_file":\t"a"},\t{"test_file":\t"b"\t}\t]\t'
+  printf -- '---\r\n%b\n---\n' "$text" > "$f"
+  run _lists_of "$f"
+  [ "$output" = "$want" ] || { echo "$output"; return 1; }
+}
+
 @test "_p2_read_lists: a tag or an alias at any place stops, an anchor changes nothing" {
   _load_phase2_functions
   die() { printf 'HALT: %s\n' "$*" >&2; exit 1; }

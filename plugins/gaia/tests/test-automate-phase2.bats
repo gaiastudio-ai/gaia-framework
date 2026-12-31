@@ -2777,6 +2777,19 @@ FORMS
   done
 }
 
+@test "a_source_list_with_a_tab_in_or_beside_its_name_is_never_passed_over" {
+  local story_key="E$((900))-S$((85))" name
+  _setup_plan_lists "$story_key" tabname
+  for name in 'analyzed_\tsources' 'analyzed_sources\t' '"analyzed_sources\\t"'; do
+    _write_plan_lists "$story_key" '[{"path":"SRC_B","sha256":"0000"}]' '[{"test_file":"TEST_A"}]'
+    { printf -- '---\n%b' "$name"; sed -n 's/^analyzed_sources//p' "$P2P_PLAN"
+      sed -e 1d -e '/^analyzed_sources/d' "$P2P_PLAN"; } > "$TEST_TMP/plan.new"
+    mv "$TEST_TMP/plan.new" "$P2P_PLAN"
+    grep -q 'two.sh' "$P2P_PLAN" || { echo "$name: no source in the plan"; return 1; }
+    _assert_stops "$story_key" "$name" "plan_unreadable — line 2 of the plan holds a tab"
+  done
+}
+
 @test "a_test_list_behind_an_odd_line_end_is_never_passed_over" {
   local story_key="E$((900))-S$((82))"
   _setup_plan_lists "$story_key" lineendtest
