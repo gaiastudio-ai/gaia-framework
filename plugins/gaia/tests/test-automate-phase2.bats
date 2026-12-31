@@ -2677,23 +2677,67 @@ sources are a number|analyzed_sources is not a list|5|[]
 entry without a test_file|proposed_tests[1] has no test_file|[]|[{"test_file":"TEST_A"},{"file":"TEST_B"}]
 entry is a text|proposed_tests[1] has no test_file|[]|[{"test_file":"TEST_A"},"TEST_B"]
 empty test_file|proposed_tests[0] has no test_file|[]|[{"test_file":""}]
-test_file is a map|proposed_tests[0] has no test_file|[]|[{"test_file":{"test_file":"TEST_A"}}]
+test_file is a map|proposed_tests[0].test_file is not a text|[]|[{"test_file":{"test_file":"TEST_A"}}]
 second test_file deeper in the entry|proposed_tests[0] holds another test_file|[]|[{"test_file":"TEST_A","test_cases":[{"test_file":"TEST_B"}]}]
 source without a path|analyzed_sources[0] has no path|[{"sha256":"HASH_A"}]|[{"test_file":"TEST_A"}]
 source without a hash|analyzed_sources[1] has no sha256|[{"path":"SRC_A","sha256":"HASH_A"},{"path":"SRC_B"}]|[{"test_file":"TEST_A"}]
-key twice in an entry|proposed_tests holds a key twice|[]|[{"test_file":"TEST_A","test_file":"TEST_B"}]
+key twice in an entry|proposed_tests[0].test_file is there twice|[]|[{"test_file":"TEST_A","test_file":"TEST_B"}]
 list twice|proposed_tests is there twice|[]|[{"test_file":"TEST_A"}]\n"proposed_tests": [{"test_file":"TEST_B"}]
 source list twice|analyzed_sources is there twice|[]\nanalyzed_sources: [{"path":"SRC_B","sha256":"0000"}]|[{"test_file":"TEST_A"}]
-alias|proposed_tests uses a YAML alias|[]|\n  - &a {test_file: TEST_A}\n  - *a
-merge key|proposed_tests uses a YAML alias|[]|\n  - &a {test_file: TEST_A}\n  - {<<: *a, name: x}
-merge key without an alias|proposed_tests uses a YAML alias or merge key|[]|\n  - test_file: TEST_A\n    <<: {name: x}
+alias|proposed_tests[1] uses a YAML alias|[]|\n  - &a {test_file: TEST_A}\n  - *a
+merge key|proposed_tests[1].<< is a YAML merge key|[]|\n  - &a {test_file: TEST_A}\n  - {<<: *a, name: x}
+merge key without an alias|proposed_tests[0].<< is a YAML merge key|[]|\n  - test_file: TEST_A\n    <<: {name: x}
 second document|more than one YAML document|[]|[{"test_file":"TEST_A"}]\n...\nproposed_tests: [{"test_file":"TEST_B"}]
-document line with a comment|cannot be read as YAML|[]|\n  - test_file: TEST_A\n--- # more\n- test_file: TEST_B
+document line with a comment|more than one YAML document|[]|\n  - test_file: TEST_A\n--- # more\n- test_file: TEST_B
 path with a line break|proposed_tests[0].test_file holds a control character|[]|\n  - test_file: \x7c\n      TEST_A\n      TEST_B
 source path with a line break|analyzed_sources[0].path holds a control character|[{"path":"SRC_A\\nSRC_B","sha256":"HASH_A"}]|[]
 escaped NUL in a path|proposed_tests[0].test_file holds a control character|[]|[{"test_file":"TEST_A\\0"}]
 FORMS
   [ "$n" -eq 24 ]
+}
+
+@test "a_plan_whose_frontmatter_is_not_plain_yaml_stops" {
+  local story_key="E$((900))-S$((79))" label want sources tests n=0
+  _setup_plan_lists "$story_key" notplain
+  while IFS='|' read -r label want sources tests; do
+    n=$((n + 1))
+    printf -v sources '%b' "$sources"
+    printf -v tests '%b' "$tests"
+    _write_plan_lists "$story_key" "$sources" "$tests"
+    _assert_stops "$story_key" "$label" "plan_unreadable" "$want"
+  done <<'FORMS'
+merge key hides a failing test|<< is a YAML merge key|[]|[{"test_file":"TEST_B"}]\n<<: {proposed_tests: [{"test_file":"TEST_A"}]}
+merge key hides a changed source|<< is a YAML merge key|[{"path":"SRC_B","sha256":"0000"}]\n<<: {analyzed_sources: []}|[{"test_file":"TEST_A"}]
+merge key in quotes|<< is a YAML merge key|[]|[{"test_file":"TEST_A"}]\n"<<": {proposed_tests: [{"test_file":"TEST_B"}]}
+entry with a tag holds test_file twice|proposed_tests[0] has a YAML tag (!x)|[]|[!x {"test_file":"TEST_B","test_file":"TEST_A"}]
+source list with a null tag|analyzed_sources has a YAML tag (!!null)|!!null [{"path":"SRC_B","sha256":"0000"}]|[{"test_file":"TEST_A"}]
+entry behind an empty key|holds a key that is empty|[]|\n  - test_file: TEST_A\n: - test_file: TEST_B
+tag outside the lists|more[1].note has a YAML tag (!x)|[]\nmore: [1, {note: !x text}]|[{"test_file":"TEST_A"}]
+FORMS
+  [ "$n" -eq 7 ]
+}
+
+@test "the_lists_come_from_the_text_that_was_approved" {
+  local story_key="E$((900))-S$((80))" swap="$TEST_TMP/swap.sh"
+  _setup_plan_lists "$story_key" swap
+  _write_plan_lists "$story_key" '[]' '[{"test_file":"TEST_A"}]'
+  mv "$P2P_PLAN" "$TEST_TMP/plan.other"
+  _write_plan_lists "$story_key" '[]' '[{"test_file":"TEST_A"},{"test_file":"TEST_B"}]'
+  # Another plan takes the place of the file after the approval check, when
+  # phase 2 looks for the tool that reads the lists.
+  cat > "$swap" <<'SWAP'
+unset BASH_ENV
+command() {
+  case "$*" in "-v yq") [ ! -e "$SWAP_FROM" ] || mv "$SWAP_FROM" "$SWAP_TO" ;; esac
+  builtin command "$@"
+}
+SWAP
+  SWAP_FROM="$TEST_TMP/plan.other" SWAP_TO="$P2P_PLAN" BASH_ENV="$swap" \
+    _run_listed "$story_key" --report "$FIXTURE_REPORT_PATH"
+  [ "$status" -eq 0 ]
+  [ ! -e "$TEST_TMP/plan.other" ]
+  [ "$(jq -r '[.suites[].name] | join(" ")' "$P2P_EVIDENCE")" = "a.test.bats b.test.bats" ]
+  [ "$(extract_rg_cell "$FIXTURE_STORY_PATH" "Test Automation" 3)" = "FAILED" ]
 }
 
 @test "a_plan_with_a_nul_byte_stops" {
@@ -2709,20 +2753,23 @@ FORMS
 }
 
 @test "a_host_without_the_yaml_reader_stops" {
-  local story_key="E$((900))-S$((75))" no_yq="$TEST_TMP/no-yq.sh"
+  local story_key="E$((900))-S$((75))" no_tool="$TEST_TMP/no-tool.sh" tool
   _setup_plan_lists "$story_key" noreader
   _write_plan_lists "$story_key" '[]' '[{"test_file":"TEST_A"}]'
-  # bash reads this file before it runs phase 2: yq cannot be found on any host.
-  cat > "$no_yq" <<'NOYQ'
+  # bash reads this file before it runs phase 2: the tool cannot be found on any host.
+  cat > "$no_tool" <<'NOTOOL'
 unset BASH_ENV
 command() {
-  case "$*" in "-v yq"|"-V yq") return 1 ;; esac
+  case "$*" in "-v $NO_TOOL"|"-V $NO_TOOL") return 1 ;; esac
   builtin command "$@"
 }
-yq() { return 127; }
-NOYQ
-  export BASH_ENV="$no_yq"
-  _assert_stops "$story_key" "no yq" "plan_unreadable" "yq" "not installed"
+eval "$NO_TOOL() { return 127; }"
+NOTOOL
+  export BASH_ENV="$no_tool" NO_TOOL
+  for tool in yq jq; do
+    NO_TOOL="$tool"
+    _assert_stops "$story_key" "no $tool" "plan_unreadable" "$tool is not installed"
+  done
 }
 
 @test "a_path_with_a_comma_bracket_or_brace_is_used_exactly" {
