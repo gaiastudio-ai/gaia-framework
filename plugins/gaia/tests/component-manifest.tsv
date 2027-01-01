@@ -300,6 +300,7 @@ core	lifecycle-immutability.bats
 core	lint-bats-script-refs.bats
 core	lint-pack.bats
 core	listed-bats-file-executed.bats
+core	lock-file-packages.bats
 core	lock-helper.bats
 core	lock-review-gate-ledger.bats
 core	lock-sprint-state.bats

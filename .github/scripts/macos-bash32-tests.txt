@@ -85,6 +85,7 @@ plugins/gaia/tests/lib/resolve-epic-slug.bats
 plugins/gaia/tests/lifecycle-overrides-bash32-fd.bats
 plugins/gaia/tests/listed-bats-file-executed.bats
 plugins/gaia/tests/load-taxonomy.bats
+plugins/gaia/tests/lock-file-packages.bats
 plugins/gaia/tests/lock-helper.bats	flock identity check yields VERIFIED
 plugins/gaia/tests/lock-helper.bats	reaper rename-and-verify|two-reaper serialisation|reaper delayed-rm overlap regression
 plugins/gaia/tests/macos-bash32-job.bats
