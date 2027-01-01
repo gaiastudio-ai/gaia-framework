@@ -473,15 +473,16 @@ STORY
 @test "catch-all flag change refuses when independence-check.sh absent in concurrent mode" {
   _create_sprint "sprint-900" "active" "E28-S500:E28:gaia-public/plugins/gaia/scripts/sprint-state.sh"
   _create_sprint "sprint-901" "active" "E28-S501:E28:gaia-public/plugins/gaia/scripts/independence-check.sh"
-  # Rename independence-check.sh to simulate absence.
-  local ic="$BATS_TEST_SCRIPT_DIR/scripts/independence-check.sh"
-  mv "$ic" "${ic}.bak"
+  # The script is missing in a copy; other tests use the real one meanwhile.
+  local scripts_copy="$TEST_DIR/scripts-copy"
+  cp -R "$BATS_TEST_SCRIPT_DIR/scripts" "$scripts_copy"
+  rm "$scripts_copy/independence-check.sh"
   local before
   before="$(cat "$PLANNING_DIR/epics-and-stories.md")"
-  run bash "$CAF_SCRIPT" --unset E28 \
+  run bash "$scripts_copy/lib/catch-all-flag.sh" --unset E28 \
     --epics-file "$PLANNING_DIR/epics-and-stories.md" --shards-dir "$SHARDS_DIR"
-  mv "${ic}.bak" "$ic"
   [ "$status" -ne 0 ]
+  [[ "$output" == *"independence check not found"* ]] || { echo "$output"; false; }
   # Epics file must be byte-identical (no change applied).
   local after
   after="$(cat "$PLANNING_DIR/epics-and-stories.md")"

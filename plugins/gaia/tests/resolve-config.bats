@@ -602,3 +602,75 @@ YAML
   trimmed="$(echo "$output" | tr -d '[:space:]')"
   [ -z "$trimmed" ]
 }
+
+# ---------- sections are looked for before a program is started ----------
+
+@test "absent sections start no program" {
+  mk_skill_dir "$TEST_TMP/skill"
+  mkdir "$TEST_TMP/bin"
+  local tool real
+  for tool in awk sed; do
+    real="$(command -v "$tool")"
+    printf '#!/bin/sh\necho %s >> "%s"\nexec "%s" "$@"\n' "$tool" "$TEST_TMP/calls" "$real" > "$TEST_TMP/bin/$tool"
+    chmod +x "$TEST_TMP/bin/$tool"
+  done
+  PATH="$TEST_TMP/bin:$PATH" CLAUDE_SKILL_DIR="$TEST_TMP/skill" run "$SCRIPT" --all
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"sizing_map.M='5'"* ]]
+  [ -s "$TEST_TMP/calls" ]
+  [ "$(wc -l < "$TEST_TMP/calls" | tr -d ' ')" -le 8 ]
+}
+
+@test "sections are found in every place and spelling" {
+  mk_skill_dir "$TEST_TMP/skill"
+  local f="$TEST_TMP/skill/config/project-config.yaml" rest
+  rest="$(cat "$f")"
+  # First line of the file, blank before the colon, flow form, line ends of
+  # Windows, no line end behind the last line.
+  {
+    printf 'review:\n  max_fix_cycles: 7\n%s\n' "$rest"
+    printf 'sizing_map :\n  M: 9\n'
+    printf 'brownfield: {dedup_enabled: off, grype_enabled: true}\n'
+    printf 'compliance:\r\n  domain: health\r\n'
+    printf 'tools:\n  sast:\n    provider: semgrep\n'
+    printf 'platforms : [web, ios]\n'
+    printf 'severity:\n  High: block'
+  } > "$f"
+  printf 'dev_story:\n  review_before_merge: true\nsprint:\n  max_concurrent_active: 3\nproject_kind: api\n' > "$TEST_TMP/skill/config/global.yaml"
+  CLAUDE_SKILL_DIR="$TEST_TMP/skill" run "$SCRIPT" --all
+  [ "$status" -eq 0 ]
+  local want
+  for want in "review.max_fix_cycles='7'" "sizing_map.M='9'" "sizing_map.L='8'" "compliance.domain='health'" \
+              "tools.sast.provider='semgrep'" "platforms='web,ios'" "severity.High='block'" \
+              "dev_story.review_before_merge='true'" "project_kind='api'"; do
+    [[ $'\n'"$output"$'\n' == *$'\n'"$want"$'\n'* ]] || { printf 'missing: %s\n%s\n' "$want" "$output"; false; }
+  done
+  CLAUDE_SKILL_DIR="$TEST_TMP/skill" run "$SCRIPT" --field brownfield.dedup_enabled
+  [ "$output" = "off" ]
+}
+
+@test "quote in a value is escaped and a value without one is not changed" {
+  mk_skill_dir "$TEST_TMP/skill"
+  local f="$TEST_TMP/skill/config/project-config.yaml"
+  sed 's#^memory_path:.*#memory_path: /tmp/it'"'"'s \\here $HOME#' "$f" > "$f.new"; mv "$f.new" "$f"
+  CLAUDE_SKILL_DIR="$TEST_TMP/skill" run "$SCRIPT"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"memory_path='/tmp/it'\\''s \\here \$HOME'"* ]]
+  [[ "$output" == *"installed_path='/tmp/gaia-fx/_gaia'"* ]]
+}
+
+@test "config file that cannot be read keeps its message and exit code" {
+  [ "$(id -u)" -ne 0 ] || skip "root can read every file" # lint-pack:allow skip-in-red-test — root reads every file, so the case cannot be made
+  mk_skill_dir "$TEST_TMP/skill"
+  printf 'sprint:\n  max_concurrent_active: 3\n' > "$TEST_TMP/skill/config/global.yaml"
+  chmod 000 "$TEST_TMP/skill/config/global.yaml"
+  CLAUDE_SKILL_DIR="$TEST_TMP/skill" run "$SCRIPT" --all
+  [ "$status" -eq 0 ]
+  # The parsers report the file too, not only the first look at it.
+  [ "$(grep -c 'global.yaml' <<< "$output")" -gt 2 ]
+  [[ "$output" == *"memory_path='/tmp/gaia-fx/_memory'"* ]]
+  chmod 000 "$TEST_TMP/skill/config/project-config.yaml"
+  CLAUDE_SKILL_DIR="$TEST_TMP/skill" run "$SCRIPT" --all
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"project-config.yaml"* ]]
+}
