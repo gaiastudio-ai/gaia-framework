@@ -229,7 +229,10 @@ This warning is shown once per session.
             example, <code>.github/workflows/ci.yml</code> for GitHub Actions)
             plus a companion <code>*.user-steps.yml</code> file where you can
             add custom steps -- this companion file is preserved if you
-            re-generate the CI scaffold later.
+            re-generate the CI scaffold later. A pipeline file that exists
+            already, such as a <code>Jenkinsfile</code> or
+            <code>.gitlab-ci.yml</code>, is never replaced: it stays as it is,
+            neither file is written, and the message says how to go on.
           </li>
           <li>
             <span class="step-title">Next steps</span>

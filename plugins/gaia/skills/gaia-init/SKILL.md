@@ -40,7 +40,7 @@ This skill is a Claude Code native skill — the questionnaire runs as natural c
 - Treat credential answers as **env-var NAMES only**. Never accept, log, or write a literal credential value. The schema (`project-config.schema.json`) rejects literal-secret patterns at validation time.
 - Validate platform/stack consistency via `validate-platform-stack.sh` BEFORE writing the config file. A `platforms: [ios]` declaration with no iOS-capable stack must be rejected with a clear correction prompt — NEVER silently accepted.
 - `generate-config.sh` performs an atomic write (temp + rename) and refuses to overwrite an existing config. Do not attempt to fall back to overwrite — that would breach the atomic-write contract.
-- `generate-ci-scaffold.sh` writes a per-provider workflow file plus a `*.user-steps.yml` companion. The companion is preserved byte-for-byte on regeneration.
+- `generate-ci-scaffold.sh` writes a per-provider workflow file plus a `*.user-steps.yml` companion. Neither is written over an existing file, folder or link.
 - This skill MUST NOT touch `_memory/`, `_gaia/`, or any sprint-status / story files. It is a config-bootstrap skill, not a sprint or memory workflow.
 
 ## Inputs
@@ -290,7 +290,7 @@ ${CLAUDE_PLUGIN_ROOT}/skills/gaia-init/scripts/generate-ci-scaffold.sh \
   --path "$PROJECT_PATH" --provider "$CI_PROVIDER"
 ```
 
-This writes the per-provider workflow file plus the `*.user-steps.yml` companion (preserved on regeneration). For provider `none`, skip this step.
+This writes the per-provider workflow file plus the `*.user-steps.yml` companion. An existing pipeline file, such as a `Jenkinsfile` or `.gitlab-ci.yml`, is never replaced: it stays as it is, neither file is written, and the exit code is 0. Tell the user what the message says: which file was kept, what was not written, and the two ways to go on (`/gaia-ci-setup`, which asks before it changes an existing pipeline, or another name for the file and this step again). Do not write, move or rename the file yourself, and name it in the closing summary as kept. For provider `none`, skip this step.
 
 ### Step 5b — Install test-environment.yaml.example template
 
