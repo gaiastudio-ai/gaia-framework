@@ -165,6 +165,26 @@ _ic_resolve_state_file() {
   printf '%s' "$result"
 }
 
+# _ic_sibling_state_file <known_file> <known_id> <sprint_id>
+#   Print the state file of <sprint_id> without a further sprint-state.sh
+#   call, or return 1 when that call is needed. <known_file> is its answer
+#   for <known_id>. When that is a per-sprint file, the file of another
+#   sprint lies beside it. Everything else is left to sprint-state.sh: a
+#   single-file layout, an id or a path it may refuse, a file that is not
+#   there or not readable, and a file with an old "items" block, which it
+#   rewrites.
+_ic_sibling_state_file() {
+  local LC_ALL=C known="$1" known_id="$2" id="$3" file text
+  [ "${known##*/}" = "sprint-status-${known_id}.yaml" ] || return 1
+  case "$id" in ''|[!A-Za-z0-9]*|*[!A-Za-z0-9._-]*) return 1 ;; esac
+  file="${known%/*}/sprint-status-${id}.yaml"
+  [ "${#file}" -le "${GAIA_PATH_MAX:-1024}" ] 2>/dev/null || return 1
+  [ -f "$file" ] && [ -r "$file" ] || return 1
+  { text="$(< "$file")"; } 2>/dev/null
+  case $'\n'"$text" in *$'\n'items*) return 1 ;; esac
+  printf '%s' "$file"
+}
+
 # ---------------------------------------------------------------------------
 # Discover active sprints from per-sprint state files
 # ---------------------------------------------------------------------------
@@ -2101,7 +2121,8 @@ main() {
   while IFS= read -r aid; do
     [ -n "$aid" ] || continue
     local active_state_file active_keys akey
-    active_state_file="$(_ic_resolve_state_file "$aid")"
+    active_state_file="$(_ic_sibling_state_file "$candidate_state_file" "$_ic_real_candidate" "$aid")" \
+      || active_state_file="$(_ic_resolve_state_file "$aid")"
     active_keys="$(_ic_read_sprint_keys "$active_state_file")"
     while IFS= read -r akey; do
       [ -n "$akey" ] || continue

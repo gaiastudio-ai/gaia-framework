@@ -1932,3 +1932,69 @@ _compare_costly_counts() {
 @test "program count constant with costly stories without cache" {
   _compare_costly_counts nocache
 }
+
+# ---------------------------------------------------------------------------
+# State files of the other sprints, found beside the first one
+# ---------------------------------------------------------------------------
+
+@test "state tool is called once however many sprints are active" {
+  _setup_perf_fixture 2
+  local copy="$TEST_DIR/scripts-copy" log="$TEST_DIR/state-calls"
+  cp -R "$BATS_TEST_SCRIPT_DIR/scripts" "$copy"
+  mv "$copy/sprint-state.sh" "$copy/sprint-state-real.sh"
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "%s"\nexec "%s" "$@"\n' "$log" "$copy/sprint-state-real.sh" > "$copy/sprint-state.sh"
+  chmod +x "$copy/sprint-state.sh"
+  run bash "$copy/independence-check.sh" --candidate sprint-900
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"PASS rules (c),(d): sprint-900 vs sprint-901"* ]]
+  [[ "$output" == *"PASS rules (c),(d): sprint-900 vs sprint-902"* ]]
+  [ "$(wc -l < "$log" | tr -d ' ')" -eq 1 ]
+}
+
+@test "old items block of another sprint is rewritten and its stories are compared" {
+  _create_sprint "sprint-900" "active" "E900-S1:E900:a/same.sh"
+  _create_sprint "sprint-901" "active" "E901-S1:E901:a/same.sh"
+  mkdir -p "$TEST_DIR/a"; : > "$TEST_DIR/a/same.sh"
+  local f="$STATE_DIR/sprint-status-sprint-901.yaml"
+  sed 's/^stories:/items:/' "$f" > "$f.new"; mv "$f.new" "$f"
+  run bash "$IC_SCRIPT" --candidate sprint-900
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"FAIL rule (c): paths overlap E900-S1 and E901-S1: a/same.sh"* ]]
+  grep -q '^stories:' "$f"
+  ! grep -q '^items' "$f" || false
+}
+
+@test "sprint id that the state tool refuses is refused beside a good file too" {
+  _create_sprint "sprint-900" "active" "E900-S1:E900:a/one.sh"
+  _create_sprint "sprint-901" "active" "E901-S1:E901:a/two.sh"
+  local id
+  for id in "sprint 901" "_901"; do
+    cp "$STATE_DIR/sprint-status-sprint-901.yaml" "$STATE_DIR/sprint-status-$id.yaml"
+    run bash "$IC_SCRIPT" --candidate sprint-900 --active "$id"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"unable to read dependency structure"* ]]
+  done
+  run bash "$IC_SCRIPT" --candidate sprint-900 --active "sprint-999"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"unable to read dependency structure"* ]]
+}
+
+@test "path limit of the state tool holds for the other sprints too" {
+  _create_sprint "sprint-900" "active" "E900-S1:E900:a/one.sh"
+  _create_sprint "sprint-901-with-a-long-name" "active" "E901-S1:E901:a/two.sh"
+  local first="$STATE_DIR/sprint-status-sprint-900.yaml"
+  GAIA_PATH_MAX="$((${#first} + 5))" run bash "$IC_SCRIPT" --candidate sprint-900
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"unable to read dependency structure"* ]]
+  run bash "$IC_SCRIPT" --candidate sprint-900
+  [ "$status" -eq 0 ]
+}
+
+@test "single state file is never taken for the file of another sprint" {
+  # A limit above 1 and only the single file: the answer names no sprint.
+  _create_sprint "sprint-900" "active" "E900-S1:E900:a/one.sh"
+  mv "$STATE_DIR/sprint-status-sprint-900.yaml" "$STATE_DIR/sprint-status.yaml"
+  run bash "$IC_SCRIPT" --candidate sprint-900 --active sprint-901
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"unable to read dependency structure"* ]]
+}
