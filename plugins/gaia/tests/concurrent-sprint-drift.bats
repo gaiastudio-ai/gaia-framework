@@ -1196,7 +1196,7 @@ STORY
         printf '# damage=%s: cksum wrong after run\n' "$damage_type" >&3
         all_match=0
       fi
-      if ! printf '%s\n' "$post_last" | grep -q "^E900-S1.*META"; then
+      if ! grep -q "^E900-S1.*META" <<< "$post_last"; then
         printf '# damage=%s: META line missing after run\n' "$damage_type" >&3
         all_match=0
       fi
@@ -1318,7 +1318,7 @@ S
       printf '# entry %s: cksum mismatch\n' "$skey" >&3; false; }
     # Last line must be a META line with the right key.
     local entry_last; entry_last="$(tail -1 "$entry_path")"
-    printf '%s\n' "$entry_last" | grep -q "^${skey}"$'\t'"META"$'\t' || {
+    grep -q "^${skey}"$'\t'"META"$'\t' <<< "$entry_last" || {
       printf '# entry %s: META line wrong: %s\n' "$skey" "$entry_last" >&3; false; }
   done
 
