@@ -23,6 +23,7 @@
 #   of the same run gets it. For gaia-{base}.yml the names of the two overlay
 #   files count as well. All names are checked before the first rename and once
 #   more at the rename itself. A file whose new name is taken stays as it is.
+#   A file that is saved while it is renamed keeps its name and the new content.
 #
 # Backup contract:
 #   .gaia-backup/ci-regen-{ISO-8601-timestamp}/ at PROJECT_ROOT (not under
@@ -62,6 +63,8 @@ _gaia_arm_dir="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 . "$_gaia_arm_dir/ci-prefix-detection.sh"
 # shellcheck disable=SC1091
 . "$_gaia_arm_dir/workflow-files.sh"
+# shellcheck disable=SC1091
+. "$_gaia_arm_dir/keep-user-files.sh"
 
 # Internal: write a fresh ISO-8601 UTC timestamp to stdout (filesystem-safe).
 _gaia_arm_timestamp() {
@@ -229,6 +232,8 @@ _gaia_arm_say_choices() {
     free="${prefix}${old%.yml}-$n.yml"
   done
   offered="$offered$(_gaia_arm_reserve "$free" "$old")"$'\n'
+  # The line is made to be copied into a shell.
+  free="$(printf '%q' "$free")"
   _gaia_arm_say "  choose: another new name that is free ($key=$letter and GAIA_MIGRATE_NEW_NAME_${key#GAIA_MIGRATE_DECISION_}=$free), or leave $old as it is ($key=s)"
 }
 
@@ -259,24 +264,44 @@ _gaia_arm_name_problem() {
 }
 
 # Internal: give <file> the name <target> without ever writing over an entry.
-# On a failure the file keeps its old name.
-_gaia_arm_move() {
-  local file="$1" target="$2"
-  if [ -e "$target" ] || [ -L "$target" ]; then return 1; fi
-  # A hard link cannot replace anything. If a folder with this name comes up in
-  # this very moment, the link lands in it as a second name of the file: the
-  # file keeps its old name, and nothing is lost.
-  if ln "$file" "$target" 2>/dev/null; then
-    if [ -d "$target" ] || [ ! "$file" -ef "$target" ]; then return 1; fi
-  else
-    # No hard links here: a new file with the same content.
-    _gaia_arm_new_file "$target" < "$file" || return 1
-    if ! cmp -s "$file" "$target"; then rm -f -- "$target"; return 1; fi
+# <copy> is the checked backup. The file first gets a private name; only then is
+# it certain that nobody saves a new version over it, and it is compared with
+# the backup once more.
+#   0  renamed
+#   1  not renamed, the file has its old name
+#   4  not renamed, the file was saved in the meantime; the new version stays
+#   5  renamed, and a new file with the old name was saved in the meantime
+#   6  the version in between is only left under the private name
+# Prints the private name when something is left under it.
+_gaia_arm_move() (
+  file="$1"; target="$2"; copy="$3"
+  if [ -e "$target" ] || [ -L "$target" ]; then exit 1; fi
+  aside="$(mktemp -d "$file.gaia-rename.XXXXXX" 2>/dev/null)" || exit 1
+  held="$aside/${file##*/}"
+  # A few milliseconds that are not to be interrupted halfway.
+  trap '' HUP INT TERM
+  if ! mv -- "$file" "$held" 2>/dev/null; then
+    rmdir "$aside" 2>/dev/null || true
+    exit 1
   fi
-  if rm -f -- "$file" 2>/dev/null && [ ! -e "$file" ]; then return 0; fi
-  if [ -e "$file" ]; then rm -f -- "$target" 2>/dev/null || true; fi
-  return 1
-}
+  rc=0
+  if [ -L "$held" ] || [ ! -f "$held" ] || ! cmp -s "$held" "$copy"; then
+    rc=4
+    if ! _gaia_keep_put_back "$held" "$file"; then printf '%s' "$held"; exit 6; fi
+  elif [ -e "$file" ] || [ -L "$file" ]; then
+    rc=4
+  elif ! _gaia_keep_put "$held" "$target"; then
+    rc=1
+    # When the old name is taken again, a new version was saved.
+    _gaia_keep_put_back "$held" "$file" || rc=4
+  fi
+  # What is left under the private name now is the version in the backup.
+  rm -f -- "${held:?}" 2>/dev/null || true
+  rmdir "$aside" 2>/dev/null || true
+  if [ -e "$held" ]; then printf '%s' "$held"; fi
+  if [ "$rc" -eq 0 ] && { [ -e "$file" ] || [ -L "$file" ]; }; then rc=5; fi
+  exit "$rc"
+)
 
 # Internal: the sha256 of a file, or nothing.
 _gaia_arm_sha256() {
@@ -475,7 +500,7 @@ gaia_auto_rename_migration() {
   done
 
   # Process each candidate. The backup folder is made for the first rename.
-  local backup_root=""
+  local backup_root="" moved held
   for i in "${!candidates[@]}"; do
     f="${candidates[$i]}"
     base="${f##*/}"               # e.g., ci.yml
@@ -485,7 +510,7 @@ gaia_auto_rename_migration() {
     case "$decision" in
       y|Y|n|N)
         [ -n "$new" ] || continue
-        why=""; hit=""
+        why=""; hit=""; moved=1; held=""
         # Backup-first.
         if [ -z "$backup_root" ]; then
           backup_root="$(_gaia_arm_backup_dir "$project_root")" \
@@ -502,14 +527,24 @@ gaia_auto_rename_migration() {
                 # Overlay stubs first: when the rename fails, they go again.
                 stem="${new#gaia-}"; stem="${stem%.yml}"
                 if _gaia_arm_scaffold_overlays "$workflows_dir" "$stem"; then
-                  if _gaia_arm_move "$f" "$workflows_dir/$new"; then why=""
-                  else rm -f -- "$workflows_dir/gaia-$stem.user-jobs.yml" "$workflows_dir/gaia-$stem.user-steps.yml"
-                  fi
+                  held="$(_gaia_arm_move "$f" "$workflows_dir/$new" "$backup_root/$base")" && moved=0 || moved=$?
+                  case "$moved" in
+                    0|5) ;;
+                    *) rm -f -- "${workflows_dir:?}/gaia-${stem:?}.user-jobs.yml" "${workflows_dir:?}/gaia-${stem:?}.user-steps.yml" ;;
+                  esac
                 fi ;;
               *)
-                if _gaia_arm_move "$f" "$workflows_dir/$new"; then why=""; fi ;;
+                held="$(_gaia_arm_move "$f" "$workflows_dir/$new" "$backup_root/$base")" && moved=0 || moved=$? ;;
             esac
-            if [ -n "$why" ]; then hit="$(_gaia_arm_blocker "$workflows_dir" "" "$new")"; fi
+            case "$moved" in
+              0|5) why="" ;;
+              4) why="it was saved by another program during the rename. Nothing is lost; run this again" ;;
+              6) why="it was saved twice by another program during the rename. The version in between is $held" ;;
+              *) hit="$(_gaia_arm_blocker "$workflows_dir" "" "$new")" ;;
+            esac
+            if [ -n "$held" ] && [ "$moved" -ne 6 ]; then
+              _gaia_arm_say "a second copy of $base could not be removed: $held"
+            fi
           fi
         fi
         if [ -n "$hit" ]; then
@@ -524,9 +559,14 @@ gaia_auto_rename_migration() {
         fi
         chmod 0644 "$workflows_dir/$new" 2>/dev/null || true
         case "$new" in
-          gaia-*) _gaia_arm_say "$base → $new (Y-branch + overlay stubs scaffolded)" ;;
+          gaia-*) _gaia_arm_say "$base → $new (Y-branch + overlay stubs scaffolded)"
+                  _gaia_arm_say "  $base as it was: .gaia-backup/${backup_root##*/}/$base" ;;
           *)      _gaia_arm_say "$base → $new (N-branch, no overlays)" ;;
         esac
+        if [ "$moved" -eq 5 ]; then
+          _gaia_arm_say "$base was saved anew by another program during the rename: $base and $new both exist now"
+          failed=1; left="$left, $base"
+        fi
         ;;
       s|S)
         if _gaia_arm_write_stale_flag "$memory_dir" "skip-all on $base — deferred migration" 2>/dev/null; then

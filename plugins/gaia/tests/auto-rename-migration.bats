@@ -177,7 +177,7 @@ _migrate() {
   printf 'on: push\n' > "$WORKDIR/.ci.yml"
   _migrate
   [ "$status" -eq 0 ]
-  [[ "$output" == *"deferred migration for .ci.yml"* ]]
+  [[ "$output" == *"deferred migration for .ci.yml"* ]] || return 1
   _migrate GAIA_MIGRATE_DECISION__ci_yml=n
   [ "$status" -eq 0 ]
   [ -f "$WORKDIR/user-.ci.yml" ]
@@ -200,11 +200,11 @@ _migrate() {
   mkdir "$WORKDIR/d.yml"
   _migrate GAIA_MIGRATE_DECISION_l_yml=y GAIA_MIGRATE_DECISION_a_yaml=y GAIA_MIGRATE_DECISION_d_yml=y
   [ "$status" -eq 0 ]
-  [[ "$output" == *"not renamed: a.yaml (extension .yaml)"* ]]
-  [[ "$output" == *"not renamed: B.YML (extension not in lower case)"* ]]
-  [[ "$output" == *"not renamed: l.yml (a link)"* ]]
-  [[ "$output" == *"not renamed: d.yml (a folder)"* ]]
-  [[ "$output" == *"not renamed: n l.yml (line break in its name)"* ]]
+  [[ "$output" == *"not renamed: a.yaml (extension .yaml)"* ]] || return 1
+  [[ "$output" == *"not renamed: B.YML (extension not in lower case)"* ]] || return 1
+  [[ "$output" == *"not renamed: l.yml (a link)"* ]] || return 1
+  [[ "$output" == *"not renamed: d.yml (a folder)"* ]] || return 1
+  [[ "$output" == *"not renamed: n l.yml (line break in its name)"* ]] || return 1
   [ -L "$WORKDIR/l.yml" ]
   [ -d "$WORKDIR/d.yml" ]
   [ -f "$WORKDIR/a.yaml" ]
@@ -219,7 +219,7 @@ _migrate() {
   ln -s "$TEST_TMP/elsewhere" "$WORKDIR"
   _migrate GAIA_MIGRATE_DECISION_ci_yml=n
   [ "$status" -eq 0 ]
-  [[ "$output" == *"not renamed: ci.yml (a link)"* ]]
+  [[ "$output" == *"not renamed: ci.yml (a link)"* ]] || return 1
   [ -f "$TEST_TMP/elsewhere/ci.yml" ]
 }
 
@@ -239,7 +239,7 @@ _migrate() {
   # root reads every folder.
   [ "$(id -u)" -ne 0 ] || { [[ "$output" == *"deferred migration for ci.yml"* ]]; return; }
   [ "$status" -eq 1 ]
-  [[ "$output" == *"$WORKDIR cannot be read"* ]]
+  [[ "$output" == *"$WORKDIR cannot be read"* ]] || return 1
 }
 
 # ---------- a rename never costs a file ----------
@@ -339,7 +339,7 @@ _stays() {
     _migrate GAIA_MIGRATE_DECISION__ci_yml="${decision%%:*}"
     [ "$(_state "$PROJECT_ROOT")" = "$before" ]
     [ "$status" -eq 3 ]
-    [[ "$output" == *"NAME TAKEN: .ci.yml cannot become $prefix.ci.yml"* ]]
+    [[ "$output" == *"NAME TAKEN: .ci.yml cannot become $prefix.ci.yml"* ]] || return 1
   done
 }
 
@@ -358,7 +358,7 @@ _stays() {
   echo OLD > "$WORKDIR/$capital"
   _migrate GAIA_MIGRATE_DECISION____yml=n
   [ "$status" -ne 0 ]
-  [[ "$output" == *"NAME TAKEN"*"$capital"* ]]
+  [[ "$output" == *"NAME TAKEN"*"$capital"* ]] || return 1
   [ "$(cat "$WORKDIR/$capital")" = OLD ]
 
   _fresh
@@ -368,7 +368,7 @@ _stays() {
     _migrate GAIA_MIGRATE_DECISION____yml=n
     [ "$status" -ne 0 ]
     # The entry is named as it is written on the disk.
-    [[ "$output" == *"NAME TAKEN"*"$other exists"* ]]
+    [[ "$output" == *"NAME TAKEN"*"$other exists"* ]] || return 1
     [ "$(cat "$WORKDIR/$(printf '\303\244.yml')")" = NEW ]
   else
     _migrate GAIA_MIGRATE_DECISION____yml=n
@@ -393,13 +393,13 @@ _stays() {
     [ "$(_names)" = "ci.yml user-CI.yml " ]
     [ "$(cat "$WORKDIR/ci.yml")" = small ]
     [ "$(cat "$WORKDIR/user-CI.yml")" = capital ]
-    [[ "$output" == *"NAME TAKEN: ci.yml "*"user-CI.yml"*"CI.yml in this run"* ]]
+    [[ "$output" == *"NAME TAKEN: ci.yml "*"user-CI.yml"*"CI.yml in this run"* ]] || return 1
 
     # Two free names that are offered in one run differ in more than case.
     _fresh
     echo small > "$WORKDIR/ci.yml"; echo capital > "$WORKDIR/CI.yml"; echo OLD > "$WORKDIR/user-ci.yml"
     _migrate
-    [[ "$output" == *"=user-CI-2.yml)"*"=user-ci-3.yml)"* ]]
+    [[ "$output" == *"=user-CI-2.yml)"*"=user-ci-3.yml)"* ]] || return 1
   fi
 }
 
@@ -425,13 +425,13 @@ _stays() {
   [ "$status" -ne 0 ]
   [ "$(_state "$WORKDIR")" = "$before" ]
   [ ! -e "$PROJECT_ROOT/.gaia-backup" ]
-  [[ "$output" == *"NAME TAKEN: ci.yml cannot become user-ci.yml: user-CI.yml "* ]]
-  [[ "$output" == *"NAME TAKEN: ci.yml cannot become gaia-ci.yml: gaia-ci.user-jobs.yml "* ]]
+  [[ "$output" == *"NAME TAKEN: ci.yml cannot become user-ci.yml: user-CI.yml "* ]] || return 1
+  [[ "$output" == *"NAME TAKEN: ci.yml cannot become gaia-ci.yml: gaia-ci.user-jobs.yml "* ]] || return 1
   # A free name is offered for each, and the way to leave the file.
-  [[ "$output" == *"GAIA_MIGRATE_NEW_NAME_ci_yml=user-ci-3.yml"* ]]
-  [[ "$output" == *"GAIA_MIGRATE_NEW_NAME_ci_yml=gaia-ci-2.yml"* ]]
-  [[ "$output" == *"GAIA_MIGRATE_DECISION_ci_yml=s"* ]]
-  [[ "$output" == *"deferred migration for ci.yml"* ]]
+  [[ "$output" == *"GAIA_MIGRATE_NEW_NAME_ci_yml=user-ci-3.yml"* ]] || return 1
+  [[ "$output" == *"GAIA_MIGRATE_NEW_NAME_ci_yml=gaia-ci-2.yml"* ]] || return 1
+  [[ "$output" == *"GAIA_MIGRATE_DECISION_ci_yml=s"* ]] || return 1
+  [[ "$output" == *"deferred migration for ci.yml"* ]] || return 1
 }
 
 @test "a run without decisions names only the prefix that is taken" {
@@ -439,8 +439,8 @@ _stays() {
   echo OLD > "$WORKDIR/gaia-ci.yml"
   _migrate
   [ "$status" -ne 0 ]
-  [[ "$output" == *"cannot become gaia-ci.yml"* ]]
-  [[ "$output" != *"cannot become user-ci.yml"* ]]
+  [[ "$output" == *"cannot become gaia-ci.yml"* ]] || return 1
+  [[ "$output" != *"cannot become user-ci.yml"* ]] || return 1
 }
 
 @test "leaving a file whose new name is taken is an ordinary skip" {
@@ -449,7 +449,7 @@ _stays() {
   _migrate GAIA_MIGRATE_DECISION_ci_yml=s
   [ "$status" -eq 0 ]
   [ "$(_names)" = "ci.yml user-ci.yml " ]
-  [[ "$output" == *"NAME TAKEN"* ]]
+  [[ "$output" == *"NAME TAKEN"* ]] || return 1
   [ -f "$MEMORY/.config-stale" ]
 }
 
@@ -511,8 +511,8 @@ _refused() {
   [ "$(_names)" = "b.yml gaia-c.user-jobs.yml gaia-c.user-steps.yml gaia-c.yml user-a.yml user-b.yml " ]
   [ "$(cat "$WORKDIR/b.yml")$(cat "$WORKDIR/user-b.yml")" = BOLD ]
   # Said before the first rename, and once more in the last line.
-  [[ "$output" == *"NAME TAKEN: b.yml"*"a.yml → user-a.yml"* ]]
-  [[ "${lines[$((${#lines[@]} - 1))]}" == *"NOT RENAMED"*"b.yml"* ]]
+  [[ "$output" == *"NAME TAKEN: b.yml"*"a.yml → user-a.yml"* ]] || return 1
+  [[ "${lines[$((${#lines[@]} - 1))]}" == *"NOT RENAMED"*"b.yml"* ]] || return 1
   _backup_holds a.yml A
   _backup_holds c.yml C
 }
@@ -524,7 +524,7 @@ _refused() {
     gaia_auto_rename_migration; one=\$?
     mv '$WORKDIR/user-ci.yml' '$WORKDIR/user-old.yml'; echo SECOND > '$WORKDIR/ci.yml'
     gaia_auto_rename_migration; echo \"exits \$one \$?\""
-  [[ "$output" == *"exits 0 0"* ]]
+  [[ "$output" == *"exits 0 0"* ]] || return 1
   [ "$(find "$PROJECT_ROOT/.gaia-backup" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')" = 2 ]
   _backup_holds ci.yml FIRST
   _backup_holds ci.yml SECOND
@@ -617,12 +617,14 @@ _not_renamed() {
     _migrate PATH="$TEST_TMP/stub:$PATH" GAIA_MIGRATE_DECISION_ci_yml=n
     [ "$status" -ne 0 ]
     [ "$(cat "$WORKDIR/ci.yml")" = NEW ]
-    [[ "$output" == *"NAME TAKEN: ci.yml "*"user-ci.yml exists"* ]]
-    [[ "$output" != *"ci.yml →"* ]]
+    [[ "$output" == *"NAME TAKEN: ci.yml "*"user-ci.yml exists"* ]] || return 1
+    [[ "$output" != *"ci.yml →"* ]] || return 1
     case "$kind" in
       echo*)  [ "$(cat "$WORKDIR/user-ci.yml")" = LATE ] ;;
       ln*)    [ "$(readlink "$WORKDIR/user-ci.yml")" = nowhere ] ;;
-      mkdir*) [ -d "$WORKDIR/user-ci.yml" ] ;;
+      mkdir*) [ -d "$WORKDIR/user-ci.yml" ]
+              # No second name of the file is left in it.
+              [ -z "$(ls -A "$WORKDIR/user-ci.yml")" ] ;;
     esac
   done
 }
@@ -641,7 +643,7 @@ _not_renamed() {
   # The first copies can still be written, the next one breaks off: the backup,
   # then for y the two stubs, then the workflow itself.
   _stub ln 'exit 1'
-  _stub cat "n=\$(wc -l < '$TEST_TMP/count'); echo >> '$TEST_TMP/count'; if [ \$n -lt \$FULL ]; then exec $(command -v cat) \"\$@\"; fi; printf HALF; exit 1"
+  _stub cat "n=\$(wc -l < '$TEST_TMP/count'); echo >> '$TEST_TMP/count'; if [ \$n -lt \$FULL ]; then exec $(command -v cat) \"\$@\"; fi; head -c 1; exit 1"
   echo NEW > "$WORKDIR/ci.yml"
   local d
   for d in n0 n1 y0 y1 y2 y3; do
@@ -651,18 +653,112 @@ _not_renamed() {
     [ "$(wc -l < "$TEST_TMP/count" | tr -d ' ')" = "$((${d#?} + 1))" ]
     [ "$(_names)" = "ci.yml " ]
     [ "$(cat "$WORKDIR/ci.yml")" = NEW ]
-    [[ "$output" == *"NOT RENAMED"*"ci.yml"* ]]
+    [[ "$output" == *"NOT RENAMED"*"ci.yml"* ]] || return 1
   done
 }
 
 @test "an old name that cannot be removed is reported, and the content is not lost" {
-  _stub rm 'exit 1'
+  local d
+  # The file cannot get its private name.
+  _stub mv "case \"\$2\" in */ci.yml) exit 1 ;; esac; exec '$(command -v mv)' \"\$@\""
   echo NEW > "$WORKDIR/ci.yml"
+  for d in n y; do
+    _migrate PATH="$TEST_TMP/stub:$PATH" GAIA_MIGRATE_DECISION_ci_yml="$d"
+    [ "$status" -ne 0 ]
+    [ "$(_names)" = "ci.yml " ]
+    [ "$(cat "$WORKDIR/ci.yml")" = NEW ]
+    [[ "$output" == *"NOT RENAMED"*"ci.yml"* ]] || return 1
+    [[ "$output" != *"ci.yml →"* ]] || return 1
+  done
+  # Nothing can be removed: the rename is done, and the rest is named.
+  _stub mv "exec '$(command -v mv)' \"\$@\""
+  _stub rm 'exit 1'
+  _migrate PATH="$TEST_TMP/stub:$PATH" GAIA_MIGRATE_DECISION_ci_yml=n
+  [ "$status" -eq 0 ]
+  [ "$(cat "$WORKDIR/user-ci.yml")" = NEW ]
+  [ ! -e "$WORKDIR/ci.yml" ]
+  [[ "$output" == *"could not be removed: $WORKDIR/ci.yml.gaia-rename."* ]] || return 1
+}
+
+@test "a version that is saved during the rename is not lost" {
+  # before: right before the file gets its private name; after: right after;
+  # both: each time; late: when the new name is there already.
+  local when d real_mv real_ln f="$WORKDIR/ci.yml" new
+  real_mv="$(command -v mv)"; real_ln="$(command -v ln)"
+  for d in n y; do
+    new="$WORKDIR/user-ci.yml"; if [ "$d" = y ]; then new="$WORKDIR/gaia-ci.yml"; fi
+    for when in before after both late; do
+      _fresh
+      echo OLD > "$f"
+      _stub mv "case \"\$2\" in '$f') case $when in before|both) echo V1 > '$f.new'; '$real_mv' -f '$f.new' '$f' ;; esac
+        '$real_mv' \"\$@\" || exit 1
+        case $when in after|both) echo V2 > '$f' ;; esac; exit 0 ;; esac; exec '$real_mv' \"\$@\""
+      _stub ln "'$real_ln' \"\$@\" || exit 1; if [ $when = late ]; then echo V3 > '$f'; fi"
+      _migrate PATH="$TEST_TMP/stub:$PATH" GAIA_MIGRATE_DECISION_ci_yml="$d"
+      [ "$status" -eq 1 ] || { echo "$d $when: exit $status" >&2; return 1; }
+      [[ "$output" == *"NOT RENAMED"*"ci.yml"* ]] || return 1
+      _backup_holds ci.yml OLD
+      case "$when" in
+        before) [ "$(_names)" = "ci.yml " ]; [ "$(cat "$f")" = V1 ] ;;
+        after)  [ "$(_names)" = "ci.yml " ]; [ "$(cat "$f")" = V2 ] ;;
+        both)   [ "$(cat "$f")" = V2 ]
+                [ ! -e "$new" ]
+                [ "$(cat "$WORKDIR"/ci.yml.gaia-rename.*/ci.yml)" = V1 ]
+                [[ "$output" == *"version in between is $(echo "$WORKDIR"/ci.yml.gaia-rename.*/ci.yml)"* ]] || return 1 ;;
+        late)   [ "$(cat "$f")" = V3 ]
+                [ "$(cat "$new")" = OLD ]
+                [[ "$output" == *"both exist now"* ]] || return 1 ;;
+      esac
+    done
+  done
+}
+
+@test "a copy that is not complete, or a link that leads elsewhere, is no rename" {
+  echo NEW > "$WORKDIR/ci.yml"
+  # No hard links, and the disk takes only half of the second copy without an error.
+  _stub ln 'exit 1'
+  _stub cat "n=\$(wc -l < '$TEST_TMP/count'); echo >> '$TEST_TMP/count'; if [ \$n -lt 1 ]; then exec $(command -v cat) \"\$@\"; fi; head -c 1"
+  : > "$TEST_TMP/count"
+  _migrate PATH="$TEST_TMP/stub:$PATH" GAIA_MIGRATE_DECISION_ci_yml=n
+  [ "$status" -ne 0 ]
+  [ "$(_names)" = "ci.yml " ]
+  [ "$(cat "$WORKDIR/ci.yml")" = NEW ]
+  # The link is reported as made, but the name belongs to another file.
+  _stub cat "exec '$(command -v cat)' \"\$@\""
+  _stub ln "case \"\$2\" in */user-ci.yml) echo LATE > \"\$2\"; exit 0 ;; esac; exec '$(command -v ln)' \"\$@\""
   _migrate PATH="$TEST_TMP/stub:$PATH" GAIA_MIGRATE_DECISION_ci_yml=n
   [ "$status" -ne 0 ]
   [ "$(cat "$WORKDIR/ci.yml")" = NEW ]
-  [[ "$output" == *"NOT RENAMED"*"ci.yml"* ]]
-  [[ "$output" != *"ci.yml →"* ]]
+  [ "$(cat "$WORKDIR/user-ci.yml")" = LATE ]
+}
+
+@test "a backup whose list cannot be written stops the rename" {
+  _stub mv "case \"\$*\" in *sha256-manifest*) exit 1 ;; esac; exec '$(command -v mv)' \"\$@\""
+  echo NEW > "$WORKDIR/ci.yml"
+  _not_renamed "the list of the backup cannot be written" PATH="$TEST_TMP/stub:$PATH"
+}
+
+@test "the offered name can be copied into a shell, whatever it holds" {
+  local name line got
+  cd "$TEST_TMP"
+  for name in 'a$(touch hit).yml' 'b`touch hit`.yml' "c'; touch hit; '.yml" 'd e&touch hit.yml'; do
+    _fresh
+    echo NEW > "$WORKDIR/$name"
+    echo OLD > "$WORKDIR/user-$name"
+    echo OLD > "$WORKDIR/gaia-$name"
+    _migrate
+    [ "$status" -eq 3 ]
+    while IFS= read -r line; do
+      line="${line%), or leave}"
+      got="$(bash -c "$line; printf %s \"\$${line%%=*}\"")"
+      case "$got" in
+        "user-${name%.yml}-2.yml"|"gaia-${name%.yml}-2.yml") ;;
+        *) echo "$line gives $got" >&2; return 1 ;;
+      esac
+      [ ! -e hit ]
+    done < <(grep -o 'GAIA_MIGRATE_NEW_NAME_.*), or leave' <<<"$output")
+    [ -n "$got" ]
+  done
 }
 
 @test "a workflow folder without write permission: nothing changes and the run says so" {
@@ -690,13 +786,13 @@ _not_renamed() {
   [ "$status" -ne 0 ]
   [ "$(cat "$PROJECT_ROOT/notes.txt")" = mine ]
   [ -L "$MEMORY/.config-stale" ]
-  [[ "$output" == *".config-stale"*"could not be written"* ]]
+  [[ "$output" == *".config-stale"*"could not be written"* ]] || return 1
   [ "$(cat "$WORKDIR/ci.yml")" = NEW ]
   rm "$MEMORY/.config-stale"
   mkdir "$MEMORY/.config-stale"
   _migrate GAIA_MIGRATE_DECISION_ci_yml=s
   [ "$status" -ne 0 ]
-  [[ "$output" == *"could not be written"* ]]
+  [[ "$output" == *"could not be written"* ]] || return 1
 }
 
 @test "the caller's shell options do not weaken the check" {
@@ -720,9 +816,12 @@ _not_renamed() {
   _migrate GAIA_MIGRATE_DECISION_a_yml=y GAIA_MIGRATE_DECISION_b_yml=n GAIA_MIGRATE_DECISION_c_yml=s
   [ "$status" -eq 0 ]
   want='auto-rename-migration.sh: a.yml → gaia-a.yml (Y-branch + overlay stubs scaffolded)
+auto-rename-migration.sh:   a.yml as it was: BACKUP/a.yml
 auto-rename-migration.sh: b.yml → user-b.yml (N-branch, no overlays)
 auto-rename-migration.sh: WARNING: deferred migration for c.yml — .gaia/memory/.config-stale written'
-  [ "$output" = "$want" ]
+  # The copy is named by its path in the project.
+  want="${want/BACKUP/$(cd "$PROJECT_ROOT" && echo .gaia-backup/ci-regen-*)}"
+  [ "$output" = "$want" ] || { echo "$output" >&2; return 1; }
   [ "$(_names)" = "c.yml gaia-a.user-jobs.yml gaia-a.user-steps.yml gaia-a.yml user-b.yml " ]
   [ -z "$(find "$WORKDIR" -name '*a*.yml' ! -perm 644)" ]
   [ -z "$(find "$WORKDIR" -name 'user-b.yml' ! -perm 644)" ]
@@ -730,10 +829,12 @@ auto-rename-migration.sh: WARNING: deferred migration for c.yml — .gaia/memory
   _backup_holds b.yml B
 }
 
-@test "skill text and command page tell how another name reaches the helper" {
-  local f
-  for f in "$PLUGIN_DIR/skills/gaia-ci-setup/SKILL.md" "$PLUGIN_DIR/../../documentation/commands/gaia-config-ci.html"; do
+@test "skill text, command page and changelog tell how another name reaches the helper" {
+  local f root="$PLUGIN_DIR/../.."
+  for f in "$PLUGIN_DIR/skills/gaia-ci-setup/SKILL.md" "$root/documentation/commands/gaia-config-ci.html" "$PLUGIN_DIR/CHANGELOG.md"; do
     grep -q 'GAIA_MIGRATE_NEW_NAME_' "$f"
-    grep -q 'NAME TAKEN' "$f"
+    grep -qE 'NAME TAKEN|when a new name is taken' "$f"
+    # What the backup does not hold.
+    grep -qiE 'files that (were|are) in the way are not touched and not in (it|the backup)' "$f"
   done
 }

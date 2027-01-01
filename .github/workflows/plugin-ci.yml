@@ -1319,6 +1319,7 @@ jobs:
           104 -       plugins/gaia/tests/test-automate-phase2.bats
           97  -       plugins/gaia/tests/qa-tests-map-integration-ref.bats
           81  -       plugins/gaia/tests/macos-bash32-job.bats
+          70  -       plugins/gaia/tests/ci-existing-files-kept.bats
           66  -       plugins/gaia/tests/review-report-rounds.bats
           59  -       plugins/gaia/tests/qa-tests-phase3a-collect.bats
           53  -       plugins/gaia/tests/review-gate-proof-of-execution.bats
