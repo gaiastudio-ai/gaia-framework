@@ -195,7 +195,9 @@ scanner_file_sha256() {
 scanner_scan_notes() {
   jq -r '
     if .name != "osv-scanner" or .state == "not_applicable" then empty
-    elif .scan == null then "lock files scanned: not recorded"
+    elif .scan == null then
+      "lock files scanned: not recorded",
+      "packages of the lock files not counted (evidence of an older version)"
     else .scan |
       (if .call_analysis == "off" then
          "scanned without call analysis (second try): findings may be in code that is never called"
@@ -211,6 +213,21 @@ scanner_scan_notes() {
        else empty end),
       (if ((.lockfiles_not_supported // []) | length) > 0 then
          "files the scanner does not read: " + (.lockfiles_not_supported | join(", "))
+       else empty end),
+      (if .lockfiles_not_counted == null then
+         "packages of the lock files not counted (evidence of an older version)"
+       else empty end),
+      (if ((.lockfiles_not_counted // []) | length) > 0 then
+         "packages not counted: " + (.lockfiles_not_counted | join(", "))
+       else empty end),
+      (if ((.lockfiles_scanned_twice // []) | length) > 0 then
+         "packages looked up from a list of their own: " + (.lockfiles_scanned_twice | join(", "))
+       else empty end),
+      (if ((.lockfiles_incomplete // []) | length) > 0 then
+         "packages missing in the report: " + (.lockfiles_incomplete | join("; "))
+       else empty end),
+      (if ((.packages_without_version // []) | length) > 0 then
+         "packages from a folder, an address or a code repository, or without a version, not checked for certain: " + (.packages_without_version | join("; "))
        else empty end)
     end' 2>/dev/null || true
 }

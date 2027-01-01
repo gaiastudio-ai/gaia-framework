@@ -109,6 +109,9 @@ scripts/review-common/security/scanner-evidence.sh \
   file of another kind beside it, such as `package-lock.json` or `pom.xml`, does
   not stand in for it. The message says which exported lock file to
   put beside it; pass that on, and do not suggest another provider instead.
+  The run is incomplete as well when packages of a lock file are not in the
+  report of osv-scanner, or when the file holds an entry that cannot be read;
+  the message names the file, their number and up to three of them.
   The run also stops, before any scanner starts, when a listed file does not
   exist: a scanner would leave it out without a message. The message names the
   files.
@@ -154,6 +157,23 @@ with the commit under review. The states are `scanned`, `scanned without call an
   `requirements/dev.txt` or the lock files of Terraform, Helm and Nix.
 - When the detail says `scanned, 0 packages: <files>`, name those files too: the
   scanner read them and found nothing in them to check.
+- The packages of each lock file are counted and compared with the report of
+  osv-scanner. The comparison is made for lock files as a package tool wrote
+  them. It does not find a file that somebody changed to hide a package. Look at
+  changes of lock files in the review. Pass on what the detail says about it:
+  - `packages looked up from a list of their own: <file> (<n>)`: these packages
+    came from a second scan. Their findings count like all others.
+  - `packages not counted: <files>`: nobody compared the packages of these files
+    (`requirements.txt`, `pom.xml`). Do not write that all of them were checked.
+  - `packages from a folder, an address or a code repository, or without a version, not checked for certain: <file>: <names>`:
+    these do not come from a package registry, or the file gives no version for
+    them (`no version in the file` stands behind the name). One with a version
+    is looked up by its name and version, which may belong to another package;
+    one without is not looked up at all. Do not write that they were checked.
+  - `packages missing in the report: <file>: ...`: this file was not scanned
+    completely. For a lock file of the story the run is incomplete.
+  - `packages of the lock files not counted (evidence of an older version)`: run
+    the security review again when the commit holds lock files.
 - When the detail says `N findings filtered by <file>`, a filter file of the
   project (`osv-scanner.toml`) took findings out. They are not in the evidence.
   Say so in the report, and check the file and its reasons when the story
