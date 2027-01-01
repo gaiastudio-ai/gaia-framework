@@ -280,6 +280,7 @@
 3	bridge-enable-absent-key-handling.bats	1
 3	brownfield-gap-entry-claim-type.bats	2
 3	check-story-layout-sync.bats	1
+3	ci-existing-files-kept.bats	35
 3	ci-wait.bats	50
 3	classify-commits-squash-bump.bats	1
 3	commit-msg.bats	5

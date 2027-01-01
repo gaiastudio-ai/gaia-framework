@@ -46,7 +46,9 @@
     <li>Run <code>/gaia-ci-setup</code> in the project root.</li>
     <li>The skill resolves <code>brownfield.platform_stack</code> from
     <code>.gaia/config/project-config.yaml</code>, picks the matching pre-merge template,
-    and overwrites the stub workflow file in place.</li>
+    and overwrites the stub workflow file in place. A stub that you have changed is
+    kept and named; it is replaced only after you agree, with a copy in
+    <code>.gaia-backup/</code>.</li>
     <li>Commit the resulting workflow file. Push.</li>
     <li>The next PR runs the real GAIA pre-merge gate (lint + tests + brownfield Phase-3
     scan as configured) instead of the stub.</li>
@@ -60,6 +62,9 @@
   on the record.</p>
 
   <h2>Companion file <code>*.user-steps.yml</code></h2>
+
+  <p>A pipeline file that exists already is never replaced by <code>/gaia-init</code>:
+  it stays as it is, and the run names it and says how to go on.</p>
 
   <p>Alongside the stub workflow, <code>generate-ci-scaffold.sh</code> writes a
   <code>gaia-pre-merge.user-steps.yml</code> (or equivalent for the chosen provider).

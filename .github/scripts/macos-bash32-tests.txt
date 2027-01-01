@@ -22,6 +22,7 @@ plugins/gaia/tests/auto-rename-migration.bats
 plugins/gaia/tests/brain-index-schema.bats
 plugins/gaia/tests/brownfield-critical-class.bats
 plugins/gaia/tests/brownfield-gap-entry-claim-type.bats
+plugins/gaia/tests/ci-existing-files-kept.bats
 plugins/gaia/tests/ci-prefix-detection.bats
 plugins/gaia/tests/ci-setup-docs-only.bats
 plugins/gaia/tests/ci-workflow-stitcher.bats
