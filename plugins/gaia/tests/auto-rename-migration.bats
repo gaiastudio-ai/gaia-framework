@@ -328,6 +328,21 @@ _stays() {
   done
 }
 
+@test "a workflow whose name starts with a dot is not written over its prefixed twin" {
+  local decision prefix before
+  for decision in n:user- y:gaia-; do
+    prefix="${decision#*:}"
+    _fresh
+    echo NEW > "$WORKDIR/.ci.yml"
+    echo OLD > "$WORKDIR/$prefix.ci.yml"
+    before="$(_state "$PROJECT_ROOT")"
+    _migrate GAIA_MIGRATE_DECISION__ci_yml="${decision%%:*}"
+    [ "$(_state "$PROJECT_ROOT")" = "$before" ]
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"NAME TAKEN: .ci.yml cannot become $prefix.ci.yml"* ]]
+  done
+}
+
 @test "a name that differs only in capital and small letters is taken" {
   _stays n file user-CI.yml
   _stays n dangling User-Ci.YML
