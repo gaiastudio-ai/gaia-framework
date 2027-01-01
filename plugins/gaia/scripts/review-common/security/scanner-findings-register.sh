@@ -105,9 +105,20 @@ _is_known() {
     'has($k) and ($any or .[$k] == $t)' >/dev/null
 }
 
+# The findings of osv-scanner, for cross-adapter dedup: when another adapter
+# reports the same advisory for the same package, that copy is skipped. An
+# advisory that affects another package, or another version when both name one,
+# is kept.
+_osv_frag_path=/dev/null
+_osv_frag="$(jq -r '[.adapters[] | select(.name == "osv-scanner" and .state == "available" and .fragment != null) | .fragment] | first // empty' "$MANIFEST_PATH" 2>/dev/null)" || _osv_frag=""
+[ -z "$_osv_frag" ] || [ ! -f "$evidence_dir/$_osv_frag" ] || _osv_frag_path="$evidence_dir/$_osv_frag"
+
 # What the register needs of a finding, one line of JSON for each. The label is
 # the id, else the rule, else the message. The text names the place, unless it
-# ends by naming it already, and the package.
+# ends by naming it already, and the package with its version. A very long text
+# is shortened in the middle, because Linux allows 128 KB for one argument and
+# the place can stand at its end; the key is made of the whole finding, so two
+# long texts stay apart.
 #
 # Older versions gave all findings with one id in one fragment one entry, with
 # the text of the first. old_owner marks that first finding (and its equals):
@@ -118,43 +129,30 @@ _FINDINGS_QUERY='
   def line: gsub("[\\x00-\\x1f\\x7f]+"; " ");
   def old_id: .id // "unknown" | text;
   def said: del(.in_diff);
+  def long: length > 20000;
+  def short: if long then .[0:15000] + " [... shortened, \(length) characters ...] " + .[-5000:] else . end;
+  def pair: [(.package | text), (.id | text)] | tojson;
+  (reduce ($osv[0].findings // [])[] as $o ({}; .[$o | pair] += [$o.version | text])) as $osv_versions |
   (reduce (.findings[] | select(.in_diff != false)) as $f ({};
      ($f | old_id) as $k | if has($k) then . else .[$k] = ($f | said) end)) as $first
   | .findings[]
   | (.message | text) as $msg | (.package | text) as $pkg
-  | ((.path // .file) | text) as $file
+  | (.version | text) as $version
+  | ([.path, .file | text | select(. != "")] | first // "") as $file
   | (if $file == "" then "" elif (.line | type) == "number" and .line > 0
      then "\($file):\(.line)" else $file end) as $place
-  | {finding: ., old_id: old_id, old_owner: ($first[old_id] == said), package: $pkg,
+  | {finding: ., old_id: old_id, old_owner: ($first[old_id] == said and (old_id | long | not) and ($msg | long | not)),
+     osv_dup: ((.id | text) as $id | $tool != "osv-scanner" and $id != "" and $id != "unknown"
+               and ($osv_versions[pair] // [] | any(. == "" or $version == "" or . == $version))),
      severity: (.severity // "medium" | text), in_diff: (.in_diff != false),
      message: (if .message == null then "scanner finding" else $msg end),
      label: ([(.id | text), (.rule | text), $msg | select(. != "" and . != "unknown")]
              | (first // "unknown") | line | .[0:120])}
-  | .text = .message
+  | .text = (.message | short)
       + (if $place == "" or .message == $place or (.message | endswith(" at " + $place)) then "" else " at " + $place end)
-      + (if $pkg == "" then "" else " [package " + $pkg + "]" end)'
-
-# Build the osv-scanner (package, advisory) pair set for cross-adapter dedup.
-# When both osv-scanner and the dep-audit sub-routine report the same
-# advisory for the same package, the dep-audit duplicate is skipped.
-# An advisory that affects a different package is kept.
-_osv_pairs=""
-_osv_frag_path=""
-_osv_idx="$(jq -r '[.adapters | to_entries[] | select(.value.name == "osv-scanner" and .value.state == "available" and .value.fragment != null) | .key] | first // empty' "$MANIFEST_PATH" 2>/dev/null)" || _osv_idx=""
-if [ -n "$_osv_idx" ]; then
-  _osv_frag="$(jq -r --argjson idx "$_osv_idx" '.adapters[$idx].fragment' "$MANIFEST_PATH" 2>/dev/null)" || _osv_frag=""
-  if [ -n "$_osv_frag" ] && [ -f "$evidence_dir/$_osv_frag" ]; then
-    _osv_frag_path="$evidence_dir/$_osv_frag"
-    _osv_pairs="$(jq -r '.findings[] | ((.package // "") + ":" + (.id // ""))' "$_osv_frag_path" 2>/dev/null | sort -u)" || _osv_pairs=""
-  fi
-fi
-
-_is_osv_dup() {
-  # Returns 0 if the (package, advisory) pair is already in osv-scanner.
-  local pkg="$1" fid="$2"
-  [ -n "$_osv_pairs" ] || return 1
-  printf '%s\n' "$_osv_pairs" | grep -qFx "${pkg}:${fid}"
-}
+      + ([if $pkg == "" then empty else "package", $pkg end, if $version == "" then empty elif $pkg == "" then "version", $version else $version end]
+         | if length == 0 then "" else " [" + (join(" ") | short) + "]" end)
+  | .old_id |= short | .message |= short'
 
 # Iterate over adapters that are available and have a fragment.
 adapter_count="$(jq '.adapters | length' "$MANIFEST_PATH")"
@@ -176,14 +174,13 @@ while [ "$i" -lt "$adapter_count" ]; do
   # Read findings from the fragment.
   finding_count="$(jq '.findings | length' "$frag_path" 2>/dev/null)" || finding_count=0
   [ "$finding_count" -gt 0 ] || { i=$((i + 1)); continue; }
-  findings="$(jq -c "$_FINDINGS_QUERY" "$frag_path")" \
+  findings="$(jq -c --arg tool "$adapter_name" --slurpfile osv "$_osv_frag_path" "$_FINDINGS_QUERY" "$frag_path")" \
     || die "the findings of $adapter_name cannot be read: $frag_path"
 
   while IFS= read -r finding; do
     [ -n "$finding" ] || continue
     f_id="$(printf '%s\n' "$finding" | jq -r '.old_id')"
     f_old_owner="$(printf '%s\n' "$finding" | jq -r '.old_owner')"
-    f_pkg="$(printf '%s\n' "$finding" | jq -r '.package')"
     f_sev="$(printf '%s\n' "$finding" | jq -r '.severity')"
     f_msg="$(printf '%s\n' "$finding" | jq -r '.message')"
     f_text="$(printf '%s\n' "$finding" | jq -r '.text')"
@@ -197,9 +194,8 @@ while [ "$i" -lt "$adapter_count" ]; do
 
     mapped_sev="$(_map_severity "$f_sev")"
 
-    # Cross-adapter dedup: skip dep-audit findings already in osv-scanner
-    # for the same package. An advisory affecting a different package is kept.
-    if [ "$adapter_name" != "osv-scanner" ] && _is_osv_dup "$f_pkg" "$f_id"; then
+    # A copy of a finding of osv-scanner.
+    if [ "$(printf '%s\n' "$finding" | jq -r '.osv_dup')" = "true" ]; then
       continue
     fi
 

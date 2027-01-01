@@ -316,7 +316,7 @@ When `--evidence-dir` points at a scanner-evidence run directory that contains
 a complete osv-scanner fragment, the sub-routine reads every (package, advisory)
 pair from that fragment and drops any dep-audit finding whose `.package` and
 `.id` fields both match an osv entry. An advisory that affects a different
-package is kept. This prevents the same advisory for the same package from
+package, or a different `.version` when both name one, is kept. This prevents the same advisory for the same package from
 appearing twice in the report while preserving distinct-package findings.
 
 The "Dependency Audit" subsection MUST appear in the Step 5 report whenever

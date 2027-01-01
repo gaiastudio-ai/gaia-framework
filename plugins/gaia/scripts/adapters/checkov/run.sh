@@ -68,7 +68,7 @@ _run_native() {
     echo "checkov not found on PATH" >&2
     return 127
   fi
-  local args=(--soft-fail --output json --no-guide --download-external-modules false)
+  local args=(--soft-fail --output json --download-external-modules false)
   for t in "${TARGETS[@]}"; do
     args+=(-f "$t")
   done
@@ -77,7 +77,7 @@ _run_native() {
 
 _run_docker() {
   local image="${GAIA_TOOLS_IMAGE:-ghcr.io/gaiastudio-ai/gaia-tools:latest}"
-  local args=(checkov --soft-fail --output json --no-guide --download-external-modules false)
+  local args=(checkov --soft-fail --output json --download-external-modules false)
   for t in "${TARGETS[@]}"; do
     args+=(-f "/workspace/$t")
   done
@@ -105,8 +105,10 @@ to_map="$raw"
 [ "$SCANNER_NO_REPORT" = "false" ] || to_map=""
 
 # Map checkov JSON into findings[]. file_path is relative to the folder that all
-# checked files share, so it can leave out folders; repo_file_path holds them.
-# In the container the project lies in /workspace.
+# checked files share, so it can leave out folders; repo_file_path holds them,
+# seen from the folder checkov was started in. That folder is not known in the
+# container, so there the full path counts, without /workspace, where the project
+# lies. Two resources can start in one line, so the resource is named too.
 scan_root=""
 [ "$RUNTIME_PROFILE" != "container" ] || scan_root="/workspace/"
 findings="$(printf '%s' "$to_map" | jq -c --arg root "$scan_root" '
@@ -120,11 +122,13 @@ findings="$(printf '%s' "$to_map" | jq -c --arg root "$scan_root" '
     {
       id: (.check_id // "unknown"),
       severity: ((.severity // "MEDIUM") | map_sev),
-      message: (.check_id + ": " + (.name // "check failed") + " in "
-                + ([.repo_file_path, .file_path, "unknown" | select(type == "string" and . != "")] | first
-                   | if $root != "" and startswith($root) then "/" + ltrimstr($root) else . end)
+      message: (.check_id + ": " + ([.check_name, .name, "check failed" | select(type == "string" and . != "")] | first) + " in "
+                + (if $root != "" and (.file_abs_path | type) == "string" and (.file_abs_path | startswith($root))
+                   then "/" + (.file_abs_path | ltrimstr($root))
+                   else [.repo_file_path, .file_path, "unknown" | select(type == "string" and . != "")] | first end)
                 + (if (.file_line_range | type) == "array" and (.file_line_range[0] | type) == "number"
-                   then ":\(.file_line_range[0])" else "" end)),
+                   then ":\(.file_line_range[0])" else "" end)
+                + (if (.resource | type) == "string" and .resource != "" then " (\(.resource))" else "" end)),
       source: "checkov"
     }
   ]

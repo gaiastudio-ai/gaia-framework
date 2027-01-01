@@ -202,6 +202,7 @@ else
           ),
           rule: (.name // .source // "CVE-UNKNOWN"),
           message: (.description // .name // "Unknown vulnerability"),
+          package: ([($d.packages // [])[]? | .id? | select(type == "string" and . != "")] | first // ""),
           blocking: ((.cvssv3.baseSeverity // .severity // "") | ascii_downcase
                      | (. == "critical" or . == "high")),
           cwe: ((.cwes // [])[0] // null)

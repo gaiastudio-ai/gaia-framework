@@ -486,7 +486,7 @@
 4	review-summary-gen-canonical-relpaths.bats	1
 4	scaffold-story-ampersand-escape.bats	1
 4	scan-stranded-ready.bats	3
-4	scanner-findings-register.bats	26
+4	scanner-findings-register.bats	47
 4	setup-root-resolution.bats	2
 4	skill-dispatch-brain-load.bats	1
 4	sprint-progress-audit.bats	1

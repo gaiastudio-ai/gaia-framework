@@ -1316,6 +1316,7 @@ jobs:
           172 -       plugins/gaia/tests/ci-setup-docs-only.bats
           139 -       plugins/gaia/tests/register-carry-gate.bats
           123 with    plugins/gaia/tests/findings-register.bats
+         110  -       plugins/gaia/tests/scanner-findings-register.bats
           104 -       plugins/gaia/tests/test-automate-phase2.bats
           97  -       plugins/gaia/tests/qa-tests-map-integration-ref.bats
           81  -       plugins/gaia/tests/macos-bash32-job.bats
@@ -1327,7 +1328,6 @@ jobs:
           50  -       plugins/gaia/tests/review-packet-builder.bats
           47  -       plugins/gaia/tests/qa-tests-several-stacks.bats
           45  -       plugins/gaia/tests/test-automate-check-worktree.bats
-          43  -       plugins/gaia/tests/scanner-findings-register.bats
           38  -       plugins/gaia/tests/sprint-review-changed-suites.bats
           30  -       plugins/gaia/tests/discovery-firewall.bats
           24  -       plugins/gaia/tests/ac-coverage-evidence.bats
