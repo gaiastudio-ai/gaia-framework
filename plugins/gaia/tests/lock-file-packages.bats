@@ -52,6 +52,7 @@ setup() {
   export PROJECT_ROOT="$W" CLAUDE_PROJECT_ROOT="$W" PROJECT_PATH="$W" GAIA_NO_PROJECT_WALKUP=1
   export PROJECT_CONFIG="$W/.gaia/config/project-config.yaml"
   printf 'project_name: t\ntools:\n  deps:\n    provider: osv-scanner\n' > "$PROJECT_CONFIG"
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
   git -C "$REPO" init -q
   LIST="$W/files.txt"
   : > "$LIST"
@@ -75,7 +76,10 @@ teardown() { common_teardown; }
 #   err, rest-err        what a scan of the project, or of other files, writes as
 #                        error output
 #   calls, rest-calls    the arguments of each scan
-# A third word behind a version makes it a package of the project itself.
+# A third word behind a version makes it a package of the project itself. In a
+# name %20 is a blank; % alone is an empty name, - an empty version.
+# Like the real tools it refuses an option of the other version, and only 1.x
+# reads a link in a folder.
 _write_stand_in() {
   { printf '#!/usr/bin/env bash\nS="%s"\nREPO="%s"\n' "$ST" "$REPO"; cat <<'SH'
 ws=""; more=""
@@ -90,6 +94,15 @@ if [ "${0##*/}" = docker ]; then
   done
 fi
 [ "$*" != --version ] || { echo "osv-scanner version: $(cat "$S/version" 2>/dev/null || echo 1.7.4)"; exit 0; }
+version="$(cat "$S/version" 2>/dev/null || echo 1.7.4)"
+for a in "$@"; do
+  case "${version%%.*}$a" in
+    1--|2--) break ;;
+    2--experimental-all-packages|1--all-packages|1--no-resolve)
+      echo "flag provided but not defined: ${a#-}" >&2; exit 127 ;;
+  esac
+done
+links=(-name .git); [ "${version%%.*}" = 2 ] || links=(-type l)
 # _real <path as the scanner sees it>
 _real() {
   case "$1" in
@@ -117,9 +130,9 @@ project=false; files=(); last=""; dirs=false; calls=default
 for a in "$@"; do
   if [ "$dirs" = true ]; then
     while IFS= read -r f; do
-      [ "${f#"$REPO"/}" != "$(cat "$S/passed-over" 2>/dev/null)" ] || continue
+      [ -f "$f" ] && [ "${f#"$REPO"/}" != "$(cat "$S/passed-over" 2>/dev/null)" ] || continue
       files+=("${f##*/} ${a%/}/${f#"$(_real "$a")"/}")
-    done < <(find "$(_real "$a")" -name .git -prune -o -type f -print | sort)
+    done < <(find "$(_real "$a")" -name .git -prune -o \( -type f -o "${links[@]}" \) -print | sort)
   elif [ "$a" = -- ]; then dirs=true; project=true
   elif [ "$a" = --no-call-analysis=all ]; then calls=off
   elif [ "$last" = --lockfile ]; then files+=("${a%%:*} ${a#*:}"); fi
@@ -151,7 +164,7 @@ for f in "${files[@]}"; do
   n=0
   while read -r name version own; do
     [ -n "$name" ] || continue
-    n=$((n + 1)); bad=false
+    n=$((n + 1)); bad=false; name="${name//%20/ }"; [ "$name" != % ] || name=""; [ "$version" != - ] || version=""
     if grep -qxF -- "$name" "$S/bad" 2>/dev/null; then
       bad=true
       if [ -f "$(dirname "$(_real "$path")")/osv-scanner.toml" ] && grep -qxF -- "$name" "$S/ignored" 2>/dev/null; then
@@ -686,6 +699,7 @@ acme/other 2.0.0'
 }
 
 @test "lock file packages: a lock file further down that is a link is looked up or named" {
+  local version twice named want text="a link to a file that is missing or outside the project, not read"
   _pnpm_9
   mkdir -p "$REPO/real" "$REPO/sub" "$REPO/out" "$REPO/gone" "$W/else"
   printf '{"lockfileVersion":3,"packages":{"node_modules/inner":{"version":"1.0.0"}}}' | tee "$REPO/real/list" > "$W/else/package-lock.json"
@@ -696,15 +710,26 @@ acme/other 2.0.0'
   ln -s "$(cd "$REPO" && pwd -P)/real/list" "$REPO/whole/package-lock.json"
   ln -s package-lock.json "$REPO/round/package-lock.json"
   printf 'inner\n' > "$ST/bad"
-  _collect r1
-  same "$ERC" 0 "exit code: $EERR"
-  has "$(jq -r '.adapters[0].scan.lockfiles_scanned_twice | join(" ")' "$M")" "sub/package-lock.json (1) whole/package-lock.json (1)" "looked up"
-  has "$(jq -r '.findings[].package' "$STORY/scanner-evidence/r1/osv-scanner.json")" inner "finding"
-  local text="a link to a file that is missing or outside the project, not read"
-  local named; named="$(jq -r '.adapters[0].scan.lockfiles_incomplete | sort | join("|")' "$M")"
-  same "$named" "gone/package-lock.json: $text|out/package-lock.json: $text|round/package-lock.json: $text" "named"
+  # Only 1.x reads the file outside the project, and then that is not denied.
+  echo 'inner 1.0.0' > "$ST/read/out%package-lock.json"
+  for version in 2.8.1 1.7.4; do
+    echo "$version" > "$ST/version"
+    want="gone/package-lock.json: $text|out/package-lock.json: $text|round/package-lock.json: $text"
+    [ "$version" = 2.8.1 ] || want="gone/package-lock.json: $text|round/package-lock.json: $text"
+    _collect "r-$version"
+    same "$ERC" 0 "$version: exit code: $EERR"
+    twice="$(jq -r '.adapters[0].scan.lockfiles_scanned_twice | join(" ")' "$M")"
+    has "$twice" "sub/package-lock.json (1) whole/package-lock.json (1)" "$version: looked up"
+    lacks "$twice" "out/" "$version: a file outside is not looked up for the count"
+    named="$(jq -r '.adapters[0].scan.lockfiles_incomplete | sort | join("|")' "$M")"
+    same "$named" "$want" "$version: named"
+    named="$(jq -r '[.findings[].lockfile] | sort | join(" ")' "$STORY/scanner-evidence/r-$version/osv-scanner.json")"
+    want="out/package-lock.json sub/package-lock.json whole/package-lock.json"
+    [ "$version" = 1.7.4 ] || want="sub/package-lock.json whole/package-lock.json"
+    same "$named" "$want" "$version: findings"
+  done
   # One that the story changed is a file of the list, and has its own message.
-  printf 'out/package-lock.json\n' >> "$LIST"
+  printf 'out/package-lock.json\n' >> "$LIST"; echo 2.8.1 > "$ST/version"
   _adapter
   lacks "$(_scan lockfiles_incomplete)" "out/package-lock.json: $text" "a file of the list"
 }
@@ -846,12 +871,154 @@ Package npm/b/2.0.0 has been filtered out because: known' > "$ST/err"
   same "$ERC" 2 "1.7.4: exit code"
 }
 
+@test "lock file packages: what a filter file took out is known in every spelling, also from the second scan" {
+  local kind name said
+  echo 2.8.1 > "$ST/version"
+  while read -r kind name said; do
+    rm -rf "${REPO:?}"/* "$ST/read"/* "$ST/err" "$ST/rest-err" "$ST/rest"; : > "$LIST"
+    case "$kind" in
+      go.mod) printf 'module m\nrequire (\n\t%s v1.2.0%s\n\te.com/b v1.0.0\n)\n' "$name" "${said##*1.2.0}" ;;
+      Pipfile.lock) printf '{"_meta":{},"default":{"%s":{"version":"==1.2.0"},"e.com/b":{"version":"==1.0.0"}}}' "$name" ;;
+      composer.lock) printf '{"packages":[{"name":"%s","version":"v1.2.0"},{"name":"e.com/b","version":"1.0.0"}],"packages-dev":[]}' "$name" ;;
+      *) printf '[[package]]\nname = "%s"\nversion = "1.2.0"\n\n[[package]]\nname = "e.com/b"\nversion = "1.0.0"\n' "$name" ;;
+    esac | _file "$kind" 'e.com/b 1.0.0'
+    echo '[[PackageOverrides]]' > "$REPO/osv-scanner.toml"
+    echo crash > "$ST/rest"
+    _adapter
+    [ "$ARC" -ne 0 ] || oops "$kind: a missing package without a message is complete"
+    if [ "$kind" = composer.lock ]; then
+      # The name with a capital is missing, and the second scan leaves it out.
+      echo empty > "$ST/rest"; echo "Package $said has been filtered out because: r" > "$ST/rest-err"
+    else
+      echo "Package $said has been filtered out because: r" > "$ST/err"
+    fi
+    _adapter
+    same "$ARC" 0 "$kind: exit code: $AERR"
+    # A Composer name is looked up in small letters, and named so.
+    [ "$kind" != composer.lock ] || name=acme/tool
+    has "$(_scan packages_taken_out)" "$name " "$kind: named as in the file"
+    has "$(_scan packages_taken_out)" " in $kind" "$kind: file"
+    same "$(_scan lockfiles_incomplete)" "" "$kind: nothing missing"
+  done <<'X'
+go.mod e.com/a Go/e.com/a/1.2.0
+go.mod e.com/c Go/e.com/c/1.2.0+incompatible
+poetry.lock Jinja2 PyPI/jinja2/1.2.0
+pdm.lock My_Pkg.x PyPI/my-pkg-x/1.2.0
+Pipfile.lock Two.Words PyPI/two-words/1.2.0
+composer.lock Acme/Tool Packagist/acme/tool/v1.2.0
+X
+}
+
+@test "lock file packages: a long key in a yarn.lock does not stop osv-scanner 2" {
+  local half
+  echo 2.8.1 > "$ST/version"
+  _yarn
+  # 2.x makes two entries of it, and sometimes only the second one.
+  for half in '?%20"weak -' ''; do
+    printf 'real 1.0.0\n%s\n%% 4.17.15\n' "$half" > "$ST/read/yarn.lock"
+    printf 'weak\n' > "$ST/bad"
+    if [ -n "$half" ]; then
+      printf 'Failed to determine version of ? "weak while parsing a yarn.lock\nFiltered 2 local/unscannable package/s from the scan.\n' > "$ST/err"
+    else
+      echo 'Filtered 1 local/unscannable package/s from the scan.' > "$ST/err"
+    fi
+    _adapter
+    same "$ARC" 0 "exit code: $AERR"
+    same "$(_scan lockfiles_scanned_twice)" "yarn.lock (1)" "looked up"
+    same "$(_found)" weak "finding"
+    same "$(printf '%s' "$SCAN" | jq -c 'has("packages_not_looked_up")')" false "nothing left out"
+  done
+  # When the second scan does not show it, the run stops.
+  echo empty > "$ST/rest"
+  _adapter
+  [ "$ARC" -ne 0 ] || oops "a lost package of a long key: exit code is 0"
+  has "$AERR" "weak 4.17.15" "a lost package of a long key"
+}
+
+@test "lock file packages: what osv-scanner 2 passes over in a pom.xml is named, never called 0 packages" {
+  local dep='<dependency><groupId>%s</groupId><artifactId>%s</artifactId><version>%s</version></dependency>\n' name
+  echo 2.8.1 > "$ST/version"
+  _pom() { printf '<?xml version="1.0"?>\n<project xmlns="http://maven.apache.org/POM/4.0.0">\n<parent><groupId>org.me</groupId><artifactId>top</artifactId><version>1</version><relativePath/></parent>\n<properties><known>org.k</known></properties>\n%s\n</project>\n' "$1"; }
+  # shellcheck disable=SC2059,SC2016  # the format is ours, and so is the ${}
+  { name="<!-- <dependencies>$(printf "$dep" no no 1)</dependencies> -->
+<dependencies>$(printf "$dep" g lost '${from.the.parent}'; printf "$dep" '${known}' seen 1; printf "$dep" '${project.groupId}' mine 1; printf "$dep" '${pom.groupId}' old 1; printf "$dep" '${else}' odd 1)</dependencies>
+<dependencyManagement><dependencies>$(printf "$dep" g managed 1)</dependencies></dependencyManagement>
+<build><plugins><plugin><artifactId>p</artifactId><dependencies>$(printf "$dep" g tool 1)</dependencies></plugin></plugins></build>"; }
+  _pom "$name" | _file mod/pom.xml "$(printf 'org.k:seen 1\norg.me:mine 1\norg.me:old 1')"
+  _collect r1
+  same "$ERC" 0 "exit code: $EERR"
+  same "$(jq -c '.adapters[0].scan | [.packages_not_looked_up, .lockfiles_incomplete]' "$M")" \
+    '[["${else}:odd in mod/pom.xml (osv-scanner did not read this entry)","g:lost in mod/pom.xml (osv-scanner did not read this entry)"],["mod/pom.xml: not looked up for this file: 2 below dependencyManagement, profiles or plugins"]]' "named"
+  same "$(bash "$STATUS_CMD" --story "$KEY" | cut -f2)" "scanned, 2 packages not looked up" "status"
+  # The only dependency: the scanner says that there is no package.
+  # shellcheck disable=SC2059,SC2016
+  _pom "<dependencies>$(printf "$dep" g lost '${from.the.parent}')</dependencies>" > "$REPO/mod/pom.xml"; rm "$ST/read/mod%pom.xml"
+  _collect r2
+  same "$ERC" 0 "nothing read: exit code: $EERR"
+  same "$(jq -c '.adapters[0].scan | [.packages_not_looked_up, .lockfiles_without_packages, .lockfiles_scanned]' "$M")" \
+    '[["g:lost in mod/pom.xml (osv-scanner did not read this entry)"],[],["mod/pom.xml"]]' "nothing read"
+  lacks "$(bash "$STATUS_CMD" --story "$KEY")" "0 packages" "nothing read: status"
+  # One that a filter file took out was read.
+  echo '[[PackageOverrides]]' > "$REPO/mod/osv-scanner.toml"
+  echo 'Package Maven/g:lost/1.0 has been filtered out because: r' > "$ST/err"
+  _adapter
+  same "$(printf '%s' "$SCAN" | jq -c '[.packages_not_looked_up, .packages_taken_out]')" '[null,["g:lost 1.0 in mod/pom.xml"]]' "taken out"
+  rm "$REPO/mod/osv-scanner.toml"
+  _adapter
+  has "$(_scan packages_not_looked_up)" "g:lost in" "the message without a filter file"
+  # 1.x reads such an entry; what it does not read is not called 0 packages.
+  rm "$ST/version" "$ST/err"
+  _adapter
+  same "$(printf '%s' "$SCAN" | jq -c '[.packages_not_looked_up, .lockfiles_without_packages]')" '[null,[]]' "1.7.4"
+  # A file without any dependency has 0 packages; one that is not readable here has not.
+  echo 2.8.1 > "$ST/version"
+  _pom '<modules><module>a</module></modules>' > "$REPO/mod/pom.xml"
+  _adapter
+  same "$(_scan lockfiles_without_packages)" "mod/pom.xml" "no dependency"
+  printf '\377\376<\000p\000r\000' > "$REPO/mod/pom.xml"
+  _adapter
+  same "$(_scan lockfiles_without_packages)" "" "another encoding"
+}
+
+@test "lock file packages: what osv-scanner 2 passes over in a requirements.txt is named" {
+  echo 2.8.1 > "$ST/version"
+  _file requirements.txt 'my-pkg 1.0
+plain' <<'X'
+# a comment
+--index-url https://user:secret@example.com/simple
+My_Pkg[extra]==1.0 ; python_version > "3"
+plain
+flask==${VERSION}
+lib @ git+https://user:secret@example.com/a/b@v1
+long\
+er==${VERSION}  # why
+-e git+https://example.com/a/c#egg=c
+./local
+https://example.com/d-1.0.whl
+X
+  _collect r1
+  same "$ERC" 0 "exit code: $EERR"
+  same "$(jq -r '.adapters[0].scan.packages_not_looked_up | join("|")' "$M")" \
+    "3 without a name in requirements.txt (an address or a folder)|flask in requirements.txt (osv-scanner did not read this entry)|lib in requirements.txt (osv-scanner did not read this entry)|longer in requirements.txt (osv-scanner did not read this entry)|plain in requirements.txt (no fixed version)" "named"
+  lacks "$(cat "$M")" secret "an address of the file"
+  rm "$ST/read/requirements.txt"
+  printf '# nothing\n\n-i https://example.com/simple\n' > "$REPO/requirements.txt"
+  _adapter
+  same "$(_scan lockfiles_without_packages)" requirements.txt "no package"
+  printf -- '-r base.txt\n' > "$REPO/requirements.txt"
+  _adapter
+  same "$(_scan lockfiles_without_packages)" "" "another file is included"
+}
+
 @test "lock file packages: the second scan of osv-scanner 2 must be whole too" {
   echo 2.8.1 > "$ST/version"
   _pnpm_9
   _adapter
   same "$ARC" 0 "a whole second scan: $AERR"
   has "$(cat "$ST/rest-calls")" "--all-packages --no-resolve" "options of 2.x"
+  _adapter container
+  same "$ARC" 0 "in the container: $AERR"
+  has "$(tail -n 1 "$ST/rest-calls")" "--all-packages --no-resolve --lockfile package-lock.json:/gaia-more/" "in the container: options of 2.x"
   echo 'Error running vulnmatch/osv: timeout' > "$ST/rest-err"
   _adapter
   [ "$ARC" -ne 0 ] || oops "broken off: exit code is 0"
@@ -1516,6 +1683,25 @@ packages:
   codeload.github.com/u/r/tar.gz/0123:
     resolution: {tarball: x}
 X
+  # pnpm without importers, as format 5 has it: a folder in each of the groups.
+  _holds pnpm-lock.yaml "$(printf 'L a\nL b\nL c\nP d 1.0.0')" <<'X'
+lockfileVersion: 5.4
+specifiers:
+  a: link:../a
+  b: link:../b
+  c: link:../c
+dependencies:
+  a: link:../a
+devDependencies:
+  b: link:../b
+optionalDependencies:
+  c: link:../c
+packages:
+  /d/1.0.0:
+    resolution: {integrity: x}
+X
+  _holds package-lock.json "$(printf 'L up\nL here')" <<< \
+    '{"packages":{"":{"dependencies":{"up":"..","here":"."}},"node_modules/up":{"resolved":"..","link":true},"node_modules/here":{"resolved":"","link":true}}}'
   # npm: a folder as package.json gives it, with and without a word in front.
   _holds package-lock.json "$(printf 'L a\nL b\nL c\nL d\nL e')" <<< \
     '{"packages":{"":{"dependencies":{"a":"./libs/a","b":"file:libs/b","c":"../c","d":"~/d","e":"/srv/e","own":"^1.0.0"}},"node_modules/a":{"resolved":"libs/a","link":true},"node_modules/b":{"resolved":"libs/b","link":true},"node_modules/c":{"resolved":"c","link":true},"node_modules/d":{"resolved":"d","link":true},"node_modules/e":{"resolved":"e","link":true},"node_modules/own":{"resolved":"own","link":true}}}'

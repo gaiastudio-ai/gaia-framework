@@ -68,6 +68,7 @@ setup() {
 
   printf 'x = 1\n' > "$REPO/src/app.py"
   _lock "$REPO"
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
   git -C "$REPO" init -q
   git -C "$REPO" add -A
   git -C "$REPO" -c user.email=a@b -c user.name=a commit -qm init
@@ -125,7 +126,7 @@ _lock() {
     go.mod) printf 'module e.com/m\n' > "$1/$2" ;;
     mix.lock) printf '%%{}\n' > "$1/$2" ;;
     Gemfile.lock|gems.locked) printf 'GEM\n  specs:\n' > "$1/$2" ;;
-    yarn.lock|Cargo.lock|poetry.lock|pdm.lock) printf '# empty\n' > "$1/$2" ;;
+    yarn.lock|Cargo.lock|poetry.lock|pdm.lock|*requirements*.txt) printf '# empty\n' > "$1/$2" ;;
     *) printf '{}\n' > "$1/${2:-package-lock.json}" ;;
   esac
 }
@@ -1447,7 +1448,7 @@ _version() { printf '%s %s\n' "$1" "$2" > "$ST/version"; rm -f "$ST/asked" "$ST/
 }
 
 @test "scanner report check: a lookup of osv-scanner 2 that broke off is not complete" {
-  # The text of 2.5.0 and later, and the one before.
+  # The text of today, the one up to 2.7.0, and the one before 2.5.0.
   local v text
   while read -r v text; do
     _version "$v" 2
@@ -1459,6 +1460,7 @@ _version() { printf '%s %s\n' "$1" "$2" > "$ST/version"; rm -f "$ST/asked" "$ST/
     has "$(_osv_names)" "$text" "$v: text of the tool"
   done <<'TEXTS'
 2.8.1 Error running vulnmatch/osvdev enricher: initial query timed out
+2.6.0 Error during extraction: (extracting as vulnmatch/osvdev) initial query timed out
 2.0.0 error when retrieving vulns: context deadline exceeded
 TEXTS
 }
@@ -1615,7 +1617,7 @@ $text" "packet, right below the state"
   _collect counted osv-scanner
   same "$ERC" 2 "exit code of the evidence run"
   has "$(_osv_names)" "packages not looked up: 3 that osv-scanner 2.0.0 does not name" "reason"
-  has "$EERR" "install 2.5.0 or later" "way out"
+  has "$EERR" "install 2.8.1, which names them" "way out"
   # One of two is in the report: the other one is still noticed.
   _set osv-scanner 0 "$(_packages package-lock.json '{"name":"nover","version":""}')"
   _said 'Filtered 2 local/unscannable package/s from the scan.'
@@ -1641,7 +1643,14 @@ Failed to determine version of x while parsing a yarn.lock
 Error running javascript/packagelockjson extractor: a/package-lock.json: could not extract
 Skipping package with missing name or version: x
 Filtered 1 non container relevant package/s from the scan.
-Package "x" has non-concrete version "[1,2)" in "y"; emitting empty version
+Error parsing packages.config: EOF
+It cannot be read
+It can't be read
+Unable to go on
+A name is missing
+A malformed entry
+An unresolved entry
+An ambiguous entry
 /r/a/package-lock.json was not scanned because it is excluded by a .gitignore file. Use --no-ignore to scan it.
 A future kind of entry is not supported
 LINES
@@ -1654,13 +1663,75 @@ LINES
     'CVE-3 and 2 aliases have been filtered out because: x' 'Filtered 1 ignored package/s from the scan.' \
     'Filtered 2 vulnerabilities from output' '/r/osv-scanner.toml has unused ignores:' ' - CVE-missing' \
     'warning: /r/osv-scanner.toml has multiple ignores for CVE-1 - only the first will be used!' \
-    'Skipping call analysis on Go code since Go is not installed.'
+    'Skipping call analysis on Go code since Go is not installed.' '/r/osv-scanner.toml has unused overrides:' \
+    "warning: /r/osv-scanner.toml has at least one ignore entry using 'ignoreUntil' which has been deprecated" \
+    'Status: new inodes: 44, 2 missing' 'Ambiguous interpolation match for g:a in r/pom.xml' \
+    'Could not identify line number for package with key {g a 1}' \
+    'Package "x" has non-concrete version "[1,2)" in "r/y.csproj"; emitting empty version'
   _adapter osv-scanner
   same "$ARC" 0 "harmless lines: exit code: $AERR"
   # Four of them: three are shown.
   _said 'Invalid a' 'Invalid b' 'Invalid c' 'Invalid d'
   _adapter osv-scanner
   has "$AERR" "could not read it: Invalid a; Invalid b; Invalid c and 1 more" "number of the others"
+}
+
+@test "scanner report check: entries of a .NET project without a fixed version or a name do not stop osv-scanner 2" {
+  local at
+  at="$(cd "$REPO" && pwd)"; at="${at#/}"
+  echo '<Project/>' > "$REPO/App.csproj"
+  _version 2.8.1 2
+  _set osv-scanner 0 "$(_packages App.csproj '{"name":"Some.Lib","version":"","ecosystem":"NuGet"}' '{"name":"Other","version":"1.0.0","ecosystem":"NuGet"}')"
+  # shellcheck disable=SC2016  # the text of the project
+  _said "Package \"Some.Lib\" has non-concrete version \"\$(X)\" in \"$at/App.csproj\"; emitting empty version" \
+    "Skipping package with missing or unresolved name \"\" in \"$at/App.csproj\"" \
+    "Skipping package with missing or unresolved name \"\" in \"$at/App.csproj\"" \
+    "Skipping package with missing or unresolved name \"\$(Extra)\" in \"$at/sub/B.csproj\"" \
+    'Filtered 1 local/unscannable package/s from the scan.'
+  _collect net osv-scanner
+  same "$ERC" 0 "exit code of the evidence run: $EERR"
+  # shellcheck disable=SC2016
+  same "$(jq -r '.adapters[0].scan.packages_not_looked_up | join("|")' "$M")" \
+    '$(Extra) in sub/B.csproj (its name is a variable)|Some.Lib in App.csproj (no fixed version)' "packages"
+  same "$(jq -r '.adapters[0].scan.lockfiles_incomplete | join("|")' "$M")" \
+    "App.csproj: an entry without Include was passed over, such as a PackageReference with Update; a version in it was not looked up" "an entry without a name, once"
+  _status --story "$KEY" --run-id net; same "$(_state)" "scanned, 2 packages not looked up" "status"
+}
+
+@test "scanner report check: an SBOM in the project does not stop osv-scanner 2, a lock file with the same entry does" {
+  local report entry='{"name":"zlib","version":"1.2.11","ecosystem":""}'
+  _version 2.8.1 2
+  report="$(_packages bom.json "$entry" '{"name":"","version":"1","ecosystem":"npm"}' '{"name":"ok","version":"1","ecosystem":"npm"}')"
+  _set osv-scanner 0 "$(printf '%s' "$report" | jq -c '.results[].source.type = "sbom"')"
+  _said 'Filtered 2 local/unscannable package/s from the scan.'
+  _adapter osv-scanner
+  same "$ARC" 0 "SBOM: exit code: $AERR"
+  GAIA_SCANNER_RECORD_OUT="$W/rec" _adapter osv-scanner
+  same "$(jq -r '.scan.packages_not_looked_up | join("|")' "$W/rec")" "? 1 in bom.json (no name)|zlib 1.2.11 in bom.json (osv.dev has no such kind of package)" "SBOM: named"
+  _set osv-scanner 0 "$report"
+  _said 'Filtered 2 local/unscannable package/s from the scan.'
+  _adapter osv-scanner
+  _must_fail "lock file"
+  has "$AERR" "packages not looked up: ? 1 in bom.json (no name), zlib 1.2.11 in bom.json (osv.dev has no such kind of package)" "lock file"
+}
+
+@test "scanner report check: the advice for a short commit in a bun.lock is not to edit that file" {
+  _version 2.8.1 2
+  _set osv-scanner 0 "$(_packages bun.lock '{"name":"a/b","version":"","commit":"bca26e4"}')"
+  GAIA_SCANNER_RECORD_OUT="$W/rec" _adapter osv-scanner
+  _must_fail "bun.lock"
+  has "$(jq -r '.scan.remedies[]' "$W/rec")" "take the package from the registry" "advice"
+  lacks "$(jq -r '.scan.remedies[]' "$W/rec")" "40 characters" "advice for other files"
+}
+
+@test "scanner report check: text of the project in a message of osv-scanner 2 has no hidden characters" {
+  _version 2.8.1 2
+  _set osv-scanner 0 "$(_clean_report osv-scanner)"
+  _said "Invalid $(printf 'a\033[31mb\342\200\256c')"
+  _adapter osv-scanner
+  _must_fail "hidden characters"
+  has "$AERR" "could not read it: Invalid a?[31mb?c" "cleaned"
+  lacks "$AERR" "$(printf '\033')" "escape"
 }
 
 @test "scanner report check: a single scan of osv-scanner 2 that could not read a part does not count as 0 packages" {
@@ -1711,7 +1782,7 @@ LINES
   has "$EERR" "web/package-lock.json: a rule in $(cd "$W" && pwd -P)/.gitignore, above the repository, covers this file" "above"
   printf 'other\n' > "$W/.gitignore"
   _collect above-other osv-scanner
-  lacks "$EERR" "above the repository" "a rule for something else"
+  lacks "$EERR" "a rule in $(cd "$W" && pwd -P)/" "a rule for something else"
   # 1.x scans both; nothing new is said there.
   printf '/repo/web/*.json\n' > "$W/.gitignore"
   _version 1.7.4 1

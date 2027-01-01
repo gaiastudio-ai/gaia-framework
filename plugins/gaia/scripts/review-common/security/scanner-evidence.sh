@@ -33,8 +33,9 @@
 #             without call analysis. With osv-scanner 2.x there is also
 #             filter_files: the filter files of the project that were read;
 #             packages_not_looked_up: packages that it passed over. One without
-#             a fixed version is only named, any other makes the run
-#             incomplete; packages_taken_out: packages of a lock file that a
+#             a fixed version, one of an SBOM and an entry of a pom.xml, a
+#             requirements.txt or a .NET project file is only named, any other
+#             makes the run incomplete; packages_taken_out: packages of a lock file that a
 #             filter file took out; packages_of_the_project: its own packages, for which
 #             there is nothing to look up. Each only when there are any.
 #             error also stands beside adapters when the run stopped before

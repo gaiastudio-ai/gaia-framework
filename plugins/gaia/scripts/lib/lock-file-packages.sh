@@ -619,6 +619,94 @@ _lock_go_packages() {
     }'
 }
 
+# lock_file_declared <format> <file>: what a file says that it needs, for the two
+# formats that are not counted. osv-scanner 2 passes over some of it without a
+# word. One line each, fields separated by a tab:
+#   D <name>   a dependency of the project itself
+#   O <name>   pom.xml: one below dependencyManagement, a profile or a plugin
+#   A          requirements.txt: a line with an address or a folder and no name
+#   R          requirements.txt: it includes another file
+#   ?          the file is not one that can be read here
+# Properties of a pom.xml are filled in only when the file itself sets them.
+# Nothing at all means that the file names no package.
+lock_file_declared() {
+  case "$1" in
+    pom.xml) _lock_pom_declared < "$2" ;;
+    requirements.txt) _lock_requirements_declared < "$2" ;;
+    *) printf '?\n' ;;
+  esac
+}
+
+_lock_pom_declared() {
+  LC_ALL=C awk '
+    function filled(s,   i, j, key, rounds) {
+      while (++rounds <= 20 && (i = index(s, "${")) && (j = index(substr(s, i), "}"))) {
+        key = substr(s, i + 2, j - 3)
+        sub(/^pom\./, "project.", key)
+        if (!(key in value)) break
+        s = substr(s, 1, i - 1) value[key] substr(s, i + j)
+      }
+      return s
+    }
+    BEGIN { RS = "<" }
+    comment { if (index($0, "-->")) comment = 0; next }
+    /^!--/ { if (!index($0, "-->")) comment = 1; next }
+    /^[!?]/ || !/^\/?[A-Za-z_]/ { next }
+    {
+      i = index($0, ">"); tag = i ? substr($0, 1, i - 1) : $0; text = i ? substr($0, i + 1) : ""
+      closing = sub(/^\//, "", tag); empty = (tag ~ /\/$/)
+      sub(/[ \t\r\n\/].*$/, "", tag); sub(/^.*:/, "", tag)
+      gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", text)
+    }
+    closing {
+      if (path ~ /\/dependency$/) { count++; place[count] = path; group[count] = g; name[count] = a }
+      sub(/\/[^\/]*$/, "", path); next
+    }
+    { path = path "/" tag }
+    path == "/project" { project = 1 }
+    path ~ /\/dependency$/ { g = a = "" }
+    path ~ /\/dependency\/groupId$/ { g = text }
+    path ~ /\/dependency\/artifactId$/ { a = text }
+    path ~ /^\/project\/properties\/[^\/]+$/ { value[tag] = text }
+    path ~ /^\/project\/(groupId|artifactId|version)$/ { value["project." tag] = text }
+    path ~ /^\/project\/parent\/(groupId|version)$/ { value["project.parent." tag] = text; if (!(("project." tag) in value)) value["project." tag] = text }
+    empty { sub(/\/[^\/]*$/, "", path) }
+    END {
+      if (!project) print "?"
+      for (i = 1; i <= count; i++)
+        print (place[i] == "/project/dependencies/dependency" ? "D" : "O") "\t" filled(group[i]) ":" filled(name[i])
+    }'
+}
+
+_lock_requirements_declared() {
+  LC_ALL=C awk '
+    { sub(/\r$/, ""); line = line $0 }
+    line ~ /\\$/ { sub(/\\$/, "", line); next }
+    { show(line); line = "" }
+    END { show(line) }
+    function show(s) {
+      sub(/(^|[ \t])#.*$/, "", s); gsub(/^[ \t]+|[ \t]+$/, "", s)
+      if (s == "") return
+      if (s ~ /^(-r|--requirement)/) { print "R"; return }
+      if (s ~ /^(-e|--editable)/) { print "A"; return }
+      if (s ~ /^-/) return
+      if (match(s, /^[A-Za-z0-9][A-Za-z0-9._-]*/) && substr(s, RLENGTH + 1) ~ /^[ \t]*($|[]=<>!~;@,([])/) print "D\t" substr(s, 1, RLENGTH)
+      else print "A"
+    }'
+}
+
+# lock_file_passed_over <format> <declared> <report packages>: the D and O lines
+# whose name is not in the report, and the A lines.
+lock_file_passed_over() {
+  { awk '{ print "S\t" $0 }' < "$3"; cat < "$2"; } | LC_ALL=C awk -F '\t' -v format="$1" '
+    function id(name) {
+      if (format == "requirements.txt") { name = tolower(name); gsub(/[-_.]+/, "-", name) }
+      return name
+    }
+    $1 == "S" { shown[id($2)]; next }
+    $1 == "A" || (($1 == "D" || $1 == "O") && !(id($2) in shown) && !seen[$0]++)'
+}
+
 # lock_file_missing <format> <packages> <report packages>
 # Prints the lines of <packages> (see above) that the report does not show: a
 # package with a version that is not in it, and every unclear entry. Each line

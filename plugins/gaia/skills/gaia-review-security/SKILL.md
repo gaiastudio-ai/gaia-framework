@@ -166,17 +166,24 @@ can end with `, <N> packages not looked up`; see below.
     came from a second scan. Their findings count like all others.
   - `packages not counted: <files>`: nobody compared the packages of these files
     (`requirements.txt`, `pom.xml`). Do not write that all of them were checked.
+    What 2.x passed over in them is named with the packages that were not looked
+    up.
   - `packages from a folder, an address or a code repository, or without a version, not checked for certain: <file>: <names>`:
     these do not come from a package registry, or the file gives no version for
-    them (`no version in the file` stands behind the name). osv-scanner
-    looks some of them up by name and version, for example in a `pubspec.lock`,
-    and that may be another package. Others it does not look up at all: one
-    without a version, an R package from GitHub, a `config_requires` of conan. Do
-    not write that they were checked.
+    them (`no version in the file` stands behind the name). They are not checked
+    for certain: some are not looked up, such as an R package from GitHub or a
+    `config_requires` of conan, others are looked up by name and version, for
+    example in a `pubspec.lock`, and that may be another package. The detail names
+    most of them, but not all: not every lock file marks them. Do not write that
+    they were checked.
   - `packages missing in the report: <file>: ...`: this file was not scanned
     completely. For a lock file of the story the run is incomplete. A file
     further down can also be `a link to a file that is missing or outside the
-    project, not read`.
+    project, not read`; 1.7.4 reads a file outside the project, and its findings
+    count. With 2.x the line can also name a part that was passed over and does
+    not stop the run: dependencies of a `pom.xml` below `dependencyManagement`,
+    profiles or plugins (`not looked up for this file: <number>`), or an entry of
+    a .NET project without `Include`. Look at that part in the review.
   - `packages of the lock files not counted (evidence of an older version)`: run
     the security review again when the commit holds lock files.
 - When the detail says `N findings filtered by <file>`, a filter file of the
@@ -196,7 +203,11 @@ can end with `, <N> packages not looked up`; see below.
   Versions 1.8 and 1.9 do it and ask deps.dev; the review does not change that.
   2.x does not report findings in the Go version that a `go.mod` names.
 - osv-scanner 2.x does not look up a package without a fixed version, such as a
-  plain `flask` in a `requirements.txt`. The run goes on, but the scan is **not
+  plain `flask` in a `requirements.txt` or a .NET version such as `12.*`. It also
+  passes over a Maven dependency with a value that its own `pom.xml` does not set
+  (for example a version from the parent), a line of a `requirements.txt` with a
+  variable, an address or a folder, a .NET entry whose name is a variable, and a
+  package of an SBOM of a kind that osv.dev does not know. The run goes on, but the scan is **not
   complete** for these packages: the state ends with `, <N> packages not looked
   up`, and the detail begins with `<N> packages not looked up: <names>` (the
   first 10; all of them are in `packages_not_looked_up` of the manifest). Write
@@ -206,8 +217,9 @@ can end with `, <N> packages not looked up`; see below.
   and names it: `packages not looked up: <package> in <file>` for a package with
   a commit of less than 40 characters or without a name, and `left something out or could not read it: <message>` for
   the rest, such as a file that a `requirements.txt` includes and that does not
-  exist. A message that is not known here stops the run too. Before 2.5.0 osv-scanner
-  gives only the number of these packages, no name and no reason, so the run
+  exist. A message that is not known here stops the run too when it holds a word
+  such as `skip`, `cannot`, `failed`, `missing` or `invalid`. Versions 2.0 to 2.2
+  give only the number of these packages, no name and no reason, so there the run
   stops for a package without a fixed version as well. 1.7.4 looks up a
   package without a version as if it had one, so there such a run does not stop.
 - When the detail says `packages of the project itself, not looked up: <names>`,

@@ -26,8 +26,9 @@
 # A file counts as scanned only when the report shows every package that the
 # file holds. Packages that are not in the report are scanned once more from a
 # list of their own; what is missing after that is an error. The packages of a
-# requirements.txt and a pom.xml are not counted, and the record says so. An
-# entry that the count does not recognise is an error too.
+# requirements.txt and a pom.xml are not counted, and the record says so; what
+# 2.x passes over in them is named. An entry that the count does not recognise is
+# an error too.
 #
 # 2.x passes over a package that it cannot look up, and over a part of a file
 # that it cannot read, with no more than a message. Such a run is an error. The
@@ -144,6 +145,7 @@ nimble.lock                 nim       no
 
 _nl='
 '
+_tab="$(printf '\t')"
 SCAN_TMP="$(mktemp -d "${TMPDIR:-/tmp}/osv-scan-XXXXXX")"
 trap 'rm -rf "${SCAN_TMP:?}" 2>/dev/null || true' EXIT
 
@@ -360,6 +362,11 @@ _relative() {
 # left out, not read or not understood. A line with such a word that is not
 # known to be harmless counts, so that a new message of this kind is noticed.
 # Packages that were not looked up are counted in _skipped_packages.
+# Harmless are also: two messages about a line number only; a .NET package
+# without a fixed version, which the report shows; a .NET entry without a name,
+# which _nameless names; and half of a long key in a yarn.lock, whose packages
+# the count compares.
+_no_name='^Skipping package with missing or unresolved name ".*" in ".*"$'
 _odd_messages() {
   grep -iE "skip|ignor|filter|exclud|support|scannable|cannot|can't|could not|unable|fail|error|invalid|missing|malformed|unresolved|ambiguous|non-concrete|not found|no such|openAndExtract" "$1" \
     | grep -vE -e '^Scanning dir |^Scanned .* and found [0-9]+ packages?$' \
@@ -372,7 +379,11 @@ _odd_messages() {
       -e ' has unused (ignores|overrides):$|^ - ' \
       -e '^Skipping .*: short commit hash .* cannot be queried' \
       -e '^No package sources found|^Skipping call analysis on ' \
-      -e '^Error running vulnmatch/|^error when retrieving vulns: ' || true
+      -e '^Ambiguous interpolation match for |^Could not identify line number for package ' \
+      -e '^Package ".*" has non-concrete version ".*" in ".*"; emitting empty version$' \
+      -e "$_no_name" \
+      -e '^Failed to determine version of \? .* while parsing a yarn\.lock$' \
+      -e '^Error running vulnmatch/|^error when retrieving vulns: |^Error during extraction: \(extracting as vulnmatch/' || true
 }
 
 # The package address of a folder in place of a module, or of a linked package.
@@ -380,46 +391,95 @@ _own_purl='[?&](replace_path=|source=LOCAL(&|$))'
 
 # _broke_off <error output>: 2.x keeps the findings it has when the lookup breaks
 # off, and then ends with exit 1 as after a full one. Only the error output tells
-# it; the second text is the one before 2.5.0. Text of the project that looks
-# like this line can stop a review, but never pass one.
+# it; the second text is the one before 2.5.0, the third the one up to 2.7.0. Text
+# of the project that looks like this line can stop a review, but never pass one.
 _broke_off() {
-  [ "$_major" = 2 ] && grep -qE '^(Error running vulnmatch/|error when retrieving vulns: )' "$1"
+  [ "$_major" = 2 ] && grep -qE '^(Error running vulnmatch/|error when retrieving vulns: |Error during extraction: \(extracting as vulnmatch/)' "$1"
 }
 
 # _skipped_packages: what 2.x did not look up, from its report. Writes the file
 # "skipped": {own, missed, stops, whys, counted}. "missed" are all packages that
 # were not looked up; "stops" are those that make the run incomplete, all but the
 # packages without a fixed version, which are only named. A package without a
-# name cannot be named, so it stops. "own" are packages of the project
+# name cannot be named, so it stops. Those of an SBOM never stop: it is no lock
+# file, and 1.x passes over them too. "own" are packages of the project
 # itself (a folder that go.mod puts in place of a module, a linked npm package):
-# there is nothing to look up. "counted" are those of both kinds that 2.x counts
-# in its message, so that one without a name is noticed.
+# there is nothing to look up. "counted" are all that 2.x counts
+# in its message, so that one that is not in the report is noticed. Of a long key
+# in a yarn.lock ("? " in front) 2.x makes two entries, one without a version and
+# one without a name; they are counted and nothing else, because the packages of
+# that file are compared.
 _skipped_packages() {
   jq -c --arg root "$_root" --arg cwd "$_cwd/" --arg phys "$(pwd -P)/" --arg own_purl "$_own_purl" '
     def plain: gsub("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]"; "?");
     def short: plain | if length > 80 then .[:77] + "..." else . end;
     def text(f): (f // "") | tostring;
     [.results[] | (.source.path | ltrimstr($root) | ltrimstr($cwd) | ltrimstr($phys) | ltrimstr("./") | plain) as $file
+     | (.source.type == "sbom") as $sbom
      | .packages[].package
      | text(.version) as $v | text(.commit) as $c | text(.purl) as $purl
      | ($purl | test("[?&]replace_path=")) as $replaced
-     | (if $c != "" and ($c | length) < 40 then "commit"
-        elif (.name == "unknown" and (text(.ecosystem) | startswith("Maven")))
-          or ($c == "" and $v == "" and text(.name) == "") then "name"
+     | text(.name) as $name
+     | (if $c != "" and ($c | length) < 40 then (if $file | test("(^|/)bun\\.lock$") then "bun" else "commit" end)
+        elif ($name == "unknown" and (text(.ecosystem) | startswith("Maven"))) or ($c == "" and $name == "") then "name"
         elif $c == "" and $v == "" then "version"
-        else "" end) as $why
+        elif $c == "" and .ecosystem == "" then "kind"
+        else "" end) as $found
+     | (if ($file | test("(^|/)yarn\\.lock$")) and ($name == "" or ($name | startswith("? "))) then "" else $found end) as $why
      | ($purl | test($own_purl)) as $own
-     | {own: $own, why: $why, counted: ($replaced or $why != ""),
+     | {own: $own, why: $why, sbom: $sbom, counted: ($replaced or $found != ""),
         text: ((text(.name) | if . == "" then "?" else short end) + (if $v == "" then "" else " " + ($v | short) end) + " in " + $file
           + (if $own then ""
-             elif $why == "commit" then " (its commit \($c | short) is cut short)"
+             elif $why == "commit" or $why == "bun" then " (its commit \($c | short) is cut short)"
              elif $why == "version" then " (no fixed version)"
+             elif $why == "kind" then " (osv.dev has no such kind of package)"
              elif $why == "name" then " (no name)" else "" end))}]
-    | {own: [.[] | select(.own) | .text] | unique,
+    | def stopping: select((.own | not) and (.sbom | not) and .why != "" and .why != "version");
+      {own: [.[] | select(.own) | .text] | unique,
        missed: [.[] | select((.own | not) and .why != "") | .text] | unique,
-       stops: [.[] | select((.own | not) and .why != "" and .why != "version") | .text] | unique,
-       whys: [.[] | select((.own | not) and .why != "") | .why] | unique,
+       stops: [.[] | stopping | .text] | unique,
+       whys: [.[] | stopping | .why] | unique,
        counted: [.[] | select(.counted)] | length}' "$SCAN_TMP/report" > "$SCAN_TMP/skipped" 2>/dev/null
+}
+
+# _nameless: entries of a .NET project file that 2.x passed over because they have
+# no name of their own. One with a variable as its name goes to the list "passed",
+# like the packages that were not looked up. One without Include changes or removes
+# a package of another place; its file goes to the list "parts".
+_nameless() {
+  local line name file
+  { grep -E "$_no_name" "$SCAN_TMP/err" || true; } | sort -u | while IFS= read -r line; do
+    file="${line##*\" in \"}"; name="${line%\" in \"*}"
+    file="$(printf '/%s\n' "${file%\"}" | _relative)"; name="${name#*unresolved name \"}"
+    if [ -n "$name" ]; then
+      printf '%s in %s (its name is a variable)\n' "$name" "$file" >> "$SCAN_TMP/passed"
+    else
+      printf '%s: an entry without Include was passed over, such as a PackageReference with Update; a version in it was not looked up\n' "$file"
+    fi
+  done | sort -u >> "$SCAN_TMP/parts"
+}
+
+# _passed_over: what 2.x passed over in a pom.xml or a requirements.txt, for the
+# file that _count_packages is at. Uses n, format and path. The names go to the
+# list "passed"; from parts of a pom.xml that other files use only the number.
+_passed_over() {
+  [ "$_major" = 2 ] && [ -r "$path" ] || return 0
+  local folder=./ taken=/dev/null
+  case "$path" in */*) folder="${path%/*}/" ;; esac
+  [ ! -f "${folder}osv-scanner.toml" ] || taken="$SCAN_TMP/out"
+  [ -f "$SCAN_TMP/count/$n.shown" ] || : > "$SCAN_TMP/count/$n.shown"
+  lock_file_declared "$format" "$path" > "$SCAN_TMP/declared"
+  lock_file_passed_over "$format" "$SCAN_TMP/declared" "$SCAN_TMP/count/$n.shown" \
+    | _path="$path" _parts="$SCAN_TMP/parts" _taken="$SCAN_TMP/taken" awk -F '\t' '
+      !second { out[tolower($1)] = $1 " " $2; next }
+      $1 == "D" && (tolower($2) in out) { print out[tolower($2)] " in " ENVIRON["_path"] >> ENVIRON["_taken"]; next }
+      $1 == "D" { name = $2; gsub(/[^A-Za-z0-9@\/._:+~${}-]/, "?", name); print substr(name, 1, 80) " in " ENVIRON["_path"] " (osv-scanner did not read this entry)" }
+      $1 == "A" { lines++ }
+      $1 == "O" { parts++ }
+      END {
+        if (lines) print lines " without a name in " ENVIRON["_path"] " (an address or a folder)"
+        if (parts) print ENVIRON["_path"] ": not looked up for this file: " parts " below dependencyManagement, profiles or plugins" >> ENVIRON["_parts"]
+      }' "$taken" second=1 - >> "$SCAN_TMP/passed"
 }
 
 # _link_in <path>: the first part of the path that is a link, or nothing.
@@ -531,13 +591,22 @@ _taken_out() {
   case "$path" in */*) folder="${path%/*}/" ;; esac
   [ "$_major" = 2 ] && [ -f "${folder}osv-scanner.toml" ] \
     && [ -s "$SCAN_TMP/count/$n.missing" ] && [ -s "$SCAN_TMP/count/$n.shown" ] || return 0
-  sed -n 's/^Package [^/]*\/\(.*\) has been filtered out because: .*$/\1/p' "$SCAN_TMP/err" "$SCAN_TMP/more.err" > "$SCAN_TMP/out"
+  cut -f 1-3 < "$SCAN_TMP/count/$n.missing" > "$SCAN_TMP/out.missing"
+  lock_file_missing "$format" "$SCAN_TMP/out.missing" "$SCAN_TMP/out" > "$SCAN_TMP/out.left"
   : > "$SCAN_TMP/left"
   _path="$path" _left="$SCAN_TMP/left" awk -F '\t' '
-    !second { out[$0]; next }
-    $1 == "P" && (($2 "/" $3) in out) { print $2 " " $3 " in " ENVIRON["_path"]; next }
-    { print > ENVIRON["_left"] }' "$SCAN_TMP/out" second=1 "$SCAN_TMP/count/$n.missing" >> "$SCAN_TMP/taken"
+    !second { still[$0]; next }
+    !(($1 "\t" $2 "\t" $3) in still) && !(($1 "\t" $2) in still) { print $2 " " $3 " in " ENVIRON["_path"]; next }
+    { print > ENVIRON["_left"] }' "$SCAN_TMP/out.left" second=1 "$SCAN_TMP/count/$n.missing" >> "$SCAN_TMP/taken"
   cp "$SCAN_TMP/left" "$SCAN_TMP/count/$n.missing"
+}
+
+# _format <path>: the format it was scanned as; a file further down has one by its
+# name.
+_format() {
+  local found
+  found="$(_path="$1" awk '{ i = index($0, " ") } substr($0, i + 1) == ENVIRON["_path"] { print substr($0, 1, i - 1); exit }' < "$_formats")"
+  printf '%s\n' "${found:-${1##*/}}"
 }
 
 # _count_packages: compare each scanned file with the report. Writes
@@ -553,6 +622,9 @@ _count_packages() {
   rm -rf "${SCAN_TMP:?}/count"
   mkdir "$SCAN_TMP/count"
   : > "$SCAN_TMP/short"; : > "$SCAN_TMP/no_version"; : > "$SCAN_TMP/taken"
+  : > "$SCAN_TMP/passed"; : > "$SCAN_TMP/parts"
+  # Packages that a filter file took out, <name> <version> as in the report.
+  sed -n 's/^Package [^/]*\/\(.*\)\/\([^/]*\) has been filtered out because: .*$/\1'"$_tab"'\2/p' "$SCAN_TMP/err" "$SCAN_TMP/more.err" > "$SCAN_TMP/out"
   # A path with a line break would read as two.
   _lock_sources 'select($path | contains("\n")) | $path | clean' | sort -u - "$SCAN_TMP/breaks" > "$SCAN_TMP/not_counted"
   _lock_sources 'select($path | contains("\n") | not) | $path' | sort -u - "$SCAN_TMP/empty" "$SCAN_TMP/deeper" > "$SCAN_TMP/counted"
@@ -576,14 +648,11 @@ _count_packages() {
     | _dir="$SCAN_TMP/count" awk -F '\t' '{ file = ENVIRON["_dir"] "/" $1 ".named"; print $2 >> file; close(file) }'
   while IFS= read -r path; do
     n=$((n + 1))
-    # The format it was scanned as; a file further down has one by its name.
-    format="$(_path="$path" awk '{ i = index($0, " ") } substr($0, i + 1) == ENVIRON["_path"] { print substr($0, 1, i - 1); exit }' \
-      < "$_formats")"
-    format="${format:-${path##*/}}"
+    format="$(_format "$path")"
     case "$format" in buildscript-gradle.lockfile) format=gradle.lockfile ;; esac
     crc=0
     lock_file_packages "$format" "$path" > "$SCAN_TMP/count/$n" || crc=$?
-    if [ "$crc" -eq 2 ]; then printf '%s\n' "$path" >> "$SCAN_TMP/not_counted"; continue; fi
+    if [ "$crc" -eq 2 ]; then printf '%s\n' "$path" >> "$SCAN_TMP/not_counted"; _passed_over; continue; fi
     [ "$crc" -eq 0 ] || printf 'U\t\tthe file cannot be read\n' >> "$SCAN_TMP/count/$n"
     [ -f "$SCAN_TMP/count/$n.shown" ] || : > "$SCAN_TMP/count/$n.shown"
     lock_file_missing "$format" "$SCAN_TMP/count/$n" "$SCAN_TMP/count/$n.shown" > "$SCAN_TMP/count/$n.missing"
@@ -601,6 +670,7 @@ _count_packages() {
       END { if (n) print ENVIRON["_path"] ": " text (n > 10 ? ", ... (" n " in all)" : "") }' \
       "$SCAN_TMP/count/$n.named" second=1 "$SCAN_TMP/count/$n" >> "$SCAN_TMP/no_version"
   done < "$SCAN_TMP/counted"
+  [ "$_major" != 2 ] || _nameless
 }
 
 # _deeper: lock files below the scanned folders that osv-scanner finds by name.
@@ -609,9 +679,10 @@ _count_packages() {
 # as osv-scanner does. _find_deeper gives them each with a 0 byte behind it, for
 # the scanned folders or for a repository inside them; of such a one git itself
 # lists only the folder.
-# osv-scanner does not follow a link in a scan of a folder. One to a file of the
+# osv-scanner 2 does not follow a link in a scan of a folder. One to a file of the
 # project is counted, so that its packages are looked up; any other goes to the
-# list "links" and is not read. A path with a line break would read as two; it
+# list "links" and is not read. 1.x reads every link that leads to a file, also out
+# of the project, so there such a file is counted like any other. A path with a line break would read as two; it
 # goes to the list "breaks".
 _find_deeper() (
   dirs=(.)
@@ -654,7 +725,7 @@ _deeper() {
     if [ -L "$f" ]; then
       case "$(_real_path "$f")" in
         "$(pwd -P)"/*) [ -f "$f" ] || { printf '%s\n' "$f" >> "$SCAN_TMP/links"; continue; } ;;
-        *) printf '%s\n' "$f" >> "$SCAN_TMP/links"; continue ;;
+        *) [ "$_major" != 2 ] && [ -f "$f" ] || { printf '%s\n' "$f" >> "$SCAN_TMP/links"; continue; } ;;
       esac
     fi
     [ -f "$f" ] || continue
@@ -807,6 +878,14 @@ comm -23 "$SCAN_TMP/scanned" "$SCAN_TMP/short.paths" > "$SCAN_TMP/left" && mv "$
 # shellcheck disable=SC2016  # jq code
 _lock_sources 'select(.packages | length > 0) | $path | clean' | sort -u | comm -23 "$SCAN_TMP/empty" - \
   | comm -23 - "$SCAN_TMP/short.paths" > "$SCAN_TMP/left" && mv "$SCAN_TMP/left" "$SCAN_TMP/empty"
+# "0 packages" is said of a file that is not counted only when it names none.
+while IFS= read -r path; do
+  format="$(_format "$path")"
+  case "$format" in
+    pom.xml|requirements.txt) [ -z "$(lock_file_declared "$format" "$path" 2>/dev/null || echo '?')" ] || continue ;;
+  esac
+  printf '%s\n' "$path"
+done < "$SCAN_TMP/empty" > "$SCAN_TMP/left" && mv "$SCAN_TMP/left" "$SCAN_TMP/empty"
 comm -23 "$_expected" "$SCAN_TMP/scanned" > "$SCAN_TMP/missing"
 # <path>: <n> of <all> packages are not in the report: <the first three>. Of a
 # text from the file only ordinary characters are shown.
@@ -830,6 +909,7 @@ done < "$SCAN_TMP/short"
 while IFS= read -r path; do
   grep -qxF -- "$path" "$_expected" || printf '%s: a link to a file that is missing or outside the project, not read\n' "$path"
 done < "$SCAN_TMP/links" >> "$SCAN_TMP/incomplete"
+cat "$SCAN_TMP/parts" >> "$SCAN_TMP/incomplete"
 
 # Exit 128 leaves no report. When every file is known to hold no package, that
 # is a finished scan.
@@ -912,13 +992,13 @@ if [ "$_major" = 2 ]; then
   if [ "$SCANNER_NO_REPORT" = "false" ]; then
     if _skipped_packages; then
       _left_out="$(jq -r '.stops | (.[:10] | join(", ")) + (if length > 10 then " and \(length - 10) more" else "" end)' "$SCAN_TMP/skipped")"
-      # Before 2.5.0 the report does not name them; then only the number is known.
+      # Before 2.3.0 the report does not name them; then only the number is known.
       _count="$(sed -n 's/^Filtered \([0-9]\{1,9\}\) local\/unscannable package\/s from the scan\.$/\1/p' "$SCAN_TMP/err" "$SCAN_TMP/more.err" \
         | awk '{ n += $1 } END { printf "%d", n }')"
       _count=$((_count - $(jq '.counted' "$SCAN_TMP/skipped")))
       if [ "$_count" -gt 0 ]; then
         _left_out="${_left_out:+$_left_out, }$_count that osv-scanner $_version does not name"
-        echo "osv-scanner $_version left out packages without a name: install 2.5.0 or later, which names them" >> "$SCAN_TMP/remedy"
+        echo "osv-scanner $_version left out packages without a name: install 2.8.1, which names them" >> "$SCAN_TMP/remedy"
       fi
     else
       echo '{"own":[],"missed":[],"stops":[],"whys":[],"counted":0}' > "$SCAN_TMP/skipped"
@@ -928,13 +1008,16 @@ if [ "$_major" = 2 ]; then
   if [ -n "$_left_out" ]; then
     problem="${problem:-exit $rc}, packages not looked up: $_left_out"
     jq -r '.whys[] | if . == "version" then empty
+      elif . == "bun" then "bun.lock holds only a short commit for a package from GitHub, so osv-scanner 2 cannot look it up: take the package from the registry"
+      elif . == "kind" then "packages of a kind that osv.dev does not know are not looked up: check them in another way"
       elif . == "commit" then "packages with a commit that is cut short are not looked up: write all 40 characters of it into the lock file"
       else "packages without a name are not looked up: name them in the pom.xml" end' "$SCAN_TMP/skipped" >> "$SCAN_TMP/remedy"
   fi
   sort -u -o "$SCAN_TMP/odd" "$SCAN_TMP/odd"
   if [ -s "$SCAN_TMP/odd" ]; then
     problem="${problem:-exit $rc}, osv-scanner left something out or could not read it: $(cut -c1-300 "$SCAN_TMP/odd" \
-      | awk 'NR <= 3 { printf "%s%s", (NR > 1 ? "; " : ""), $0 } END { if (NR > 3) printf " and %d more", NR - 3 }')"
+      | awk 'NR <= 3 { printf "%s%s", (NR > 1 ? "; " : ""), $0 } END { if (NR > 3) printf " and %d more", NR - 3 }' \
+      | jq -Rrs 'gsub("[\\p{C}\\p{Zl}\\p{Zp}]"; "?")')"
     echo "osv-scanner names what it left out or could not read: repair that file or entry" >> "$SCAN_TMP/remedy"
   fi
 fi
@@ -987,7 +1070,7 @@ scanner_jq -nc --arg ca "$call_analysis" --argjson frc "$first_rc" --arg fd "$fi
   --rawfile rem "$SCAN_TMP/remedy" --rawfile empty "$SCAN_TMP/empty" \
   --rawfile completed "$SCAN_TMP/completed" --rawfile incomplete "$SCAN_TMP/incomplete" \
   --rawfile uncounted "$SCAN_TMP/not_counted" --rawfile nover "$SCAN_TMP/no_version" \
-  --rawfile taken "$SCAN_TMP/taken" --arg major "$_major" --slurpfile skip "$SCAN_TMP/skipped" \
+  --rawfile passed "$SCAN_TMP/passed" --rawfile taken "$SCAN_TMP/taken" --arg major "$_major" --slurpfile skip "$SCAN_TMP/skipped" \
   --argjson fn "$filtered" --arg ff "$(cat "$SCAN_TMP/filters")" '
   def lines: split("\n") | map(select(length > 0));
   # Without hidden characters: a reviewer reads these.
@@ -1007,7 +1090,7 @@ scanner_jq -nc --arg ca "$call_analysis" --argjson frc "$first_rc" --arg fd "$fi
   # 2.x can leave out whole packages by a filter file and gives no number.
   + (if $major == "2" and $ff != "" then {filter_files: $ff} else {} end)
   + (if $taken == "" then {} else {packages_taken_out: ($taken | lines | unique | plain)} end)
-  + ($skip[0] | (if .missed == [] then {} else {packages_not_looked_up: .missed} end)
+  + ($skip[0] | .missed = (.missed + ($passed | lines | plain) | unique) | (if .missed == [] then {} else {packages_not_looked_up: .missed} end)
     + (if .own == [] then {} else {packages_of_the_project: .own} end))' > "$SCAN_TMP/scan.json"
 scanner_record "$rc" "$detail" "$SCAN_TMP/scan.json"
 
