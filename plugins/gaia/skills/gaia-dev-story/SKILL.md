@@ -225,7 +225,7 @@ if "${CLAUDE_PLUGIN_ROOT}/skills/gaia-dev-story/scripts/review-order.sh" assert-
   if "${CLAUDE_PLUGIN_ROOT}/scripts/review-gate.sh" review-gate-check --story {story_key} >/dev/null 2>&1; then
     _target=push
   else
-    case "$("${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh" round-info --story {story_key} 2>/dev/null | awk '$1 == "escalation_state" { print $2 }')" in
+    case "$("${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh" round-info --story {story_key} --field escalation_state 2>/dev/null)" in
       resolved:accept) _target=push ;;
     esac
   fi
@@ -796,7 +796,7 @@ Then execute the following sequence:
        s && lvl==3 && /^###?[[:space:]]/ { s=0 }
        s && lvl==3 && /^#[[:space:]]/    { s=0 }
        s && lvl==2 && /^##?[[:space:]]/  { s=0 }
-       s && /^- / { sub(/^- /,""); gsub(/`/,""); sub(/[[:space:]].*/,""); if (length($0)>0) print }
+       s && /^- / { sub(/^- /,""); gsub(/`/,""); sub(/[[:space:]].*/,""); if (length > 0) print }
      ' {story_file})"
      if [ -n "$_file_list" ]; then
        while IFS= read -r _fl_entry; do

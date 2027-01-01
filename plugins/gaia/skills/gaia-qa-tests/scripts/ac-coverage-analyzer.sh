@@ -7,7 +7,17 @@
 #
 # Usage:
 #   ac-coverage-analyzer.sh --story-file <path> --story-key <key> \
-#     [--test-dir <dir>] [--stack <stack>]
+#     [--test-dir <dir>] [--stack <stack>]...
+#   ac-coverage-analyzer.sh --story-file <path> --story-key <key> \
+#     [--stack <stack>]... --print-stacks
+#
+# --stack may be repeated; distinct values in the given order. With one
+# distinct stack, stdout/stderr/exit are byte-identical to the single-stack
+# form. With several, the check carries a "stacks" array.
+#
+# --print-stacks prints the stacks of the story's map and File List files,
+# one argument per line (--stack/value and --undecided/path pairs), and
+# exits. It needs no --test-dir and runs no discovery.
 #
 # A test counts for the story when the story key is in its path or name, or
 # when test-ac-map.json lists it. That file is read only from the story folder
@@ -24,9 +34,12 @@
 # text names that kind of check.
 #
 # Exit codes:
-#   0 — success (JSON check on stdout)
+#   0 — success (JSON check on stdout; or --print-stacks output on stdout)
 #   1 — missing required argument or unrecoverable error (unknown stack,
-#       any test-discovery failure, including a timeout, or a broken map)
+#       any test-discovery failure, including a timeout, a test file that
+#       cannot be read or holds a NUL byte, an incomplete list of test names,
+#       or a broken map; or --print-stacks: unreadable story, broken map,
+#       unknown passed stack)
 
 set -euo pipefail
 LC_ALL=C
@@ -35,14 +48,35 @@ export LC_ALL
 _SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # ---------------------------------------------------------------------------
+# Known stacks
+# ---------------------------------------------------------------------------
+
+_KNOWN_STACKS="ts-dev java-dev python-dev go-dev flutter-dev mobile-dev angular-dev bash-dev embedded-dev"
+
+_is_known_stack() {
+  local _s
+  for _s in $_KNOWN_STACKS; do
+    [ "$_s" = "$1" ] && return 0
+  done
+  return 1
+}
+
+# ---------------------------------------------------------------------------
 # Argument parsing
 # ---------------------------------------------------------------------------
 
 STORY_FILE=""
 STORY_KEY=""
 TEST_DIR="."
-STACK="ts-dev"
+# Newline-separated list of distinct stacks, in the order given.
+_STACKS=""
+_STACKS_COUNT=0
+_STACK_SEEN=" "
 _STACK_DEFAULTED=1
+_PRINT_STACKS=0
+# First bad --stack value (kept verbatim, never split).
+_BAD_STACK=""
+_HAS_BAD_STACK=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -57,7 +91,31 @@ while [ "$#" -gt 0 ]; do
       TEST_DIR="$2"; shift 2 ;;
     --stack)
       [ "$#" -ge 2 ] || { printf 'ac-coverage-analyzer.sh: --stack requires a value\n' >&2; exit 1; }
-      STACK="$2"; _STACK_DEFAULTED=0; shift 2 ;;
+      _STACK_DEFAULTED=0
+      # Validate: must be one of the nine known names (no empty, no spaces, no newlines).
+      if [ "$_HAS_BAD_STACK" -eq 0 ] && ! _is_known_stack "$2"; then
+        _BAD_STACK="$2"
+        _HAS_BAD_STACK=1
+      fi
+      # Dedup: add only if not already seen and not the bad value.
+      if [ "$_HAS_BAD_STACK" -eq 0 ]; then
+        case "$_STACK_SEEN" in
+          *" $2 "*) ;;  # already seen — skip
+          *)
+            _STACK_SEEN="$_STACK_SEEN$2 "
+            if [ "$_STACKS_COUNT" -eq 0 ]; then
+              _STACKS="$2"
+            else
+              _STACKS="$_STACKS
+$2"
+            fi
+            _STACKS_COUNT=$((_STACKS_COUNT + 1))
+            ;;
+        esac
+      fi
+      shift 2 ;;
+    --print-stacks)
+      _PRINT_STACKS=1; shift ;;
     *)
       printf 'ac-coverage-analyzer.sh: unknown argument: %s\n' "$1" >&2; exit 1 ;;
   esac
@@ -65,6 +123,18 @@ done
 
 [ -n "$STORY_FILE" ] || { printf 'ac-coverage-analyzer.sh: missing required --story-file\n' >&2; exit 1; }
 [ -n "$STORY_KEY" ]  || { printf 'ac-coverage-analyzer.sh: missing required --story-key\n' >&2; exit 1; }
+
+# Apply default stack when none given (not in --print-stacks mode).
+if [ "$_STACK_DEFAULTED" -eq 1 ] && [ "$_PRINT_STACKS" -eq 0 ]; then
+  _STACKS="ts-dev"
+  _STACKS_COUNT=1
+fi
+
+# Bad-stack display text (newlines shown as blanks), built once.
+_BAD_DISPLAY=""
+if [ "$_HAS_BAD_STACK" -eq 1 ]; then
+  _BAD_DISPLAY="$(printf '%s' "$_BAD_STACK" | tr '\n' ' ')"
+fi
 
 # ---------------------------------------------------------------------------
 # Single work directory — cleaned by one EXIT trap
@@ -76,6 +146,11 @@ trap 'rm -rf "$_WORKDIR"' EXIT
 
 _AC_LIST="$_WORKDIR/aclist"
 _TEST_PAIRS="$_WORKDIR/testpairs"
+_PAIRS_RAW="$_WORKDIR/test-pairs-raw"
+_TEST_COPIES="$_WORKDIR/test-copies"
+_TEST_COPY="$_TEST_COPIES/1"
+_NULS="$_WORKDIR/nuls"
+_NAMES="$_WORKDIR/names"
 _FINDINGS="$_WORKDIR/findings"
 _AC_RESULTS="$_WORKDIR/acresults"
 _NDJSON_AC="$_WORKDIR/ndjson-ac"
@@ -142,6 +217,394 @@ if [ -n "$_map_file" ] && { [ -e "$_map_file" ] || [ -L "$_map_file" ]; }; then
     entry*) _map_fail "is broken: $_map_problem" ;;
     *) _map_fail "$_map_problem" ;;
   esac
+fi
+
+# ---------------------------------------------------------------------------
+# _is_test_path <path> <stack> — the discovery patterns of _find_tests, for a
+# path relative to the repository root. Stack is required.
+# ---------------------------------------------------------------------------
+
+_is_test_path() {
+  local path="/$1" name="${1##*/}" _itp_stack="$2"
+  case "$_itp_stack" in
+    ts-dev)
+      case "$name" in
+        *.test.ts|*.test.tsx|*.test.js|*.test.jsx) return 0 ;;
+        *.spec.ts|*.spec.tsx|*.spec.js|*.spec.jsx) return 0 ;;
+      esac
+      case "$path" in
+        */__tests__/*.ts|*/__tests__/*.tsx|*/__tests__/*.js|*/__tests__/*.jsx) return 0 ;;
+      esac ;;
+    java-dev) case "$path" in */src/test/*Test.java) return 0 ;; esac ;;
+    python-dev) case "$name" in test_*.py|*_test.py) return 0 ;; esac ;;
+    go-dev) case "$name" in *_test.go) return 0 ;; esac ;;
+    flutter-dev) case "$path" in */test/*_test.dart) return 0 ;; esac ;;
+    mobile-dev) case "$name" in *Tests.swift|*Test.kt) return 0 ;; esac ;;
+    angular-dev) case "$name" in *.spec.ts|*.spec.js|*.test.ts|*.test.js) return 0 ;; esac ;;
+    bash-dev) case "$name" in *.bats) return 0 ;; esac ;;
+    embedded-dev) case "$name" in *_test.c|*_test.cpp) return 0 ;; esac ;;
+  esac
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# --print-stacks mode: print the stacks of the story's map and File List
+# files, then exit. Runs before any discovery; needs no --test-dir.
+# ---------------------------------------------------------------------------
+
+if [ "$_PRINT_STACKS" -eq 1 ]; then
+  # Refuse an unknown passed stack.
+  if [ "$_HAS_BAD_STACK" -eq 1 ]; then
+    printf 'ac-coverage-analyzer.sh: unknown stack: %s (exit 1)\n' "$_BAD_DISPLAY" >&2
+    exit 1
+  fi
+  # Refuse an unreadable story.
+  if [ ! -r "$STORY_FILE" ]; then
+    printf 'ac-coverage-analyzer.sh: story file not readable: %s (exit 1)\n' "$STORY_FILE" >&2
+    exit 1
+  fi
+
+  # Classify a file path: print its stack or nothing. Try passed stacks first,
+  # then the fixed list (ts-dev before angular-dev). Uses the shared
+  # _is_test_path defined above (one table only).
+  _ps_stack_of() {
+    local _pp="$1" _ps
+    # Passed stacks first.
+    if [ "$_STACKS_COUNT" -gt 0 ]; then
+      while IFS= read -r _ps; do
+        [ -n "$_ps" ] || continue
+        _is_test_path "$_pp" "$_ps" && { printf '%s' "$_ps"; return 0; }
+      done <<EOF
+$_STACKS
+EOF
+    fi
+    # Fixed list.
+    local _fs
+    for _fs in $_KNOWN_STACKS; do
+      _is_test_path "$_pp" "$_fs" && { printf '%s' "$_fs"; return 0; }
+    done
+    return 1
+  }
+
+  # Is a File List candidate test-looking? Map files are always undecided
+  # (checked by the caller); this function is only for File List entries.
+  # Better one name too many in the report than a test lost without notice.
+  _ps_looks_like_test() {
+    local _pn="${1##*/}" _pnl _pdir
+    _pnl="$(printf '%s' "$_pn" | tr '[:upper:]' '[:lower:]')"
+    # A bare word without a dot AND without a slash is never a file path.
+    case "$1" in *.*|*/*) ;; *) return 1 ;; esac
+    # A name whose basename has no dot is a directory or a word, not a file.
+    case "$_pn" in *.*) ;; *) return 1 ;; esac
+    # 1. Data and document endings never.
+    case "$_pnl" in
+      *.md|*.json|*.yaml|*.yml|*.txt|*.html|*.csv|*.tsv|*.xml|*.snap|*.bash|\
+*.lock|*.log|*.toml|*.ini|*.cfg|*.css|*.scss|*.svg|*.png|*.jpg|*.gif|*.pdf) return 1 ;;
+    esac
+    # 2. Stem (basename without its last .extension) ends in a test word:
+    #    test, tests, spec, e2e bounded by start, ., _, -; CamelCase
+    #    Test, Tests, Spec, IT. Also matches with "helper" in the name
+    #    (e.g. app.e2e-spec.ts, foo-test.js).
+    local _stem="${_pnl%.*}"
+    case "$_stem" in
+      test|*[._-]test) return 0 ;; tests|*[._-]tests) return 0 ;;
+      spec|*[._-]spec) return 0 ;; e2e|*[._-]e2e) return 0 ;;
+    esac
+    local _stemO="${_pn%.*}"
+    case "$_stemO" in
+      *Test|*Tests|*Spec|*IT) return 0 ;;
+    esac
+    # 3. "helper" in the name -> no.
+    case "$_pnl" in *helper*) return 1 ;; esac
+    # 4. A test word at any other place with bounds start, ., _, -;
+    #    Test + capital at the start (TestOrder.java); .cy.
+    case "$_pnl" in
+      test[._-]*|*[._-]test[._-]*) return 0 ;;
+      tests[._-]*|*[._-]tests[._-]*) return 0 ;;
+      spec[._-]*|*[._-]spec[._-]*) return 0 ;;
+      e2e[._-]*|*[._-]e2e[._-]*) return 0 ;;
+    esac
+    case "$_pn" in Test[A-Z]*) return 0 ;; esac
+    case "$_pnl" in *.cy.*) return 0 ;; esac
+    # 5. A file with an ending below test, tests, spec, __tests__ or e2e.
+    _pdir="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+    case "/$_pdir" in
+      */test/*|*/tests/*|*/spec/*|*/__tests__/*|*/e2e/*) return 0 ;;
+    esac
+    return 1
+  }
+
+  # Collect file paths from map entries (file field, plain and ref, not evidence).
+  _ps_files="$_WORKDIR/ps-files"
+  : > "$_ps_files"
+  if [ "$_HAS_MAP" -eq 1 ]; then
+    jq -r '.entries[] | select(has("evidence") | not) | .file' "$_MAP_JSON" >> "$_ps_files"
+  fi
+
+  # Read File List section from the story.
+  # Section rules (same as _bats_mentions in qa-test-runner.sh):
+  #   - up to three blanks before a heading
+  #   - only a heading without leading blanks ends the section
+  #   - a sub-heading stays in the section AND its text is read for paths
+  #   - a # line inside a fence does not count as a heading
+  # For each candidate: strip bold * at both ends, :digits, #Ldigits,
+  # trailing . , : ;. Text before, between, and after backticked spans is
+  # processed; an unclosed backtick is treated as outside text. Inside a
+  # span blanks split parts; parts are tagged "s" (stack-only, never
+  # undecided). ts-dev and angular-dev overlap and read names alike.
+  _ps_fl="$_WORKDIR/ps-fl"
+  LC_ALL=C awk '
+    function clean(p,    prev) {
+      # Repeat until nothing changes: *, _ and ~~ at both ends (never one
+      # side only: __tests__/a.ts stays), :12, :12-20, :12:3, #L10,
+      # #L10-L20, trailing . , : ;.
+      do {
+        prev = p
+        while (length(p) >= 2 && substr(p, 1, 1) == "*" && substr(p, length(p), 1) == "*")
+          p = substr(p, 2, length(p) - 2)
+        while (length(p) >= 2 && substr(p, 1, 1) == "_" && substr(p, length(p), 1) == "_")
+          p = substr(p, 2, length(p) - 2)
+        if (length(p) >= 4 && substr(p, 1, 2) == "~~" && substr(p, length(p) - 1, 2) == "~~")
+          p = substr(p, 3, length(p) - 4)
+        sub(/:[0-9]+([-:][0-9]+)*$/, "", p)
+        sub(/#L[0-9]+(-L[0-9]+)?$/, "", p)
+        sub(/[.,:;]+$/, "", p)
+      } while (p != prev)
+      if (p == "" || p == "-" || p == "+") return ""
+      if (p ~ /^[0-9]+[.)]$/) return ""
+      if (p ~ /^\[[ xX]\]$/) return ""
+      if (p ~ /^[*_~]+$/) return ""
+      sub(/^\[/, "", p); sub(/\]$/, "", p)
+      if (p == "") return ""
+      return p
+    }
+    # expand_brace: a{x,y} -> print each expansion. The br array is a
+    # local parameter so nested calls do not clobber each other.
+    function expand_brace(p,    i,pre,tail,j,opt,k,start,br) {
+      i = index(p, "{")
+      if (i == 0) { print p; return }
+      pre = substr(p, 1, i - 1)
+      tail = substr(p, i + 1)
+      j = index(tail, "}")
+      if (j == 0) { print p; return }
+      opt = substr(tail, 1, j - 1)
+      tail = substr(tail, j + 1)
+      k = split(opt, br, ",")
+      for (start = 1; start <= k; start++)
+        expand_brace(pre br[start] tail)
+    }
+    # protect_brace_commas: replace commas inside matched {...} with \x01
+    # so the comma separator does not break brace groups. A { without a
+    # later } protects nothing.
+    function protect_brace_commas(s,    out,i,ch,depth,has_close,j) {
+      out = ""; depth = 0
+      for (i = 1; i <= length(s); i++) {
+        ch = substr(s, i, 1)
+        if (ch == "{") {
+          has_close = 0
+          for (j = i + 1; j <= length(s); j++)
+            if (substr(s, j, 1) == "}") { has_close = 1; break }
+          if (has_close) depth++
+          else { out = out ch; continue }
+        }
+        else if (ch == "}") { if (depth > 0) depth-- }
+        else if (ch == "," && depth > 0) { ch = "\001" }
+        out = out ch
+      }
+      return out
+    }
+    function restore_brace_commas(s) { gsub(/\001/, ",", s); return s }
+    function emit_outside(text,    n,k,c,a) {
+      gsub(/'"$(printf '\xe2\x86\x92')"'/, " ", text)
+      gsub(/->|=>/, " ", text)
+      text = protect_brace_commas(text)
+      gsub(/[][|<>(),;"'"'"']/, " ", text)
+      n = split(text, a, /[ \t]+/)
+      for (k = 1; k <= n; k++) {
+        c = clean(restore_brace_commas(a[k]))
+        if (c != "" && c !~ /^#/) expand_brace("f\t" c)
+      }
+    }
+    function emit_span(span,    c,n,sp,k,np,pieces,p) {
+      if (span == "") return
+      # When the span has blanks or tabs, its parts carry the actual paths
+      # in text order and are emitted first; the whole span follows.
+      if (span ~ /[ \t]/) {
+        n = split(span, sp, /[ \t]+/)
+        for (k = 1; k <= n; k++) {
+          c = clean(sp[k])
+          if (c != "") expand_brace("s\t" c)
+        }
+      }
+      c = clean(span)
+      if (c != "") expand_brace("f\t" c)
+      # Commas and semicolons separate paths too; the pieces are read
+      # in addition, so no stack or name of the whole span is lost.
+      np = split(protect_brace_commas(span), pieces, /[ \t]*[,;][ \t]*/)
+      if (np > 1)
+        for (p = 1; p <= np; p++)
+          emit_span(restore_brace_commas(pieces[p]))
+    }
+    { sub(/\r$/, "") }
+    # A fence line whose marker is closed on the same line is no fence;
+    # its content is read as a path.
+    lvl > 0 && /^[[:space:]]*(```|~~~)/ {
+      _mk = ($0 ~ /^[[:space:]]*```/) ? "```" : "~~~"
+      _after = $0; sub(/^[[:space:]]*(```|~~~)/, "", _after)
+      if (index(_after, _mk) > 0) {
+        # One-line fence: extract content between markers.
+        sub(/^[[:space:]]*(```|~~~)/, "", $0)
+        sub(/(```|~~~).*/, "", $0)
+        # Fall through to content processing.
+      } else {
+        fence = !fence; next
+      }
+    }
+    !fence {
+      _lb = 0; _t = $0
+      while (substr(_t, 1, 1) == " " && _lb < 4) { _lb++; _t = substr(_t, 2) }
+      _next_ch = substr(_t, 1, 1)
+      if (_lb <= 3 && _next_ch == "#") {
+        _h = 0
+        while (substr(_t, _h + 1, 1) == "#") _h++
+        _sep = substr(_t, _h + 1, 1)
+        if (_h > 0 && (_sep == " " || _sep == "\t")) {
+          # Level 1 is the title: it ends an open section but never opens one.
+          if (lvl > 0 && _lb == 0 && _h <= lvl) lvl = 0
+          if (_h == 1) next
+          if (lvl == 0 && tolower($0) ~ /file[[:space:]-]+list/) {
+            lvl = _h; found = 1; $0 = substr(_t, _h + 2)
+          } else if (lvl > 0) {
+            $0 = substr(_t, _h + 2)
+          } else { next }
+        }
+      }
+      # Bold label: **File List:** or **File List** as the whole line.
+      if (lvl == 0 && $0 ~ /^\*\*[Ff]ile[[:space:]-]*[Ll]ist[*:]*\*\*[[:space:]:.]*$/) {
+        lvl = 2; found = 1; next
+      }
+    }
+    lvl > 0 {
+      line = $0
+      # Walk left-to-right: outside text before each span, the span, then
+      # the remaining outside text. Preserves the order of first mention.
+      while ((i = index(line, "`")) > 0) {
+        emit_outside(substr(line, 1, i - 1))
+        line = substr(line, i + 1)
+        j = index(line, "`")
+        if (j == 0) {
+          emit_outside(line)
+          line = ""; break
+        }
+        emit_span(substr(line, 1, j - 1))
+        line = substr(line, j + 1)
+      }
+      emit_outside(line)
+    }
+    END { print "n\t" (found ? "1" : "0") }
+  ' "$STORY_FILE" > "$_ps_fl" 2>"$_WORKDIR/fl-stderr" || {
+    _fl_diag="$(tail -1 "$_WORKDIR/fl-stderr" 2>/dev/null | head -c 300)"
+    printf 'ac-coverage-analyzer.sh: cannot read the File List of %s: %s (exit 1)\n' \
+      "$STORY_FILE" "$_fl_diag" >&2
+    exit 1
+  }
+  # The last line is the found-record (n<TAB>0 or n<TAB>1). The reading
+  # loop skips it. When it is missing (awk cut off but exited 0), refuse.
+  _fl_found="$(tail -1 "$_ps_fl" | cut -f2)"
+  case "$(tail -1 "$_ps_fl")" in
+    n"$(printf '\t')"0|n"$(printf '\t')"1) ;;
+    *) printf 'ac-coverage-analyzer.sh: cannot read the File List of %s: incomplete (exit 1)\n' "$STORY_FILE" >&2
+       exit 1 ;;
+  esac
+  if [ "$_fl_found" != "1" ]; then
+    printf 'note: no File List section in the story; only the map was read (%s)\n' "$STORY_FILE" >&2
+  fi
+
+  # Build output: passed stacks, then inferred stacks (first-mention order),
+  # then undecided paths.
+  _ps_seen_stacks="$_STACK_SEEN"
+  _ps_out_stacks=""
+  _ps_out_undecided=""
+  # Newline-separated seen list (a space separator loses a name that is a
+  # substring of another).
+  _ps_seen_undecided="
+"
+
+  # _ps_process_path <path> <source: map|fl|fl_part>
+  _ps_process_path() {
+    local _p="$1" _src="$2" _s
+    _s="$(_ps_stack_of "$_p")" || true
+    if [ -n "$_s" ]; then
+      case "$_ps_seen_stacks" in
+        *" $_s "*) ;;  # already seen
+        *)
+          _ps_seen_stacks="$_ps_seen_stacks$_s "
+          _ps_out_stacks="${_ps_out_stacks}--stack
+$_s
+"
+          ;;
+      esac
+    else
+      # Map files are always undecided when no stack matches; full File List
+      # entries only when they look like test files by name; span-part entries
+      # (fl_part) are never undecided — they only add stacks.
+      local _undecided=0
+      if [ "$_src" = "map" ]; then
+        _undecided=1
+      elif [ "$_src" = "fl" ] && _ps_looks_like_test "$_p"; then
+        _undecided=1
+      fi
+      if [ "$_undecided" -eq 1 ]; then
+        case "$_ps_seen_undecided" in
+          *"
+$_p
+"*) ;;  # already seen
+          *)
+            _ps_seen_undecided="$_ps_seen_undecided$_p
+"
+            _ps_out_undecided="${_ps_out_undecided}--undecided
+$_p
+"
+            ;;
+        esac
+      fi
+    fi
+  }
+
+  # Process map files.
+  while IFS= read -r _mf; do
+    [ -n "$_mf" ] || continue
+    _ps_process_path "$_mf" map
+  done < "$_ps_files"
+  # Process File List paths (tab-separated: type<TAB>path). The found-record
+  # (type n) is skipped; it stays in the file.
+  while IFS="$(printf '\t')" read -r _fl_type _flp; do
+    [ -n "$_flp" ] || continue
+    case "$_fl_type" in
+      s) _ps_process_path "$_flp" fl_part ;;
+      n) ;;
+      *) _ps_process_path "$_flp" fl ;;
+    esac
+  done < "$_ps_fl"
+
+  # Print passed stacks first.
+  if [ "$_STACKS_COUNT" -gt 0 ]; then
+    while IFS= read -r _ps; do
+      [ -n "$_ps" ] || continue
+      printf '%s\n%s\n' '--stack' "$_ps"
+    done <<EOF
+$_STACKS
+EOF
+  fi
+  # Then inferred stacks.
+  if [ -n "$_ps_out_stacks" ]; then
+    printf '%s' "$_ps_out_stacks"
+  fi
+  # Then undecided paths.
+  if [ -n "$_ps_out_undecided" ]; then
+    printf '%s' "$_ps_out_undecided"
+  fi
+  exit 0
 fi
 
 # ---------------------------------------------------------------------------
@@ -412,12 +875,16 @@ _find_tests() {
   # tests it missed would be reported as uncovered ACs, and tests it found
   # before the error could still mark every AC as covered.
   if [ "$find_rc" -ne 0 ]; then
+    local _stack_msg=""
+    if [ "$_STACKS_COUNT" -gt 1 ]; then
+      _stack_msg=" for stack $stack"
+    fi
     if [ "$find_rc" -eq 124 ] && [ "$use_timeout" -eq 1 ]; then
-      printf 'ac-coverage-analyzer.sh: test discovery timed out (exit 1)\n' >&2
+      printf 'ac-coverage-analyzer.sh: test discovery timed out%s (exit 1)\n' "$_stack_msg" >&2
     else
       find_diag="$(head -n 3 "$_FIND_ERR" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')" || find_diag=""
-      printf 'ac-coverage-analyzer.sh: test discovery failed (find exit %d)%s (exit 1)\n' \
-        "$find_rc" "${find_diag:+: $find_diag}" >&2
+      printf 'ac-coverage-analyzer.sh: test discovery failed%s (find exit %d)%s (exit 1)\n' \
+        "$_stack_msg" "$find_rc" "${find_diag:+: $find_diag}" >&2
     fi
     exit 1
   fi
@@ -425,34 +892,63 @@ _find_tests() {
 
 # ---------------------------------------------------------------------------
 # Extract test identifiers from a file
+#
+# Non-zero when the file cannot be read or a tool fails, zero when a readable
+# file has no tests. The file is copied first: cat reports every failed read,
+# while grep also uses its exit code to say that nothing matched.
+#
+# The names are complete only for a file without NUL bytes. grep takes such a
+# file for binary data and may stop in the middle of it with exit code 0, and
+# grep, sed and awk differ in what they do with the byte. Such a file is
+# therefore refused; see _search_nuls.
 # ---------------------------------------------------------------------------
+
+# _search_nuls <file or folder> — write the NUL bytes of the file, or of all
+# files in the folder, to $_NULS. One search covers all copies, so it costs no
+# extra process for each test file.
+_search_nuls() {
+  find "$1" -type f -exec cat {} + | tr -dc '\000' > "$_NULS"
+}
+
+# _names_in_copy <grep pattern> <sed expression>
+_names_in_copy() {
+  local rcs=""
+  # grep exits 1 for "no match" and 2 or more for an error; sed must succeed.
+  # A copy that cannot be opened leaves rcs empty.
+  { grep -oE "$1" | sed "$2"; rcs="${PIPESTATUS[*]}"; } < "$_TEST_COPY"
+  case "$rcs" in
+    "0 0"|"1 0") return 0 ;;
+    *) return 1 ;;
+  esac
+}
 
 _extract_identifiers() {
   local file="$1" stack="$2"
+  cat "$file" > "$_TEST_COPY" || return 1
   case "$stack" in
     ts-dev|angular-dev)
-      grep -oE '(it|test|describe)[[:space:]]*\([[:space:]]*['"'"'"]([^'"'"'"]+)' "$file" 2>/dev/null \
-        | sed "s/^[^'\"]*['\"]//; s/['\"]$//" || true
+      _names_in_copy '(it|test|describe)[[:space:]]*\([[:space:]]*['"'"'"]([^'"'"'"]+)' \
+        "s/^[^'\"]*['\"]//; s/['\"]$//"
       ;;
     java-dev)
-      grep -oE '(public|private|protected)?[[:space:]]*void[[:space:]]+(test[A-Za-z0-9_]+)' "$file" 2>/dev/null \
-        | sed 's/.*[[:space:]]//' || true
+      _names_in_copy '(public|private|protected)?[[:space:]]*void[[:space:]]+(test[A-Za-z0-9_]+)' \
+        's/.*[[:space:]]//'
       ;;
     python-dev)
-      grep -oE 'def[[:space:]]+(test_[A-Za-z0-9_]+)' "$file" 2>/dev/null \
-        | sed 's/^def[[:space:]]*//' || true
+      _names_in_copy 'def[[:space:]]+(test_[A-Za-z0-9_]+)' \
+        's/^def[[:space:]]*//'
       ;;
     go-dev)
-      grep -oE 'func[[:space:]]+(Test[A-Za-z0-9_]+)' "$file" 2>/dev/null \
-        | sed 's/^func[[:space:]]*//' || true
+      _names_in_copy 'func[[:space:]]+(Test[A-Za-z0-9_]+)' \
+        's/^func[[:space:]]*//'
       ;;
     flutter-dev)
-      grep -oE '(test|testWidgets)[[:space:]]*\([[:space:]]*['"'"'"]([^'"'"'"]+)' "$file" 2>/dev/null \
-        | sed "s/^[^'\"]*['\"]//; s/['\"]$//" || true
+      _names_in_copy '(test|testWidgets)[[:space:]]*\([[:space:]]*['"'"'"]([^'"'"'"]+)' \
+        "s/^[^'\"]*['\"]//; s/['\"]$//"
       ;;
     bash-dev)
-      grep -oE '@test[[:space:]]+"([^"]+)"' "$file" 2>/dev/null \
-        | sed 's/^@test[[:space:]]*"//; s/"$//' || true
+      _names_in_copy '@test[[:space:]]+"([^"]+)"' \
+        's/^@test[[:space:]]*"//; s/"$//'
       ;;
     mobile-dev)
       case "$file" in
@@ -477,17 +973,17 @@ _extract_identifiers() {
               if (pending || name ~ /^test/) print name
               pending = 0
             }
-          ' "$file" 2>/dev/null || true
+          ' < "$_TEST_COPY"
           ;;
         *)
-          grep -oE 'func[[:space:]]+(test[A-Za-z0-9_]+)' "$file" 2>/dev/null \
-            | sed 's/^func[[:space:]]*//' || true
+          _names_in_copy 'func[[:space:]]+(test[A-Za-z0-9_]+)' \
+            's/^func[[:space:]]*//'
           ;;
       esac
       ;;
     embedded-dev)
-      grep -oE 'void[[:space:]]+(test_[A-Za-z0-9_]+)' "$file" 2>/dev/null \
-        | sed 's/^void[[:space:]]*//' || true
+      _names_in_copy 'void[[:space:]]+(test_[A-Za-z0-9_]+)' \
+        's/^void[[:space:]]*//'
       ;;
   esac
 }
@@ -508,7 +1004,13 @@ _test_root_phys="$(cd "$TEST_DIR" 2>/dev/null && pwd -P)" || {
   exit 1
 }
 
-_find_tests "$_test_root_phys" "$STACK" > "$_WORKDIR/testfiles-raw"
+# Unknown stack: reported after --test-dir, by calling _find_tests with the
+# bad value (newlines shown as blanks). This keeps today's order: a broken
+# map is reported first (map loading above), then --test-dir, then the stack.
+if [ "$_HAS_BAD_STACK" -eq 1 ]; then
+  _find_tests "$_test_root_phys" "$_BAD_DISPLAY" > /dev/null
+  exit 1
+fi
 
 # Attribution namespace. Attribution and AC path matching use a stable,
 # repository-relative path: relative to the git work tree that contains the
@@ -531,40 +1033,57 @@ if [ -n "$_repo_top" ]; then
 fi
 _test_root_base="${_test_root_phys##*/}"
 
-# One line per discovered file: physical path<TAB>namespace path.
-while IFS= read -r tf; do
-  [ -n "$tf" ] || continue
-  _rel="${tf#"$_test_root_phys"}"
-  while :; do
-    case "$_rel" in
-      /*) _rel="${_rel#/}" ;;
-      *) break ;;
+# Run discovery per stack, build testfiles with physical<TAB>namespace<TAB>stack.
+# All lines go into the unsorted file in stack order; one awk pass keeps the
+# first line per physical path (first stack wins), then sort. This avoids the
+# quadratic _phys_seen string and handles paths with blanks correctly.
+# ts-dev and angular-dev overlap and read names alike.
+
+_process_raw_for_stack() {
+  local _pstack="$1"
+  while IFS= read -r tf; do
+    [ -n "$tf" ] || continue
+    _rel="${tf#"$_test_root_phys"}"
+    while :; do
+      case "$_rel" in /*) _rel="${_rel#/}" ;; *) break ;; esac
+    done
+    # Directory forms count only when the directory sits at or below the test
+    # root, or the test root is itself that directory. A directory of the same
+    # name above the test root confers nothing.
+    case "$_pstack" in
+      ts-dev)
+        case "${tf##*/}" in
+          *.test.*|*.spec.*) ;;
+          *)
+            case "/$_rel" in
+              */__tests__/*) ;;
+              *) [ "$_test_root_base" = "__tests__" ] || continue ;;
+            esac
+            ;;
+        esac
+        ;;
+      flutter-dev)
+        case "/$_rel" in
+          */test/*) ;;
+          *) [ "$_test_root_base" = "test" ] || continue ;;
+        esac
+        ;;
     esac
+    printf '%s\t%s\t%s\n' "$tf" "${_ns_prefix}${_rel}" "$_pstack"
   done
-  # Directory forms count only when the directory sits at or below the test
-  # root, or the test root is itself that directory. A directory of the same
-  # name above the test root confers nothing.
-  case "$STACK" in
-    ts-dev)
-      case "${tf##*/}" in
-        *.test.*|*.spec.*) ;;
-        *)
-          case "/$_rel" in
-            */__tests__/*) ;;
-            *) [ "$_test_root_base" = "__tests__" ] || continue ;;
-          esac
-          ;;
-      esac
-      ;;
-    flutter-dev)
-      case "/$_rel" in
-        */test/*) ;;
-        *) [ "$_test_root_base" = "test" ] || continue ;;
-      esac
-      ;;
-  esac
-  printf '%s\t%s\n' "$tf" "${_ns_prefix}${_rel}"
-done < "$_WORKDIR/testfiles-raw" | sort > "$_test_files"
+}
+
+: > "$_test_files.unsorted"
+while IFS= read -r _disc_stack; do
+  [ -n "$_disc_stack" ] || continue
+  _find_tests "$_test_root_phys" "$_disc_stack" > "$_WORKDIR/testfiles-raw-one"
+  _process_raw_for_stack "$_disc_stack" < "$_WORKDIR/testfiles-raw-one" >> "$_test_files.unsorted"
+done <<EOF
+$_STACKS
+EOF
+# Keep the first line per physical path. The key is the line without its
+# last field, so that X.test.ts and X.test.ts<TAB>z.test.ts are two files.
+awk -F '\t' '{k=$0; sub(/\t[^\t]*$/,"",k)} !seen[k]++' "$_test_files.unsorted" | sort > "$_test_files"
 
 _test_file_count=0
 while IFS= read -r _; do
@@ -576,14 +1095,69 @@ if [ "$_STACK_DEFAULTED" = "1" ] && [ "$_test_file_count" -eq 0 ]; then
   printf 'ac-coverage-analyzer.sh: --stack defaulted to ts-dev and found 0 test files; pass --stack explicitly\n' >&2
 fi
 
+_pairs_fail() {
+  printf 'ac-coverage-analyzer.sh: building the list of test names failed: %s (exit 1)\n' "$1" >&2
+  exit 1
+}
+
 # Build pairs: file<TAB>identifier (one per line), sorted for determinism
-while IFS="$(printf '\t')" read -r tf ns; do
-  [ -n "$tf" ] || continue
+#
+# The loop writes to a file, never into a pipe: when a child process ends while
+# a shell builtin waits on a full pipe, bash 3.2 on macOS fails that write with
+# "Interrupted system call", which stopped the analyzer at random. A test file
+# that cannot be read stops it as well: its tests must not just be missing from
+# the result. As a safeguard, the files read, the lines written and the lines
+# sorted are counted, so a short list can never pass as complete.
+#
+# Each file keeps its own copy, so that the search for NUL bytes after the loop
+# sees exactly the bytes the names were taken from.
+mkdir "$_TEST_COPIES"
+_pairs_files=0
+_pairs_written=0
+_TAB="$(printf '\t')"
+while IFS= read -r _line; do
+  _pairs_files=$((_pairs_files + 1))
+  [ -n "$_line" ] || continue
+  _fs="${_line##*"$_TAB"}"
+  _rest="${_line%"$_TAB"*}"
+  tf="${_rest%%"$_TAB"*}"
+  ns="${_rest#*"$_TAB"}"
+  # The end line, which no test name can equal, is written only after the
+  # names were taken without an error. Without it the names are not complete.
+  _names_end="$_WORKDIR $_pairs_files"
+  _names_complete=0
+  _TEST_COPY="$_TEST_COPIES/$_pairs_files"
+  { _extract_identifiers "$tf" "$_fs" && printf '%s\n' "$_names_end"; } > "$_NAMES" || true
   while IFS= read -r ident; do
+    [ "$ident" != "$_names_end" ] || { _names_complete=1; break; }
     [ -n "$ident" ] || continue
-    printf '%s\t%s\n' "$ns" "$ident"
-  done < <(_extract_identifiers "$tf" "$STACK")
-done < "$_test_files" | sort > "$_TEST_PAIRS"
+    printf '%s\t%s\n' "$ns" "$ident" || _pairs_fail "cannot write the unsorted list"
+    _pairs_written=$((_pairs_written + 1))
+  done < "$_NAMES" || true
+  [ "$_names_complete" -eq 1 ] || _pairs_fail "cannot read the test names of $ns"
+done < "$_test_files" > "$_PAIRS_RAW" || _pairs_fail "cannot read the test files or cannot write the unsorted list"
+[ "$_pairs_files" -eq "$_test_file_count" ] \
+  || _pairs_fail "$_pairs_files of $_test_file_count test files read"
+
+_search_nuls "$_TEST_COPIES" || _pairs_fail "cannot search the test files for NUL bytes"
+if [ -s "$_NULS" ]; then
+  _nul_file=0
+  while IFS= read -r _line; do
+    _fs="${_line##*"$_TAB"}"; _rest="${_line%"$_TAB"*}"; tf="${_rest%%"$_TAB"*}"; ns="${_rest#*"$_TAB"}"
+    _nul_file=$((_nul_file + 1))
+    _search_nuls "$_TEST_COPIES/$_nul_file" || break
+    [ ! -s "$_NULS" ] || _pairs_fail "the test file $ns holds a NUL byte"
+  done < "$_test_files"
+  _pairs_fail "cannot find the test file that holds a NUL byte"
+fi
+
+sort "$_PAIRS_RAW" > "$_TEST_PAIRS" || _pairs_fail "cannot sort the list"
+_pairs_raw_count="$(wc -l < "$_PAIRS_RAW")" || _pairs_fail "cannot count the unsorted list"
+_pairs_sorted_count="$(wc -l < "$_TEST_PAIRS")" || _pairs_fail "cannot count the sorted list"
+[ "$_pairs_raw_count" -eq "$_pairs_written" ] \
+  || _pairs_fail "$((_pairs_written)) lines written, $((_pairs_raw_count)) in the unsorted list"
+[ "$_pairs_sorted_count" -eq "$_pairs_raw_count" ] \
+  || _pairs_fail "$((_pairs_raw_count)) lines written, $((_pairs_sorted_count)) after the sort"
 
 # ---------------------------------------------------------------------------
 # Fallback helper: extract content words from a phrase
@@ -841,30 +1415,6 @@ _git_ro() {
   GIT_NO_LAZY_FETCH=1 GIT_OPTIONAL_LOCKS=0 git -C "$_repo_top" "$@" 2>/dev/null
 }
 
-# _is_test_path <path> — the discovery patterns of _find_tests, for a path
-# relative to the repository root.
-_is_test_path() {
-  local path="/$1" name="${1##*/}"
-  case "$STACK" in
-    ts-dev)
-      case "$name" in
-        *.test.ts|*.test.tsx|*.test.js|*.test.jsx) return 0 ;;
-        *.spec.ts|*.spec.tsx|*.spec.js|*.spec.jsx) return 0 ;;
-      esac
-      case "$path" in
-        */__tests__/*.ts|*/__tests__/*.tsx|*/__tests__/*.js|*/__tests__/*.jsx) return 0 ;;
-      esac ;;
-    java-dev) case "$path" in */src/test/*Test.java) return 0 ;; esac ;;
-    python-dev) case "$name" in test_*.py|*_test.py) return 0 ;; esac ;;
-    go-dev) case "$name" in *_test.go) return 0 ;; esac ;;
-    flutter-dev) case "$path" in */test/*_test.dart) return 0 ;; esac ;;
-    mobile-dev) case "$name" in *Tests.swift|*Test.kt) return 0 ;; esac ;;
-    angular-dev) case "$name" in *.spec.ts|*.spec.js|*.test.ts|*.test.js) return 0 ;; esac ;;
-    bash-dev) case "$name" in *.bats) return 0 ;; esac ;;
-    embedded-dev) case "$name" in *_test.c|*_test.cpp) return 0 ;; esac ;;
-  esac
-  return 1
-}
 
 # _round_base <head> — the base recorded in the latest review packet of that
 # head. Only the packet header is read; the rest is quoted evidence.
@@ -943,13 +1493,37 @@ _ref_problem() {
   esac
   [ "$(_git_ro cat-file -t "$ref:$file")" = "blob" ] \
     || { printf 'the file does not exist at that commit'; return 0; }
-  _is_test_path "$file" || { printf 'the file is not a test file of the stack %s' "$STACK"; return 0; }
+  # Find the first passed stack whose pattern matches this file.
+  local _ref_matched_stack=""
+  while IFS= read -r _rms; do
+    [ -n "$_rms" ] || continue
+    if _is_test_path "$file" "$_rms"; then
+      _ref_matched_stack="$_rms"
+      break
+    fi
+  done <<REFEOF
+$_STACKS
+REFEOF
+  if [ -z "$_ref_matched_stack" ]; then
+    if [ "$_STACKS_COUNT" -eq 1 ]; then
+      printf 'the file is not a test file of the stack %s' "${_STACKS%%
+*}"
+    else
+      printf 'the file is not a test file of the stacks %s' "$(printf '%s\n' "$_STACKS" | awk 'NR>1{printf ", "}{printf "%s",$0}')"
+    fi
+    return 0
+  fi
   rm -rf "$_WORKDIR/ref-file"
   mkdir "$_WORKDIR/ref-file"
   copy="$_WORKDIR/ref-file/${file##*/}"
   _git_ro cat-file blob "$ref:$file" > "$copy" \
     || { printf 'the file cannot be read at that commit'; return 0; }
-  _extract_identifiers "$copy" "$STACK" | jq -R '.' > "$_WORKDIR/ref-names"
+  _search_nuls "$copy" \
+    || { printf 'the file cannot be searched for NUL bytes'; return 0; }
+  [ ! -s "$_NULS" ] || { printf 'the file holds a NUL byte at that commit'; return 0; }
+  _extract_identifiers "$copy" "$_ref_matched_stack" > "$_NAMES" \
+    || { printf 'the test names of the file cannot be read at that commit'; return 0; }
+  jq -R '.' "$_NAMES" > "$_WORKDIR/ref-names"
   jq -e -n --argjson want "$test_json" --slurpfile names "$_WORKDIR/ref-names" \
     '$names | any(. == $want)' > /dev/null \
     || { printf 'the file has no test with that name at that commit'; return 0; }
@@ -1537,8 +2111,15 @@ printf '%s' "$_unattr_arr" > "$_tmp_unattr_arr"
 # key is absent when there are none.
 [ -s "$_REF_COVERED" ] || printf '[]\n' > "$_REF_COVERED"
 
+# Build stacks JSON array when several stacks were given.
+_stacks_json="null"
+if [ "$_STACKS_COUNT" -gt 1 ]; then
+  _stacks_json="$(printf '%s\n' "$_STACKS" | jq -R '.' | jq -s '.')"
+fi
+
 jq -n \
   --arg status "$_status" \
+  --argjson stacks_val "$_stacks_json" \
   --slurpfile from_branch "$_REF_COVERED" \
   --slurpfile evidence "$_EV_COVERED" \
   --slurpfile findings "$_tmp_find_arr" \
@@ -1554,6 +2135,7 @@ jq -n \
         | if $ev == [] then . else .evidence = $ev end)),
     unattributed_tests: ($unattributed[0] | sort_by(.file, .identifier))
   }
+  | if $stacks_val != null then .stacks = $stacks_val else . end
   | if $from_branch[0] == [] then . else .integration_branch_tests = $from_branch[0] end'
 
 exit 0

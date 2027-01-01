@@ -143,6 +143,380 @@ no_leftovers() {
   no_leftovers
 }
 
+# --- the analyzer's list of test names ---
+#
+# The analyzer writes one line per test to a file and then sorts that file.
+# Every failure of that step must stop the analyzer: exit 1, a message that
+# names the step, no JSON. An incomplete list must never pass as complete.
+
+ANALYZER_STEP="building the list of test names failed"
+
+# Three test files with one marked test name each; the first covers AC1.
+three_test_files() {
+  local n
+  printf '@%s "AC1 login shows the dashboard zz-marker" { true; }\n' "test" > "$TEST_TMP/tests/$KEY.bats"
+  for n in 1 2; do
+    printf '@%s "another case %s zz-marker" { true; }\n' "test" "$n" > "$TEST_TMP/tests/other-$n.bats"
+  done
+}
+
+# Run the analyzer with the stubs first on PATH, stdout and stderr apart.
+# $1: the stack, bash-dev by default.
+analyze() {
+  ANALYZE_RC=0
+  PATH="$STUBS:$PATH" "$COLLECT_DIR/ac-coverage-analyzer.sh" --story-file "$STORY" \
+    --story-key "$KEY" --test-dir "$TEST_TMP/tests" --stack "${1:-bash-dev}" \
+    > "$TEST_TMP/stdout" 2> "$TEST_TMP/stderr" || ANALYZE_RC=$?
+}
+
+# One line per kind of test file of every stack: stack, path, a line that
+# declares a test.
+every_kind_of_test_file() {
+  cat <<'KINDS'
+ts-dev|lost.test.ts|it('keeps the record', f)
+ts-dev|__tests__/lost.js|test('keeps the record', f)
+angular-dev|lost.spec.ts|it('keeps the record', f)
+java-dev|src/test/LostTest.java|public void testKeepsTheRecord() {}
+python-dev|test_lost.py|def test_keeps_the_record():
+go-dev|lost_test.go|func TestKeepsTheRecord(t *testing.T) {}
+flutter-dev|test/lost_test.dart|test('keeps the record', f);
+mobile-dev|LostTest.kt|fun testKeepsTheRecord() {}
+mobile-dev|LostTests.swift|func testKeepsTheRecord() {}
+bash-dev|lost.bats|@test "keeps the record" { true; }
+embedded-dev|lost_test.c|void test_keeps_the_record(void) {}
+KINDS
+}
+
+# only_test_file <path> <text> — an empty test tree with just this file.
+only_test_file() {
+  mv "$TEST_TMP/tests" "$(mktemp -d "$TEST_TMP/used-XXXXXX")/tests"
+  mkdir -p "$(dirname "$TEST_TMP/tests/$1")"
+  printf '%s\n' "$2" > "$TEST_TMP/tests/$1"
+}
+
+# A find that lists the test files and then makes $LOST unreadable. A file mode
+# does not stop the root user, so the file goes: with LOST_BECOMES=directory a
+# directory takes its place, which opens but cannot be read; otherwise nothing
+# does.
+stub_find_that_loses_a_file() {
+  REAL_FIND="$(command -v find)"
+  export REAL_FIND LOST LOST_BECOMES
+  stub_command find <<'STUB'
+"$REAL_FIND" "$@" || exit $?
+if [ -f "$LOST" ]; then
+  mv "$LOST" "$TEST_TMP/lost-file"
+  [ "$LOST_BECOMES" != directory ] || mkdir "$LOST"
+fi
+STUB
+}
+
+# The analyzer stopped in that step, for the reason in $1.
+analyzer_stopped_because() {
+  cat "$TEST_TMP/stderr"
+  [ "$ANALYZE_RC" -eq 1 ]
+  [ ! -s "$TEST_TMP/stdout" ]
+  grep -qF "$ANALYZER_STEP" "$TEST_TMP/stderr"
+  grep -qF "$1" "$TEST_TMP/stderr"
+}
+
+# A sort that misbehaves, by the body on stdin, only for the list of test
+# names; "$input" is a copy of what it was asked to sort.
+stub_sort_of_names() {
+  REAL_SORT="$(command -v sort)"
+  export REAL_SORT
+  { cat <<'STUB'
+input="$(mktemp "$TEST_TMP/sort-XXXXXX")"
+cat "$@" > "$input"
+grep -q zz-marker "$input" || exec "$REAL_SORT" "$input"
+STUB
+    cat; } | stub_command sort
+}
+
+@test "analyzer: a list of test names that cannot be created stops it" {
+  three_test_files
+  # A directory in the place of the unsorted list.
+  REAL_MKTEMP="$(command -v mktemp)"
+  export REAL_MKTEMP
+  stub_command mktemp <<'STUB'
+d="$("$REAL_MKTEMP" "$@")" || exit 1
+mkdir "$d/test-pairs-raw"
+printf '%s\n' "$d"
+STUB
+  analyze
+  analyzer_stopped_because "cannot write"
+}
+
+@test "analyzer: a write that fails half-way through the list of test names stops it" {
+  # 10 files of about 2 KB against a file size limit of 8 KB: each file fits,
+  # the list of all names does not. The shell ignores the signal, so the write
+  # itself fails, as it does on a full disk.
+  awk -v dir="$TEST_TMP/tests" 'BEGIN {
+    for (f = 1; f <= 10; f++) {
+      out = sprintf("%s/many-%02d.bats", dir, f)
+      for (t = 1; t <= 20; t++)
+        printf "@%s \"case %03d keeps every one of the listed records in the final result of the run\" { true; }\n", "test", t > out
+      close(out)
+    }
+  }'
+  ANALYZE_RC=0
+  bash -c 'trap "" XFSZ; ulimit -f 8; exec "$@"' _ \
+    "$COLLECT_DIR/ac-coverage-analyzer.sh" --story-file "$STORY" --story-key "$KEY" \
+    --test-dir "$TEST_TMP/tests" --stack bash-dev \
+    > "$TEST_TMP/stdout" 2> "$TEST_TMP/stderr" || ANALYZE_RC=$?
+  analyzer_stopped_because "cannot write"
+}
+
+@test "analyzer: a failing sort of the test names stops it" {
+  three_test_files
+  stub_sort_of_names <<'STUB'
+"$REAL_SORT" "$input"
+echo "sort: no space left" >&2
+exit 2
+STUB
+  analyze
+  analyzer_stopped_because "cannot sort"
+}
+
+@test "analyzer: a sort that loses a test name but reports success stops it" {
+  three_test_files
+  stub_sort_of_names <<'STUB'
+"$REAL_SORT" "$input" | sed 1d
+STUB
+  analyze
+  analyzer_stopped_because "3 lines written, 2 after the sort"
+}
+
+@test "analyzer: a line missing from the unsorted list stops it" {
+  three_test_files
+  stub_sort_of_names <<'STUB'
+sed 1d "$input" > "$1"
+"$REAL_SORT" "$1"
+STUB
+  analyze
+  analyzer_stopped_because "3 lines written, 2 in the unsorted list"
+}
+
+@test "analyzer: test files that are not all read stop it" {
+  three_test_files
+  # Cut the list of test files short while the first of them is being read.
+  REAL_GREP="$(command -v grep)"
+  export REAL_GREP
+  stub_command grep <<'STUB'
+if [ "$1" = -oE ]; then
+  for l in "$TMPDIR"/ac-cov-*/testfiles; do : > "$l"; done
+fi
+exec "$REAL_GREP" "$@"
+STUB
+  analyze
+  analyzer_stopped_because "1 of 3 test files read"
+}
+
+@test "analyzer: a test file that cannot be read stops it, for every stack" {
+  local stack path line n=0
+  LOST_BECOMES=directory LOST=""
+  while IFS='|' read -r stack path line; do
+    echo "--- $stack $path"
+    only_test_file "$path" "$line"
+    # Readable, the file gives a complete answer with its one test.
+    LOST=""
+    stub_find_that_loses_a_file
+    analyze "$stack"
+    [ "$ANALYZE_RC" -eq 0 ]
+    [ "$(jq '.unattributed_tests | length' "$TEST_TMP/stdout")" -eq 1 ]
+    LOST="$TEST_TMP/tests/$path"
+    analyze "$stack"
+    analyzer_stopped_because "cannot read the test names of $path"
+    n=$((n + 1))
+  done < <(every_kind_of_test_file)
+  [ "$n" -eq 11 ]
+}
+
+@test "analyzer: a readable test file without tests is valid, for every stack" {
+  local stack path line text n=0
+  while IFS='|' read -r stack path line; do
+    for text in "" "no test is declared here"; do
+      echo "--- $stack $path"
+      only_test_file "$path" "$text"
+      [ -n "$text" ] || : > "$TEST_TMP/tests/$path"
+      analyze "$stack"
+      cat "$TEST_TMP/stderr"
+      [ "$ANALYZE_RC" -eq 0 ]
+      jq -e '.name == "ac-coverage" and .unattributed_tests == []' "$TEST_TMP/stdout"
+      n=$((n + 1))
+    done
+  done < <(every_kind_of_test_file)
+  [ "$n" -eq 22 ]
+}
+
+# The byte itself cannot be in this file or in a shell variable, so the fixtures
+# write it with printf.
+@test "analyzer: a test file with a NUL byte stops it, for every stack" {
+  local stack path line file place n=0
+  while IFS='|' read -r stack path line; do
+    # Between two tests, inside the declaration, and inside the name.
+    for place in between declaration name; do
+      echo "--- $stack $path: $place"
+      only_test_file "$path" "$line"
+      file="$TEST_TMP/tests/$path"
+      case "$place" in
+        between) printf '%s\n\0\n%s\n' "$line" "$line" > "$file" ;;
+        declaration) printf '%s\0%s\n' "${line:0:4}" "${line:4}" > "$file" ;;
+        name) printf '%s\0eeps%s\n' "${line%%eeps*}" "${line#*eeps}" > "$file" ;;
+      esac
+      analyze "$stack"
+      analyzer_stopped_because "$path holds a NUL byte"
+      n=$((n + 1))
+    done
+  done < <(every_kind_of_test_file)
+  [ "$n" -eq 33 ]
+}
+
+# many_tests <count> — that many tests on stdout; the first one covers AC1.
+many_tests() {
+  awk -v n="$1" 'BEGIN {
+    printf "@%s \"AC1 login shows the dashboard\" { true; }\n", "test"
+    for (t = 2; t <= n; t++) printf "@%s \"another case %d\" { true; }\n", "test", t
+  }'
+}
+
+# nul_after <tests> <lines> <tests> — one test file: tests, so many lines
+# without a test, a NUL byte, more tests. Without the byte it passes the check.
+nul_after() {
+  local byte
+  only_test_file "$KEY.bats" ""
+  for byte in '' '\0'; do
+    { many_tests "$1"
+      awk -v n="$2" 'BEGIN { while (n-- > 0) print "# this line declares nothing at all" }'
+      printf "$byte\n"
+      many_tests "$3"; } > "$TEST_TMP/tests/$KEY.bats"
+    [ -z "$byte" ] || break
+    analyze
+    [ "$ANALYZE_RC" -eq 0 ]
+    jq -e '.status == "passed"' "$TEST_TMP/stdout"
+  done
+}
+
+@test "analyzer and collector: a NUL byte that hides all or some tests of a file never gives a result" {
+  local before lines after n=0
+  # With GNU grep the byte hid 2 of 2, 2 of 3 and a large part of 5001 tests;
+  # in the last two cases the check still passed.
+  while read -r before lines after; do
+    echo "--- $before tests, $lines lines, NUL byte, $after tests"
+    nul_after "$before" "$lines" "$after"
+    analyze
+    analyzer_stopped_because "$KEY.bats holds a NUL byte"
+    collect
+    [ "$status" -eq 0 ]
+    errored_because "$ANALYZER_STEP"
+    errored_because "$KEY.bats holds a NUL byte"
+    no_leftovers
+    n=$((n + 1))
+  done <<'CASES'
+1 0 1
+1 3000 2
+5000 0 1
+CASES
+  [ "$n" -eq 3 ]
+}
+
+@test "analyzer: a NUL byte in one of several test files names that file" {
+  three_test_files
+  mkdir "$TEST_TMP/tests/deep folder"
+  printf 'data \0' > "$TEST_TMP/tests/deep folder/raw 'data'.bats"
+  analyze
+  analyzer_stopped_because "deep folder/raw 'data'.bats holds a NUL byte"
+  [ "$(grep -c 'NUL byte' "$TEST_TMP/stderr")" -eq 1 ]
+}
+
+@test "analyzer: a search for NUL bytes that fails stops it" {
+  local tool
+  three_test_files
+  # Only the search deletes everything but NUL bytes, or runs find with cat.
+  REAL_TR="$(command -v tr)" REAL_FIND="$(command -v find)"
+  export REAL_TR REAL_FIND
+  for tool in tr find; do
+    echo "--- $tool"
+    stub_command "$tool" <<'STUB'
+case "${0##*/} $*" in
+  "tr -dc "*) cat > /dev/null; exit 1 ;;
+  "tr "*) exec "$REAL_TR" "$@" ;;
+  "find "*" cat "*) exit 1 ;;
+esac
+exec "$REAL_FIND" "$@"
+STUB
+    analyze
+    analyzer_stopped_because "cannot search the test files for NUL bytes"
+    mv "$STUBS/$tool" "$TEST_TMP/used-$tool"
+  done
+}
+
+@test "analyzer: a tool that fails while it takes the names from a test file stops it" {
+  three_test_files
+  # grep reports 1 for "no match" and 2 for an error.
+  REAL_GREP="$(command -v grep)" REAL_SED="$(command -v sed)" REAL_AWK="$(command -v awk)"
+  export REAL_GREP REAL_SED REAL_AWK
+  stub_command grep <<'STUB'
+[ "$1" != -oE ] || exit 2
+exec "$REAL_GREP" "$@"
+STUB
+  analyze
+  analyzer_stopped_because "cannot read the test names of $KEY.bats"
+  mv "$STUBS/grep" "$TEST_TMP/used-grep"
+
+  stub_command sed <<'STUB'
+case "$1" in *'^@test'*) "$REAL_SED" "$@"; exit 1 ;; esac
+exec "$REAL_SED" "$@"
+STUB
+  analyze
+  analyzer_stopped_because "cannot read the test names of $KEY.bats"
+  mv "$STUBS/sed" "$TEST_TMP/used-sed"
+
+  only_test_file LostTest.kt "fun testKeepsTheRecord() {}"
+  stub_command awk <<'STUB'
+case "$1" in *Parameterized*) "$REAL_AWK" "$@"; exit 2 ;; esac
+exec "$REAL_AWK" "$@"
+STUB
+  analyze mobile-dev
+  analyzer_stopped_because "cannot read the test names of LostTest.kt"
+}
+
+@test "collector: an analyzer that cannot read a test file gives an errored check" {
+  three_test_files
+  LOST="$TEST_TMP/tests/other-2.bats" LOST_BECOMES=nothing
+  stub_find_that_loses_a_file
+  collect_with_stubs
+  [ "$status" -eq 0 ]
+  errored_because "$ANALYZER_STEP"
+  errored_because "cannot read the test names of other-2.bats"
+  no_leftovers
+}
+
+@test "collector: an analyzer that cannot sort the test names gives an errored check" {
+  three_test_files
+  stub_sort_of_names <<'STUB'
+exit 2
+STUB
+  collect_with_stubs
+  [ "$status" -eq 0 ]
+  errored_because "$ANALYZER_STEP"
+  no_leftovers
+}
+
+@test "analyzer: nothing in the test-name step writes into a pipe" {
+  local script="$COLLECT_DIR/ac-coverage-analyzer.sh" step
+  [ -f "$script" ]
+  # The code between the two section headings, without comments and "||".
+  step="$(awk '/^# Build pairs:/ { on = 1 } on && /^# -----/ { exit } on' "$script" \
+    | sed -e 's/^[[:space:]]*#.*//' -e 's/||//g')"
+  # The heading still marks the step: the loop and its write are in it.
+  [[ "$step" == *"_extract_identifiers"* ]] || return 1
+  [[ "$step" == *"printf '%s\\t%s\\n'"* ]] || return 1
+  [[ "$step" == *'"$_TEST_PAIRS"'* ]] || return 1
+  # A write to a full pipe can fail when interrupted under macOS bash 3.2.
+  [[ "$step" != *"|"* ]] || return 1
+  [[ "$step" != *">("* ]] || return 1
+}
+
 # --- failure paths ---
 
 @test "collector: jq failing half-way through the envelope gives an errored check" {

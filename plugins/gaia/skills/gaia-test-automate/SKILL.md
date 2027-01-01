@@ -1,7 +1,7 @@
 ---
 name: gaia-test-automate
 description: Expand automated test coverage for a story. Use when "automate tests" or /gaia-test-automate.
-argument-hint: "[story-key] [--status|--add-scenario|--scaffold|--check-merged]"
+argument-hint: "[story-key] [--status|--add-scenario|--scaffold|--check-merged|--check-worktree]"
 allowed-tools: [Read, Grep, Glob, Bash]
 orchestration_class: light-procedural
 ---
@@ -17,6 +17,7 @@ orchestration_class: light-procedural
 | `--scaffold`      | `scripts/subcmd-scaffold.sh`                          | Generates placeholder skeletons. Review Gate is **NEVER** flipped to PASSED. |
 | `--mutation`      | `scripts/subcmd-mutation.sh`                          | Runs the mutation runner for a story. Writes mutation evidence. Wrapped in the heavy-reviewer slot semaphore. |
 | `--check-merged`  | `scripts/subcmd-check-merged.sh`                      | Runs a merged story's listed tests against a pinned checkout. Read-only for the checkout; writes evidence and a report outside it. Never writes the Review Gate. |
+| `--check-worktree` | `review-order.sh commit-checkout --from-worktree`, which runs `scripts/subcmd-check-merged.sh` | Review-before-push order only. Runs a story's listed tests before merge, in a temporary clean copy of the story worktree's last commit, and removes the copy. Never writes the Review Gate. |
 | _default (no flag)_ | Phase 1..7 (existing flow below)                    | Plan-then-execute test generation.                                           |
 
 ### `--status` sub-command
@@ -106,8 +107,8 @@ ${CLAUDE_PLUGIN_ROOT}/skills/gaia-test-automate/scripts/subcmd-check-merged.sh {
   [--run-id <id>] [--round <N>]
 ```
 
-- `--code-tree` is the top directory of a clean git checkout whose HEAD is `--commit`; a separate worktree is the usual choice. `${CLAUDE_PLUGIN_ROOT}/skills/gaia-dev-story/scripts/review-order.sh commit-checkout --story-key {story_key} --commit <sha>` makes one: it refuses a commit that is not on the integration branch and prints a detached checkout of the commit; remove it with the same command and `--remove` once the row is recorded. Another HEAD, uncommitted or untracked files, or an output directory inside the checkout is refused (exit 1) and nothing is written.
-- Only the test files the File List itself names are run. Tests are not discovered from listed source files, and the Test Execution Bridge is not used. Every listed test must be a `.bats` file of that commit, and the project needs a local tier that runs bats; otherwise nothing runs.
+- `--code-tree` is the top directory of a clean git checkout whose HEAD is `--commit`; a separate worktree is the usual choice. `${CLAUDE_PLUGIN_ROOT}/skills/gaia-dev-story/scripts/review-order.sh commit-checkout --story-key {story_key} --commit <sha>` makes one: it refuses a commit that is not on the integration branch (the one exception is the temporary copy that `--check-worktree` uses) and prints a detached checkout of the commit; remove it with the same command and `--remove` once the row is recorded. Another HEAD, uncommitted or untracked files, or an output directory inside the checkout is refused (exit 1) and nothing is written.
+- Only the test files the File List itself names are run. Tests are not discovered from listed source files, and the Test Execution Bridge is not used. Every listed test must be a file of that commit. `.bats` files run with bats; TypeScript and JavaScript files named `.test` or `.spec` run with vitest or jest, whichever the test command of the stack that owns the file names, else the first `test_execution` tier that names one. The program must be installed in the checkout. Coverage is turned off for this run, also when the project's configuration turns it on: a report would change the checkout, and a threshold for the whole project does not fit a run of some files. A story that lists only `.bats` files needs a local tier that runs bats. Go files (`_test.go`) run with `go test` when a stack or a tier names it. Python tests (`test_*.py`, `*_test.py`) run with pytest, one file at a time, when a stack or a tier names it as `pytest`, `python3 -m pytest` or a program in a `bin` folder of the checkout such as `.venv/bin/pytest`. It may name folders of the checkout, one settings file with `-c`, and options for output, coverage and parallel runs; the last two are not passed on, and the report says so. Every other form is refused, also `uv run pytest`, `poetry run pytest`, a variable in front, and options that choose tests such as `-k` and `-m`. The Python that the command names needs pytest; the check does not install it. For each listed file the project's own call runs as it is written, and a small plugin keeps only the tests of that file. So pytest itself decides about its settings, each `conftest.py` and which tests it collects. A file from which the call collects no test (`--ignore`, `--deselect`, `testpaths`, `collect_ignore`) gives no PASSED; when the settings leave out only some of its tests, the report names them. The call still loads every test file of its folders: one that cannot be loaded, or two with the same name (add an `__init__.py`, or set `--import-mode=importlib`), stop it as they stop the project's own command. Every other listed Python file runs too when the call collects a test function from it; when pytest cannot say it, a file whose name can be a test, such as `tests.py`, `run_tests.py` or `login_spec.py`, stops the check, and a file of any other name does not. Patterns, folders and names without an ending are read as in the local run of `/gaia-review-qa`, which has the whole rule; only a pattern of test names, such as `test_*.py`, `*_test.go` or `*.test.ts`, is refused here in every story, and one for other program files, such as `app/*.py` or `web/src/*.ts`, is only named. Patterns for type declarations (`*.d.ts`) are passed over. Only test functions count as executed (`unittest` included), not the items that doctest or a linter makes; when such an item of the file fails, the check fails. When pytest does not load the plugin, or the plugin writes no whole result, there is no PASSED. A skipped test counts as skipped on purpose only when a mark without a condition stands right above it or its class, with at most a comment behind it; every other skip gives no PASSED. The marks are read from the text of the file, so a line inside a longer text that looks like such a mark is taken for one. A listed Go, Python, TypeScript or JavaScript test below a folder named `fixtures`, `fixture` or `testdata` belongs to the fixture: it is not run, and the report names it. One listed test without a usable runner stops the whole check before anything runs, with the file, the reason and the way out.
 - The evidence and the report are written to `--out-dir` (default: the project's review state directory for this story), named per story and per commit. Both carry the full commit; in the evidence it is `head_sha`.
 - `--run-id` and `--round` name the review round in the report. Reports of earlier rounds are kept: from round 2 on the report name ends in `-passN`. The evidence file keeps one name per commit and holds the latest run. Every report names the time of its run, so checking the same commit again gives a new report that `record-round-report` accepts; a copy of an earlier round's report is still refused.
 
@@ -116,9 +117,56 @@ ${CLAUDE_PLUGIN_ROOT}/skills/gaia-test-automate/scripts/subcmd-check-merged.sh {
 | 0 | Every executed listed test passed | The evidence can back a PASSED |
 | 1 | Refused before anything ran | Nothing to record |
 | 2 | At least one listed test failed | FAILED can be recorded with the report |
-| 3 | No test file listed, no test executed (skipped tests do not count), or the run changed the checkout | No PASSED is possible; the report gives the reason |
+| 3 | No test file listed, no test executed (skipped tests do not count), the time limit reached, or the run changed the checkout | No PASSED is possible; the report gives the reason |
 
 When a run changes the checkout, the report lists the changes. Nothing is deleted or restored.
+
+**Any commit of the story.** The check works on a clean checkout of any commit of the story, before its merge as well as after it. For a commit that is not merged yet, make the checkout with `git worktree add --detach <dir> <sha>`; `commit-checkout` makes one only for merged commits. The evidence backs the rows of exactly the commit it names, and a squash merge makes a new commit, so run the check again there. TypeScript and JavaScript tests need the packages of the checked commit, installed in that checkout in a folder that git ignores.
+
+**Existing tests are enough.** A story whose criteria are covered by tests that exist already needs no new test. Its File List names each of them on a line of its own, with the path in backquotes and a note behind it, for example `tests/add.bats` followed by (run, not changed). Without the backquotes the line is not recognised as a test. The file is run and counted like any other. The same line names a test that another story added later: check the story at a commit that holds the file, such as the merge commit of that other story. At a commit without the file the check is refused, names the file and runs nothing.
+
+**Which test commands are followed.** For vitest, jest and Go tests the check reads the project's test command as a whole: `test_cmd` of the stack that owns the file, or the default of its language, else the first `test_execution` tier that names the runner. When a stack has a command and the check cannot follow it, or it does not run the runner of the file, the file is refused: no tier takes its place. The config also needs a `test_execution` tier for the place the check runs in, also when a stack names the test command: `placement: local` is enough, a tier without a command is allowed. The config is read with `yq`, in every form YAML allows. When it is not valid YAML, holds a key twice, holds a second document or merges settings with `<<`, or when a stack has no name, no language or no list of paths, every vitest, jest and Go test is refused, and the message names the config and the stack: any stack that cannot be read could own the file. The same goes for a `project_path` that is not a text, and for an entry of `paths` that can never match a file, because it ends with `/` or starts with `./` (only `./**` matches): write `web/**`. A folder name without `/**` holds no file below it; when a listed test lies there, a note in the report names the entry. A tier whose command is a block of text (`|` or `>`) is refused. A tier or a stack that names no runner of the listed tests is passed over, and a note in the report names it; when `make test` there runs the tests in its own way, the result says nothing about that. A file that no stack owns is named in a note too, because a tier decides its command then. The paths of a stack may be written from the top of the repository, from the code tree, or with the last folder of `project_path` in front. When these ways lead to more than one stack for a file, such as `web/**` for one stack beside `**` for another, the file is refused and the message names the stacks: write every way in the paths of the stack that owns the file, for example `web/**` and `app/web/**`. It follows only the forms below, joined by `&&`; every other command is refused before anything runs. The message names the setting and at most the name of a variable, never the value or another part of the command. Way out: set `test_cmd` of the stack to a simpler command, or record verdict=UNVERIFIED.
+
+- Characters: letters, digits, blanks, `_ . / @ : = , + -` and `&&`; quotes only around one word.
+- `cd <folder>`, a folder of the checkout.
+- `vitest` or `jest`, also behind `npx`, `pnpm exec`, `yarn` or `bunx` (with `-y`, `--yes` or `--no-install`), with `--config` and the harmless options listed below. A file filter is accepted only when it surely selects the listed file: the file itself or a folder above it, as seen from the start folder. `vitest bench`, `list`, `related`, `init` and `typecheck` are refused.
+- `go test`. Its build tags are used; options that can change a result, such as `-race` or `-short`, are not passed on, and a note in the report names them. Its packages must hold the listed file and be written as folders, such as `./...` or `./api`; without a package go tests only the folder it starts in. A start folder with its own `go.mod` reaches another module only by a `go.work`, and `/...` is refused when the `go.mod` tells go to ignore folders. When the packages of a stack leave the file out, no tier takes its place. Import paths, `-C` and words behind the packages are refused. A command that go itself cannot run from its start folder, such as `go test ./...` above the module folder, is followed: the file runs from its own module folder, and a note in the report says so and shows the repair, `cd api && go test ./...`.
+- `npm`, `pnpm`, `yarn` or `bun` with `run <script>` (`npm test`, `pnpm test` and `yarn <script>` too), arguments behind `--`. The script is read by the same rule, from the `package.json` of the folder the command is in; at most 8 scripts in a chain. A script, and a call behind `npx` and the like, is refused when a `.npmrc` in that folder or above it in the checkout sets `node-options`, `script-shell`, `workspaces` or `workspace`, holds a key with an escape or a variable, or cannot be read. For `pnpm` the same goes for `nodeOptions` and `scriptShell` in a `pnpm-workspace.yaml`.
+- `CI=true`, `CI=1` and `NODE_ENV=test` in front of a call of vitest, jest or a script. Every other variable is refused, for `go test` every variable: set it in the config file or in the test (Go: `t.Setenv` or `TestMain`).
+- `bats`, and plain preparing steps such as `npm ci`, `npx tsc` or `go vet`. Refused beside a test call: what could itself run the test (`make`, `turbo`, `nx`, a script file and the like), what changes the shell (`export`, `source`, `env`, `bash` and the like), and what can change the files that are tested (`cp`, `mv`, `ln`, `rm`, `tee`, `touch`, `patch`, `git`).
+
+**Workspace with several packages.** A test command such as `pnpm test` at the top that starts a script file cannot be followed. One stack for each language is enough: its `test_cmd` joins the folders of the packages with `&&`. A stack for each package works too. This is the shortest config; the folder of every listed test stands in the `paths` of a stack:
+
+```yaml
+test_execution:
+  tier_1:
+    placement: local
+stacks:
+  - name: web
+    language: typescript
+    paths: ["apps/**", "packages/**"]
+    test_cmd: "cd apps/shop && pnpm run test && cd ../admin && pnpm run test && cd ../../packages/ui && pnpm run test"
+  - name: services
+    language: go
+    paths: ["services/orders/**", "services/mail/**"]
+    test_cmd: "cd services/orders && go test ./... && cd ../mail && go test ./..."
+```
+
+**Preparing steps are not run.** The check runs only the listed tests. Other steps of the test command, also `pre<script>` and `post<script>`, are named in a note of the report; when a test needs what they prepare, run them first in the checkout. The variables that npm sets itself (`npm_package_...`) are not set either, so a test that reads them can fail here.
+
+**Folder and settings of vitest and jest.** Each file runs from the folder the command starts in: the top of the checkout, or the folder reached with `cd`. The runner finds its config from there by itself. Refused: a start folder that does not hold the file, two calls for the file with different settings, and a config of the runner in a folder between start and test (a config file, with `vite.config` for vitest only, or the key `jest` in `package.json`), unless the config that applies lists `projects` or a `workspace`; the message names both files. `--config` and `-c` are passed on. These options are ignored, because they change neither the tests nor their settings: reporters and output (`--reporter`, `--reporters`, `--outputFile`, `--json`, `--silent`, `--verbose`, `--color`, `--hideSkippedTests`, `--logHeapUsage`), coverage (`--coverage` and everything that starts with it, `--collectCoverage`), watching, CI and cache (`--run`, `--watch`, `-w`, `--watchAll`, `--ci`, `--cache`, `--cacheDirectory`), how many files run at once (`--runInBand`, `-i`, `--maxWorkers`, `--minWorkers`, `--fileParallelism`), and `--bail`, `-b`, `--passWithNoTests`, `--forceExit` and `--detectOpenHandles`; forms with `--no-` for color, coverage, watch, cache and file parallelism too. Every other option, such as `--root`, `--dir`, `--project`, `--mode` or `--environment`, is refused: put the setting into a config file.
+
+**Files of an unknown kind.** A program file without a known runner is refused by name when it is clearly a test: its name ends in `_test`, `_spec`, `.test`, `.spec`, `.e2e`, `.e2e-spec` or `.cy` before the file ending (for TypeScript and JavaScript also in `-test`, `-tests`, `_tests`, `.tests` or the same with `spec`, or its text defines tests, in any folder; for Java, Kotlin, C#, Swift and the like also in `Test`, `Tests`, `TestCase`, `IT` or `Spec`), or it lies in a test folder (`tests`, `test`, `__tests__`, `spec`, `specs`, `e2e`) and its name starts with `test_` or `test-` or its text defines tests; a shell file (`.sh`, `.bash`) there counts as a helper instead. One such file stops the check also when all other listed tests are `.bats` files. Other program files in a test folder (Python files only when their text defines tests), Python files such as `tests.py` or `login_spec.py` in which pytest finds no test, and `.t` files are not run, and a note in the report names them. So it does with a folder that holds tests the list does not name, and with a pattern in a remark: list every test file with its path, written from the top of the repository. Data files, type declarations, fixtures, mocks and helpers are passed over.
+
+**Proof per file.** When a test of another runner than bats is listed, evidence and report say for every listed file whether it was part of the run, and how many of its tests were executed and skipped. A file that was not part of the run, or of which no test was executed, stops a PASSED, and the result names it with the reason. Skipped tests do not count as executed; the report lists them.
+
+**Go tests.** A listed `_test.go` file runs with the real `go test` from the folder of the nearest `go.mod` above it. It gets exactly the build tags of the project's `go test` command when go compiles the file with them, else those of the first tier that fits (when that tier steps in for the command of a stack, a note in the report names it); a command whose tags leave the file out is refused, and when no command sets tags, the check takes the fewest its build line needs. Every file has its own run, which selects only the tests, fuzz tests (their seeds) and examples of that file; a `TestMain` of the package runs too. Benchmarks and examples without an output comment do not run and do not count. Results are taken from the test names go reports, so a package that is only reported as ok proves nothing. A listed file without a test, such as a file of helpers, counts as part of the run when it was compiled into the run of another listed file. Refused by name before anything runs: a file without a `go.mod` above it, or one whose build line or file name does not fit this host. A `go.work` of the checkout and vendored packages are used. Nothing is downloaded, and `GOFLAGS` of the user is not used: when a module is missing the check refuses, and `go mod download` in the module folder is the way out. When the tests of one file print more than 100 MB, the output is not read and the result is no PASSED and names this reason.
+
+**Skipped tests.** For vitest and jest a skip is intended when it is written into the file (`.skip`, `.todo`, `xit`, `xtest` or `xdescribe` at the start of a line); any other skip came from the run and stops a PASSED. When a file with skipped tests also holds `skipIf`, `runIf`, the option `skip:`, a `skip()` call inside a test or a condition that picks `it.skip`, its skips stop a PASSED even beside a written `.skip`, because the report does not say which test was skipped for which reason. Tests that are left out because the file holds `.only`, `only:`, `fit` or `fdescribe` stop it as well, and the message says so. For Go a skip is intended when it is the first statement of its test function (`t.Skip`, `t.Skipf` or `t.SkipNow`, without a condition); the report lists it with its text. Every other Go skip came from the run and stops a PASSED, whatever its text says: behind a condition, in a subtest or in a helper function. The message shows the test and the text of the skip, for vitest and jest also the word that stopped it. Way out: start the container or service the test needs and run the check again, put the conditional tests of a vitest or jest file into their own file, or record verdict=UNVERIFIED.
+
+**Time limit of the check.** The limit is `timeout_seconds` of the first `test_execution` tier whose command names the runner, for all listed files of that runner together. A Go file with a build tag takes the first tier whose go command sets that tag; files of different tiers do not share their time. `go test` gets the same limit and a few seconds more, so that its own limit of 10 minutes does not end a longer run. When no tier names it, the first local tier counts; when no value is set, it is 300 seconds. For long tests, or tests that start a container, raise `timeout_seconds` in that tier with `/gaia-config-test`. The check never raises the limit and never repeats a run. At the limit it ends the run with all its child processes, and the result is no PASSED: the message names the limit, the setting and the files that had not finished. When the time of a story with only `.bats` files is used up between two files, the files that were never started are named and the result is no PASSED either. A container that a test started belongs to the container service and can go on running: stop it by hand.
+
+**Tried with real programs.** The check was run with vitest 2.1.9 and 3.2.6 and with go 1.27. For jest it was tested only with a stand-in that writes the same report format, not with the real program.
 
 **Recording the verdict.** The sub-command never writes the Review Gate row. After reading the report, record it from the same checkout. Set `STORY_WORKTREE_PATH` to the `--code-tree` directory, `PROJECT_ROOT` to the project root that holds the story, and the two paths to the ones the sub-command printed:
 
@@ -133,6 +181,36 @@ PROJECT_ROOT="${PROJECT_ROOT:?PROJECT_ROOT must be set to the project root}" ${C
 
 **Commit rule for a Test Automation PASSED.** `review-gate.sh` records it only when the evidence's `head_sha` is the full commit the row is bound to and a required suite executed at least one test. Evidence for another commit, evidence naming no commit, and any evidence on a host without `jq` are refused, and the row is left unchanged. FAILED and the other gates keep their own rules. This evidence also backs the Test Review row: a PASSED Test Review uses the Test Automation evidence of the same commit, so record this row first and pass the same file to the Test Review gate write. Approving a plan is not a PASSED: it only approves the plan. `--report-missing-reason` records UNVERIFIED, never PASSED. The only bypass is `REVIEW_GATE_PROOF_OF_EXECUTION=off`, which turns off every proof check and exists for test fixtures.
 
+**Per-file execution check.** A PASSED is also refused when a `.bats` file of the story's File List has no executed test in the evidence. Skipped tests are not counted as passed. A listed file that is not found is refused as well, unless its deletion is proven by the history of the reviewed commit; see the per-file execution check in `/gaia-review-qa`. Evidence from an older version without per-file entries or `code_tree` must be captured again. A file that only runs on macOS can be covered by a valid macOS CI record; see the recording instructions in `/gaia-review-qa` (the `--kind ci-bats-file` section of `record-ac-evidence.sh`).
+
+### `--check-worktree` sub-command
+
+```
+usage: /gaia-test-automate {story_key} --check-worktree [--run-id <id>] [--round <N>] --worktree <dir>
+```
+
+Use it when the project reviews before push (`dev_story.review_before_merge: true`) and the story is not merged yet. It runs the same check as `--check-merged` in a separate clean copy of the story worktree's last commit. A project on the default review order is refused, and its story worktrees keep the read-only review.
+
+```bash
+_wt="<dir>"
+_sha="$(git -C "${_wt:?the story worktree is required}" rev-parse --verify HEAD^{commit})" || exit 1
+${CLAUDE_PLUGIN_ROOT}/skills/gaia-dev-story/scripts/review-order.sh commit-checkout \
+  --story-key {story_key} --commit "$_sha" --from-worktree "$_wt" -- \
+  ${CLAUDE_PLUGIN_ROOT}/skills/gaia-test-automate/scripts/subcmd-check-merged.sh {story_key} \
+    --commit "$_sha" --from-worktree "$_wt" --run-id "{run_id}" --round "{round}" --code-tree
+```
+
+`review-order.sh` adds the path of the copy as the last argument, so `--code-tree` must stay last. Leave out `--run-id` and `--round` when no review round is open. Set `PROJECT_ROOT` to the project root that holds the story.
+
+- **Refused before anything runs (exit 1):** the project uses the default review order, the directory is not a linked worktree on a branch of the story, `--commit` is not its last commit, or it has files that are not committed (untracked files included; the message names them). Nothing is written.
+- **Why a copy:** a test that passes only because of an ignored local file fails there, and an edit made in the worktree during the run has no effect.
+- **The copy** sits next to the story worktree while the check runs. The script that made it removes it, and only it, after a pass, a failure or an interrupt. Only a kill that cannot be caught leaves it behind; exit 4 means it could not be removed and names the path. Never remove other checkouts by hand here.
+- **Exit codes** are those of `--check-merged`, plus 4 (above), 2 also for a usage error of `review-order.sh` (its message says so and no report is printed), and 128 plus the signal number after an interrupt. After an interrupt or exit 4, record no PASSED.
+- **The commit rule:** the evidence names the worktree's last commit in `head_sha` and keeps the `-check-merged-evidence.json` name. It backs a PASSED for that commit only; `review-gate.sh` refuses it for a later commit and for the squash-merge commit, naming both commits.
+- **Limit:** the gate compares commits and does not look at files, so an uncommitted change made after the check started is not detected. The verdict still holds for the commit it names.
+
+Record the verdict as for `--check-merged`, with `STORY_WORKTREE_PATH` set to the story worktree (the copy is gone by then).
+
 ## Action Skill — Trigger Model
 
 `/gaia-test-automate` is an **action skill**, not a review skill. Its action flows (the Approval Gate and execution phase of the default flow, `--scaffold`, `--add-scenario`, `--mutation`) are **excluded from the `/gaia-run-all-reviews` sequence** and are only triggered by:
@@ -141,7 +219,7 @@ PROJECT_ROOT="${PROJECT_ROOT:?PROJECT_ROOT must be set to the project root}" ${C
 2. **`/gaia-review-qa` gap findings** — when the QA review surfaces uncovered ACs in `qa-test-cases-{story_key}.json`, the orchestrator MAY invoke `/gaia-test-automate` to fill the gap.
 3. **`/gaia-review-test` failure findings** — when the Test Review fails on missing automation coverage for a P0 AC, the orchestrator MAY invoke `/gaia-test-automate` to land the missing automation.
 
-`/gaia-run-all-reviews` runs this skill as its Test Automation slot only through a review-only entry point: `--check-merged` for a merged-commit checkout, or the read-only review (Review Phases 1–7, no Approval Gate, no execution phase) for a story worktree. It never runs an action flow, which would mutate the codebase mid-review.
+`/gaia-run-all-reviews` runs this skill as its Test Automation slot only through a review-only entry point: `--check-merged` for a merged-commit checkout, `--check-worktree` for a story worktree when the project reviews before push, or the read-only review (Review Phases 1–7, no Approval Gate, no execution phase) for a story worktree in the default order. It never runs an action flow, which would mutate the codebase mid-review.
 
 ### Two-phase action-skill nature
 
@@ -154,6 +232,42 @@ The skill executes in two phases under distinct personas resolved via `${CLAUDE_
 
 Planning lives inside the seven Review Phases (fork-isolated analysis, read-only). Implementation runs in main context with full Write / Edit / Bash via `phase2-execute.sh`.
 
+**Running Phase 2.** Write the Test Automation report first, then pass every argument below:
+
+```bash
+${CLAUDE_PLUGIN_ROOT}/skills/gaia-test-automate/scripts/phase2-execute.sh \
+  --story "{story_key}" --plan "{plan_path}" --ledger "{ledger_path}" \
+  --test-env "{test_environment_path}" --project-root "{project_root}" \
+  --report "{report_path}" --commit "{commit_sha}" --repo "{repo_path}"
+```
+
+Add `--scaffold` for scaffold mode. Three arguments are required to record the Review Gate row, in both modes:
+
+- `--report` is the Test Automation report file. The row links to it.
+- `--commit` is the reviewed commit. It must be the current HEAD of `--repo`, and the row stores it in full.
+- `--repo` is the code repository checkout. It can differ from `--project-root`, which is the directory that holds the story.
+
+Phase 2 checks these three when it writes the row, after the tests have run. If a listed test file already exists, it needs `--commit` and `--repo` before it writes anything, and stops without them. If one is missing, or `review-gate.sh` refuses the row, Phase 2 prints the reason, exits non-zero and leaves the row unchanged. The test files, the evidence and the updated plan are kept. A plan with no tests, or a run where every test is skipped, is always refused a PASSED.
+
+**The two lists of the plan.** `analyzed_sources` and `proposed_tests` may be written on one line, over several lines or as a block list, with comments and any quotes. Phase 2 reads every entry or stops with `plan_unreadable`, names the place and the reason, and writes nothing. The whole frontmatter must be plain YAML: one document, without aliases, merge keys (`<<`), written tags (`!name`, `!!null`) and keys that are empty, a list or a map. A list, or a key in one of its entries, must not be there twice. The file begins with the `---` line, and every line up to the end of the frontmatter ends with a line feed or a Windows line end: another line break character (a carriage return alone, U+0085, U+2028, U+2029), a byte order mark, any character that YAML does not allow (control characters, also DEL and U+0080 to U+009F) or a byte that is no valid UTF-8 stops the run with the number of the line, because not every reader sees the same plan then. A tab in a key name or right beside it stops the run too; in a value or after the colon it is fine. Text in any language is fine. A stray visible character, such as an `x` before an entry, is valid YAML and changes the plan, so read the lists before you approve. Phase 2 also stops when a value is not a list, when an entry lacks `path`, `sha256` or `test_file`, when one of these is not a text (put a hash of digits in quotes), and for control characters in a path. An empty or missing list is allowed. It needs `yq` (version 4) and `jq`.
+
+**Which tests can back a PASSED.** Only tests that are part of the reviewed commit. What Phase 2 does with a file the plan lists:
+
+| Listed test file | Phase 2 | Can back a PASSED |
+|---|---|---|
+| Does not exist | Writes it and runs it | No |
+| In the `--commit` commit with the same content, with the `Generated by phase2-execute.sh` line | Leaves it alone and runs it | No |
+| In the `--commit` commit with the same content, without that line | Leaves it alone and runs it | Yes |
+| Exists, but is missing from that commit or differs from it | Stops, changes nothing | No |
+
+Phase 2 can only run `.bats` files. With any other type in the plan, the row stays UNVERIFIED. A listed path with a `..` segment is refused before anything is written.
+
+Every listed file must also have a test result in the evidence. A file that did not run, or that holds no test, cannot back a PASSED.
+
+One file that cannot back a PASSED is enough: Phase 2 names each such file, exits non-zero and leaves the row unchanged. The evidence it leaves behind records the refusal in `refused` and as a failed required check, so `review-gate.sh` refuses it too. Do not edit it or pass it to `review-gate.sh` yourself; fix the cause and run Phase 2 again. To get from a generated test to a PASSED, turn it into a test that calls the story's code, remove the `Generated by` line, commit it, and run Phase 2 again for the new commit.
+
+Phase 2 does not judge what a committed test checks. A committed test that proves nothing still counts, so review it before you commit it.
+
 ### `--scaffold` flag
 
 When invoked with `--scaffold`, Phase 2 produces SCAFFOLD-ONLY output (intentional placeholder skeletons for downstream developers to flesh out). Behavior differences vs. default mode:
@@ -162,7 +276,7 @@ When invoked with `--scaffold`, Phase 2 produces SCAFFOLD-ONLY output (intention
 - The mandatory `placeholder-test-detector.sh` Phase 2 gate (Step 3b) is **skipped** — scaffolds are expected to contain placeholders.
 - The Review Gate Test Automation row stays **UNVERIFIED** — scaffolds NEVER flip the gate to PASSED.
 
-Default mode (no `--scaffold`) generates implementation-aware tests (real imports + real assertions referencing the story's File List), runs the placeholder detector as a mandatory post-generation gate, and flips the Review Gate to PASSED only when all generated tests are clean and execute green.
+Default mode (no `--scaffold`) generates implementation-aware tests (real imports + real assertions referencing the story's File List), runs the placeholder detector as a mandatory post-generation gate, and asks for a PASSED only when all listed tests are clean and execute green. Tests generated in the same run never back that PASSED; see "Which tests can back a PASSED" above.
 
 ### Placeholder gate
 
@@ -512,13 +626,11 @@ Phase 6 is the **persistence layer**. The fork CANNOT write — persistence is p
 **Parent write — review report, single-source path resolver.** The basename is the locked form `test-automate-review-{story_key}.md` (no slug, no date suffix; a `-passN` round suffix from round 2 on). Resolve the directory via the shared helper:
 
 ```bash
-# Number of the review round this report belongs to; exit 1 means that no round
-# is recorded yet (round 1). Any other failure must not reuse an earlier name.
-_round_info="$(${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh round-info --story {story_key})" \
-  || [ $? -eq 1 ] \
-  || { echo "cannot read the review round of {story_key} — refusing to write the report" >&2; exit 1; }
-ROUND="$(awk '$1 == "round_ordinal" { print $2 }' <<<"$_round_info")"
-REPORT_PATH="$(${CLAUDE_PLUGIN_ROOT}/scripts/resolve-review-report-path.sh --key {story_key} --type test-automate-review --round "${ROUND:-1}")"
+# Number of the review round this report belongs to: 1 when no round is recorded
+# yet. On any error, stop: the name of an earlier report must not be reused.
+ROUND="$(${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh round-info --story {story_key} --field round_ordinal --report-type test-automate-review)" \
+  || { echo "cannot tell the review round of {story_key} — refusing to write the report" >&2; exit 1; }
+REPORT_PATH="$(${CLAUDE_PLUGIN_ROOT}/scripts/resolve-review-report-path.sh --key {story_key} --type test-automate-review --round "$ROUND")" || exit 1
 ```
 
 Returns the per-story `…/epic-{slug}/{story_key}-{slug}/reviews/test-automate-review-{story_key}.md` (`reviews/` created) when the story is in the new layout, else the legacy flat `.gaia/artifacts/implementation-artifacts/test-automate-review-{story_key}.md`. Written REGARDLESS of approval outcome.

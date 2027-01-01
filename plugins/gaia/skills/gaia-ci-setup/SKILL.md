@@ -1,7 +1,7 @@
 ---
 name: gaia-config-ci
-description: Scaffold or regenerate a CI pipeline with quality checks. Use when "setup CI pipeline" or /gaia-config-ci (formerly /gaia-ci-setup); pass --regenerate to refresh generated workflows with the backup-before-overwrite UX and *.user-steps.yml include pattern; pass --project-slice <service> to project a minimal per-service config slice into a multi-repo / per-service service repo.
-argument-hint: "[--preset solo|small-team|standard|enterprise|custom] [--regenerate] [--project-slice <owner/repo|stack> [--out <path>]]"
+description: Scaffold or regenerate a CI pipeline with quality checks, or audit hand-maintained workflows with --docs-only. Use when "setup CI pipeline" or /gaia-config-ci (formerly /gaia-ci-setup); pass --regenerate to refresh generated workflows; pass --project-slice <service> to project a per-service config slice; pass --docs-only to write only ci-setup.md from existing workflows.
+argument-hint: "[--preset solo|small-team|standard|enterprise|custom] [--regenerate] [--project-slice <owner/repo|stack> [--out <path>]] [--docs-only [--repo-root <path>] [--required-checks <branch>=<source>] [--required-checks-stdin] [--required-workflow <branch>=<path>] [--other-app-check <branch>=<name>]]"
 allowed-tools: [Read, Grep, Glob, Bash, Write, Edit]
 deprecated_aliases: [gaia-ci-setup]
 deprecated_since: sprint-37
@@ -32,6 +32,8 @@ This skill is the native Claude Code conversion of the legacy `_gaia/testing/wor
 - Pipeline configuration MUST include quality gate checks: lint, unit, test at minimum.
 - Sprint-status.yaml is NEVER written by this skill (Sprint-Status Write Safety rule).
 - `--project-slice <service>` runs the per-service projection mode (below) and is mutually exclusive with the scaffold/`--regenerate` flow — when present, skip Steps 1-9 entirely and run only the projection.
+- `--docs-only` with `--regenerate` or `--project-slice` is refused with a message naming the conflict.
+- `--docs-only` runs the documentation-only mode (below) — it replaces Steps 1-9 entirely with a read-only audit of existing workflow files.
 
 ## Per-Service Config Projection (`--project-slice`)
 
@@ -59,6 +61,202 @@ When the invocation contains `--project-slice <service>`:
 **Mapping prerequisite:** each stack that lives in its own repo SHOULD declare `stacks[].repository: owner/repo` in the central config (added to the schema for this purpose). Stacks without a `repository` are assumed to live in the same repo as the central config (the single-repo default), and can still be sliced by `name`.
 
 This mode does NOT scaffold or regenerate workflows — it only emits the config slice. Generate/refresh the service repo's actual workflows by running the normal `/gaia-config-ci` scaffold inside that service repo against its projected slice.
+
+## Documentation-Only Mode (`--docs-only`)
+
+For projects whose CI workflows are maintained by hand, `--docs-only` writes only the `.gaia/artifacts/test-artifacts/ci-setup.md` document from the existing workflow files. It replaces Steps 1-9 entirely: no pipeline generation, no LLM workflow authoring, no promotion-chain write, no user-steps scaffold.
+
+### How to invoke
+
+Resolve the config and project paths, then run the generator directly:
+
+```bash
+config="$("${CLAUDE_PLUGIN_ROOT}/scripts/resolve-config.sh" project_config_path 2>/dev/null || true)"
+[ -n "$config" ] && [ -f "$config" ] || config=""
+"${CLAUDE_PLUGIN_ROOT}/skills/gaia-ci-setup/scripts/generate-pipeline.sh" \
+  --docs-only \
+  --project-root "${PROJECT_ROOT}" \
+  --repo-root "${PROJECT_PATH:-$PROJECT_ROOT}" \
+  ${config:+--config "$config"}
+```
+
+When the checkout is a subdirectory of a non-git project root, `--project-root` is the project root (where `.gaia/` lives) and `--repo-root` is the checkout (where `.github/workflows/` lives). Both default to `--project-root` when not given separately.
+
+### What it does
+
+1. Reads every `.yml` / `.yaml` file in `<repo-root>/.github/workflows/` using yq (mikefarah v4) and jq, also those whose name starts with a dot: GitHub runs them too.
+   - What is not read is named with the reason under "Workflow files not read": a link, an extension with capital letters such as `.YML`, a file without read permission or that is not a regular file, and a file that is not valid YAML. Whether GitHub runs the first two is not known. Such a file counts as unknown: a required check without a matching job may be in it. When `.github` or `.github/workflows` itself is a link, every file in it counts as a link.
+   - A folder with such a name is named there too, but it changes no status.
+2. Extracts job names, check names (with static matrix expansion), triggers, runners, timeouts, secret references (by name only), and environment declarations.
+3. Classifies each job as blocking, non-blocking, or unknown per branch based on the required-checks input.
+   - Blocking is written only when a required check has exactly a name that the job reports, in a workflow that can run for a pull request to that branch.
+   - Non-blocking is written only when none of the names the job can report for such a pull request is required, and all of them are known. A job in a workflow that never runs for a pull request to that branch is non-blocking.
+   - Everything else is unknown. The Check Name cell says why the names are not certain, and the status names a required check that may belong to the job: `unknown (main, could be: deploy docs)`.
+   - Whether a workflow runs for a pull request to a branch is read from its triggers. When that is not certain and the job has a required name, the status is unknown: `unknown (main, could be: test, depends on the trigger)`.
+     - `pull_request` and `pull_request_target` run when their branch filter fits the branch. With only the type `closed` they do not count.
+     - `pull_request_review` runs for every branch.
+     - `push` counts when it runs for every branch, or for every branch except named ones, because it then runs for the branch the pull request comes from. A push only to the target branch itself does not count. A push to other chosen branches or for tags is not certain: a tag can be on the last commit of the pull request.
+     - `merge_group`, `deployment`, `deployment_status` and events the skill does not know are not certain.
+     - All other events, such as `schedule`, `workflow_dispatch` and `release`, do not count: GitHub does not evaluate their checks for a pull request.
+     - A path filter does not change the answer. When it leaves out a workflow with a required check, the pull request waits for that check.
+     - Branch patterns with `*`, `**`, `?`, `+` and lists such as `[0-9]` are read as GitHub documents them. Other forms, such as `**/`, are not certain.
+     - A called workflow runs when the workflow that calls it runs.
+     - An `if` of a job is not read. A job that its `if` skips counts as passed.
+   - Names count as known only in these forms; any other form is unknown:
+     - the job id, or a plain-text `name` of at most 100 characters
+     - a matrix with fixed texts, plain numbers, booleans or empty values, also with fixed `include` and `exclude`; GitHub joins the values in the written order and leaves empty ones out
+     - a `name` whose only expressions are `matrix.<key>` or `matrix['<key>']` of such a matrix
+     - a job that calls `./.github/workflows/<file>` when that file was read, up to four calls in a row
+   - A skipped job can report its name without the values, or with the expression as written. A required check with such a name, or one that differs only in case or spaces, makes the status unknown.
+   - A job that calls a reusable workflow of this repository reports one check per job of that workflow (`<job> / <inner job>`), and is compared with those names. When the called workflow cannot be read, such as one in another repository, the status is unknown. Jobs in a workflow started by `workflow_call` are matched under the name of the calling job; they are unknown too when a workflow that cannot be read may call them.
+   - A required check that no job reports for a pull request to the branch is listed as "no matching job" only when all names of these jobs are known. One job with uncertain names makes these entries unknown. So does a workflow that a rule requires for the branch: it runs without its own filters, or lies in another repository, and may report the check.
+   - A workflow that a rule requires as a whole is listed under "Required workflows". Its jobs are not required checks. A workflow file of this repository with the same path is unknown, because the rule may mean a file in another repository.
+   - A required check that must come from another app than GitHub Actions is listed as such and not compared with jobs.
+4. Writes a single ci-setup.md that passes the existing finalize.sh checklist.
+
+### Outputs
+
+- `.gaia/artifacts/test-artifacts/ci-setup.md` -- the documentation-only audit document.
+- Nothing else. No workflow files, no engine scripts, no config changes.
+
+### Required checks -- how to supply them
+
+- `--required-checks staging=/path/to/names.txt` -- one check name per line.
+- `--required-checks staging=none` -- explicitly no required checks on that branch.
+- `--required-checks staging=unknown` -- explicitly mark checks as unknown (the status is not "none"; the skill cannot determine which checks exist).
+- `--required-checks staging=-` -- read names from stdin (one branch only).
+- `--required-workflow main=.github/workflows/scan.yml@42` -- a workflow that a rule requires as a whole; `@42` is the id of its repository and may be left out. Repeatable.
+- `--other-app-check main=license` -- a required check that must come from another app than GitHub Actions. Repeatable.
+- `--required-checks-stdin` -- read `<branch><TAB><name>` lines from stdin (multi-branch). A line with an empty or unusable name makes the named branch unknown. A non-blank line without a TAB, or without a branch in front of it, is refused (exit 2).
+
+`--required-checks` is repeatable (one per branch). A branch must not appear in both `--required-checks` and `--required-checks-stdin`. Missing, unreadable, or empty input is NOT "none": the status is unknown for that branch with a warning on stderr. So is a list with a line that is not a check name: one with a TAB or another control character, or text that is not UTF-8. A file whose whole text is a JSON array or object is no list of names either. A byte order mark at the start is ignored.
+
+### Reading required checks from GitHub (read-only)
+
+The skill reads required checks via two GitHub API GET requests per branch. The script below reads both endpoints for each promotion-chain branch, determines the correct source (known names, explicit none, or unknown), and builds the `--required-checks` arguments. Bash 3.2 safe, no temp files.
+
+```bash
+# -- gh-required-checks-block --
+config="$("${CLAUDE_PLUGIN_ROOT}/scripts/resolve-config.sh" project_config_path 2>/dev/null || true)"
+[ -n "$config" ] && [ -f "$config" ] || config=""
+_repo_root="${PROJECT_PATH:-$PROJECT_ROOT}"
+branches=""
+if [ -n "$config" ] && [ -f "$config" ]; then
+  branches="$(yq -r '.ci_cd.promotion_chain[].branch' "$config" 2>/dev/null | grep -v '^null$' || true)"
+fi
+if [ -z "$branches" ]; then
+  printf 'ERROR: no promotion_chain branches in config; supply branches with --required-checks\n' >&2
+  exit 1
+fi
+
+rc_args=()
+stdin_lines=""
+_tab="$(printf '\t')"
+# One line per required check: its name, or "<TAB>app<TAB>name" when it has to
+# come from another app than GitHub Actions (15368).
+_app_line='def app_line($id):
+  if $id == null or $id == -1 or $id == 15368 then .context else "\tapp\t\(.context)" end; '
+# One branch per line, read from descriptor 3; gh keeps its own stdin.
+while IFS= read -r branch <&3; do
+  # Classic branch protection — stdout only; stderr probed on failure.
+  # Real gh prints the JSON error body to stdout even with --jq on failure,
+  # so _classic_out is discarded whenever _classic_rc is non-zero.
+  _classic_rc=0
+  _classic_out="$(cd "$_repo_root" && \
+    gh api "repos/{owner}/{repo}/branches/${branch}/protection/required_status_checks" \
+    --jq "$_app_line"'(.checks // [.contexts[] | {context: .}])[] | app_line(.app_id)' \
+    2>/dev/null)" || _classic_rc=$?
+  _classic_404=false
+  if [ "$_classic_rc" -ne 0 ]; then
+    _classic_out=""
+    _probe="$(cd "$_repo_root" && \
+      gh api "repos/{owner}/{repo}/branches/${branch}/protection/required_status_checks" \
+      2>&1 1>/dev/null)" || true
+    case "$_probe" in *"Branch not protected"*) _classic_404=true ;; esac
+  fi
+
+  # Rulesets — stdout only.
+  _rules_rc=0
+  _rules_out="$(cd "$_repo_root" && \
+    gh api "repos/{owner}/{repo}/rules/branches/${branch}" \
+    --paginate \
+    --jq "$_app_line"'.[] | .type as $type | .parameters | values |
+      ((.required_status_checks // [])[] | app_line(.integration_id)),
+      (select($type == "workflows") | .workflows[]? |
+       "\tworkflow\t\(.path)@\(.repository_id // "")")' 2>/dev/null)" || _rules_rc=$?
+
+  # Determine the branch source: known only when rulesets succeeded AND
+  # (classic succeeded OR gave the explicit "Branch not protected" 404).
+  if [ "$_rules_rc" -ne 0 ]; then
+    printf 'WARNING: branch %s: ruleset read failed (rc=%d); treating as unknown\n' \
+      "$branch" "$_rules_rc" >&2
+    rc_args+=("--required-checks" "${branch}=unknown")
+  elif [ "$_classic_rc" -ne 0 ] && [ "$_classic_404" = "false" ]; then
+    printf 'WARNING: branch %s: classic read failed (rc=%d); treating as unknown\n' \
+      "$branch" "$_classic_rc" >&2
+    rc_args+=("--required-checks" "${branch}=unknown")
+  else
+    # Both readable: union of names (classic may be empty on 404).
+    _all="$(printf '%s\n%s\n' "$_classic_out" "$_rules_out" | sort -u | grep -v '^$' || true)"
+    _names="$(printf '%s\n' "$_all" | grep -v "^${_tab}" | grep -v '^$' || true)"
+    # Workflows that a rule requires, and checks of other apps.
+    while IFS= read -r _n; do
+      case "$_n" in
+        "${_tab}workflow${_tab}"*) _n="${_n#"${_tab}workflow${_tab}"}"
+          rc_args+=("--required-workflow" "${branch}=${_n%@}") ;;
+        "${_tab}app${_tab}"*)
+          rc_args+=("--other-app-check" "${branch}=${_n#"${_tab}app${_tab}"}") ;;
+      esac
+    done <<EOF
+$_all
+EOF
+    if [ -z "$_names" ]; then
+      rc_args+=("--required-checks" "${branch}=none")
+    else
+      # Collect as stdin lines (<branch><TAB><name>) — no temp file.
+      while IFS= read -r _n; do
+        stdin_lines="${stdin_lines}${branch}	${_n}
+"
+      done <<EOF
+$_names
+EOF
+    fi
+  fi
+done 3<<EOF
+$branches
+EOF
+
+# One generator call; --required-checks-stdin only when there are lines.
+"${CLAUDE_PLUGIN_ROOT}/skills/gaia-ci-setup/scripts/generate-pipeline.sh" \
+  --docs-only \
+  --project-root "${PROJECT_ROOT}" \
+  --repo-root "$_repo_root" \
+  ${config:+--config "$config"} \
+  ${rc_args[@]+"${rc_args[@]}"} \
+  ${stdin_lines:+--required-checks-stdin} <<EOF
+${stdin_lines}
+EOF
+```
+
+An explicit "none" (no required checks for a branch) requires that the ruleset read succeeded AND that the classic read either succeeded or gave the explicit "Branch not protected" 404, and that neither names a check. Any other failure (network, auth, 403, 5xx, or the second endpoint not returning a clear empty result) means the skill passes `unknown` for that branch, and the document marks all jobs as unknown on that branch with a message to the operator.
+
+### Mutual exclusion
+
+`--docs-only` with `--regenerate` or `--project-slice` is refused with a message naming the conflict. The order of the options does not matter: when `--docs-only` stands anywhere in the call, the generator writes the document or nothing. An option without its value, an empty value, a value that starts with `-` and an option that is not listed here are refused (exit 2).
+
+The generator also stops without writing (exit 1) when `ci-setup.md` is a folder or a link, or when its folder leads into `.github/` or `.gaia/ci-scripts/`.
+
+### Existing ci-setup.md
+
+Ask the operator before replacing an existing document. Unknown values in the document may be replaced only from the operator or a named file. Do not hand-edit blocking/non-blocking statuses in the generated document -- re-run the generator with updated required-checks input instead.
+
+### LLM-checkable items in this mode
+
+The finalize.sh checklist includes two LLM-checkable items (LLM-01: "CI platform confirmed by user", LLM-02: "Gates are enforced"). In documentation-only mode, record what the workflows enforce rather than enforcing anything -- the document describes the pipeline that exists. The skill records the LLM-checkable verdicts based on what it can confirm from the workflow files.
+
+### Bookkeeping
+
+Ordinary skill bookkeeping under `.gaia/memory` still happens.
 
 ## Multi-Stack Workflow Generation
 
@@ -95,7 +293,7 @@ The CI config-resolution precedence is: `GAIA_CONFIG` → `.gaia/ci-config.yaml`
 
 ### Step 1 -- Detect CI Platform
 
-- Scan for existing CI config files in the project: `.github/workflows/`, `.gitlab-ci.yml`, `Jenkinsfile`, `.circleci/config.yml`.
+- Scan for existing CI config files in the project: `.github/workflows/` (also files whose name starts with a dot), `.gitlab-ci.yml`, `Jenkinsfile`, `.circleci/config.yml`.
 - If existing config found: warn the user and present options -- merge with existing, overwrite, or abort (AC-EC1).
 - If no config found: note that no existing CI platform was detected.
 - Ask which CI platform to use: GitHub Actions, GitLab CI, Jenkins, CircleCI, or other.
@@ -168,7 +366,7 @@ The CI config-resolution precedence is: `GAIA_CONFIG` → `.gaia/ci-config.yaml`
   # Detect the stack from test-environment.yaml (Phase-5 / bridge-enable
   # already wrote one; otherwise fall back to the project-config detect).
   _stack="$(${CLAUDE_PLUGIN_ROOT}/scripts/resolve-config.sh --field stacks.0.language 2>/dev/null || true)"
-  [ -n "$_stack" ] || _stack="$(awk '/^detected-stack:/{print $2; exit}' "${PROJECT_ROOT:-${CLAUDE_PROJECT_ROOT:-${PROJECT_PATH:-.}}}/.gaia/config/test-environment.yaml" 2>/dev/null || true)"
+  [ -n "$_stack" ] || _stack="$(sed -n '/^detected-stack:/{s/^detected-stack:[[:space:]]*//;s/[[:space:]].*//;p;q;}' "${PROJECT_ROOT:-${CLAUDE_PROJECT_ROOT:-${PROJECT_PATH:-.}}}/.gaia/config/test-environment.yaml" 2>/dev/null || true)"
   _provider="$(${CLAUDE_PLUGIN_ROOT}/scripts/resolve-config.sh --field ci_platform.provider 2>/dev/null || echo github-actions)"
   _config="$(${CLAUDE_PLUGIN_ROOT}/scripts/resolve-config.sh --path 2>/dev/null || true)"
 
@@ -303,12 +501,12 @@ steps_after_gaia:
 
 The `gaia_auto_rename_migration` helper at `${CLAUDE_PLUGIN_ROOT}/scripts/lib/auto-rename-migration.sh` is **decision-driven** — it consumes a per-file decision from the env-var `GAIA_MIGRATE_DECISION_{basename_with_underscores}` (e.g., `GAIA_MIGRATE_DECISION_ci_yml=y`). The production caller (the LLM running `/gaia-config-ci --regenerate`) is responsible for the interactive orchestration:
 
-1. **Pre-flight enumerate.** Source the helper and call `gaia_auto_rename_migration` with no decisions set — it will list candidates and (default-to-skip) write `.gaia/memory/.config-stale` for each. Read the list of candidates from `.github/workflows/*.yml` filtered through `gaia_ci_classify == unprefixed`.
+1. **Pre-flight enumerate.** Source the helper and call `gaia_auto_rename_migration` with no decisions set — it will list candidates and (default-to-skip) write `.gaia/memory/.config-stale` for each. Read the candidates from its messages (`deferred migration for <file>`), not from a listing with `*.yml`, which leaves out names that start with a dot. Tell the user about every file it reports as `not renamed`: `.yaml` files, links and other files the migration leaves alone.
 2. **Per-file `AskUserQuestion`.** For EACH candidate, dispatch `AskUserQuestion` with the canonical three options:
    - **`y` — gaia-rename + overlays** — managed by GAIA; you keep custom logic via overlay stubs.
    - **`n` — user-rename** — file is yours; GAIA will never modify it again.
    - **`s` — skip-all** — defer the decision; `.gaia/memory/.config-stale` is written and `/gaia-help` will surface the deferred migration.
-3. **Set decision env-var + re-invoke.** Export `GAIA_MIGRATE_DECISION_{basename_with_underscores}=<choice>` for each resolved decision, then re-invoke `gaia_auto_rename_migration` to execute the renames + backups.
+3. **Set decision env-var + re-invoke.** Export `GAIA_MIGRATE_DECISION_{basename_with_underscores}=<choice>` for each resolved decision (every character except letters, digits and `_` becomes `_`: `.my ci.yml` gives `_my_ci_yml`), then re-invoke `gaia_auto_rename_migration` to execute the renames + backups.
 4. **Y-branch regen step.** AFTER the helper renames a file to `gaia-{base}.yml`, the orchestrator MUST re-enter Sub-flow C for that file: generate the canonical body (Sub-flow C step 1), stitch overlays (step 2), apply `template_overrides` (step 4), prepend header (step 5). The helper itself does NOT regenerate the body — it only renames + scaffolds the empty overlay stubs.
 
 ### Three branches (helper-level behavior)

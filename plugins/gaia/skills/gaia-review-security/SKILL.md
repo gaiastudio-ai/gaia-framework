@@ -99,16 +99,65 @@ scripts/review-common/security/scanner-evidence.sh \
   review: cite scanner findings in the report, and never contradict a
   scanner finding without stating why.
 - **Exit 2 (incomplete):** HALT — do not proceed with LLM judgment. Print
-  the script's message naming each adapter, its state, and a remediation
-  hint (install the tool, set `brownfield.tools.runner: docker`, change
-  `tools.<category>.provider`, or turn scanner-first off with
-  `review.scanner_first_enabled: false`).
+  the script's message naming each adapter, its state, the reason the tool
+  gave, and a remediation hint (install the tool, set
+  `brownfield.tools.runner: docker`, change `tools.<category>.provider`, or
+  turn scanner-first off with `review.scanner_first_enabled: false`).
+  A lock file that osv-scanner does not read, such as `uv.lock` or `bun.lock`,
+  also makes the run incomplete, and so does `build.gradle` or
+  `build.gradle.kts` without a lock file of Gradle in the same folder. A lock
+  file of another kind beside it, such as `package-lock.json` or `pom.xml`, does
+  not stand in for it. The message says which exported lock file to
+  put beside it; pass that on, and do not suggest another provider instead.
+  The run also stops, before any scanner starts, when a listed file does not
+  exist: a scanner would leave it out without a message. The message names the
+  files.
 - **Exit 1 (caller/config error):** HALT — surface the error.
 
 When the manifest says `enabled: false` (the operator set
 `review.scanner_first_enabled: false`), the review runs without mandatory
 scanner output. State in the report that scanner-first evidence was turned
 off by config.
+
+**Scanner evidence line in the report.** Read the state with
+
+```bash
+${CLAUDE_PLUGIN_ROOT}/scripts/review-common/security/scanner-evidence-status.sh \
+  --story "$STORY_KEY" --run-id "$RUN_ID"
+```
+
+and write it into the report as `Scanner evidence: <state>`, with the detail
+when there is one. The detail ends with the commit that was scanned; compare it
+with the commit under review. The states are `scanned`, `scanned without call analysis`,
+`skipped: <reason>`, `turned off`, `failed scan` and `no evidence`.
+
+- **`no evidence` or `failed scan` is never clean.** Do not write that the
+  dependencies or the code were scanned, and do not describe the scan as
+  passed.
+- **`scanned without call analysis`** means that osv-scanner left no report on
+  its first try and the report comes from a second one that cannot tell whether
+  vulnerable code is ever called. Say so in the report, for the scan and for
+  each of its findings. Severity and blocking stay as they are. Only a
+  disposition with a reason in the findings register sets such a finding aside:
+
+  ```bash
+  ${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh set-disposition \
+    --story "$STORY_KEY" --id <RF-n> --disposition resolved --reason "<why>"
+  ```
+
+  Without a reason the command is refused.
+- Name the lock files that were scanned (`scan.lockfiles_scanned` in the
+  manifest) and any file the scanner does not read
+  (`scan.lockfiles_not_supported`). For those, a lock file of the same kind in
+  the same folder was scanned instead; say so, and check that it is up to date.
+  Lock files are known by their name: one with an unknown name is not noticed, for example
+  `requirements/dev.txt` or the lock files of Terraform, Helm and Nix.
+- When the detail says `scanned, 0 packages: <files>`, name those files too: the
+  scanner read them and found nothing in them to check.
+- When the detail says `N findings filtered by <file>`, a filter file of the
+  project (`osv-scanner.toml`) took findings out. They are not in the evidence.
+  Say so in the report, and check the file and its reasons when the story
+  changed it.
 
 ### Step 2 — OWASP Top 10 Scan
 

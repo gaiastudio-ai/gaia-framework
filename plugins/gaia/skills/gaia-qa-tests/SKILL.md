@@ -32,7 +32,7 @@ This skill pattern-matches against `gaia-code-review` as the canonical reference
 - The story MUST be in `review` status. If not, fail with "story must be in review status before QA tests".
 - This skill is READ-ONLY in the fork. Do NOT attempt to call Write or Edit — the allowlist enforces this. Persistence is routed through the parent context.
 - Do NOT write executable test files to the source tree (`tests/`, `spec/`, `__tests__/`, `e2e/`). Document test cases in the QA report only — test-file authoring belongs to `/gaia-test-automate`.
-- The verdict is `verdict-resolver.sh`'s output (APPROVE | REQUEST_CHANGES | BLOCKED). The LLM MUST NOT compute or override it.
+- The verdict is `verdict-resolver.sh`'s output (APPROVE | REQUEST_CHANGES | BLOCKED). The LLM MUST NOT compute or override it (one exception, and only towards BLOCKED: the collector block of Phase 3A ended with a non-zero exit code).
 - Mapping to Review Gate canonical vocabulary (inline, no separate script): APPROVE → PASSED; REQUEST_CHANGES → FAILED; BLOCKED → FAILED.
 - Determinism settings: `temperature: 0` (recorded convention), `model: claude-opus-4-7` (recorded in the report header; the fork inherits the parent model; skill dispatch enforces no model), `prompt_hash` recorded in the report header. Re-running with identical `analysis-results.json` MUST yield findings that match by category and severity; textual variation is allowed.
 - Sprint-status.yaml is NEVER written by this skill (Sprint-Status Write Safety rule).
@@ -141,21 +141,33 @@ Phase 3A is the **evidence layer**. Output: `analysis-results.json` written to `
 
 **Collector invocation.**
 
+The collector discovers the stacks of the story's test files first, then runs the coverage analysis with all of them. `{test_dir}` must hold the tests of all stacks, normally the repository root; a file outside it is reported as not discovered. Do not choose stacks by hand; use only what the script prints. When the block ends with a non-zero exit code, the verdict is BLOCKED. The resolver gives the same answer from the errored or missing result; if it gives another one, a file of an earlier run is in the way: do not use its answer.
+
 ```bash
-${CLAUDE_PLUGIN_ROOT}/skills/gaia-qa-tests/scripts/phase3a-collect.sh \
-  --story-key {story_key} \
-  --story-file {story_file_path} \
-  --output-dir .gaia/state/review/qa-tests/{story_key} \
-  --test-dir {test_dir} \
-  --stack {stack} \
-  [--model {model}]
+out=".gaia/state/review/qa-tests/{story_key}"
+rm -f "$out/analysis-results.json" || exit 1   # an old result must not count: BLOCKED
+collect=("${CLAUDE_PLUGIN_ROOT}/skills/gaia-qa-tests/scripts/phase3a-collect.sh"
+  --story-key {story_key} --story-file "{story_file_path}"
+  --output-dir "$out" --test-dir "{test_dir}")
+printed="$("${collect[@]}" --stack "{stack}" --print-stacks)" || exit 1   # BLOCKED: go to the verdict phase
+stack_args=()
+while IFS= read -r arg; do stack_args+=("$arg"); done <<< "$printed"
+"${collect[@]}" "${stack_args[@]}" [--model {model}]
 ```
 
-Exit semantics: exit 0 always writes `analysis-results.json` (even with an errored check); exit 1 only for missing or invalid required arguments (defence in depth — these cannot occur once Phase 1 has resolved key/file and created the output directory). An errored `ac-coverage` check in `analysis-results.json` maps to BLOCKED via verdict-resolver precedence rule 1.
+The report repeats the note "no File List section in the story" when the collector prints it. The report names the searched stacks and every file of `undecided_test_files`.
+
+Limits of the File List reader:
+
+- A test name or remark attached to a path in backticks (`a_test.py::name`, `a.bats:name`, `a.bats(new)`, a path in quotes) is not cut off, so the stack is not found. The file is reported as undecided (`a_test.py::name`) or not at all (`a.bats:name`, `a.bats(new)`): list the path alone.
+- A folder entry (`tests/`) gives neither a stack nor an undecided file: list the test files themselves.
+- Of several paths in one pair of backticks separated only by blanks, a test file without a known stack is not named on its own, and often not at all: separate paths with commas.
+
+Exit semantics: exit 0 of the collector always writes `analysis-results.json` (even with an errored check); exit 1 only for missing or invalid required arguments (defence in depth — these cannot occur once Phase 1 has resolved key/file and created the output directory), or for `--print-stacks` failure (the errored result is already written). An errored `ac-coverage` check in `analysis-results.json` maps to BLOCKED via verdict-resolver precedence rule 1.
 
 **AC-coverage analyzer** (`skills/gaia-qa-tests/scripts/ac-coverage-analyzer.sh`). The analyzer is invoked by the collector and produces a single `ac-coverage` check. It performs test-discovery bounded by `--test-dir`, then matches each story AC against discovered tests via a dual-strategy:
 
-1. **Test discovery.** Look up the test-file globs in the Stack Toolkit Table above using the canonical stack name from Phase 1. Discovery is bounded by `--test-dir` (default `.`); wall-clock cap: 30 s (graceful degrade when `timeout` is absent). Any non-zero discovery status — a timeout, a permission or I/O error, or a traversal that stopped part-way — fails the analyzer with a diagnostic; partial results are discarded, the collector writes an errored check carrying that diagnostic, and the resolver returns BLOCKED. Discovery walks the physical test root, so an absolute `--test-dir`, a relative one, and `.` run from inside the root find the same files. For `ts-dev`, the `__tests__` form counts only when the `__tests__` directory sits at or below `--test-dir` (or `--test-dir` is itself a `__tests__` directory). For `flutter-dev`, a `*_test.dart` file counts only when a `test` directory sits at or below `--test-dir` on its path (or `--test-dir` is itself a `test` directory); a `test` directory above `--test-dir` confers nothing. For `mobile-dev`, Swift test identifiers are `func test…` methods; Kotlin test identifiers are functions annotated `@Test`, `@ParameterizedTest` or `@RepeatedTest` (backtick-quoted names included), plus unannotated functions whose name starts with `test`.
+1. **Test discovery.** Discovery runs once for each passed stack with that stack's patterns; a file counts once, and a failure in one stack fails the whole check. Test-file globs come from the Stack Toolkit Table above. Discovery is bounded by `--test-dir` (default `.`); wall-clock cap: 30 s (graceful degrade when `timeout` is absent). Any non-zero discovery status — a timeout, a permission or I/O error, or a traversal that stopped part-way — fails the analyzer with a diagnostic; partial results are discarded, the collector writes an errored check carrying that diagnostic, and the resolver returns BLOCKED. Discovery walks the physical test root, so an absolute `--test-dir`, a relative one, and `.` run from inside the root find the same files. For `ts-dev`, the `__tests__` form counts only when the `__tests__` directory sits at or below `--test-dir` (or `--test-dir` is itself a `__tests__` directory). For `flutter-dev`, a `*_test.dart` file counts only when a `test` directory sits at or below `--test-dir` on its path (or `--test-dir` is itself a `test` directory); a `test` directory above `--test-dir` confers nothing. For `mobile-dev`, Swift test identifiers are `func test…` methods; Kotlin test identifiers are functions annotated `@Test`, `@ParameterizedTest` or `@RepeatedTest` (backtick-quoted names included), plus unannotated functions whose name starts with `test`.
 
 2. **AC parser.** Extract ACs from the story file (lines matching `^- [<space-or-xX>] **AC`, accepting both unchecked `- [ ]` and checked-off `- [x]`/`- [X]` forms). AC id = the leading token matching `AC[A-Za-z0-9_-]*` from the bold label between `**` markers; decorated forms like `**AC2 — Export works:**` or `**AC1 (P0):**` yield `AC2` / `AC1`. A label that contains `*`, or whose bold is never closed, is not dropped: its text runs from the opening `**` to the last `**` on the line, or to the end of the line when no closing `**` follows, and the rules below then apply (`**AC*2:**` is a malformed label; `**AC2 handles * glob:**` yields `AC2`). A bold label whose text has no such leading token is treated as malformed; malformed labels with Given/When/Then structure produce a blocking `ac-coverage-malformed` finding (fail closed); malformed labels without Given/When/Then structure are skipped with `skip_reason` and a non-blocking `ac-quality` finding (severity warning, `blocking: false`). A label whose extracted id is followed by `.` and an alphanumeric (e.g. `AC1.1`, `AC1.2`) is a truncated dotted label — it produces a blocking `ac-coverage-truncated` finding (the `.` character is not part of the id grammar). A repeated AC id (literal or produced by truncation) produces a blocking `ac-coverage-duplicate` finding. An AC is an edge case only when its id is exactly `AC-EC` followed by digits and at most one lowercase letter (for example `AC-EC3` or `AC-EC6a`), matched case-sensitively; every other id, including ids such as `AC-SEC1`, is a primary AC. Given/When/Then structure = all three keywords present (case-insensitive) after `:**`. ACs without Given/When/Then structure (and with a valid id) are reported with `status: skipped` and a `skip_reason`, plus a non-blocking `ac-quality` finding (rule `ac-quality`, severity warning, `blocking: false`). Unknown `--stack` values cause the analyzer to exit non-zero; the collector writes an errored check and the resolver returns BLOCKED.
 
@@ -169,7 +181,7 @@ Exit semantics: exit 0 always writes `analysis-results.json` (even with an error
      {"entries": [{"ac": "AC1", "file": "tests/login.bats", "test": "login shows the dashboard"}]}
      ```
 
-     - An entry counts as a primary match for the AC it names, and for no other AC, when discovery finds the file under `--test-dir` and the test name is in it. List a test once per AC it covers. A test that both the map and the story key attribute to an AC is counted once.
+     - An entry counts as a primary match for the AC it names, and for no other AC, when the discovery for one of the passed stacks finds the file under `--test-dir` and the test name is in it. List a test once per AC it covers. A test that both the map and the story key attribute to an AC is counted once.
      - An entry whose file is not discovered, whose test name is not in that file, or whose AC is not in the story covers nothing and gives a blocking `ac-coverage-map` finding that names all three fields. Correct or remove stale entries.
      - An entry may also name a commit in `ref`, or name recorded evidence instead of a file and test; see the next two items. Without `ref` or `evidence`, only files discovered under `--test-dir` count.
      - A map that cannot be read, is not one valid JSON object, has no `entries` array, has an entry without one of the fields, or has an evidence entry without a non-empty `evidence` or with a `file`, `test` or `ref` fails the analyzer: the check is errored, names the map file and the problem, and the resolver returns BLOCKED. A broken map is never treated as an empty one.
@@ -193,7 +205,7 @@ Exit semantics: exit 0 always writes `analysis-results.json` (even with an error
      ```
 
      - Type `{repo}`, `{base}` and `{head}` after `--` literally: the script replaces them, and `{base}` and `{head}` are required. It runs the guard as it is at the ref, without changing the work tree, and adds the command, ref, base, head, exit code, output hash and time to `guard-runs.json` next to `story.md`. Exit 0: recorded, the guard passed. Exit 1: recorded, the guard failed. Exit 2: nothing recorded.
-     - The entry counts for the AC it names when all of this holds: the ref is on the first branch of the promotion chain (the branch on `origin` when there is one); the file at that commit matches the stack's test-file patterns and has the named test; and the latest recorded run for that file, ref and reviewed commit has exit code 0, a guard script that exists at the ref, and an accepted base. The base in the latest review packet of the reviewed commit is always accepted. The first parent of the reviewed commit is accepted only when that commit is on the integration branch; otherwise it could leave out earlier commits of the story.
+     - The entry counts for the AC it names when all of this holds: the ref is on the first branch of the promotion chain (the branch on `origin` when there is one); the file at that commit matches the patterns of one of the passed stacks and has the named test; and the latest recorded run for that file, ref and reviewed commit has exit code 0, a guard script that exists at the ref, and an accepted base. The base in the latest review packet of the reviewed commit is always accepted. The first parent of the reviewed commit is accepted only when that commit is on the integration branch; otherwise it could leave out earlier commits of the story.
      - Everything is read with git commands that fetch nothing and change nothing. Each counted entry is listed in `integration_branch_tests[]` of the check with `source: "integration-branch"`, the branch, the ref and the guard run.
      - **Run the recorded guard again.** The analyzer checks the record, not that the run took place, so the reviewer MUST repeat it for every entry in `integration_branch_tests[]` during Phase 3B and compare. First check that the guard in `guard_run.command` is the one the named test covers. Then run `record-guard-run.sh` with the recorded ref, test file, base, head and command, and with a copy of `story.md` in a new temporary directory as `--story-file`, so that the story folder is not written to. The new run must have exit code 0, and its `exit_code` and `output_sha256` must equal the recorded ones. A wrong guard, a run that cannot be repeated, or another exit code is a Critical finding. When only the hash differs, read the output: it is a Critical finding unless the output shows a harmless cause, such as a path or a time, which the report then states. The report gives both results for each entry.
      - In every other case the entry covers nothing and gives a blocking `ac-coverage-map` finding with the reason, including a record that is missing or not in the format of the script. It is never counted as an entry without a `ref`. Do not write `guard-runs.json` by hand.
@@ -218,9 +230,44 @@ Exit semantics: exit 0 always writes `analysis-results.json` (even with an error
      ```
 
      - The project is the nearest directory above the story folder that holds a `.gaia` directory. A reproduction records the file's path relative to it and its sha256. A CI run records the run's conclusion and head commit, the job's conclusion, and the pull request's merged state, final head commit and `merge_commit_sha`, as read from the platform. The script refuses and writes nothing when the file is missing, outside the project or a link; when the run, its jobs or the pull request cannot be read; when the run's conclusion is not success; when the named job is not in the run or its conclusion is not success (a skipped or cancelled job is refused); when the pull request is not merged; or when the run's head commit is not the pull request's final head commit. A project with no CI platform that the script can read has no CI-run evidence.
-     - The entry counts as a primary match for the AC it names when `ac-evidence.json` is in the script's format (each entry carries a digest of its values, so a hand-written or hand-edited entry is refused), the evidence entry exists and was recorded for that AC, and the criterion's own text names that kind of check: a reproduction record, or a CI or macOS job run. A reproduction file must still have the recorded sha256. A CI run must be bound to the commit under review: its head commit is the pull request's final head commit, and the pull request's `merge_commit_sha` is the reviewed commit. CI runs on the pull request, so a run never ran on the merged commit itself; a CI-run entry therefore counts only in a review of the merged commit (`--commit`), never in a review of a worktree before the merge.
+     - The entry counts as a primary match for the AC it names when `ac-evidence.json` is in the script's format (each entry carries a digest of its values, so an entry that was changed by mistake is refused; the digest has no key and is no protection against somebody who can write the file and computes it again, which only `--verify` or a look at the CI run shows), the evidence entry exists and was recorded for that AC, and the criterion's own text names that kind of check: a reproduction record, or a CI or macOS job run. A reproduction file must still have the recorded sha256. A CI run must be bound to the commit under review: its head commit is the pull request's final head commit, and the pull request's `merge_commit_sha` is the reviewed commit. CI runs on the pull request, so a run never ran on the merged commit itself; a CI-run entry therefore counts only in a review of the merged commit (`--commit`), never in a review of a worktree before the merge.
      - Each counted entry is listed in `ac_results[]` under its AC, in `evidence[]`, with `source: "evidence"`, its id, its kind and the recorded values. In every other case the entry covers nothing and gives a blocking `ac-coverage-map` finding with the reason. A criterion with no test and no accepted evidence stays NOT MET.
      - **Read the evidence again.** The analyzer reads the record, not the platform, so during Phase 3B the reviewer MUST run `record-ac-evidence.sh --verify --story-file {story_file_path}` for the entries listed in `ac_results[].evidence[]` (`--entry {id}` limits it to one entry). It hashes each reproduction file again, and reads each CI run, its job and its pull request again from the platform. Each entry prints its recorded and current values and `match`, `MISMATCH` or `CANNOT BE READ`; exit 1 when any entry does not match. A mismatch, or a run or pull request that cannot be read, is a Critical finding. The report gives both results for each entry.
+
+   - **Recording a macOS CI run of a single .bats file (`--kind ci-bats-file`).** Some test files run only on macOS, in a CI job on a macOS runner. Record a run of one file with:
+
+     ```bash
+     ${CLAUDE_PLUGIN_ROOT}/skills/gaia-qa-tests/scripts/record-ac-evidence.sh \
+       --story-file {story_file_path} --ac {AC} --kind ci-bats-file --platform github \
+       --pull-request {n} --run-id {run id} --attempt 1 --job "{job name}" \
+       --file "{repository-relative path}" --repository {owner/name}
+     ```
+
+     Without a pull request (the CI run was triggered by a push to the branch):
+
+     ```bash
+     ${CLAUDE_PLUGIN_ROOT}/skills/gaia-qa-tests/scripts/record-ac-evidence.sh \
+       --story-file {story_file_path} --ac {AC} --kind ci-bats-file --platform github \
+       --run-id {run id} --attempt 1 --job "{job name}" \
+       --file "{repository-relative path}" --repository {owner/name}
+     ```
+
+     The `--file` value must be the full repository-relative path of the `.bats` file (for example `plugins/gaia/tests/listed-bats-file-executed.bats`). The group label in the CI job log must be this same full path; a short name or any other label means the section cannot be found. The runner label of the CI job must start with `macos`. The script reads the job log from the platform and parses the TAP output of the named section. It refuses when the section is missing (a file that runs inside a component partition has no individual section and cannot be recorded this way), when the section has no executed test, when the job failed, when the log is expired, when the runner is not macOS, or when the section holds a failed test. The record counts for the run's head commit and, with a pull request, also for its merge commit; for no other commit. Only GitHub can be read.
+
+     Read the CI run again and compare it with the record with `--verify`; ask whether a record counts for a commit with `--check-record`:
+
+     ```bash
+     ${CLAUDE_PLUGIN_ROOT}/skills/gaia-qa-tests/scripts/record-ac-evidence.sh \
+       --verify --story-file {story_file_path}
+     ${CLAUDE_PLUGIN_ROOT}/skills/gaia-qa-tests/scripts/record-ac-evidence.sh \
+       --check-record --story-file {story_file_path} --file "{repository-relative path}" --commit {full commit id}
+     ```
+
+     `--check-record` prints the record as one line of JSON and exits 0 when one counts for this file and commit; otherwise it prints the reason and exits 1. It reads only the local record, not the platform. `review-gate.sh` asks the same question for every listed file without an executed test.
+
+     `jq` is required by this skill as soon as an existing `.bats` file appears in the story's File List.
+
+   - **Per-file execution check.** A PASSED verdict for QA Tests, Test Automation and Test Review is refused when a `.bats` file of the story's File List has no executed test in the execution evidence. Skipped tests are not counted as passed; a test whose own name contains `# skip` counts as skipped too, because the test output does not tell the two apart. The evidence must contain per-file entries (`suites[].files[]` with `file`, `exit_code`, `pass_count`, `fail_count`, `skip_count`, `skipped_tests` with `name` and `reason`, `timeout`) and a top-level `code_tree`. Every line of the File List that mentions a `.bats` path counts, in any form (bullet, checkbox, arrow, table row, link, italics, sub-heading, plain text). A bare file name in a remark is settled when exactly one listed path has this name and no other file of the repository could be meant. The word `.bats` alone, or a pattern such as `tests/*.bats` in a remark, is passed over with a notice; a pattern as the entry itself is refused. Without a File List section (a heading with the words File List) nothing is checked, and the gate prints a notice. The path is relative to the project folder; `//`, `./` and `..` are resolved, and a leading product folder or, for a project inside a larger repository, the path from the top of the repository is understood. A listed file that is not in the reviewed commit is let through only when its deletion is proven: an earlier commit in the history of the reviewed commit has it. It is then named in a notice. Limit: a proven deletion does not follow a rename, so list the new name too; when only the old name is listed, the new file is not checked. Everything else is refused with the path, the reason and what to do: a file that is not found, a bare file name that is not settled, a path outside the project (for a file in another folder of the same repository, review from the top of the repository), a shallow clone without the history, an error of git. A file that is in the commit but absent on disk is refused too. The evidence must name the reviewed commit in a top-level `head_sha`, for QA Tests as for the other two gates: the runner writes it when it is called with `--code-tree`. A recorded macOS run must belong to a GitHub remote of the code tree; a code tree without one gets a notice instead. Evidence from an older version that has none of these fields must be captured again before a PASSED can be recorded. The per-file section of the report and the list of criteria whose only mapped tests were skipped use the same evidence.
 
 4. **Primary vs edge-case differential weighting.** Primary AC gap → blocking finding. Edge-case AC gap → non-blocking finding (Warning). An edge-case NOT MET AC is ALWAYS Warning (NEVER Critical).
 
@@ -246,7 +293,7 @@ After the test-discovery / AC-coverage analyzer completes, the skill tries CI JU
    - Exit 0: evidence fetched. Proceed to validation.
    - Exit 2: unavailable (reason on stdout). Record the reason and fall through to the local-tier path below. Reasons include: no CI platform configured, unsupported provider, `gh` not installed or not authenticated, no completed runs for HEAD, no JUnit artifacts on the runs.
 2. Run `${CLAUDE_PLUGIN_ROOT}/scripts/validate-junit-sha.sh --repo {code_tree} --evidence {private_tmp}`.
-   - Exit 0 (accepted): build `execution-evidence.json` from the JUnit results (per-suite pass/fail counts, `context: "ci_pre_merge"`, `tier: "ci"`, `wall_clock_seconds` set to the CI run duration summed over the cited runs, and a `ci_source` block with provider, run URLs, head SHA, and attempt). Do NOT run local tiers. The QA report cites each run link and the SHA.
+   - Exit 0 (accepted): build `execution-evidence.json` from the JUnit results (per-suite pass/fail counts, `context: "ci_pre_merge"`, `tier: "ci"`, `wall_clock_seconds` set to the CI run duration summed over the cited runs, and a `ci_source` block with provider, run URLs, head SHA, and attempt, and the same full head SHA as top-level `head_sha`, without which review-gate.sh refuses a PASSED). Do NOT run local tiers. The QA report cites each run link and the SHA.
      After building `execution-evidence.json`, store the evidence in the story folder:
      ```bash
      ${CLAUDE_PLUGIN_ROOT}/scripts/store-ci-evidence.sh \
@@ -265,12 +312,26 @@ ${CLAUDE_PLUGIN_ROOT}/scripts/review-common/qa-test-runner.sh \
   --workdir .gaia/state/review/qa-tests/{story_key} \
   --config .gaia/config/project-config.yaml \
   --story-file {story_file_path} \
+  --code-tree {code_tree} \
   --require-story-scope
 ```
 
+`--code-tree` is needed for a PASSED: with it the evidence names the code tree and the commit that was tested, and review-gate.sh refuses a PASSED without them.
+
 The runner emits `.gaia/state/review/qa-tests/{story_key}/execution-evidence.json` validating against `plugins/gaia/schemas/execution-evidence.schema.json`. The QA report states which unavailability reason applied.
 
-`--require-story-scope` keeps the review bounded to the story: the runner reads the story's File List (a `## File List` or `### File List` section, sub-headings included), runs only the tests it discovers for those files, and never falls back to the full suite. When the story's tests cannot be determined (unreadable story, missing or empty File List, no discovered tests), when the Test Execution Bridge is enabled, when no local tier is configured, when no local tier uses a runner that can be narrowed, or when a required local tier (tiers are required unless they set `required: false`) declares no command or uses a different test runner, the runner exits 3 without running anything and writes a skipped evidence document stating the reason. Treat exit 3 as "no execution evidence": record the reason as a blocked finding, and do not run the full suite instead. An optional tier with no command or a different test runner is recorded as skipped, not run in full. Discovered test file names are passed to the test runner as literal arguments.
+`--require-story-scope` keeps the review bounded to the story: the runner reads the story's File List (a `## File List` or `### File List` section, sub-headings included), runs only the story's tests, and never falls back to the full suite.
+
+- **Which tests.** The listed test files, and the `.bats` files found for listed sources. A story that lists no test file also gets the Go, Python, TypeScript and JavaScript test files that carry the name of a listed source, beside it or in a `tests` folder; the evidence names them as found by name. Such a file is taken only when it is the only file with a test name of the source and the name of the source exists once, otherwise the run stops before any test runs (exit 3) and the way out is to list the tests. A listed Go, Python, TypeScript or JavaScript test below a folder named `fixtures`, `fixture` or `testdata` belongs to the fixture: it is not run, and the run says so.
+- **Which runner.** `.bats` files run with bats. Go, TypeScript, JavaScript and Python tests run with `go test`, vitest, jest or pytest, by the rule that `/gaia-test-automate --check-merged` uses: the test command of the stack that owns the file decides, then the `test_execution` tiers. The tests then run on their own, in place of the tier commands: a tier with a whole-project command such as `pnpm test` does not stop them. The evidence has one suite per runner and says which command was replaced. A tier without a command does not stop them either; the evidence names it.
+- **What is refused before anything runs (exit 3).** The story's tests cannot be determined (unreadable story, missing or empty File List, no tests found); a listed test is missing, is not part of the commit (for other runners than bats), or has no runner; the Test Execution Bridge is enabled; no local tier is configured; or, for a story with only `.bats` files, a required tier (tiers are required unless they set `required: false`) declares no command or uses a different test runner, or no tier can be narrowed.
+- **Python files.** The project's own pytest call is asked about every listed Python file other than `test_*.py` and `*_test.py`, and the file runs when pytest collects a test from it. A file whose name can be a test (`tests.py`, `test.py`, `_test` or `.test` in the name, `_spec` or `.spec` at its end) needs that answer: when no pytest command can be used or its call fails, the run stops before any test runs, whatever the text of the file says, also for a script such as `run_tests.py`. The way out is a pytest command that this check can use, or UNVERIFIED. A file of any other name, such as `check_login.py`, then stops nothing: the evidence names it when its text defines tests (`def test`, `class Test` or `TestCase`) or when it is not found. For such files the pytest command is looked up once per folder, so a stack that owns single files of a folder can be missed.
+- **Shell helpers.** A shell file (`.sh`, `.bash`) in a test folder counts as a helper: it is not run, and the evidence names it.
+- **Entries that name no single file.** A pattern of test names such as `app/test_*.py` is refused. `app/test_*` and a name without its ending (`app/test_login`) are refused when a test they stand for did not run, apart from the silent forms below. Any other pattern, such as `app/*.py`, is refused beside Go, vitest, jest or pytest tests; in a story with only `.bats` files the evidence names it. A folder (`app/`) stops nothing: the evidence names it when a `.bats`, Go, Python, TypeScript or JavaScript test there did not run. Some entries can stay silent although a test they stand for did not run, so list the test files themselves: a pattern or a name without its ending with a remark or a second path in the same backticks (`app/test_* (new)`); square brackets that stand for letters (`app/test_[ab]`); a name with a dot in it but without its ending (`app/test_a.unit` for `test_a.unit.py`); a line number or a test name behind a name without its ending (`app/test_a:3`, `app/test_a::test_b`); `web/login-test*` for `login-test.ts` and `src/LoginTest` for `LoginTest.java`; a pattern that fits only tests of a fixture folder (`app/fixtures/test_*`); an entry with a folder that has a comma, a quote, a backslash, a semicolon, `|`, `<`, `>` or a curly bracket in its name, or outside backticks a blank or a round bracket; `?` for a letter such as `ü`; a folder outside the project folder. Two entries are refused although they need not be: a fixture without its ending (`app/fixtures/test_a`), and a file without an ending that has the name of a `.bats` test beside it, when the first folder of its path has the name of the project folder. The first path of a line is an entry, whatever words stand before it; a missing file that only a remark behind it names is not refused.
+
+Treat exit 3 as "no execution evidence": record the reason as a blocked finding, and do not run the full suite instead. For a story with only `.bats` files, an optional tier with no command or a different test runner is recorded as skipped, not run in full. File names are passed to the test runner as literal arguments.
+
+A run can start and still give no proof. `review-gate.sh` refuses a PASSED for QA Tests when a listed test file was not part of the run (also a Go, vitest, jest or pytest file that came into the File List after it: run the tests again), when all its tests were skipped, when a test skipped itself in the run, or when no test ran. Without `jq` it refuses a PASSED for every story with such tests. Do not record PASSED then; name the file and the reason in the report. The gate can miss some entries that came into the File List after the run: a folder, a test of another kind such as `LoginTest.java`, and a file such as `check_login.py` that only imports its tests. Another limit: evidence taken over from CI has only the totals of the run, so it cannot be checked whether a listed Go, TypeScript, JavaScript or Python file was part of it.
 
 ### Phase 3A.2 — Mutation-score check
 
@@ -381,7 +442,7 @@ The fork extends Phase 3B's findings with architecture and design checks; findin
 
 ### Phase 5 — Verdict
 
-The verdict is computed by `verdict-resolver.sh`. The LLM never computes or overrides it.
+The verdict is computed by `verdict-resolver.sh`. The LLM never computes or overrides it. One exception, and only towards BLOCKED: when the collector block of Phase 3A ended with a non-zero exit code, the verdict is BLOCKED (Review Gate: FAILED), whatever the resolver prints.
 
 **Register path (primary).** Whenever a story key is available, record each finding through the shared register writer, record a run, and resolve via the register. If the skill's arguments contain `--run-id <id>`, use that value as `{run_id}` for `record-run`; otherwise mint a standalone run ID (`standalone-<timestamp>-<pid>`):
 
@@ -404,7 +465,7 @@ ${CLAUDE_PLUGIN_ROOT}/scripts/verdict-resolver.sh \
 
 `--gate qa-tests` scopes the register rule to the findings this gate raised or rated; another gate's open blocker does not fail this gate.
 
-**Resolver authority (register path).** The Review Gate verdict is the resolver's stdout, mapped mechanically: APPROVE → PASSED; REQUEST_CHANGES → FAILED; BLOCKED → FAILED. Never replace it with a verdict from your own reading of the findings, even when you believe the resolver is wrong. Report the disagreement in the review report and write the mapped verdict unchanged.
+**Resolver authority (register path).** The Review Gate verdict is the resolver's stdout, mapped mechanically: APPROVE → PASSED; REQUEST_CHANGES → FAILED; BLOCKED → FAILED. Never replace it with a verdict from your own reading of the findings, even when you believe the resolver is wrong; only the exception above applies. Report the disagreement in the review report and write the mapped verdict unchanged.
 
 **Legacy path.** Without a story key (and therefore no register), write the LLM findings to disk first, then invoke the resolver:
 
@@ -463,13 +524,11 @@ Phase 6 is the **persistence layer**. The fork CANNOT write — persistence is p
 **Parent write — single-source path resolver.** The basename is the locked form `qa-tests-{story_key}.md` (no slug, no date suffix; a `-passN` round suffix from round 2 on). Resolve the directory via the shared helper:
 
 ```bash
-# Number of the review round this report belongs to; exit 1 means that no round
-# is recorded yet (round 1). Any other failure must not reuse an earlier name.
-_round_info="$(${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh round-info --story {story_key})" \
-  || [ $? -eq 1 ] \
-  || { echo "cannot read the review round of {story_key} — refusing to write the report" >&2; exit 1; }
-ROUND="$(awk '$1 == "round_ordinal" { print $2 }' <<<"$_round_info")"
-REPORT_PATH="$(${CLAUDE_PLUGIN_ROOT}/scripts/resolve-review-report-path.sh --key {story_key} --type qa-tests --round "${ROUND:-1}")"
+# Number of the review round this report belongs to: 1 when no round is recorded
+# yet. On any error, stop: the name of an earlier report must not be reused.
+ROUND="$(${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh round-info --story {story_key} --field round_ordinal --report-type qa-tests)" \
+  || { echo "cannot tell the review round of {story_key} — refusing to write the report" >&2; exit 1; }
+REPORT_PATH="$(${CLAUDE_PLUGIN_ROOT}/scripts/resolve-review-report-path.sh --key {story_key} --type qa-tests --round "$ROUND")" || exit 1
 ```
 
 Returns the per-story `…/epic-{slug}/{story_key}-{slug}/reviews/qa-tests-{story_key}.md` (`reviews/` created) when the story is in the new layout, else the legacy flat `.gaia/artifacts/implementation-artifacts/qa-tests-{story_key}.md`. Never the legacy `docs/implementation-artifacts/` path. (The machine-readable `execution-evidence.json` is a SEPARATE artifact written by `qa-test-runner.sh` to `.gaia/state/review/qa-tests/{story_key}/` per Phase 3A.1 — unchanged.)

@@ -7,6 +7,7 @@
 # findings register records it; a copied old report is still refused.
 
 load 'test_helper.bash'
+load 'skill-text-helpers.bash'
 
 bats_require_minimum_version 1.5.0
 
@@ -19,20 +20,13 @@ setup() {
   CHECK="$SCRIPTS_DIR/../skills/gaia-test-automate/scripts/subcmd-check-merged.sh"
   SKILLS="$SCRIPTS_DIR/../skills"
   DOCS="$SCRIPTS_DIR/../../../documentation/commands"
-  export PROJECT_ROOT="$TEST_TMP/project"
-  export PROJECT_PATH="$PROJECT_ROOT"
-  export IMPLEMENTATION_ARTIFACTS="$PROJECT_ROOT/.gaia/artifacts/implementation-artifacts"
-  export GAIA_STATE_DIR="$PROJECT_ROOT/.gaia/state"
   KEY="E1-S1"
-  STORY_DIR="$IMPLEMENTATION_ARTIFACTS/epic-E1-demo/$KEY-demo"
-  STORY="$STORY_DIR/story.md"
-  REVIEWS="$STORY_DIR/reviews"
   REPO="$TEST_TMP/tree"
   R1="round-20260101T120000Z-1"
   R2="round-20260101T130000Z-2"
   R3="round-20260101T140000Z-3"
-  mkdir -p "$REVIEWS" "$GAIA_STATE_DIR" "$REPO/tests"
-  _story UNVERIFIED
+  mkdir -p "$REPO/tests"
+  _new_project project
   { printf '#!/usr/bin/env bats\n'
     printf '%s\n' '@''test "listed" {' '  true' '}'; } > "$REPO/tests/listed.bats"
   git -C "$REPO" init -q
@@ -44,6 +38,19 @@ setup() {
   HEAD_X="$(git -C "$REPO" rev-parse HEAD)"
 }
 teardown() { common_teardown; }
+
+# Use a new, empty project with one story, so no case needs to remove files.
+_new_project() { # _new_project <folder name>
+  export PROJECT_ROOT="$TEST_TMP/$1"
+  export PROJECT_PATH="$PROJECT_ROOT"
+  export IMPLEMENTATION_ARTIFACTS="$PROJECT_ROOT/.gaia/artifacts/implementation-artifacts"
+  export GAIA_STATE_DIR="$PROJECT_ROOT/.gaia/state"
+  STORY_DIR="$IMPLEMENTATION_ARTIFACTS/epic-E1-demo/$KEY-demo"
+  STORY="$STORY_DIR/story.md"
+  REVIEWS="$STORY_DIR/reviews"
+  mkdir -p "$REVIEWS" "$GAIA_STATE_DIR"
+  _story UNVERIFIED
+}
 
 _story() { # _story <verdict of every gate>
   {
@@ -214,35 +221,167 @@ _check_merged() { # _check_merged [extra args]; sets CM_REPORT
   run ! grep -q round_ordinal <<<"$out"
 }
 
-# The report-path block of a skill, run as written with its placeholders filled.
-_skill_path_block() { # _skill_path_block <skill>
-  awk '
+# The report-path block of a skill as a review agent receives it after a start
+# with the given arguments, with the {story_key} placeholder filled in.
+_skill_path_block() { # _skill_path_block <skill> [argument...]
+  local skill="$1"
+  shift
+  skill_as_received "$SKILLS/$skill/SKILL.md" "$@" | awk '
     /^[[:space:]]*```bash/ { on = 1; b = ""; next }
-    /^[[:space:]]*```/     { if (on && b ~ /REPORT_PATH="\$\(/) { printf "%s", b; exit } on = 0; next }
+    /^[[:space:]]*```/     { if (on && b ~ /REPORT_PATH="\$\(/ && !done) { printf "%s", b; done = 1 } on = 0; next }
     on { b = b $0 "\n" }
-  ' "$SKILLS/$1/SKILL.md" | sed "s/{story_key}/$KEY/g"
+  ' | sed "s/{story_key}/$KEY/g"
 }
 
-@test "each review skill's path block writes round 1 plain, then the next round's name" {
-  local s t pair block
-  for pair in gaia-code-review:code-review gaia-qa-tests:qa-tests gaia-test-review:test-review \
-    gaia-review-perf:performance-review gaia-performance-review:performance-review \
-    gaia-test-automate:test-automate-review gaia-security-review:security-review gaia-review-mobile:mobile-review; do
+REVIEW_SKILLS="gaia-code-review:code-review gaia-qa-tests:qa-tests gaia-test-review:test-review
+  gaia-review-perf:performance-review gaia-performance-review:performance-review
+  gaia-test-automate:test-automate-review gaia-security-review:security-review gaia-review-mobile:mobile-review"
+
+# Write the block to a file, followed by a line that prints the path.
+_write_block() { # _write_block <skill> [argument...]
+  local block
+  block="$(_skill_path_block "$@")"
+  [ -n "$block" ] || return 1
+  printf '%s\nprintf "%%s\\n" "$REPORT_PATH"\n' "$block" > "$TEST_TMP/block.sh"
+}
+
+# Run the block the way an agent does: no "set -e", so a failed command must
+# stop the block itself.
+_run_block() { # _run_block [plugin root]
+  run --separate-stderr env CLAUDE_PLUGIN_ROOT="${1:-$SCRIPTS_DIR/..}" bash "$TEST_TMP/block.sh"
+}
+
+# Check one skill's block without a round, in round 2 and with a broken
+# register, each in a new project; prints one line per fault.
+_check_path_block() { # _check_path_block <skill> <report type> [argument...]
+  local s="$1" t="$2"
+  shift 2
+  _write_block "$s" "$@" || { echo "$s ($#): no report path block"; return 0; }
+  _new_project "$s-$t-$#-none"
+  _run_block
+  [ "$status" -eq 0 ] && [ "$output" = "$REVIEWS/$t-$KEY.md" ] \
+    || echo "$s ($#) round 1: $status $output $stderr"
+  _new_project "$s-$t-$#-two"
+  _open_round "$R1"
+  _open_round "$R2"
+  _run_block
+  [ "$status" -eq 0 ] && [ "$output" = "$REVIEWS/$t-$KEY-pass2.md" ] \
+    || echo "$s ($#) round 2: $status $output $stderr"
+  # An unreadable register must stop the write, not fall back to round 1.
+  _new_project "$s-$t-$#-bad"
+  printf 'not: [a register\n' > "$REVIEWS/findings-register-$KEY.yaml"
+  _run_block
+  [ "$status" -ne 0 ] && [ -z "$output" ] && [ -n "$stderr" ] \
+    || echo "$s ($#) bad register: $status $output $stderr"
+}
+
+@test "each review skill's path block, as received with one argument, names the right round" {
+  local pair faults=""
+  for pair in $REVIEW_SKILLS; do
+    faults="$faults$(_check_path_block "${pair%%:*}" "${pair#*:}" "$KEY")"
+  done
+  [ -z "$faults" ] || { printf '%s\n' "$faults" >&2; false; }
+}
+
+@test "each review skill's path block, as received with several arguments, names the right round" {
+  local pair fault faults=""
+  for pair in $REVIEW_SKILLS; do
+    fault="$(_check_path_block "${pair%%:*}" "${pair#*:}" "$KEY" --run-id "$R2" --worktree "$REPO")"
+    faults="$faults${fault:+$fault
+}"
+  done
+  [ -z "$faults" ] || { printf '%s' "$faults" >&2; false; }
+}
+
+@test "each review skill's path block stops when no valid round number is given" {
+  local pair value root="$TEST_TMP/plugin"
+  mkdir -p "$root/scripts/review-common"
+  # The real path resolver with a register script that succeeds with a bad value.
+  printf '#!/usr/bin/env bash\nexec "%s" "$@"\n' "$RES" > "$root/scripts/resolve-review-report-path.sh"
+  printf '#!/usr/bin/env bash\nprintf "%%s" "$BAD_ROUND"\n' > "$root/scripts/review-common/register-write.sh"
+  chmod +x "$root/scripts/resolve-review-report-path.sh" "$root/scripts/review-common/register-write.sh"
+  for pair in $REVIEW_SKILLS; do
+    _write_block "${pair%%:*}" "$KEY"
+    for value in "" 0 two; do
+      export BAD_ROUND="$value"
+      _run_block "$root"
+      [ "$status" -ne 0 ] && [ -z "$output" ] && [ -n "$stderr" ] \
+        || { echo "${pair%%:*} with '$value': $status $output" >&2; false; }
+    done
+  done
+}
+
+@test "each review skill's path block never reuses an existing report when all rounds were abandoned" {
+  local pair s t
+  for pair in $REVIEW_SKILLS; do
     s="${pair%%:*}" t="${pair#*:}"
-    rm -f "$REVIEWS/findings-register-$KEY.yaml"
-    block="$(_skill_path_block "$s")"
-    [ -n "$block" ] || { echo "$s: no report path block" >&2; false; }
-    printf 'set -euo pipefail\n%s\nprintf "%%s\\n" "$REPORT_PATH"\n' "$block" > "$TEST_TMP/block.sh"
-    run --separate-stderr env CLAUDE_PLUGIN_ROOT="$SCRIPTS_DIR/.." bash "$TEST_TMP/block.sh"
-    [ "$status" -eq 0 ] && [ "$output" = "$REVIEWS/$t-$KEY.md" ] || { echo "$s round 1: $status $output $stderr" >&2; false; }
+    _write_block "$s" "$KEY" --run-id "$R2"
+    _new_project "$s-abandoned"
     _open_round "$R1"
+    printf 'round 1\n' > "$REVIEWS/$t-$KEY.md"
+    run "$REG" abandon-round --story "$KEY" --run-id "$R1" --reason "stopped"
+    _ok
+    _run_block
+    [ "$status" -eq 0 ] && [ "$output" = "$REVIEWS/$t-$KEY-pass2.md" ] \
+      || { echo "$s: $status $output $stderr" >&2; false; }
+    # That name is taken too, and no round is open: stop and name the file.
+    printf 'earlier\n' > "$REVIEWS/$t-$KEY-pass2.md"
+    _run_block
+    [ "$status" -ne 0 ] && [ -z "$output" ] || { echo "$s, name taken: $status $output" >&2; false; }
+    case "$stderr" in *"$REVIEWS/$t-$KEY-pass2.md"*) ;; *) echo "$s: $stderr" >&2; false ;; esac
+    # In a new round the number is that round's own again.
     _open_round "$R2"
-    run --separate-stderr env CLAUDE_PLUGIN_ROOT="$SCRIPTS_DIR/.." bash "$TEST_TMP/block.sh"
-    [ "$status" -eq 0 ] && [ "$output" = "$REVIEWS/$t-$KEY-pass2.md" ] || { echo "$s round 2: $status $output $stderr" >&2; false; }
-    # An unreadable register must stop the write, not fall back to round 1.
-    printf 'not: [a register\n' > "$REVIEWS/findings-register-$KEY.yaml"
-    run --separate-stderr env CLAUDE_PLUGIN_ROOT="$SCRIPTS_DIR/.." bash "$TEST_TMP/block.sh"
-    [ "$status" -ne 0 ] || { echo "$s: bad register gave $output" >&2; false; }
+    _run_block
+    [ "$status" -eq 0 ] && [ "$output" = "$REVIEWS/$t-$KEY-pass2.md" ] \
+      || { echo "$s, new round: $status $output $stderr" >&2; false; }
+  done
+}
+
+# ---------- one value of round-info, and its exit codes ----------
+
+@test "round-info --field: prints only the value, and round 1 when no round is recorded" {
+  run --separate-stderr "$REG" round-info --story "$KEY" --field round_ordinal
+  [ "$status" -eq 0 ]
+  [ "$output" = 1 ]
+  run --separate-stderr "$REG" round-info --story "$KEY" --field escalation_state
+  [ "$status" -eq 0 ]
+  [ "$output" = none ]
+  _open_round "$R1"
+  _open_round "$R2"
+  run --separate-stderr "$REG" round-info --field round_ordinal --story "$KEY"
+  [ "$status" -eq 0 ]
+  [ "$output" = 2 ]
+  run --separate-stderr "$REG" round-info --story "$KEY" --run-id "$R1" --field round_ordinal
+  [ "$status" -eq 0 ]
+  [ "$output" = 1 ]
+}
+
+@test "round-info --field: rounds that were all abandoned still count" {
+  _open_round "$R1"
+  run "$REG" abandon-round --story "$KEY" --run-id "$R1" --reason "stopped"
+  _ok
+  run --separate-stderr "$REG" round-info --story "$KEY" --field round_ordinal
+  [ "$status" -eq 0 ]
+  [ "$output" = 2 ]
+}
+
+@test "round-info: exit 1 means only that no round is recorded, every error exits 2" {
+  run "$REG" round-info --story "$KEY"
+  [ "$status" -eq 1 ]
+  # A named round that is not recorded has no number to give.
+  run --separate-stderr "$REG" round-info --story "$KEY" --run-id "$R1" --field round_ordinal
+  [ "$status" -eq 2 ]
+  [ -z "$output" ]
+  _open_round "$R1"
+  local args
+  for args in "--story $KEY --run-id $R3" "--story $KEY --run-id bad" "--story $KEY --run-id" \
+    "--story $KEY --field" "--story $KEY --field status" "--story $KEY --other" "--story ../x" "" \
+    "--story $KEY --report-type code-review" "--story $KEY --field escalation_state --report-type code-review" \
+    "--story $KEY --field round_ordinal --report-type"; do
+    # shellcheck disable=SC2086
+    run --separate-stderr "$REG" round-info $args
+    [ "$status" -eq 2 ] && [ -z "$output" ] && [ -n "$stderr" ] \
+      || { echo "round-info $args: $status $output $stderr" >&2; false; }
   done
 }
 
@@ -333,4 +472,35 @@ _skill_path_block() { # _skill_path_block <skill>
   for p in review-code review-qa review-test review-perf review-mobile review-all test-automate; do
     grep -qF 'Reports of earlier rounds are kept' "$DOCS/gaia-$p.html" || { echo "$p" >&2; false; }
   done
+}
+
+# ---------- reports named by date ----------
+
+# _keeps_same_day_reports <skill> <documented path without .md> — the skill
+# writes its report to that date-named path, and a second report of the same day
+# gets a -2 suffix instead of replacing the first. A missing file is a failure.
+_keeps_same_day_reports() {
+  local f="$SKILLS/$1/SKILL.md" name="${2##*/}" rule
+  [ -f "$f" ] || { echo "$1: SKILL.md is missing" >&2; return 1; }
+  grep -qxF -- "$2.md" "$f" || { echo "$1: report path $2.md is missing" >&2; return 1; }
+  rule="$(grep -F 'If the file already exists for the same day' "$f")" \
+    || { echo "$1: same-day rule is missing" >&2; return 1; }
+  grep -F 'write to a suffix-incremented filename' <<<"$rule" | grep -qF -- "\`$name-2.md\`" \
+    || { echo "$1: same-day rule does not name $name-2.md" >&2; return 1; }
+}
+
+@test "skills: the accessibility review names its report by date and keeps same-day reports" {
+  _keeps_same_day_reports gaia-review-a11y '{test_artifacts}/accessibility-review-{date}'
+}
+
+@test "skills: the API review names its report by date and keeps same-day reports" {
+  _keeps_same_day_reports gaia-review-api '{planning_artifacts}/api-design-review-{date}'
+}
+
+@test "skills: the dependency review names its report by date and keeps same-day reports" {
+  _keeps_same_day_reports gaia-review-deps '{test_artifacts}/dependency-audit-{date}'
+}
+
+@test "skills: the security review names its report by date and keeps same-day reports" {
+  _keeps_same_day_reports gaia-review-security '{planning_artifacts}/security-review-{date}'
 }

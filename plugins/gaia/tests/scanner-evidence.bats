@@ -37,6 +37,7 @@ teardown_file() {
 }
 
 setup() {
+  unset GAIA_CUSTOM_DIR GAIA_SCANNER_RECORD_OUT
   WORK_TMP="${BATS_TEST_TMPDIR:-${BATS_TMPDIR:-/tmp}}/scanner-ev-$$-$BATS_TEST_NUMBER"
   mkdir -p "$WORK_TMP"
 
@@ -90,7 +91,8 @@ OUTPUT=""
 while [ "$#" -gt 0 ]; do
   case "$1" in --output) OUTPUT="$2"; shift 2 ;; *) shift ;; esac
 done
-frag='{"name":"stub","status":"passed","findings":[]}'
+# The result names the scanner it stands in for, as a real one does.
+frag="{\"name\":\"$(basename "$(dirname "$0")")\",\"status\":\"passed\",\"findings\":[]}"
 if [ -n "$OUTPUT" ]; then printf '%s\n' "$frag" > "$OUTPUT"; else printf '%s\n' "$frag"; fi
 exit 0
 SH
@@ -230,6 +232,8 @@ done
 c=\$(cat "$counter"); c=\$((c + 1)); printf '%s\n' "\$c" > "$counter"
 frag='{"name":"osv-scanner","status":"passed","findings":[]}'
 if [ -n "\$OUTPUT" ]; then printf '%s\n' "\$frag" > "\$OUTPUT"; else printf '%s\n' "\$frag"; fi
+# Like the real adapter, it says what was scanned.
+printf '{"error":null,"scan":{"lockfiles_scanned":["go.mod"]}}\n' > "\$GAIA_SCANNER_RECORD_OUT"
 exit 0
 SH
   chmod +x "$STUB_ADAPTERS/osv-scanner/run.sh"
@@ -828,7 +832,7 @@ SH
   cp "$PLUGIN_DIR/scripts/review-common/security/scanner-evidence.sh" "$sec_dir/"
   cp "$PLUGIN_DIR/scripts/review-common/security/scanner-findings-register.sh" "$sec_dir/"
   cp "$PLUGIN_DIR/scripts/tool-availability-probe.sh" "$tree/"
-  mkdir -p "$tree/lib" && cp "$PLUGIN_DIR/scripts/lib/diff-base.sh" "$tree/lib/"
+  mkdir -p "$tree/lib" && cp "$PLUGIN_DIR/scripts/lib/diff-base.sh" "$PLUGIN_DIR/scripts/lib/scanner-report-check.sh" "$tree/lib/"
   chmod +x "$sec_dir/scanner-evidence.sh" "$sec_dir/scanner-findings-register.sh" "$tree/tool-availability-probe.sh"
   # Stub resolve-story-file.sh so story lookup works.
   printf '#!/usr/bin/env bash\necho "%s/story.md"\n' "$STORY_DIR" > "$tree/resolve-story-file.sh"
@@ -851,11 +855,80 @@ SH
   jq -e '.complete == false' "$manifest"
 }
 
-# --- Docker mode test (skipped without docker) ---
+# --- Docker mode tests ---
+
+# _install_docker_standin — place a docker stand-in in fakebin that
+# records every invocation to "$WORK_TMP/docker-calls" and exits 1.
+# The stand-in lets the probe pass the availability check without a
+# real docker install; the baked-rules test verifies it was not called.
+_install_docker_standin() {
+  mkdir -p "$WORK_TMP/fakebin"
+  local log="$WORK_TMP/docker-calls"
+  cat > "$WORK_TMP/fakebin/docker" <<SH
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$log"
+exit 1
+SH
+  chmod +x "$WORK_TMP/fakebin/docker"
+}
+
+# _narrow_path_excluding BIN [BIN ...] — rebuild PATH so the named
+# binaries are not found.  Shadow directories of symlinks are created
+# under $WORK_TMP for every PATH entry that holds an excluded binary.
+# Fails (not skips) if an excluded binary survives or an essential
+# tool (git, jq, yq, bash, awk) is lost.
+_narrow_path_excluding() {
+  local -a exclude=("$@")
+  local old_ifs="$IFS" dir abs shadow base n=0
+  IFS=':'
+  local -a dirs
+  read -ra dirs <<< "$PATH"
+  IFS="$old_ifs"
+  local new_path=""
+  for dir in "${dirs[@]}"; do
+    [ -n "$dir" ] || continue
+    case "$dir" in /*) abs="$dir" ;; *) abs="$PWD/$dir" ;; esac
+    [ -d "$abs" ] || continue
+    local needs_shadow=0
+    for base in "${exclude[@]}"; do
+      [ -x "$abs/$base" ] && { needs_shadow=1; break; }
+    done
+    if [ "$needs_shadow" -eq 0 ]; then
+      new_path="${new_path:+$new_path:}$abs"
+      continue
+    fi
+    n=$((n + 1))
+    shadow="$WORK_TMP/path-shadow-$n"
+    mkdir -p "$shadow"
+    ln -s "$abs"/* "$shadow/" 2>/dev/null || true
+    for base in "${exclude[@]}"; do
+      rm -f "$shadow/$base"
+    done
+    new_path="${new_path:+$new_path:}$shadow"
+  done
+  export PATH="$new_path"
+  for base in "${exclude[@]}"; do
+    if command -v "$base" >/dev/null 2>&1; then
+      printf 'FAIL: %s still on PATH at %s\n' \
+        "$base" "$(command -v "$base")" >&2
+      return 1
+    fi
+  done
+  for base in git jq yq bash awk; do
+    if ! command -v "$base" >/dev/null 2>&1; then
+      printf 'FAIL: essential tool %s lost\n' "$base" >&2
+      return 1
+    fi
+  done
+}
 
 @test "scanner evidence: docker mode resolves runtime profile" {
-  # This tests that configuring docker runner sets the runtime profile correctly.
-  # A full docker test requires the gaia-tools image — we verify the config path.
+  # Configuring docker runner sets the runtime profile to container.
+  # A docker stand-in satisfies the probe's availability check; the
+  # stub adapters ignore the runtime profile, so this verifies the
+  # config path.
+  _install_docker_standin
+
   cat > "$CONFIG_DIR/project-config.yaml" <<'YAML'
 project_name: test
 ci_cd:
@@ -867,18 +940,18 @@ brownfield:
     runner: docker
 YAML
 
-  # With docker runner, the adapters receive runtime-profile=container.
-  # The stubs don't actually run docker, so the test passes — we verify
-  # the config path is read. The runtime profile itself is tested by repro cases.
+  # Stubs ignore the runtime profile; evidence completes normally.
   PATH="$WORK_TMP/fakebin:$PATH" \
     run "$SCANNER_EVIDENCE" --story E999-S1 --run-id dock1 --repo "$REPO_DIR"
-  # With stubs that don't care about runtime profile, this should complete normally.
   [ "$status" -eq 0 ]
 }
 
 @test "scanner evidence: docker mode semgrep without baked rules fails as errored" {
-  # The semgrep adapter in docker mode without baked rules (no --config) must
-  # fail with a message saying rules are not baked, never do an empty pass.
+  # The semgrep adapter in docker mode without baked rules (no --config)
+  # must fail because rules are not baked, never because docker is
+  # missing or broken.  A docker stand-in proves docker is not called.
+  _install_docker_standin
+
   cat > "$CONFIG_DIR/project-config.yaml" <<'YAML'
 project_name: test
 ci_cd:
@@ -890,9 +963,16 @@ brownfield:
     runner: docker
 YAML
 
-  # Use the REAL semgrep run.sh (not the stub) to exercise the docker branch.
+  # Copy the real semgrep run.sh behind a thin wrapper that captures
+  # the adapter's stderr (scanner-evidence.sh discards probe stderr).
   local real_run="$PLUGIN_DIR/scripts/adapters/semgrep/run.sh"
-  cp "$real_run" "$STUB_ADAPTERS/semgrep/run.sh"
+  cp "$real_run" "$STUB_ADAPTERS/semgrep/real-run.sh"
+  chmod +x "$STUB_ADAPTERS/semgrep/real-run.sh"
+  local stderr_log="$WORK_TMP/semgrep-stderr.log"
+  cat > "$STUB_ADAPTERS/semgrep/run.sh" <<SH
+#!/usr/bin/env bash
+exec "$STUB_ADAPTERS/semgrep/real-run.sh" "\$@" 2>"$stderr_log"
+SH
   chmod +x "$STUB_ADAPTERS/semgrep/run.sh"
 
   PATH="$WORK_TMP/fakebin:$PATH" \
@@ -902,6 +982,81 @@ YAML
   local manifest_path; manifest_path="$(echo "$output" | tail -1)"
   [ -f "$manifest_path" ]
   jq -e '.adapters[] | select(.name == "semgrep") | .state == "ran_and_errored"' "$manifest_path"
+  # The error is about missing baked rules, not about docker.
+  [ -f "$stderr_log" ] || return 1
+  grep -q 'rules are not baked into the image' "$stderr_log" \
+    || return 1
+  # Docker stand-in was never called.
+  [ ! -f "$WORK_TMP/docker-calls" ] || return 1
+  # Failure kind is a runtime crash, not tool-missing or timeout.
+  jq -e '
+    .adapters[] | select(.name == "semgrep")
+    | .failure_kind == "runtime_crash"
+  ' "$manifest_path"
+}
+
+@test "scanner evidence: docker runner with no docker on host halts" {
+  # When the runner is docker but no docker binary exists, every
+  # adapter is marked expected_and_missing and the script exits
+  # incomplete.
+  cat > "$CONFIG_DIR/project-config.yaml" <<'YAML'
+project_name: test
+ci_cd:
+  promotion_chain:
+    - id: main
+      branch: main
+brownfield:
+  tools:
+    runner: docker
+YAML
+
+  # The story key comes from the fixture story file.
+  local story_key
+  story_key="$(awk -F'"' '/^key:/ { print $2; exit }' "$STORY_DIR/story.md")"
+  [ -n "$story_key" ] || return 1
+
+  local _saved_path="$PATH"
+  _narrow_path_excluding docker \
+    || { PATH="$_saved_path"; export PATH; return 1; }
+
+  local se_rc=0
+  "$SCANNER_EVIDENCE" --story "$story_key" --run-id nodock1 \
+      --repo "$REPO_DIR" \
+      >"$WORK_TMP/se-stdout.log" \
+      2>"$WORK_TMP/se-stderr.log" \
+      || se_rc=$?
+
+  PATH="$_saved_path"; export PATH
+
+  [ "$se_rc" -eq 2 ] || return 1
+
+  local manifest_path
+  manifest_path="$(tail -1 "$WORK_TMP/se-stdout.log")"
+  [ -f "$manifest_path" ] || return 1
+
+  jq -e '.complete == false' "$manifest_path" || return 1
+
+  # Both adapters: expected_and_missing, tool_missing, no fragment.
+  local name state fk frag
+  for name in semgrep osv-scanner; do
+    state="$(jq -r --arg n "$name" \
+      '.adapters[] | select(.name == $n) | .state' \
+      "$manifest_path")"
+    [ "$state" = "expected_and_missing" ] || return 1
+    fk="$(jq -r --arg n "$name" \
+      '.adapters[] | select(.name == $n) | .failure_kind' \
+      "$manifest_path")"
+    [ "$fk" = "tool_missing" ] || return 1
+    frag="$(jq -r --arg n "$name" \
+      '.adapters[] | select(.name == $n) | .fragment' \
+      "$manifest_path")"
+    [ "$frag" = "null" ] || return 1
+  done
+
+  # Stderr carries the HALT line for semgrep.
+  grep -q \
+    'HALT.*semgrep.*expected_and_missing.*tool_missing' \
+    "$WORK_TMP/se-stderr.log" || return 1
 }
 
 # --- Fixture extension tests (.kt, .swift, .dart) ---
@@ -1205,6 +1360,17 @@ YAML
   # The dup must be gone.
   local dup_count; dup_count="$(printf '%s' "$output" | jq '[.findings[] | select(.package == "alpha" and .id == "GHSA-1234")] | length')"
   [ "$dup_count" -eq 0 ]
+}
+
+@test "scanner evidence: dep-audit drops a repeated advisory also beside a report with 6000 findings" {
+  local ev_dir="$WORK_TMP/evidence/run3" proj="$WORK_TMP/proj3"
+  mkdir -p "$ev_dir" "$proj"; printf '{}\n' > "$proj/package.json"
+  jq -nc '{name:"osv-scanner",status:"passed",findings:[range(6000) | {id:"GHSA-aaaa-bbbb-\(.)",package:"package-\(.)"}]}' > "$ev_dir/osv-scanner.json"
+  printf '{"adapters":[{"name":"osv-scanner","state":"available","fragment":"osv-scanner.json"}]}\n' > "$ev_dir/evidence-manifest.json"
+  GAIA_DEP_AUDIT_FINDINGS='[{"id":"GHSA-aaaa-bbbb-5999","package":"package-5999"},{"id":"GHSA-new","package":"package-1"}]' \
+    run "$PLUGIN_DIR/scripts/review-common/security/dep-audit-subroutine.sh" --target "$proj" --evidence-dir "$ev_dir"
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s' "$output" | jq -r '[.findings[].id] | join(" ")')" = "GHSA-new" ]
 }
 
 @test "scanner evidence: dep-audit sub-routine keeps all findings without evidence dir" {

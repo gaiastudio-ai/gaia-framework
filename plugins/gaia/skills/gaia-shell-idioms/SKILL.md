@@ -129,10 +129,10 @@ Anchor on a non-alphanumeric neighbour or beginning/end-of-line instead. The rep
 
 ```awk
 # BROKEN — passes on Linux CI (gawk), silently fails on macOS (BSD awk / mawk).
-$0 ~ /\<NPS\>/ { found = 1 }
+/\<NPS\>/ { found = 1 }
 
 # FIXED — identical behaviour across gawk, mawk, and BSD awk.
-$0 ~ /(^|[^A-Za-z0-9])NPS([^A-Za-z0-9]|$)/ { found = 1 }
+/(^|[^A-Za-z0-9])NPS([^A-Za-z0-9]|$)/ { found = 1 }
 ```
 
 ### Review Checklist

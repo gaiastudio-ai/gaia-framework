@@ -22,7 +22,8 @@
 #
 # Exit codes:
 #   0   audit completed (pa11y exits 0 even on findings; status reflects audit health)
-#   1   audit errored (URL unreachable, headless Chromium crash, schema error)
+#   1   audit errored (URL unreachable, headless Chromium crash, schema error),
+#       or pa11y left no valid report, whatever its exit code
 #   127 pa11y not found on PATH
 #
 # POSIX discipline: bash 3.2 / macOS-compatible, set -euo pipefail, LC_ALL=C.
@@ -61,6 +62,13 @@ EOF
   esac
 done
 
+# Shared check: did the scanner finish and leave a valid report?
+_check_lib="$(cd "$(dirname "$0")" && pwd)/../../lib/scanner-report-check.sh"
+[ -r "$_check_lib" ] || _check_lib="${GAIA_SCANNER_REPORT_LIB:-}"
+[ -r "$_check_lib" ] || { echo "run.sh: scanner-report-check.sh not found" >&2; exit 1; }
+# shellcheck source=SCRIPTDIR/../../lib/scanner-report-check.sh
+. "$_check_lib"
+
 if [ -n "$INPUT" ] && [ ! -r "$INPUT" ]; then
   echo "run.sh: input file not readable: $INPUT" >&2
   exit 1
@@ -90,23 +98,30 @@ if [ -n "$CONFIG" ]; then
   PA_ARGS=(--config "$CONFIG" "${PA_ARGS[@]}")
 fi
 
+REPORT_TMP="$(mktemp -t pa11y-report-XXXXXX)"
+ERR_TMP="$(mktemp -t pa11y-err-XXXXXX)"
+trap 'rm -f "$REPORT_TMP" "$ERR_TMP" 2>/dev/null || true' EXIT
+
 rc=0
-results="$(pa11y "${PA_ARGS[@]}" 2>/tmp/pa11y-stderr-$$)" || rc=$?
-err_raw="$(cat /tmp/pa11y-stderr-$$ 2>/dev/null || true)"
-rm -f /tmp/pa11y-stderr-$$ 2>/dev/null || true
+pa11y "${PA_ARGS[@]}" > "$REPORT_TMP" 2> "$ERR_TMP" || rc=$?
+results="$(cat "$REPORT_TMP")"
 
-# pa11y returns non-zero on findings (exit 2). Treat exit 2 as "passed audit
-# with findings" and only flag genuine errors (exit >=3 or exit 1) as errored.
+# pa11y returns exit 2 on findings. That is a "passed audit with findings", but
+# only together with a report that holds them; anything else is an error.
 status="passed"
-if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ]; then
+detail=""
+if ! scanner_judge pa11y-a11y "$rc" "$REPORT_TMP"; then
   status="errored"
+  detail="$(scanner_detail "$SCANNER_PROBLEM" "$ERR_TMP")"
+  echo "run.sh: pa11y: $detail" >&2
 fi
+scanner_record "$rc" "$detail"
 
-fragment="$(jq -nc \
+fragment="$(scanner_jq -nc \
   --arg name "pa11y-a11y" \
   --arg status "$status" \
   --arg raw "$results" \
-  --arg err "$err_raw" \
+  --arg err "$detail" \
   '{name: $name, status: $status, findings: [], raw: $raw, error_detail: (if $status == "passed" then null else $err end)}')"
 
 if [ -n "$OUTPUT" ]; then
@@ -115,9 +130,12 @@ else
   printf '%s\n' "$fragment"
 fi
 
-# Normalize: pa11y exit 2 (findings present) is a successful audit run.
-if [ "$rc" -eq 2 ]; then
+# Normalize: pa11y exit 2 (findings present) is a successful audit run, and an
+# audit without a valid report is a failed one even after exit 0.
+if [ "$status" = "passed" ]; then
   rc=0
+elif [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ]; then
+  rc=1
 fi
 
 exit "$rc"

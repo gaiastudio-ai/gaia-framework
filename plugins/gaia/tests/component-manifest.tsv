@@ -103,6 +103,7 @@ core	checkpoint.bats
 core	ci-fast-feedback-cap.bats
 core	ci-junit-ingestion.bats
 core	ci-regen-helpers-coverage.bats
+core	ci-setup-docs-only.bats
 core	ci-skip-shim-parity.bats
 core	class-b-mixed-state-triage.bats
 core	classify-commits-squash-bump.bats
@@ -297,10 +298,12 @@ core	issue-1405-epic-key-normalization.bats
 core	lifecycle-immutability.bats
 core	lint-bats-script-refs.bats
 core	lint-pack.bats
+core	listed-bats-file-executed.bats
 core	lock-helper.bats
 core	lock-review-gate-ledger.bats
 core	lock-sprint-state.bats
 core	lock-story-status.bats
+core	macos-bash32-job.bats
 core	manual-test-docs.bats
 core	meeting-dispatch-provenance-integration.bats
 core	meeting-val-bridge-anti-pattern.bats
@@ -343,12 +346,16 @@ core	post-ci-smoke.bats
 core	product-brief-post-complete-gate.bats
 core	product-brief-pre-start-gate.bats
 core	promotion-trigger.bats
+core	qa-run-file-list-entries.bats
+core	qa-run-other-runners.bats
 core	qa-runner-direct-parity.bats
 core	qa-tests-map-integration-ref.bats
 core	qa-tests-phase3a-collect.bats
+core	qa-tests-several-stacks.bats
 core	qa-tests-test-ac-map.bats
 core	quality-gates.bats
 core	reconcile-cross-stack.bats
+core	register-carry-gate.bats
 core	regression-rule-gate.bats
 core	republish-on-stale.bats
 core	resolve-config-e68-s1-coverage-stub.bats
@@ -386,6 +393,7 @@ core	run-with-coverage.bats
 core	sbom-completeness-check.bats
 core	scaffold-story-ampersand-escape.bats
 core	scanner-evidence.bats
+core	scanner-report-check.bats
 core	scripts/review-common/qa/qa-bridge-integration.bats
 core	scripts/review-common/qa/qa-execution-evidence.bats
 core	scripts/review-common/qa/qa-tc-generation.bats
@@ -395,6 +403,7 @@ core	scripts/review-common/qa/qa-verdict-integration.bats
 core	selective-tests-workflow-wiring.bats
 core	sister-skills-shard-prd-fallback.bats
 core	sister-skills-strategy-test-artifact-fallback.bats
+core	skill-argument-placeholders.bats
 core	skill-dispatch-brain-load.bats
 core	skill-frontmatter-guard.bats
 core	skill-plugin-root-paths-guard.bats
@@ -406,7 +415,6 @@ core	sprint-close-resolver.bats
 core	sprint-close-yq-fallback-and-dual-event.bats
 core	sprint-plan-phase-rendering.bats
 core	sprint-progress-snapshot-hook.bats
-core	sprint-review-changed-suites.bats
 core	sprint-review-yolo-fallback.bats
 core	sprint-state-goals-root-isolation.bats
 core	sprint-state-inject.bats
@@ -436,7 +444,9 @@ core	taxonomy-ssot-audit.bats
 core	tdd-reviewer-agent-contract.bats
 core	test-automate-adr-051-preservation.bats
 core	test-automate-approval-pending-hint.bats
+core	test-automate-check-merged-go.bats
 core	test-automate-check-merged.bats
+core	test-automate-check-worktree.bats
 core	test-automate-phase2.bats
 core	test-hygiene-guard.bats
 core	test-manual-evidence.bats
@@ -540,6 +550,7 @@ scripts-core	check-fork-stripped.bats
 scripts-core	check-monolith-shard-sync.bats
 scripts-core	check-orchestration-class.bats
 scripts-core	check-story-layout-sync.bats
+scripts-core	check-tests-need-script.bats
 scripts-core	ci-config-slice.bats
 scripts-core	cluster-1/platforms-device-targets.bats
 scripts-core	cluster-1/project-kind.bats
@@ -945,6 +956,7 @@ skills	publish-gate-release-commit.bats
 skills	release-strategy.bats
 skills	review-order-branch-rule.bats
 skills	skills/gaia-doctor-stray-snapshots.bats
+skills	sprint-review-changed-suites.bats
 skills	sprint-review-track-b-failed-routing.bats
 skills	sprint-review-track-b-findings-pipeline.bats
 skills	sprint-review-track-b-manual-test-dispatch.bats

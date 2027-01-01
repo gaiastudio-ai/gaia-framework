@@ -814,7 +814,7 @@ Line2 end"
   local fid; fid="$(yq '.entries[-1].id' "$reg")"
 
   # Set disposition to resolved (finding was fixed).
-  bash "$RW" set-disposition --story TEST-RES --id "$fid" --disposition resolved
+  bash "$RW" set-disposition --story TEST-RES --id "$fid" --disposition resolved --reason "fixed"
 
   # Accept should now be allowed (resolved = no longer blocking).
   run bash "$RW" record-accept-override --story TEST-RES \
@@ -914,7 +914,7 @@ Line2 end"
   local fid; fid="$(yq '.entries[-1].id' "$reg")"
 
   # Resolve the finding (fixed in code, no sign-off).
-  bash "$RW" set-disposition --story TEST-UNSIGN --id "$fid" --disposition resolved
+  bash "$RW" set-disposition --story TEST-UNSIGN --id "$fid" --disposition resolved --reason "fixed"
 
   # Accept with this id in --signed-off-findings must be rejected
   # because the finding has no complete sign-off record.

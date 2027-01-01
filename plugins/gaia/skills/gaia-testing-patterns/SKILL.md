@@ -59,7 +59,7 @@ Native Claude Code conversion of the legacy `_gaia/dev/skills/testing-patterns.m
 ### Arrange-Act-Assert (AAA)
 ```typescript
 describe('OrderService', () => {
-  it('should apply 10% discount for orders over $100', () => {
+  it('should apply 10% discount for orders over 100 USD', () => {
     // Arrange
     const order = new Order([
       new LineItem('Widget', 60.00),

@@ -510,6 +510,37 @@ CASES
   refused "control character"
 }
 
+@test "ref entry: a file whose tests cannot be read at the ref is refused" {
+  guard_entry
+  record
+  # grep fails only on the file of the entry, which is not in the tree.
+  REAL_GREP="$(command -v grep)"
+  export REAL_GREP GUARD_NAME
+  mkdir "$TEST_TMP/stubs"
+  cat > "$TEST_TMP/stubs/grep" <<'STUB'
+#!/usr/bin/env bash
+[ "$1" = -oE ] || exec "$REAL_GREP" "$@"
+input="$(cat)"
+case "$input" in *"$GUARD_NAME"*) exit 2 ;; esac
+printf '%s\n' "$input" | "$REAL_GREP" "$@"
+STUB
+  chmod +x "$TEST_TMP/stubs/grep"
+  PATH="$TEST_TMP/stubs:$PATH" analyze
+  refused "the test names of the file cannot be read at that commit"
+}
+
+@test "ref entry: a file with a NUL byte at the ref is refused" {
+  # The byte comes long after the named test, so that test can still be found.
+  { bats_test "$GUARD_NAME"
+    awk 'BEGIN { for (i = 0; i < 3000; i++) print "# this line declares nothing at all" }'
+    printf '\0\n'; } > "$REPO/$GUARD_TEST"
+  GUARD_SHA="$(commit_all "guard with a NUL byte")"
+  guard_entry
+  record
+  analyze
+  refused "the file holds a NUL byte at that commit"
+}
+
 @test "ref entry: an unknown criterion, no promotion chain or no repository is refused" {
   guard_entry
   record

@@ -1,11 +1,10 @@
 #!/usr/bin/env bats
-# next-story-id.bats — E63-S2 / Work Item 6.2
+# next-story-id.bats — next-story-id.sh contract tests
 #
 # Verifies the deterministic contract of
 # gaia-public/plugins/gaia/skills/gaia-create-story/scripts/next-story-id.sh.
-# This script is the auto-allocation source for E63-S3
-# (generate-frontmatter.sh) — any change here must be coordinated with that
-# downstream consumer.
+# This script is the auto-allocation source for generate-frontmatter.sh —
+# any change here must be coordinated with that downstream consumer.
 #
 # Test scenarios trace back to the story Test Scenarios table:
 #   #1 Empty epic returns S1                   (AC1)
@@ -107,14 +106,9 @@ teardown() { common_teardown; }
 }
 
 @test "AC6: script is executable (mode 0755)" {
+  # git records only the execute bit; the checkout umask decides the other
+  # mode bits, so only the execute permission is asserted here.
   [ -x "$SCRIPT" ]
-  local mode
-  if mode="$(stat -f '%Lp' "$SCRIPT" 2>/dev/null)"; then
-    :
-  else
-    mode="$(stat -c '%a' "$SCRIPT")"
-  fi
-  [ "$mode" = "755" ]
 }
 
 @test "AC6: script begins with #!/usr/bin/env bash" {

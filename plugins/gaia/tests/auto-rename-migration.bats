@@ -165,3 +165,79 @@ teardown() { common_teardown; }
   run bash -c "source '$MIGRATE' && PROJECT_ROOT='$PROJECT_ROOT' gaia_auto_rename_migration"
   [ "$status" -eq 0 ]
 }
+
+# ---------- every workflow file is a candidate, or named as left alone ----------
+
+# _migrate [NAME=VALUE...] — one run of the helper, messages included.
+_migrate() {
+  run env "$@" PROJECT_ROOT="$PROJECT_ROOT" bash -c "source '$MIGRATE' && gaia_auto_rename_migration 2>&1"
+}
+
+@test "a workflow whose name starts with a dot is a candidate" {
+  printf 'on: push\n' > "$WORKDIR/.ci.yml"
+  _migrate
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"deferred migration for .ci.yml"* ]]
+  _migrate GAIA_MIGRATE_DECISION__ci_yml=n
+  [ "$status" -eq 0 ]
+  [ -f "$WORKDIR/user-.ci.yml" ]
+  [ ! -e "$WORKDIR/.ci.yml" ]
+}
+
+@test "a workflow with a space in its name takes a decision" {
+  printf 'on: push\n' > "$WORKDIR/my ci.yml"
+  _migrate GAIA_MIGRATE_DECISION_my_ci_yml=n
+  [ "$status" -eq 0 ]
+  [ -f "$WORKDIR/user-my ci.yml" ]
+}
+
+@test "files the migration does not rename are named and stay as they are" {
+  printf 'on: push\n' > "$WORKDIR/a.yaml"
+  printf 'on: push\n' > "$WORKDIR/B.YML"
+  printf 'on: push\n' > "$WORKDIR/$(printf 'n\nl.yml')"
+  printf 'on: push\n' > "$TEST_TMP/target.yml"
+  ln -s "$TEST_TMP/target.yml" "$WORKDIR/l.yml"
+  mkdir "$WORKDIR/d.yml"
+  _migrate GAIA_MIGRATE_DECISION_l_yml=y GAIA_MIGRATE_DECISION_a_yaml=y GAIA_MIGRATE_DECISION_d_yml=y
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"not renamed: a.yaml (extension .yaml)"* ]]
+  [[ "$output" == *"not renamed: B.YML (extension not in lower case)"* ]]
+  [[ "$output" == *"not renamed: l.yml (a link)"* ]]
+  [[ "$output" == *"not renamed: d.yml (a folder)"* ]]
+  [[ "$output" == *"not renamed: n l.yml (line break in its name)"* ]]
+  [ -L "$WORKDIR/l.yml" ]
+  [ -d "$WORKDIR/d.yml" ]
+  [ -f "$WORKDIR/a.yaml" ]
+  [ -f "$WORKDIR/B.YML" ]
+  [ -f "$WORKDIR/$(printf 'n\nl.yml')" ]
+  [ ! -e "$PROJECT_ROOT/.gaia-backup" ]
+}
+
+@test "nothing in a linked workflows folder is renamed" {
+  printf 'on: push\n' > "$WORKDIR/ci.yml"
+  mv "$WORKDIR" "$TEST_TMP/elsewhere"
+  ln -s "$TEST_TMP/elsewhere" "$WORKDIR"
+  _migrate GAIA_MIGRATE_DECISION_ci_yml=n
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"not renamed: ci.yml (a link)"* ]]
+  [ -f "$TEST_TMP/elsewhere/ci.yml" ]
+}
+
+@test "files with the prefix user- or gaia- are not named again" {
+  printf 'on: push\n' > "$WORKDIR/user-a.yaml"
+  printf 'on: push\n' > "$WORKDIR/gaia-b.yaml"
+  _migrate
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+@test "a workflow folder that cannot be read stops the migration with a message" {
+  printf 'on: push\n' > "$WORKDIR/ci.yml"
+  chmod 300 "$WORKDIR"
+  _migrate
+  chmod 700 "$WORKDIR"
+  # root reads every folder.
+  [ "$(id -u)" -ne 0 ] || { [[ "$output" == *"deferred migration for ci.yml"* ]]; return; }
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"$WORKDIR cannot be read"* ]]
+}

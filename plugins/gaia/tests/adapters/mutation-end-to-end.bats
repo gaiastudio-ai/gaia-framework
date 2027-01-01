@@ -137,8 +137,10 @@ proposed_tests: []
 PLAN
   printf '%s\t%s\t%s\t%s\n' $_FK test-automate-plan plan-1 PASSED > "$ledger" # lint-pack:allow leaked-identifiers — fixture story key in test
   printf -- '---\ntier_directories:\n  - "%s"\n' "$PROJ/tests" > "$tenv"
+  printf 'report\n' > "$PROJ/ta-report.md"
   run "$PLUGIN/skills/gaia-test-automate/scripts/phase2-execute.sh" \
-    --story $_FK --plan "$plan" --ledger "$ledger" --test-env "$tenv" --project-root "$PROJ" # lint-pack:allow leaked-identifiers — fixture story key in test
+    --story $_FK --plan "$plan" --ledger "$ledger" --test-env "$tenv" --project-root "$PROJ" \
+    --report "$PROJ/ta-report.md" --commit "$(git -C "$PROJ" rev-parse HEAD)" --repo "$PROJ" # lint-pack:allow leaked-identifiers — fixture story key in test
 }
 
 # A copy of the plugin scripts with one extra adapter, so adapter contract
@@ -309,13 +311,26 @@ test_execution: {}'
   [ ! -f "$EV" ]
 }
 
+# Extract the Status cell for a gate from a story's Review Gate table.
+_rg_status() {
+  awk -F'|' -v g="$1" '$0 ~ g { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $3); print $3; exit }' "$2"
+}
+
 # ---------- automatic run from the execution phase ----------
 
 @test "automatic run fires for a story in the per-story layout after a green execution" {
   _mk_project P1
+  cp "$STORY_DIR/story.md" "$STORY_DIR/story.md.orig"
   _phase2
-  printf '%s\n' "$output"
-  [ "$status" -eq 0 ]
+  local p2_out="$output" p2_rc="$status"
+  printf '%s\n' "$p2_out"
+  # Zero-test plan: review-gate.sh must refuse PASSED.
+  [ "$p2_rc" -ne 0 ]
+  [[ "$p2_out" == *"no required suite evaluated"* ]]
+  # Test Automation row must be unchanged (UNVERIFIED) — exact cell check.
+  [ "$(_rg_status "Test Automation" "$STORY_DIR/story.md")" = "UNVERIFIED" ]
+  cmp -s "$STORY_DIR/story.md" "$STORY_DIR/story.md.orig"
+  # Mutation evidence is still written (Step 4a runs before the row write).
   [ -f "$EV" ]
   [ "$(jq -c .totals "$EV")" = '{"mutants":4,"killed":3,"survived":1,"timeout":0,"error":0}' ]
   [ "$(dirname "$EV")" = "$PROJ/.gaia/artifacts/test-artifacts/test-results" ]
@@ -326,20 +341,36 @@ test_execution: {}'
   _mk_project P1
   printf 'review:\n  max_concurrent_heavy_reviewers: 1\n' >> "$CFG"
   _commit_all oneslot
+  cp "$STORY_DIR/story.md" "$STORY_DIR/story.md.orig"
   GAIA_REVIEW_SEMAPHORE_WAIT_SECS=3 _phase2
-  printf '%s\n' "$output"
-  [ "$status" -eq 0 ]
-  [[ "$output" != *runner_unavailable* ]]
+  local p2_out="$output" p2_rc="$status"
+  printf '%s\n' "$p2_out"
+  # Zero-test plan: review-gate.sh must refuse PASSED.
+  [ "$p2_rc" -ne 0 ]
+  [[ "$p2_out" == *"no required suite evaluated"* ]]
+  [[ "$p2_out" != *runner_unavailable* ]]
   [ "$(jq -r .totals.mutants "$EV")" = "4" ]
+  # Test Automation row must be unchanged (UNVERIFIED) — exact cell check.
+  [ "$(_rg_status "Test Automation" "$STORY_DIR/story.md")" = "UNVERIFIED" ]
+  cmp -s "$STORY_DIR/story.md" "$STORY_DIR/story.md.orig"
 }
 
 @test "automatic run stays off when thresholds are absent" {
   _mk_project P1
   _write_config 'project_name: demo'
+  _commit_all nothresholds
+  cp "$STORY_DIR/story.md" "$STORY_DIR/story.md.orig"
   _phase2
-  [ "$status" -eq 0 ]
+  local p2_out="$output" p2_rc="$status"
+  printf '%s\n' "$p2_out"
+  # Zero-test plan: review-gate.sh must refuse PASSED.
+  [ "$p2_rc" -ne 0 ]
+  [[ "$p2_out" == *"no required suite evaluated"* ]]
   [ ! -f "$EV" ]
-  [[ "$output" != *runner_unavailable* ]]
+  [[ "$p2_out" != *runner_unavailable* ]]
+  # Test Automation row must be unchanged (UNVERIFIED) — exact cell check.
+  [ "$(_rg_status "Test Automation" "$STORY_DIR/story.md")" = "UNVERIFIED" ]
+  cmp -s "$STORY_DIR/story.md" "$STORY_DIR/story.md.orig"
 }
 
 @test "runner failure in the execution phase records runner_unavailable and the action verdict is BLOCKED" {
@@ -348,14 +379,18 @@ test_execution: {}'
   _bats_fixture "$PROJ/tests/calc.bats" 'always red calc.sh' '  false'
   _commit_all red
   _phase2
-  printf '%s\n' "$output"
-  [ "$status" -eq 0 ]
-  [[ "$output" == *'blocking_failure: runner_unavailable'* ]]
+  local p2_out="$output" p2_rc="$status"
+  printf '%s\n' "$p2_out"
+  # The verdict is FAILED (blocking_failure); review-gate.sh accepts FAILED.
+  [ "$p2_rc" -eq 0 ]
+  [[ "$p2_out" == *'blocking_failure: runner_unavailable'* ]]
   grep -q 'blocking_failure: runner_unavailable' "$T/plan.md"
   local ee="$PROJ/.gaia/artifacts/test-artifacts/test-results/$_FK-execution.json" # lint-pack:allow leaked-identifiers — fixture story key in test
   [ "$(jq -r .blocking_failure "$ee")" = "runner_unavailable" ]
   run _verdict --action-mode --analysis-results "$ee"
   [ "$output" = "BLOCKED" ]
+  # Review Gate row must be FAILED — exact cell check.
+  [ "$(_rg_status "Test Automation" "$STORY_DIR/story.md")" = "FAILED" ]
 }
 
 # ---------- QA consumer reaches the verdict ----------
@@ -457,14 +492,14 @@ test_execution: {}'
   local _gate_report="$T/gate-report.md"
   local _gate_ev="$T/gate-evidence.json"
   printf '# Review report\n' > "$_gate_report"
-  printf '{"suites":[{"name":"unit","required":true,"exit_code":0,"fail_count":0,"timeout":false}],"skipped":false}\n' > "$_gate_ev"
+  printf '{"suites":[{"name":"unit","required":true,"exit_code":0,"pass_count":3,"fail_count":0,"timeout":false,"files":[{"file":"%s/tests/calc.bats","exit_code":0,"pass_count":3,"fail_count":0,"skip_count":0,"timeout":false}]}],"skipped":false,"code_tree":"%s","head_sha":"%s"}\n' "$PROJ" "$PROJ" "$(git -C "$PROJ" rev-parse HEAD)" > "$_gate_ev"
   run bash -c "cd '$PROJ' && '$SCRIPTS/review-gate.sh' update --story $_FK --gate 'QA Tests' --verdict PASSED --report '$_gate_report' --execution-evidence '$_gate_ev'" # lint-pack:allow leaked-identifiers — fixture story key in test
   printf '%s\n' "$output"
   [ "$status" -eq 0 ]
   grep -q '| QA Tests | PASSED |' "$STORY_DIR/story.md"
   # A passed Test Review uses the Test Automation evidence of the same
   # commit: record Test Automation first, with evidence naming HEAD.
-  printf '{"head_sha":"%s","suites":[{"name":"unit","required":true,"exit_code":0,"pass_count":3,"fail_count":0,"timeout":false}],"skipped":false}\n' "$(_head)" > "$_gate_ev"
+  printf '{"head_sha":"%s","suites":[{"name":"unit","required":true,"exit_code":0,"pass_count":3,"fail_count":0,"timeout":false,"files":[{"file":"%s/tests/calc.bats","exit_code":0,"pass_count":3,"fail_count":0,"skip_count":0,"timeout":false}]}],"skipped":false,"code_tree":"%s"}\n' "$(_head)" "$PROJ" "$PROJ" > "$_gate_ev"
   run bash -c "cd '$PROJ' && '$SCRIPTS/review-gate.sh' update --story $_FK --gate 'Test Automation' --verdict PASSED --report '$_gate_report' --execution-evidence '$_gate_ev'" # lint-pack:allow leaked-identifiers — fixture story key in test
   printf '%s\n' "$output"
   [ "$status" -eq 0 ]

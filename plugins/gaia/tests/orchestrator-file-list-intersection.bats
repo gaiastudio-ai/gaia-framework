@@ -158,6 +158,80 @@ YAML
   [[ "$output" == *"per_stack_file_counts"* ]] || [[ "$output" == *"file_count"* ]]
 }
 
+# --- a file list is complete or not there ---------------------------------
+
+# A sort that runs the body on stdin; "$input" is a copy of its input.
+stub_sort() {
+  REAL_SORT="$(command -v sort)"
+  export REAL_SORT
+  mkdir -p "$TEST_TMP/stubs"
+  { printf '#!/usr/bin/env bash\ninput="$(mktemp "$TEST_TMP/sort-XXXXXX")"\nfor a in "$@"; do shift; [ "$a" = -u ] || set -- "$@" "$a"; done\ncat "$@" > "$input"\n'
+    cat; } > "$TEST_TMP/stubs/sort"
+  chmod +x "$TEST_TMP/stubs/sort"
+}
+
+# The run stopped at the list of stack "root", for the reason in $1.
+stopped_without_a_list() {
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"building the file list of stack root failed"* ]] || return 1
+  [[ "$output" == *"$1"* ]] || return 1
+  [ ! -e "$ORCH_OUT_DIR/root.files" ]
+}
+
+@test "a failing sort stops the run and leaves no partial file list" {
+  stub_sort <<'STUB'
+"$REAL_SORT" "$input" | sed 1d
+exit 2
+STUB
+  PATH="$TEST_TMP/stubs:$PATH" run_orch single-stack
+  stopped_without_a_list "cannot sort"
+}
+
+@test "a sort that loses a line but reports success stops the run" {
+  stub_sort <<'STUB'
+"$REAL_SORT" "$input" | sed 1d
+STUB
+  PATH="$TEST_TMP/stubs:$PATH" run_orch single-stack
+  stopped_without_a_list "after the sort"
+}
+
+@test "a line missing from the unsorted file list stops the run" {
+  stub_sort <<'STUB'
+sed 1d "$input" > "$1"
+"$REAL_SORT" "$1"
+STUB
+  PATH="$TEST_TMP/stubs:$PATH" run_orch single-stack
+  stopped_without_a_list "in the unsorted list"
+}
+
+@test "a file list that cannot be written stops the run" {
+  # A directory in the place of the unsorted list.
+  REAL_MKTEMP="$(command -v mktemp)"
+  export REAL_MKTEMP
+  mkdir -p "$TEST_TMP/stubs"
+  cat > "$TEST_TMP/stubs/mktemp" <<'STUB'
+#!/usr/bin/env bash
+d="$("$REAL_MKTEMP" "$@")" || exit 1
+mkdir "$d/files-raw"
+printf '%s\n' "$d"
+STUB
+  chmod +x "$TEST_TMP/stubs/mktemp"
+  PATH="$TEST_TMP/stubs:$PATH" run_orch single-stack
+  stopped_without_a_list "cannot write"
+}
+
+@test "the loop that lists the files does not write into a pipe" {
+  [ -f "$ORCH" ]
+  local step
+  step="$(awk '/^  # Enumerate candidate files/ { on = 1 } on && /^  cnt=/ { exit } on' "$ORCH" \
+    | sed -e 's/^[[:space:]]*#.*//' -e 's/||//g')"
+  [[ "$step" == *'"$rel_root"'* ]] || return 1
+  [[ "$step" == *'"$out_file"'* ]] || return 1
+  # A write to a full pipe can fail when interrupted under macOS bash 3.2.
+  [[ "$step" != *"|"* ]] || return 1
+  [[ "$step" != *">("* ]] || return 1
+}
+
 # --- Hygiene --------------------------------------------------------------
 
 @test "orchestrator.sh exists, is executable, passes bash -n" {

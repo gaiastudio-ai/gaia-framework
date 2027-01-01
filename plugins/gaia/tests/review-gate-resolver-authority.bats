@@ -90,7 +90,8 @@ _row() { grep -F "| $1 |" "$STORY"; }
 
 @test "PASSED is accepted once the gate's blocker is resolved" {
   _add_blocker code-review "a"
-  run "$WRITER" set-disposition --story "$_FK" --id RF-1 --disposition resolved
+  run "$WRITER" set-disposition --story "$_FK" --id RF-1 --disposition resolved \
+    --reason "fixed"
   [ "$status" -eq 0 ]
   _update "Code Review" PASSED
   [ "$status" -eq 0 ]

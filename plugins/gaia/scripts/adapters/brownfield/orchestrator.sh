@@ -130,6 +130,20 @@ matches_glob() {
 
 count_pairs=()
 
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/gaia-filelist-XXXXXX")" \
+  || { printf 'ERROR: %s: cannot create a work directory\n' "$SCRIPT_NAME" >&2; exit 1; }
+trap 'rm -rf "$WORK_DIR"' EXIT
+raw_list="$WORK_DIR/files-raw"
+sorted_list="$WORK_DIR/files-sorted"
+
+# A list that may be incomplete is removed: an adapter must not scan part of a
+# stack, or nothing at all, and look as if it had scanned the whole of it.
+list_fail() {
+  rm -f "$out_file"
+  printf 'ERROR: %s: building the file list of stack %s failed: %s\n' "$SCRIPT_NAME" "$name" "$1" >&2
+  exit 1
+}
+
 i=0
 while [ "$i" -lt "$stack_count" ]; do
   name="$(yq eval ".stacks[$i].name" "$CONFIG")"
@@ -155,10 +169,14 @@ while [ "$i" -lt "$stack_count" ]; do
   # Enumerate candidate files under base, compute their repo-root-relative path,
   # and the path RELATIVE TO path_root (which the stack globs are written against).
   # The dedup invariant previously held by a `declare -A seen=()` presence
-  # set is preserved by passing the per-loop output through `sort -u` at the
-  # boundary. Within the loop we just emit every match; dedup happens once at
-  # the sink.
+  # set is preserved by passing the sorted list through `uniq` at the end.
+  # Within the loop we just emit every match; dedup happens once at the sink.
+  #
+  # The loop writes to a file, never into a pipe: when the `find` that feeds it
+  # ends while a shell builtin waits on a full pipe, bash 3.2 on macOS fails
+  # that write with "Interrupted system call".
   if [ -d "$base" ]; then
+    written=0
     while IFS= read -r abs; do
       [ -f "$abs" ] || continue
       rel_root="${abs#"$ROOT"/}"          # repo-root-relative (for output)
@@ -184,8 +202,18 @@ while [ "$i" -lt "$stack_count" ]; do
         done
       fi
       [ "$excluded" -eq 0 ] || continue
-      printf '%s\n' "$rel_root"
-    done < <(find "$base" -type f 2>/dev/null) | sort -u > "$out_file"
+      printf '%s\n' "$rel_root" || list_fail "cannot write the unsorted list"
+      written=$((written + 1))
+    done < <(find "$base" -type f 2>/dev/null) > "$raw_list" \
+      || list_fail "cannot read the files or cannot write the unsorted list"
+    sort "$raw_list" > "$sorted_list" || list_fail "cannot sort the list"
+    raw_count="$(wc -l < "$raw_list")" || list_fail "cannot count the unsorted list"
+    sorted_count="$(wc -l < "$sorted_list")" || list_fail "cannot count the sorted list"
+    [ "$raw_count" -eq "$written" ] \
+      || list_fail "$((written)) lines written, $((raw_count)) in the unsorted list"
+    [ "$sorted_count" -eq "$raw_count" ] \
+      || list_fail "$((raw_count)) lines written, $((sorted_count)) after the sort"
+    uniq "$sorted_list" > "$out_file" || list_fail "cannot write the finished list"
   fi
 
   cnt="$(wc -l < "$out_file" | tr -d ' ')"

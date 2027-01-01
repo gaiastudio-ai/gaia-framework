@@ -323,12 +323,12 @@ EFFECTIVE_TIMEOUT="${TIMEOUT_OVERRIDE:-$DEFAULT_TIMEOUT}"
 # state has an explicit failure_kind decision.
 emit() {
   local state="$1" skip_reason="$2" error_detail="$3" failure_kind="$4" rc="$5"
-  jq -nc \
+  # The error output can be longer than one argument may be.
+  printf '%s' "$error_detail" | jq -Rsc \
     --arg state "$state" \
     --arg skip "$skip_reason" \
-    --arg err "$error_detail" \
     --arg fk "$failure_kind" \
-    '{
+    '. as $err | {
       state: $state,
       skip_reason: (if $skip == "" then null else $skip end),
       error_detail: (if $err == "" then null else $err end),

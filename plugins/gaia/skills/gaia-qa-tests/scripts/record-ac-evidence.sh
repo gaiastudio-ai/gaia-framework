@@ -15,6 +15,12 @@
 #   record-ac-evidence.sh --story-file <story.md> --ac <AC id> --kind ci-run \
 #     --platform github --pull-request <n> --run-id <id> --attempt <n> \
 #     --job <job name> [--repository <owner/name>]
+#   record-ac-evidence.sh --story-file <story.md> --ac <AC id> --kind ci-bats-file \
+#     --platform github --run-id <id> --attempt <n> --job <job name> \
+#     --file <relative path> --repository <owner/name> \
+#     [--pull-request <n>]
+#   record-ac-evidence.sh --check-record --file <relative path> --commit <sha> \
+#     --story-file <story.md>
 #   record-ac-evidence.sh --verify --story-file <story.md> [--entry <id>]...
 #   record-ac-evidence.sh --check-format <ac-evidence.json>
 #   record-ac-evidence.sh --project-root-of <dir> | --sha256-of <file>
@@ -34,6 +40,20 @@
 #               commit and merge commit are recorded as read. Without
 #               --repository, the repository is the one gh finds for the
 #               current directory.
+# ci-bats-file  record an individual bats file's execution counts from a macOS
+#               CI job. The job log is read to extract per-section TAP output.
+#               The runner label must start with "macos". --pull-request is
+#               optional (the run may be for the commit itself). Component
+#               partition files (those whose section has no individual test
+#               results) are refused.
+#
+# --check-record  read-only check: does a valid ci-bats-file record exist for
+#               the given --file at the given --commit? Prints the matching
+#               entry as JSON on success. Exits 1 with a reason when no
+#               matching record exists, the digest does not match, or the
+#               evidence file is absent. A test-ac-map.json entry must not
+#               name a ci-bats-file record (they are matched by file path
+#               and commit, not by evidence id).
 #
 # Each new entry gets the next id (ev-1, ev-2, ...), printed on success. The
 # map entry then names it: {"ac": "AC1", "evidence": "ev-1"}.
@@ -149,6 +169,35 @@ format_problem() {
           elif .run_head_sha != .pr_head_sha
             then "has a run head commit that is not the pull request head commit"
           else null end
+      elif .kind == "ci-bats-file" then
+        (common + ["platform", "repository", "run_id", "attempt", "job", "file",
+          "run_conclusion", "job_conclusion", "runner_label",
+          "run_head_sha", "pass_count", "fail_count", "skip_count",
+          "pull_request", "pr_head_sha", "pr_merge_commit_sha", "pr_merged"]) as $k
+        | if unknown($k) != null then "has an unknown field " + unknown($k)
+          elif .platform != "github" then "has no valid platform"
+          elif .repository | (type == "string" and test("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")) | not
+            then "has no valid repository"
+          elif .run_id | count | not then "has no valid run_id"
+          elif .attempt | count | not then "has no valid attempt"
+          elif .job | text | not then "has no valid job"
+          elif .file | rel_path | not then "has no valid file"
+          elif .run_conclusion | (. == "success") | not then "has no successful run_conclusion"
+          elif .job_conclusion | (. == "success") | not then "has no successful job_conclusion"
+          elif .runner_label | (text and (ascii_downcase | startswith("macos"))) | not then "has no valid runner_label"
+          elif .run_head_sha | hex(40) | not then "has no valid run_head_sha"
+          elif .pass_count | (type == "number" and . > 0 and floor == .) | not then "has no valid pass_count"
+          elif .fail_count | (type == "number" and . == 0) | not then "has no valid fail_count"
+          elif .skip_count | (type == "number" and . >= 0 and floor == .) | not then "has no valid skip_count"
+          elif (.pull_request // null) != null then
+            if .pull_request | count | not then "has no valid pull_request"
+            elif .pr_merged | (. == true) | not then "has no merged pull request (pr_merged)"
+            elif .pr_head_sha | hex(40) | not then "has no valid pr_head_sha"
+            elif .pr_merge_commit_sha | hex(40) | not then "has no valid pr_merge_commit_sha"
+            elif .run_head_sha != .pr_head_sha
+              then "has a run head commit that is not the pull request head commit"
+            else null end
+          else null end
       else "has no valid kind" end;
     if length != 1 or (.[0] | type) != "object" then "must hold one JSON object"
     else .[0]
@@ -191,9 +240,11 @@ gh_read() {
   return 1
 }
 
-# read_ci <repository> <pull request> <run id> <attempt> <job> <work dir> —
-# read the run attempt, the named job and the pull request. Prints one JSON
-# object with the values read, or a refusal on stderr with status 1.
+# read_ci <repository> <pull request or empty> <run id> <attempt> <job> <work dir>
+# Read the run attempt, the named job and optionally the pull request. Prints
+# one JSON object with the values read, or a refusal on stderr with status 1.
+# When <pull request> is empty, the pr_* fields are null in the output and no
+# pull request is fetched.
 read_ci() {
   local repo="$1" pr="$2" run="$3" attempt="$4" job="$5" work="$6"
   local base="repos/$repo" page=1 total got matches
@@ -225,23 +276,28 @@ read_ci() {
     fi
     page=$((page + 1))
   done
-  if ! gh_read "$base/pulls/$pr" "$work/pr.json"; then
-    printf 'the pull request %s cannot be read: %s\n' "$pr" "$(cat "$work/pr.json")" >&2
-    return 1
-  fi
   matches="$(jq --arg job "$job" '[.[] | select(.name == $job)] | length' "$work/jobs.json")"
+  if [ -n "$pr" ]; then
+    if ! gh_read "$base/pulls/$pr" "$work/pr.json"; then
+      printf 'the pull request %s cannot be read: %s\n' "$pr" "$(cat "$work/pr.json")" >&2
+      return 1
+    fi
+  else
+    printf '{"merged":null,"head":{"sha":null},"merge_commit_sha":null}\n' > "$work/pr.json"
+  fi
   jq -n --slurpfile run "$work/run.json" --slurpfile pr "$work/pr.json" \
     --slurpfile jobs "$work/jobs.json" --arg job "$job" --argjson matches "$matches" '
     {run_status: $run[0].status, run_conclusion: $run[0].conclusion,
      run_head_sha: $run[0].head_sha,
      job_matches: $matches,
      job_conclusion: ([$jobs[0][] | select(.name == $job)] | if length == 1 then .[0].conclusion else null end),
-     pr_merged: $pr[0].merged, pr_head_sha: $pr[0].head.sha,
+     pr_merged: $pr[0].merged, pr_head_sha: $pr[0].head["sha"],
      pr_merge_commit_sha: $pr[0].merge_commit_sha}'
 }
 
-# ci_refusal <values JSON> <job> <pull request> — why the values read cannot be
-# recorded, or nothing.
+# ci_refusal <values JSON> <job> <pull request or empty> — why the values read
+# cannot be recorded, or nothing. When <pull request> is empty, the PR rules
+# are skipped.
 ci_refusal() {
   printf '%s' "$1" | jq -r --arg job "$2" --arg pr "$3" '
     def hex40: type == "string" and test("^[0-9a-f]{40}$");
@@ -251,12 +307,213 @@ ci_refusal() {
     elif .job_matches > 1 then "\(.job_matches) jobs of the run are named \"\($job)\""
     elif .job_conclusion != "success"
       then "the job \"\($job)\" has the conclusion \(.job_conclusion // "none"), not success"
-    elif .pr_merged != true then "the pull request \($pr) is not merged"
-    elif (.run_head_sha | hex40) and (.pr_head_sha | hex40) and (.pr_merge_commit_sha | hex40) | not
+    elif ($pr | length) > 0 and .pr_merged != true then "the pull request \($pr) is not merged"
+    elif ($pr | length) > 0 and ((.run_head_sha | hex40) and (.pr_head_sha | hex40) and (.pr_merge_commit_sha | hex40) | not)
       then "the run or the pull request has no full commit id"
-    elif .run_head_sha != .pr_head_sha
+    elif ($pr | length) == 0 and (.run_head_sha | hex40 | not)
+      then "the run has no full commit id"
+    elif ($pr | length) > 0 and .run_head_sha != .pr_head_sha
       then "the run head commit \(.run_head_sha) is not the final head commit \(.pr_head_sha) of the pull request \($pr)"
     else "" end'
+}
+
+# clean_job_log <raw> <clean> — strip BOM, CR, ANSI codes and timestamps.
+# Octal \357\273\277 for the BOM (portable to macOS awk).
+clean_job_log() {
+  awk '
+    { gsub(/\357\273\277/, ""); gsub(/\r/, ""); gsub(/\033\[[0-9;]*[A-Za-z]/, "")
+      sub(/^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]\.[0-9]*Z /, "")
+      print }
+  ' "$1" > "$2"
+}
+
+# fetch_job_log <repository> <job id> <out> — download the job log.
+# First try without --allow-escape-sequences; retry with the flag only after
+# the specific escape-sequence error message.
+fetch_job_log() {
+  local _fjl_repo="$1" _fjl_job_id="$2" _fjl_out="$3"
+  local _fjl_path="repos/$_fjl_repo/actions/jobs/$_fjl_job_id/logs"
+  if gh api "$_fjl_path" > "$_fjl_out" 2>"$_fjl_out.err"; then
+    return 0
+  fi
+  local _fjl_err
+  _fjl_err="$(cat "$_fjl_out.err" 2>/dev/null)"
+  case "$_fjl_err" in
+    *"escape sequences"*|*"escape-sequences"*)
+      if gh api "$_fjl_path" --allow-escape-sequences > "$_fjl_out" 2>"$_fjl_out.err"; then
+        return 0
+      fi
+      printf '%s\n' "$(cat "$_fjl_out.err" 2>/dev/null)" >&2
+      return 1 ;;
+  esac
+  printf '%s\n' "$_fjl_err" >&2
+  return 1
+}
+
+# read_bats_section <clean log> <file> — parse a single bats section.
+# Prints JSON {pass_count, fail_count, skip_count} on success.
+# On failure: reason on stderr, status 1.
+read_bats_section() {
+  local _rbs_log="$1" _rbs_file="$2"
+  local _rbs_count
+  _rbs_count="$(awk -v label="$_rbs_file" '
+    BEGIN { count = 0; tag = "##[group]" label }
+    $0 == tag { count++ }
+    END { print count }
+  ' "$_rbs_log")"
+  if [ "${_rbs_count:-0}" -eq 0 ] 2>/dev/null; then
+    printf '%s: no individual section in the job log; a file that runs inside a component partition has none\n' "$_rbs_file" >&2
+    return 1
+  fi
+  if [ "${_rbs_count:-0}" -gt 1 ] 2>/dev/null; then
+    printf '%s: duplicate section labels (%s) in the job log\n' "$_rbs_file" "$_rbs_count" >&2
+    return 1
+  fi
+  local _rbs_tap
+  _rbs_tap="$(awk -v label="$_rbs_file" '
+    BEGIN { in_section = 0; tag = "##[group]" label }
+    $0 == tag { in_section = 1; next }
+    /##\[endgroup\]/ { if (in_section) exit }
+    in_section { print }
+  ' "$_rbs_log")"
+  local _rbs_plan_count
+  _rbs_plan_count="$(printf '%s\n' "$_rbs_tap" | grep -cE '^1\.\.[0-9]+' || true)"
+  if [ "${_rbs_plan_count:-0}" -eq 0 ] 2>/dev/null; then
+    printf '%s: no plan line in the section\n' "$_rbs_file" >&2
+    return 1
+  fi
+  if [ "${_rbs_plan_count:-0}" -gt 1 ] 2>/dev/null; then
+    printf '%s: %s plan lines in the section\n' "$_rbs_file" "$_rbs_plan_count" >&2
+    return 1
+  fi
+  local _rbs_plan_total _rbs_ok _rbs_notok _rbs_skip
+  _rbs_plan_total="$(printf '%s\n' "$_rbs_tap" | awk '/^1\.\.[0-9]+/ { sub(/^1\.\./, ""); print; exit }' || true)"
+  [ -n "$_rbs_plan_total" ] || _rbs_plan_total=0
+  _rbs_ok="$(printf '%s\n' "$_rbs_tap" | grep -cE '^ok [0-9]+' || true)"
+  _rbs_notok="$(printf '%s\n' "$_rbs_tap" | grep -cE '^not ok [0-9]+' || true)"
+  _rbs_skip="$(printf '%s\n' "$_rbs_tap" | grep -cE '^ok [0-9]+ .*# [sS][kK][iI][pP]' || true)"
+  local _rbs_result=$((_rbs_ok + _rbs_notok))
+  local _rbs_executed=$((_rbs_ok - _rbs_skip))
+  if [ "$_rbs_executed" -le 0 ] 2>/dev/null; then
+    printf '%s: no executed test in the section (%s ok, %s not ok, %s skipped)\n' \
+      "$_rbs_file" "$_rbs_ok" "$_rbs_notok" "$_rbs_skip" >&2
+    return 1
+  fi
+  if [ "$_rbs_notok" -gt 0 ] 2>/dev/null; then
+    printf '%s: %s failed test(s) in the section\n' "$_rbs_file" "$_rbs_notok" >&2
+    return 1
+  fi
+  if [ "$_rbs_result" -ne "$_rbs_plan_total" ] 2>/dev/null; then
+    printf '%s: plan says %s but %s results found\n' "$_rbs_file" "$_rbs_plan_total" "$_rbs_result" >&2
+    return 1
+  fi
+  local _rbs_pass=$((_rbs_ok - _rbs_skip))
+  printf '{"pass_count":%d,"fail_count":%d,"skip_count":%d}\n' "$_rbs_pass" "$_rbs_notok" "$_rbs_skip"
+}
+
+# read_bats_log <repository> <job> <file> <work dir>
+# Fetch and parse the job log for a bats file. Expects jobs.json to exist in
+# <work dir> (written by read_ci). Extracts the runner label from the job's
+# labels array, fetches the log, verifies the Operating System group holds a
+# line exactly "macOS", then parses the per-file TAP section.
+# Prints JSON {runner_label, pass_count, fail_count, skip_count} on success.
+# On failure: reason on stderr, status 1.
+read_bats_log() {
+  local _rbl_repo="$1" _rbl_job="$2" _rbl_file="$3" _rbl_work="$4"
+  # Runner label: find the macos-prefixed label. An absent label is not a
+  # read failure here — the caller decides whether to refuse.
+  local _rbl_label
+  _rbl_label="$(jq -r --arg job "$_rbl_job" '
+    [.[] | select(.name == $job)][0].labels
+    | if type == "array" then [.[] | select(ascii_downcase | startswith("macos"))][0] // "" else "" end
+  ' "$_rbl_work/jobs.json")"
+  # Job ID for logs.
+  local _rbl_job_id
+  _rbl_job_id="$(jq --arg job "$_rbl_job" '[.[] | select(.name == $job)][0].id' "$_rbl_work/jobs.json" 2>/dev/null)"
+  [ -n "$_rbl_job_id" ] && [ "$_rbl_job_id" != "null" ] || { printf 'cannot determine the job ID\n' >&2; return 1; }
+  # Fetch and clean the log.
+  local _rbl_raw_log="$_rbl_work/raw-job.log" _rbl_clean_log="$_rbl_work/clean-job.log"
+  if ! fetch_job_log "$_rbl_repo" "$_rbl_job_id" "$_rbl_raw_log" 2>"$_rbl_work/fetch.err"; then
+    printf 'failed to fetch the job log: %s\n' "$(cat "$_rbl_work/fetch.err" 2>/dev/null)" >&2
+    return 1
+  fi
+  clean_job_log "$_rbl_raw_log" "$_rbl_clean_log"
+  # Check the Operating System group for a line exactly "macOS".
+  local _rbl_os_ok
+  _rbl_os_ok="$(awk '
+    BEGIN { in_os = 0; found = 0 }
+    $0 == "##[group]Operating System" { in_os = 1; next }
+    /##\[endgroup\]/ { in_os = 0; next }
+    in_os { if ($0 == "macOS") found = 1 }
+    END { print found }
+  ' "$_rbl_clean_log")"
+  if [ "$_rbl_os_ok" != "1" ]; then
+    printf 'the Operating System group does not contain macOS\n' >&2
+    return 1
+  fi
+  # Parse the section.
+  local _rbl_counts
+  _rbl_counts="$(read_bats_section "$_rbl_clean_log" "$_rbl_file")" || return 1
+  # Build result JSON.
+  local _rbl_pass _rbl_fail _rbl_skip
+  _rbl_pass="$(printf '%s' "$_rbl_counts" | jq -r '.pass_count')"
+  _rbl_fail="$(printf '%s' "$_rbl_counts" | jq -r '.fail_count')"
+  _rbl_skip="$(printf '%s' "$_rbl_counts" | jq -r '.skip_count')"
+  jq -n --arg label "$_rbl_label" --argjson pass "$_rbl_pass" --argjson fail "$_rbl_fail" \
+    --argjson skip "$_rbl_skip" \
+    '{runner_label:$label, pass_count:$pass, fail_count:$fail, skip_count:$skip}'
+}
+
+# read_bats_run <repository> <pr or empty> <run> <attempt> <job> <file> <work dir>
+# Full reader for a ci-bats-file run. Uses read_ci + read_bats_log.
+# Prints one JSON object with ALL recorded values, or a reason on stderr
+# with status 1.
+read_bats_run() {
+  local _rbr_repo="$1" _rbr_pr="$2" _rbr_run="$3" _rbr_attempt="$4"
+  local _rbr_job="$5" _rbr_file="$6" _rbr_work="$7"
+  local _rbr_values
+  _rbr_values="$(read_ci "$_rbr_repo" "$_rbr_pr" "$_rbr_run" "$_rbr_attempt" "$_rbr_job" "$_rbr_work" 2>&1)" || {
+    printf '%s\n' "$_rbr_values" >&2
+    return 1
+  }
+  # Job must exist: a gone job means CANNOT BE READ.
+  local _rbr_jmatches
+  _rbr_jmatches="$(printf '%s' "$_rbr_values" | jq -r '.job_matches')"
+  if [ "${_rbr_jmatches:-0}" -eq 0 ] 2>/dev/null; then
+    printf 'no job named "%s" is in the run\n' "$_rbr_job" >&2
+    return 1
+  fi
+  local _rbr_log_result
+  _rbr_log_result="$(read_bats_log "$_rbr_repo" "$_rbr_job" "$_rbr_file" "$_rbr_work" 2>&1)" || {
+    printf '%s\n' "$_rbr_log_result" >&2
+    return 1
+  }
+  # Build result JSON from read_ci values + read_bats_log counts.
+  local _rbr_rc _rbr_jc _rbr_head
+  _rbr_rc="$(printf '%s' "$_rbr_values" | jq -r '.run_conclusion // "unknown"')"
+  _rbr_jc="$(printf '%s' "$_rbr_values" | jq -r '.job_conclusion // "unknown"')"
+  _rbr_head="$(printf '%s' "$_rbr_values" | jq -r '.run_head_sha // ""')"
+  local _rbr_label _rbr_pass _rbr_fail _rbr_skip
+  _rbr_label="$(printf '%s' "$_rbr_log_result" | jq -r '.runner_label')"
+  _rbr_pass="$(printf '%s' "$_rbr_log_result" | jq -r '.pass_count')"
+  _rbr_fail="$(printf '%s' "$_rbr_log_result" | jq -r '.fail_count')"
+  _rbr_skip="$(printf '%s' "$_rbr_log_result" | jq -r '.skip_count')"
+  local _rbr_out
+  _rbr_out="$(jq -n --arg rc "$_rbr_rc" --arg jc "$_rbr_jc" --arg head "$_rbr_head" \
+    --arg label "$_rbr_label" --argjson pass "$_rbr_pass" --argjson fail "$_rbr_fail" \
+    --argjson skip "$_rbr_skip" \
+    '{run_conclusion:$rc, run_head_sha:$head, job_conclusion:$jc, runner_label:$label,
+      pass_count:$pass, fail_count:$fail, skip_count:$skip}')"
+  if [ -n "$_rbr_pr" ]; then
+    local _rbr_pr_head _rbr_pr_merge _rbr_pr_merged
+    _rbr_pr_head="$(printf '%s' "$_rbr_values" | jq -r '.pr_head_sha // ""')"
+    _rbr_pr_merge="$(printf '%s' "$_rbr_values" | jq -r '.pr_merge_commit_sha // ""')"
+    _rbr_pr_merged="$(printf '%s' "$_rbr_values" | jq -r '.pr_merged // false')"
+    _rbr_out="$(printf '%s' "$_rbr_out" | jq --arg ph "$_rbr_pr_head" --arg pm "$_rbr_pr_merge" \
+      --argjson merged "$_rbr_pr_merged" \
+      '. + {pr_head_sha:$ph, pr_merge_commit_sha:$pm, pr_merged:$merged}')"
+  fi
+  printf '%s\n' "$_rbr_out"
 }
 
 # story_has_ac <story file> <AC id> — the story lists that criterion.
@@ -304,6 +561,52 @@ verify_entry() {
     fi
     printf 'entry %s (reproduction, %s): file %s, recorded sha256 %s, now %s: MISMATCH\n' "$id" "$ac" "$file" "$rec" "$now"
     return 1
+  fi
+  if [ "$kind" = "ci-bats-file" ]; then
+    # Verify the digest first; a tampered entry is refused before any CI call.
+    local cr_digest cr_want cr_file cr_repo cr_run cr_attempt cr_job
+    cr_digest="$(printf '%s' "$entry" | jq -r '.digest')"
+    cr_want="$(entry_digest "$entry")"
+    if [ -z "$cr_want" ] || [ "$cr_want" != "$cr_digest" ]; then
+      printf 'entry %s (ci-bats-file, %s): file %s, digest MISMATCH\n' "$id" "$ac" \
+        "$(printf '%s' "$entry" | jq -r '.file')"
+      return 1
+    fi
+    cr_file="$(printf '%s' "$entry" | jq -r '.file')"
+    cr_repo="$(printf '%s' "$entry" | jq -r '.repository')"
+    cr_run="$(printf '%s' "$entry" | jq -r '.run_id')"
+    cr_attempt="$(printf '%s' "$entry" | jq -r '.attempt')"
+    cr_job="$(printf '%s' "$entry" | jq -r '.job')"
+    local cr_pr=""
+    cr_pr="$(printf '%s' "$entry" | jq -r '.pull_request // empty')" || cr_pr=""
+    # Re-read ALL values via read_bats_run (the shared reader).
+    local cr_now
+    cr_now="$(read_bats_run "$cr_repo" "$cr_pr" "$cr_run" "$cr_attempt" "$cr_job" "$cr_file" "$work" 2>"$work/read.err")" || {
+      printf 'entry %s (ci-bats-file, %s): file %s, run %s: %s: CANNOT BE READ\n' \
+        "$id" "$ac" "$cr_file" "$cr_run" "$(head -n 1 "$work/read.err")"
+      return 1
+    }
+    # Compare every recorded field.
+    local cr_mismatch="" cr_fields
+    cr_fields="run_conclusion run_head_sha job_conclusion runner_label pass_count fail_count skip_count"
+    if [ -n "$cr_pr" ]; then
+      cr_fields="$cr_fields pr_head_sha pr_merge_commit_sha pr_merged"
+    fi
+    local cr_f cr_rec cr_cur
+    for cr_f in $cr_fields; do
+      cr_rec="$(printf '%s' "$entry" | jq -r --arg f "$cr_f" '.[$f] // ""')"
+      cr_cur="$(printf '%s' "$cr_now" | jq -r --arg f "$cr_f" '.[$f] // ""')"
+      if [ "$cr_rec" != "$cr_cur" ]; then
+        cr_mismatch="${cr_mismatch:+$cr_mismatch; }$cr_f recorded $cr_rec, now $cr_cur"
+      fi
+    done
+    if [ -n "$cr_mismatch" ]; then
+      printf 'entry %s (ci-bats-file, %s): file %s, run %s: %s: MISMATCH\n' \
+        "$id" "$ac" "$cr_file" "$cr_run" "$cr_mismatch"
+      return 1
+    fi
+    printf 'entry %s (ci-bats-file, %s): file %s, run %s: match\n' "$id" "$ac" "$cr_file" "$cr_run"
+    return 0
   fi
   if ! current="$(read_ci "$(printf '%s' "$entry" | jq -r '.repository')" \
       "$(printf '%s' "$entry" | jq -r '.pull_request')" "$(printf '%s' "$entry" | jq -r '.run_id')" \
@@ -360,12 +663,13 @@ main() {
     exit 1
   fi
 
-  local verify=0 story="" ac="" kind="" file="" cmd="" cmd_set=0 code="" platform="" pr="" run=""
-  local attempt="" job="" repository="" entries=""
+  local verify=0 check_record=0 story="" ac="" kind="" file="" cmd="" cmd_set=0 code="" platform="" pr="" run=""
+  local attempt="" job="" repository="" entries="" commit_arg=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --verify) verify=1; shift ;;
-      --story-file|--ac|--kind|--file|--exit-code|--platform|--pull-request|--run-id|--attempt|--job|--repository|--entry)
+      --check-record) check_record=1; shift ;;
+      --story-file|--ac|--kind|--file|--exit-code|--platform|--pull-request|--run-id|--attempt|--job|--repository|--entry|--commit)
         [ "$#" -ge 2 ] && [ -n "$2" ] || die "$1 needs a value"
         case "$1" in
           --story-file) story="$2" ;;
@@ -380,6 +684,7 @@ main() {
           --job) job="$2" ;;
           --repository) repository="$2" ;;
           --entry) entries="$entries $2" ;;
+          --commit) commit_arg="$2" ;;
         esac
         shift 2 ;;
       --command)
@@ -417,7 +722,7 @@ main() {
           || die "no entry $id in $NAME"
       done
     fi
-    command -v gh > /dev/null 2>&1 || ! jq -e 'any(.entries[]; .kind == "ci-run")' "$record" > /dev/null \
+    command -v gh > /dev/null 2>&1 || ! jq -e 'any(.entries[]; .kind == "ci-run" or .kind == "ci-bats-file")' "$record" > /dev/null \
       || die "gh is required to read a CI run again"
     n="$(jq '.entries | length' "$record")"
     i=0
@@ -435,6 +740,45 @@ main() {
     done
     [ "$seen" -gt 0 ] || die "$NAME has no entries"
     exit "$bad"
+  fi
+
+  # --check-record: read-only check whether a ci-bats-file record counts for
+  # a file and commit. Prints one JSON line on success; exits 1 on no match.
+  if [ "$check_record" -eq 1 ]; then
+    [ -n "$file" ] || die "--check-record requires --file"
+    [ -n "$commit_arg" ] || die "--check-record requires --commit"
+    [ -f "$record" ] || { printf 'no record\n' >&2; exit 1; }
+    local problem_cr
+    problem_cr="$(format_problem "$record")"
+    [ -z "$problem_cr" ] || { printf 'format: %s\n' "$problem_cr" >&2; exit 1; }
+    # Find matching ci-bats-file entries.
+    local match
+    match="$(jq -c --arg file "$file" --arg commit "$commit_arg" '
+      [.entries[]
+       | select(.kind == "ci-bats-file")
+       | select(.file == $file)
+       | select(
+           (.pr_merge_commit_sha // "") == $commit
+           or .run_head_sha == $commit
+         )
+       | select(.pass_count + .fail_count > 0)
+       | select(.fail_count == 0)
+      ] | if length > 0 then .[0] else empty end
+    ' "$record" 2>/dev/null)" || match=""
+    if [ -z "$match" ]; then
+      printf 'no matching record for %s at %s\n' "$file" "$commit_arg" >&2
+      exit 1
+    fi
+    # Verify digest.
+    local cr_digest cr_want
+    cr_digest="$(printf '%s' "$match" | jq -r '.digest')"
+    cr_want="$(entry_digest "$match")"
+    if [ -z "$cr_want" ] || [ "$cr_want" != "$cr_digest" ]; then
+      printf 'digest mismatch for %s\n' "$file" >&2
+      exit 1
+    fi
+    printf '%s\n' "$match"
+    exit 0
   fi
 
   [ -n "$ac" ] || die "missing required --ac"
@@ -512,7 +856,76 @@ main() {
          run_head_sha: .run_head_sha, job_conclusion: .job_conclusion, pr_merged: .pr_merged,
          pr_head_sha: .pr_head_sha, pr_merge_commit_sha: .pr_merge_commit_sha, recorded_at: $at}')"
       ;;
-    *) die "--kind must be reproduction or ci-run: $kind" ;;
+    ci-bats-file)
+      [ -z "$code" ] && [ "$cmd_set" -eq 0 ] || die "a ci-bats-file takes no --command or --exit-code"
+      [ -n "$file" ] || die "missing required --file (repository-relative bats path)"
+      [ -n "$platform" ] || die "missing required --platform"
+      [ "$platform" = "github" ] || die "the CI platform $platform cannot be read: only github is supported"
+      positive "$run" || die "--run-id must be a whole number above zero: ${run:-missing}"
+      positive "$attempt" || die "--attempt must be a whole number above zero: ${attempt:-missing}"
+      [ -n "$job" ] || die "missing required --job"
+      command -v gh > /dev/null 2>&1 || die "gh is required to read a CI run"
+      if [ -z "$repository" ]; then
+        repository="$(gh repo view --json nameWithOwner --jq .nameWithOwner 2> /dev/null)" \
+          || die "the repository cannot be read with gh; give --repository"
+      fi
+      printf '%s' "$repository" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' \
+        || die "--repository must be owner/name: $repository"
+      # Read CI data via the shared reader.
+      # --pull-request is optional for ci-bats-file.
+      local values refusal
+      if [ -n "$pr" ]; then
+        positive "$pr" || die "--pull-request must be a whole number above zero: $pr"
+      fi
+      values="$(read_ci "$repository" "${pr:-}" "$run" "$attempt" "$job" "$work" 2> "$work/read.err")" \
+        || die "$(head -n 1 "$work/read.err"); nothing is recorded"
+      refusal="$(ci_refusal "$values" "$job" "${pr:-}")"
+      [ -z "$refusal" ] || die "$refusal; nothing is recorded"
+      # Read the job log via the shared reader.
+      local log_result
+      log_result="$(read_bats_log "$repository" "$job" "$file" "$work" 2>"$work/log.err")" \
+        || die "$(cat "$work/log.err"); nothing is recorded"
+      # Recording requires a macOS runner label.
+      local runner_label
+      runner_label="$(printf '%s' "$log_result" | jq -r '.runner_label')"
+      [ -n "$runner_label" ] \
+        || die "the job \"$job\" does not have a macos label; nothing is recorded"
+      # Build the entry from shared reader output.
+      local run_head_sha run_conclusion job_conclusion
+      run_head_sha="$(printf '%s' "$values" | jq -r '.run_head_sha // ""')"
+      run_conclusion="$(printf '%s' "$values" | jq -r '.run_conclusion // "unknown"')"
+      job_conclusion="$(printf '%s' "$values" | jq -r '.job_conclusion // "unknown"')"
+      local pass_count fail_count skip_count
+      pass_count="$(printf '%s' "$log_result" | jq -r '.pass_count')"
+      fail_count="$(printf '%s' "$log_result" | jq -r '.fail_count')"
+      skip_count="$(printf '%s' "$log_result" | jq -r '.skip_count')"
+      new="$(jq -n --arg ac "$ac" --arg repo "$repository" --arg job "$job" \
+        --arg file "$file" --arg platform "github" \
+        --argjson run "$run" --argjson attempt "$attempt" \
+        --arg run_head_sha "$run_head_sha" \
+        --arg run_conclusion "$run_conclusion" \
+        --arg job_conclusion "$job_conclusion" \
+        --arg runner_label "$runner_label" \
+        --argjson pass "$pass_count" --argjson fail "$fail_count" --argjson skip "$skip_count" \
+        --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        '{ac: $ac, kind: "ci-bats-file", platform: $platform, repository: $repo,
+         run_id: $run, attempt: $attempt, job: $job, file: $file,
+         run_conclusion: $run_conclusion, job_conclusion: $job_conclusion,
+         runner_label: $runner_label, run_head_sha: $run_head_sha,
+         pass_count: $pass, fail_count: $fail, skip_count: $skip,
+         recorded_at: $at}')"
+      # Add PR fields when present.
+      if [ -n "$pr" ]; then
+        local pr_head_sha pr_merge_commit_sha pr_merged
+        pr_head_sha="$(printf '%s' "$values" | jq -r '.pr_head_sha // ""')"
+        pr_merge_commit_sha="$(printf '%s' "$values" | jq -r '.pr_merge_commit_sha // ""')"
+        pr_merged="$(printf '%s' "$values" | jq -r '.pr_merged // false')"
+        new="$(printf '%s' "$new" | jq --argjson pr "$pr" --arg pr_head "$pr_head_sha" \
+          --arg pr_merge "$pr_merge_commit_sha" --argjson merged "$pr_merged" \
+          '. + {pull_request: $pr, pr_head_sha: $pr_head, pr_merge_commit_sha: $pr_merge, pr_merged: $merged}')"
+      fi
+      ;;
+    *) die "--kind must be reproduction, ci-run or ci-bats-file: $kind" ;;
   esac
 
   local id digest tmp
