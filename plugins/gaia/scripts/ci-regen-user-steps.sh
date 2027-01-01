@@ -96,6 +96,13 @@ scaffold() {
     # No-op — never overwrite an existing user-steps file.
     return 0
   fi
+  # Anything else with this name is not ours: a folder, or a link without a
+  # target, through which the text would land in another place.
+  if [ -e "$sibling" ] || [ -L "$sibling" ]; then
+    echo "ci-regen-user-steps.sh scaffold: $sibling is a folder or a link; nothing was written" >&2
+    exit 1
+  fi
+  set -C
   cat > "$sibling" <<'YAML'
 # User-steps include for /gaia-config-ci.
 #

@@ -164,6 +164,7 @@ check-status-discipline.bats	1
 check-story-layout-sync.bats	1
 checkpoint.bats	2
 ci-config-slice.bats	1
+ci-existing-files-kept.bats	35
 ci-fast-feedback-cap.bats	2
 ci-junit-ingestion.bats	15
 ci-prefix-detection.bats	1

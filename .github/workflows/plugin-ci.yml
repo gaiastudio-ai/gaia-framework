@@ -1415,6 +1415,10 @@ jobs:
           bats plugins/gaia/tests/ci-setup-docs-only.bats
           echo "::endgroup::"
 
+          echo "::group::plugins/gaia/tests/ci-existing-files-kept.bats"
+          bats plugins/gaia/tests/ci-existing-files-kept.bats
+          echo "::endgroup::"
+
           echo "::group::plugins/gaia/tests/register-carry-gate.bats"
           bats plugins/gaia/tests/register-carry-gate.bats
           echo "::endgroup::"

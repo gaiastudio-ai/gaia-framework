@@ -91,8 +91,8 @@ teardown() { common_teardown; }
 
 @test "generate-pipeline.sh supports python stack" {
   cd "$TEST_TMP"
-  mkdir -p .github/workflows
-  echo "GAIA pre-merge gate is not yet configured" > .github/workflows/gaia-pre-merge.yml
+  # The placeholder as /gaia-init writes it.
+  "$PLUGIN_ROOT/skills/gaia-init/scripts/generate-ci-scaffold.sh" --path "$TEST_TMP" --provider github-actions
   run bash "$PLUGIN_ROOT/skills/gaia-ci-setup/scripts/generate-pipeline.sh" \
     --provider github-actions --stack python --project-root "$TEST_TMP"
   [ "$status" -eq 0 ]
