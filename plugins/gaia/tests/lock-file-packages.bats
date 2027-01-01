@@ -125,8 +125,8 @@ if [ "${rest:-false}" = true ]; then
   case "$(cat "$S/rest" 2>/dev/null)" in
     crash) echo 'boom' >&2; exit 2 ;;
     empty) printf '{"results":[]}\n'; exit 0 ;;
-    slow) sleep 20 3>&-; exit 0 ;;
-    late) sleep 7 3>&-; printf '{"results":[]}\n'; exit 0 ;;
+    slow) exec /bin/sleep 20 3>&- ;;
+    late) /bin/sleep 7 3>&-; printf '{"results":[]}\n'; exit 0 ;;
   esac
 else
   printf '%s\n' "$*" >> "$S/calls"
@@ -165,15 +165,19 @@ SH
   } > "$W/bin/osv-scanner"
   chmod +x "$W/bin/osv-scanner"
   cp "$W/bin/osv-scanner" "$W/bin/docker"
-  # macOS has no timeout command, so the tests bring their own.
+  # macOS has no timeout command, so the tests bring their own. It leaves no
+  # process behind.
   cat > "$W/bin/timeout" <<'SH'
 #!/usr/bin/env bash
 limit="$1"; shift
 "$@" & child=$!
-( sleep "$limit"; kill "$child" ) > /dev/null 2>&1 3>&- & clock=$!
+( nap=""; trap '[ -z "$nap" ] || kill "$nap"; exit 0' TERM
+  /bin/sleep "$limit" & nap=$!
+  wait "$nap"; kill "$child" ) > /dev/null 2>&1 3>&- & clock=$!
 rc=0; wait "$child" || rc=$?
-if kill "$clock" 2>/dev/null; then exit "$rc"; fi
-exit 124
+kill "$clock" 2>/dev/null; wait "$clock" 2>/dev/null
+[ "$rc" -ne 143 ] || rc=124
+exit "$rc"
 SH
   chmod +x "$W/bin/timeout"
 }
