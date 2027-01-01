@@ -64,6 +64,7 @@ plugins/gaia/tests/e55-s6-security-invariants.bats
 plugins/gaia/tests/e76-s23-clarify-mode.bats
 plugins/gaia/tests/escape-boundary-markers.bats
 plugins/gaia/tests/execution-mode-b.bats
+plugins/gaia/tests/findings-register.bats
 plugins/gaia/tests/forbidden-sentinel-scan.bats
 plugins/gaia/tests/gaia-paths.bats
 plugins/gaia/tests/gaia-sprint-close.bats

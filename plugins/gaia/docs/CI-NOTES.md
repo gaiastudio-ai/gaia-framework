@@ -156,20 +156,28 @@ bash-3.2-sensitive tests on a macOS runner with the system `/bin/bash`
 
 | Job | What it runs | Time limit |
 |-----|--------------|------------|
-| `macos-bash32-suites` | Every macOS test file except the race runs | 70 min |
+| `macos-bash32-suites` (parts 1 to 3) | Every macOS test file except the race runs, each in exactly one part | 70 min each |
 | `macos-bash32-race` (parts 1 and 2) | The mixed parallel race test, 25 runs in each part, 50 in total | 70 min each |
 | `macos-bash32` | No tests. Successful only when all parts succeeded, or when the change is docs-only | 5 min |
 
 - `macos-bash32` is a required check on `staging`.  Keep the name, and keep
   `if: always()`: GitHub counts a required job that was skipped as passed.
 - `.github/scripts/macos-bash32-tests.txt` records every test file that must
-  run there.  To add or remove one, change the line in `macos-bash32-suites`
-  and the list in the same pull request.  A new file in the `scripts-lib` or
-  `scripts-sprint` component also needs a line in the list.
+  run there.  The table in `macos-bash32-suites` says how: seconds, `flock`
+  word, test file, optional name filter.  `macos-bash32-part.sh` divides the
+  table by the seconds; its header explains the columns.
+- To add a file, add a line to the table and one to the list in the same pull
+  request.  You do not choose a part.  For the seconds, take the local time
+  times 3; each part ends with its measured seconds as lines for the table, so
+  correct yours from the log of the first run.  A new file in the
+  `scripts-lib` or `scripts-sprint` component needs only the line in the list.
 - `macos-bash32-job.bats` fails and names the file when the two differ.  Run
   `.github/scripts/check-macos-bash32-tests.sh` for the same check, or add
   `--print` to see what the jobs run.  Run it again after merging `staging`.
-- When a part gets close to its time limit, split it further.  Do not raise
+- A part that needs more than 60 percent of its limit ends with a warning that
+  names its three longest test files.  The warning does not change the result.
+- When a part gets close to its time limit, add another one: change
+  `part: [1, 2, 3]` in `macos-bash32-suites` to `part: [1, 2, 3, 4]`.  Do not raise
   the limit.
 
 ## How to add new bats fixtures
