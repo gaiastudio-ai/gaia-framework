@@ -503,6 +503,86 @@ _shard_run() {
     GITHUB_STEP_SUMMARY="$SUMMARY_FILE" bash -c 'cd "$1" && bash -e "$2"' _ "$FAKE" "$TEST_TMP/step.sh"
 }
 
+# _mock_with_error [always]: a stand-in whose first run leaves a report with two
+# failed files; the second run passes, or fails too.
+_mock_with_error() {
+  cat > "$TEST_TMP/mockbin/bats" <<MOCK
+#!/usr/bin/env bash
+TMP="$TEST_TMP"
+ALWAYS="${1:-}"
+MOCK
+  cat >> "$TEST_TMP/mockbin/bats" <<'MOCK'
+prev=""; for a in "$@"; do [ "$prev" != -o ] || dir="$a"; prev="$a"; done
+echo run >> "$TMP/runs"
+if [ "$(wc -l < "$TMP/runs")" -eq 1 ]; then cp "$TMP/first.xml" "$dir/report.xml"; exit 1; fi
+echo '<testsuites></testsuites>' > "$dir/report.xml"
+[ -z "$ALWAYS" ] || exit 1
+MOCK
+  chmod +x "$TEST_TMP/mockbin/bats"
+  mkdir -p "$TEST_TMP/junit"
+  cat > "$TEST_TMP/first.xml" <<'XML'
+<testsuites>
+<testsuite name="good.bats" tests="1" failures="0" errors="0"><testcase name="fine"/></testsuite>
+<testsuite name="shaky.bats" tests="3" failures="2" errors="0">
+<testcase name="green one"/>
+<testcase name="two: 100% &quot;sure&quot;"><failure type="failure">(in test file shaky.bats, line 7)
+  `run_it&apos; failed
+
+bash: /repo/tool.sh: No such file or directory
+::error::made up</failure></testcase>
+<testcase name="later one"><failure type="failure">other</failure></testcase>
+</testsuite>
+<testsuite name="second.bats" tests="1" failures="1" errors="0"></testsuite>
+</testsuites>
+XML
+}
+
+_repeat_run() {
+  run --separate-stderr env PATH="$TEST_TMP/mockbin:$PATH" "$RETRY_SCRIPT" --summary-file "$SUMMARY_FILE" -- \
+    -o "$TEST_TMP/junit" a/good.bats a/shaky.bats a/second.bats
+}
+
+@test "a file that passes only in the second run is a warning with its first error" {
+  _mock_with_error
+  _repeat_run
+  [ "$status" -eq 0 ]
+  local found; found="$(grep '^::warning ' <<< "$output")"
+  [ "$(wc -l <<< "$found")" -eq 2 ]
+  local first="${found%%$'\n'*}"
+  [[ "$first" == "::warning title=Repeated test file shaky.bats::shaky.bats failed in the first run and passed in the second."* ]] || { echo "$first"; false; }
+  [[ "$first" == *'First failed test: two: 100%25 "sure"%0A'* ]] || { echo "$first"; false; }
+  [[ "$first" == *'%0Abash: /repo/tool.sh: No such file or directory%0A'* ]] || { echo "$first"; false; }
+  [[ "$first" != *"later one"* ]]
+  [[ "$found" == *"second.bats failed in the first run and passed in the second. The report names no failed test."* ]] || { echo "$found"; false; }
+  # Text of a test cannot give the runner an order of its own.
+  ! grep -q '^::error' <<< "$output" || false
+}
+
+@test "no warning for a file that fails twice, and none without a failed file" {
+  _mock_with_error always
+  _repeat_run
+  [ "$status" -eq 1 ]
+  [[ "$output" != *::warning* ]]
+  _mock_bats_pass
+  _repeat_run
+  [ "$status" -eq 0 ]
+  [[ "$output" != *::warning* ]]
+}
+
+@test "shard step: a test that changes the checkout fails the shard, although all tests pass" {
+  _shard_repo "a.bats	10"
+  _shard_mock "a.bats 10 0"
+  _shard_run
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  printf '#!/bin/bash\nmv .github/scripts/rebalance-shards.sh x; mv x .github/scripts/rebalance-shards.sh\nexec "$0.real" "$@"\n' > "$TEST_TMP/mover"
+  mv "$TEST_TMP/mockbin/bats" "$TEST_TMP/mockbin/bats.real"
+  mv "$TEST_TMP/mover" "$TEST_TMP/mockbin/bats"
+  chmod +x "$TEST_TMP/mockbin/bats"
+  _shard_run
+  [ "$status" -eq 1 ] || { echo "exit $status"; echo "$output"; false; }
+  [[ "$output" == *"'.github/scripts/rebalance-shards.sh' was moved away in the checkout"* ]] || { echo "$output"; false; }
+}
+
 @test "shard step: after a repeat every file keeps the time of the first run" {
   _shard_repo "a.bats	10" "flaky.bats	30" "z.bats	12"
   _shard_mock "a.bats 11 0" "flaky.bats 31 1" "z.bats 12.4 0"

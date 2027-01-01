@@ -122,7 +122,7 @@ backlog-select-lint-detail-block-deps.bats	1
 backup-integrity.bats	1
 bash-dev-wiring.bats	1
 bats-component-tagger.bats	5
-bats-shard-retry.bats	1
+bats-shard-retry.bats	3
 brain-c2-unlinked-predicate.bats	3
 brain-capstone.bats	1
 brain-feed-smoke.bats	4
@@ -165,6 +165,7 @@ check-orchestration-class.bats	2
 check-status-discipline.bats	1
 check-story-layout-sync.bats	1
 check-tests-need-script.bats	4
+checkout-watch.bats	4
 checkpoint.bats	2
 ci-config-slice.bats	1
 ci-existing-files-kept.bats	35

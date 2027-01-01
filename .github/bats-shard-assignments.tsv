@@ -404,11 +404,12 @@
 4	af-2026-06-03-3-adversarial-schema.bats	2
 4	af-2026-06-03-3-adversarial-sidecar.bats	1
 4	assert-protected-jobs.bats	1
-4	bats-shard-retry.bats	1
+4	bats-shard-retry.bats	3
 4	brain-c2-unlinked-predicate.bats	3
 4	brain-static-guards.bats	4
 4	bridge-toggle-inline-generator.bats	1
 4	check-deps.bats	2
+4	checkout-watch.bats	4
 4	ci-config-slice.bats	1
 4	code-review-standards-rubric.bats	1
 4	concurrent-sprint-catch-all.bats	3
