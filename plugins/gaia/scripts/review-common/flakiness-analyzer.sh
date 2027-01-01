@@ -22,7 +22,8 @@
 #   {
 #     "name": "flakiness-analyzer",
 #     "scope": "file",
-#     "status": "passed|failed",
+#     "status": "passed|failed|errored",
+#     "error_reason": "<only when errored: the rule that could not run>",
 #     "findings": [
 #       {"file":"<path>","line":<int>,"severity":"warning",
 #        "rule":"<retry-heuristic|time-dependent-assertion|shared-state-mutation>",
@@ -30,8 +31,9 @@
 #     ]
 #   }
 #
-# Status `failed` whenever ≥1 finding is emitted. Exit code is ALWAYS 0 on
-# successful run (caller-error-only exit 1).
+# Status `failed` whenever ≥1 finding is emitted, exit 0. When a rule could not
+# run or a test file could not be read, the status is `errored`, the findings of
+# the other rules are kept, and the exit code is 2. Caller error: exit 1.
 #
 # Invocation
 # ----------
@@ -41,7 +43,8 @@
 #
 # POSIX discipline: bash + set -euo pipefail + LC_ALL=C; macOS bash 3.2 + BSD
 # awk compatible (no 3-arg match, no associative arrays); no jq dependency.
-#
+# The awk programs have no interval expressions: mawk, the default awk of Debian
+# and Ubuntu, stops at some of them and matches others too short.
 
 set -euo pipefail
 LC_ALL=C
@@ -62,7 +65,7 @@ Usage:
 
 Detects retry heuristics, time-dependent assertions, shared-state mutations.
 Emits a single analysis-results.json checks[] fragment to stdout.
-Exit 0 on successful scan.
+Exit 0 on a complete scan, exit 2 with status errored when a rule could not run.
 EOF
 }
 
@@ -81,6 +84,14 @@ while [ $# -gt 0 ]; do
     *) PATHS+=("$1"); shift ;;
   esac
 done
+
+if [ -n "$FILE_LIST" ] && [ ! -f "$FILE_LIST" ]; then
+  die "file list not found: $FILE_LIST"
+fi
+
+# shellcheck source=../lib/detector-steps.sh
+. "$(cd "$(dirname "$0")" && pwd)/../lib/detector-steps.sh"
+detector_begin flakiness-analyzer flakiness
 
 # ---------- discover input files ----------
 
@@ -103,7 +114,6 @@ discover_test_files() {
 
 INPUT_FILES=""
 if [ -n "$FILE_LIST" ]; then
-  [ -f "$FILE_LIST" ] || die "file list not found: $FILE_LIST"
   while IFS= read -r line || [ -n "$line" ]; do
     [ -z "$line" ] && continue
     INPUT_FILES="${INPUT_FILES}${line}"$'\n'
@@ -113,86 +123,57 @@ if [ "${#PATHS[@]}" -gt 0 ]; then
   INPUT_FILES="${INPUT_FILES}$(discover_test_files "${PATHS[@]}")"$'\n'
 fi
 
-SEEN_TMP="$(mktemp -t gaia-flake-seen.XXXXXX)"
-FINDINGS_FILE="$(mktemp -t gaia-flake-findings.XXXXXX)"
-DEDUPED_FILE="$(mktemp -t gaia-flake-deduped.XXXXXX)"
-trap 'rm -f "$SEEN_TMP" "$FINDINGS_FILE" "$DEDUPED_FILE"' EXIT
+DEDUPED_FILE="$DETECTOR_DIR/files"
+: > "$DEDUPED_FILE"
 
 while IFS= read -r f || [ -n "$f" ]; do
   [ -z "$f" ] && continue
   [ ! -f "$f" ] && continue
-  if ! grep -Fxq -- "$f" "$SEEN_TMP" 2>/dev/null; then
-    printf '%s\n' "$f" >> "$SEEN_TMP"
+  if ! grep -Fxq -- "$f" "$DEDUPED_FILE"; then
     printf '%s\n' "$f" >> "$DEDUPED_FILE"
   fi
 done <<EOF
 ${INPUT_FILES}
 EOF
 
-# ---------- finding emitter ----------
-
-json_escape() {
-  awk 'BEGIN{ORS=""} {
-    gsub(/\\/, "\\\\");
-    gsub(/"/,  "\\\"");
-    gsub(/\t/, "\\t");
-    gsub(/\r/, "\\r");
-    if (NR>1) printf "\\n";
-    printf "%s", $0;
-  }'
-}
-
-FINDING_COUNT=0
-emit_finding() {
-  local file="$1" line="$2" rule="$3" msg="$4"
-  local file_esc msg_esc
-  file_esc="$(printf '%s' "$file" | json_escape)"
-  msg_esc="$(printf '%s' "$msg"  | json_escape)"
-  if [ "$FINDING_COUNT" -gt 0 ]; then
-    printf ',' >> "$FINDINGS_FILE"
-  fi
-  printf '{"file":"%s","line":%s,"severity":"warning","rule":"%s","message":"%s","blocking":false,"category":"flakiness"}' \
-    "$file_esc" "$line" "$rule" "$msg_esc" >> "$FINDINGS_FILE"
-  FINDING_COUNT=$((FINDING_COUNT + 1))
-}
+# Each rule reads the file on stdin and prints a line number, a tab and a message
+# for each finding.
 
 # ---------- detector: retry-heuristic ----------
 
 detect_retry() {
-  local file="$1"
-  awk -v file="$file" '
+  awk '# rule retry-heuristic
     {
       ln = NR
       # JS/TS / Mocha / Vitest / Jest
       if ($0 ~ /(\.retry[[:space:]]*\(|retries[[:space:]]*:[[:space:]]*[0-9]+|flaky[[:space:]]*:[[:space:]]*true)/) {
-        printf "%s\t%d\tretry-heuristic\tretry/flaky configuration in test file\n", file, ln
+        printf "%d\tretry/flaky configuration in test file\n", ln
         next
       }
       # Java JUnit
       if ($0 ~ /(@RepeatedTest|@Retry|@Flaky)/) {
-        printf "%s\t%d\tretry-heuristic\tJUnit retry/flaky annotation\n", file, ln
+        printf "%d\tJUnit retry/flaky annotation\n", ln
         next
       }
       # Python pytest
       if ($0 ~ /(@pytest\.mark\.flaky|pytest\.mark\.flaky)/) {
-        printf "%s\t%d\tretry-heuristic\tpytest flaky marker\n", file, ln
+        printf "%d\tpytest flaky marker\n", ln
         next
       }
       # Go testify
       if ($0 ~ /(retry\.Do|require\.Eventually|assert\.Eventually)/) {
-        printf "%s\t%d\tretry-heuristic\teventually/retry helper in Go test\n", file, ln
+        printf "%d\teventually/retry helper in Go test\n", ln
         next
       }
     }
-  ' "$file" 2>/dev/null || true
+  '
 }
 
 # ---------- detector: time-dependent-assertion ----------
 # Heuristic: a time-API call within 5 lines of an assertion call.
 
 detect_time_dependent() {
-  local file="$1"
-  awk -v file="$file" '
+  awk '# rule time-dependent-assertion
     BEGIN { window = 5 }
     {
       ln = NR
@@ -207,15 +188,15 @@ detect_time_dependent() {
       # Detect assertion within window after a time-API call.
       if ($0 ~ /(expect[[:space:]]*\(|^[[:space:]]*assert[[:space:]]*\(|[[:space:]]assert[[:space:]]*\(|assertTrue|assertFalse|assertEquals|assertThat|self\.assert|should\.|\.should[[:space:]]*\()/) {
         if (time_until && ln <= time_until) {
-          printf "%s\t%d\ttime-dependent-assertion\tassertion within %d lines of time-API call (line %d)\n", file, ln, window, time_open
+          printf "%d\tassertion within %d lines of time-API call (line %d)\n", ln, window, time_open
         }
       }
       # Direct time-in-assertion (single-line forms like `expect(Date.now() - start)`).
       if ($0 ~ /expect[[:space:]]*\([^)]*(Date\.now|performance\.now|System\.currentTimeMillis)/) {
-        printf "%s\t%d\ttime-dependent-assertion\ttime API used directly in assertion expression\n", file, ln
+        printf "%d\ttime API used directly in assertion expression\n", ln
       }
     }
-  ' "$file" 2>/dev/null || true
+  '
 }
 
 # ---------- detector: shared-state-mutation ----------
@@ -226,8 +207,7 @@ detect_time_dependent() {
 # reset to a literal) in a teardown block.
 
 detect_shared_state() {
-  local file="$1"
-  awk -v file="$file" '
+  awk '# rule shared-state-mutation
     BEGIN {
       in_setup = 0; setup_block = ""; setup_line = 0
       in_teardown = 0; teardown_block = ""
@@ -246,7 +226,7 @@ detect_shared_state() {
           found = 1
         }
         if (!found) {
-          printf "%s\t%d\tshared-state-mutation\tsetup block writes to '%s' without reset in teardown\n", file, line, name
+          printf "%d\tsetup block writes to %s without reset in teardown\n", line, name
         }
       }
       n_assign = 0
@@ -290,13 +270,13 @@ detect_shared_state() {
           }
         }
         # End-of-block heuristic: closing brace at column 0/1/2 OR `})` at start.
-        if (raw ~ /^[[:space:]]{0,4}(\}\)|\})[[:space:]]*$/) {
+        if (raw ~ /^[[:space:]]?[[:space:]]?[[:space:]]?[[:space:]]?\}\)?[[:space:]]*$/) {
           in_setup = 0
         }
       }
       if (in_teardown) {
         teardown_block = teardown_block "\n" raw
-        if (raw ~ /^[[:space:]]{0,4}(\}\)|\})[[:space:]]*$/) {
+        if (raw ~ /^[[:space:]]?[[:space:]]?[[:space:]]?[[:space:]]?\}\)?[[:space:]]*$/) {
           in_teardown = 0
         }
       }
@@ -304,30 +284,52 @@ detect_shared_state() {
     END {
       flush_setup()
     }
-  ' "$file" 2>/dev/null || true
+  '
 }
 
 # ---------- main scan ----------
+# A rule that does not find its sample is left out: its step stays unproved.
 
-while IFS= read -r f || [ -n "$f" ]; do
-  [ -z "$f" ] && continue
-  [ ! -f "$f" ] && continue
-  while IFS=$'\t' read -r ff fl rr mm; do
-    [ -z "$ff" ] && continue
-    emit_finding "$ff" "$fl" "$rr" "$mm"
-  done < <( detect_retry "$f"; detect_time_dependent "$f"; detect_shared_state "$f" )
+RULES=""
+prove_rule() {
+  if detector_prove_rule "rule $1" "$2"; then
+    RULES="$RULES $1:$2"
+  fi
+}
+
+prove_rule retry-heuristic detect_retry <<'SAMPLE'
++it("a", { retries: 3 }, () => {});
++@RepeatedTest(5)
++@pytest.mark.flaky
++require.Eventually(t, done, wait, tick)
+-it("b", () => {});
+SAMPLE
+prove_rule time-dependent-assertion detect_time_dependent <<'SAMPLE'
+-expect(0);
+-start = Date.now();
++expect(elapsed);
+-
+-
+-
+-
+-expect(late);
+2expect(Date.now() - start);
+SAMPLE
+prove_rule shared-state-mutation detect_shared_state <<'SAMPLE'
+-beforeAll(() => {
++  store.push(1);
+-  kept = 1;
+-    })
+-  outside = 1;
+-afterAll(() => {
+-  kept = 0;
+-}
+SAMPLE
+
+while IFS= read -r f; do
+  for entry in $RULES; do
+    detector_run_rule "rule ${entry%%:*}" "${entry%%:*}" warning "$f" "" "${entry#*:}"
+  done
 done < "$DEDUPED_FILE"
 
-# ---------- emit check fragment ----------
-
-if [ "$FINDING_COUNT" -gt 0 ]; then
-  STATUS="failed"
-else
-  STATUS="passed"
-fi
-
-printf '{"name":"flakiness-analyzer","scope":"file","status":"%s","findings":[' "$STATUS"
-cat "$FINDINGS_FILE"
-printf ']}\n'
-
-exit 0
+detector_finish

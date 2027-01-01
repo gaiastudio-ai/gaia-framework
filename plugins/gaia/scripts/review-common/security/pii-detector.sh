@@ -13,37 +13,44 @@
 #   - phone           : E.164 / North American phone numbers
 #   - ip-address      : IPv4 / IPv6 literals in string contexts
 #   - iban            : IBAN (regime-loaded — only active when GDPR declared)
+#   - regime-not-used : a declared compliance regime whose patterns this check
+#                       did not use
 #
 # Severity policy:
 #   - Critical : PII pattern in non-test source file
-#   - Medium   : PII pattern in a test file (path matches /test/, /tests/,
-#                /__tests__/, .test., .spec.)
+#   - Medium   : PII pattern in a test file (path matches /__tests__/, .test.,
+#                .spec., ...), and regime-not-used
 #
 # Regime-aware loading:
 #   The script reads `GAIA_COMPLIANCE_REGIMES` (comma-separated regime keys),
 #   then for each key looks up `<plugin_root>/rubrics/regimes/<regime>.json`.
-#   When the rubric file exists and contains `"privacy.patterns": [...]`,
-#   each pattern's rule name and regex are loaded as additional detectors.
-#   When the rubric file is missing OR `GAIA_COMPLIANCE_REGIMES` is unset,
-#   only base patterns run — graceful degradation, no error.
+#   When that file has `privacy.patterns`, each of them runs as another rule.
+#   Each pattern has an `example` that it must find before it counts as run.
 #
-#   For shells that do not export the env var, the script also probes
-#   `${GAIA_RESOLVE_CONFIG:-resolve-config.sh}` on PATH and reads
-#   `compliance.regimes` from `project-config.yaml`. If that helper is
-#   unavailable, the script falls through to base patterns only.
+#   A regime with privacy patterns that only the project configuration declares
+#   is not used yet, and a declared regime without a regime file cannot be. Both
+#   are named by a finding `regime-not-used`, so the result never looks like a
+#   full check. When it cannot be read whether a regime is declared, the check
+#   is errored. `GAIA_RESOLVE_CONFIG` may name a configuration reader that is
+#   asked first (`--field compliance.regimes`).
 #
 # Output (stdout): a single check fragment of the canonical Phase 3A shape:
 #
-#   {"name":"pii-detector","scope":"file","status":"passed|failed",
+#   {"name":"pii-detector","scope":"file","status":"passed|failed|errored",
+#    "error_reason":"... (only when errored)",
 #    "findings":[{"file":..., "line":..., "severity":..., "rule":...,
 #                 "message":..., "blocking":false, "category":"privacy-pii"}]}
 #
-# Exit code 0 on successful scan (including with non-empty findings).
-# Caller error (no input, unreadable path) -> exit 1.
+# Exit codes:
+#   0  the scan is complete (also with findings)
+#   1  caller error (unknown flag, no path given)
+#   2  the check is errored: a rule could not run or a path could not be read.
+#      The error_reason names it; the findings of everything else are kept.
 #
 # POSIX discipline: bash + set -euo pipefail + LC_ALL=C; macOS bash 3.2 + BSD
 # awk compatible (no associative arrays, no 3-arg match); no jq dependency.
-#
+# The awk programs have no interval expressions: mawk, the default awk of Debian
+# and Ubuntu, stops at some of them and matches others too short.
 
 set -euo pipefail
 LC_ALL=C
@@ -54,7 +61,7 @@ SCRIPT_NAME="pii-detector.sh"
 die() { printf '%s: %s\n' "$SCRIPT_NAME" "$*" >&2; exit 1; }
 
 usage() {
-  cat <<EOF
+  cat <<USAGE
 $SCRIPT_NAME — Phase 3C PII detector.
 
 Usage:
@@ -68,12 +75,14 @@ patterns (e.g. iban under GDPR).
 Severity:
   Critical for non-test source files; Medium for files matching test patterns.
 
-Regime loading via env GAIA_COMPLIANCE_REGIMES (comma-separated regime keys)
-or via the optional resolve-config.sh helper. Graceful degrade when absent.
+Regime loading via env GAIA_COMPLIANCE_REGIMES (comma-separated regime keys).
+A declared regime that is not used is named by a finding regime-not-used.
 
 Emits a single analysis-results.json checks[] fragment to stdout.
-Exit 0 on successful scan (including when findings are non-empty).
-EOF
+Exit 0 when the scan is complete (including when findings are non-empty).
+Exit 2 with status errored when a rule could not run or a path could not be
+read; leave deleted files out of a file list.
+USAGE
 }
 
 # ---------- arg parsing ----------
@@ -91,134 +100,430 @@ while [ $# -gt 0 ]; do
     *) PATHS+=("$1"); shift ;;
   esac
 done
+[ -n "$FILE_LIST" ] || [ "${#PATHS[@]}" -gt 0 ] || die "no path given"
+[ -z "$FILE_LIST" ] || [ -f "$FILE_LIST" ] || die "file list not found: $FILE_LIST"
+
+# Plugin root for the library and the regime files (the script lives at
+# <root>/scripts/review-common/security/).
+PLUGIN_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
+
+# shellcheck source=../../lib/detector-steps.sh
+. "$PLUGIN_ROOT/scripts/lib/detector-steps.sh"
+detector_begin pii-detector privacy-pii
 
 # ---------- discover input files ----------
 
-INPUT_FILES=""
-if [ -n "$FILE_LIST" ]; then
-  [ -f "$FILE_LIST" ] || die "file list not found: $FILE_LIST"
-  while IFS= read -r line || [ -n "$line" ]; do
-    [ -z "$line" ] && continue
-    INPUT_FILES="${INPUT_FILES}${line}"$'\n'
-  done < "$FILE_LIST"
-fi
+FOUND="$DETECTOR_DIR/found"
+INPUT_FILES="$DETECTOR_DIR/files"
+: > "$FOUND"
+: > "$INPUT_FILES"
 
-discover_source_files() {
-  local p
-  for p in "$@"; do
-    if [ -f "$p" ]; then
-      printf '%s\n' "$p"
-    elif [ -d "$p" ]; then
-      find "$p" -type f \( \
-        -name '*.ts' -o -name '*.tsx' -o -name '*.js' -o -name '*.jsx' \
-        -o -name '*.py' -o -name '*.go' -o -name '*.java' -o -name '*.kt' \
-        -o -name '*.rb' -o -name '*.rs' -o -name '*.php' -o -name '*.cs' \
-        -o -name '*.scala' -o -name '*.swift' -o -name '*.m' -o -name '*.mm' \
-      \) 2>/dev/null
-    fi
-  done
+# A path that is not there or cannot be read is named, never passed over.
+add_path() {
+  local path="$1" said
+  if [ -d "$path" ]; then
+    find "$path" -type f \( \
+      -name '*.ts' -o -name '*.tsx' -o -name '*.js' -o -name '*.jsx' \
+      -o -name '*.py' -o -name '*.go' -o -name '*.java' -o -name '*.kt' \
+      -o -name '*.rb' -o -name '*.rs' -o -name '*.php' -o -name '*.cs' \
+      -o -name '*.scala' -o -name '*.swift' -o -name '*.m' -o -name '*.mm' \
+    \) >> "$FOUND" 2> "$DETECTOR_DIR/find-errors" || {
+      said="$(cat "$DETECTOR_DIR/find-errors")"
+      detector_error "folder $path could not be read completely: ${said//$'\n'/, }"
+    }
+  elif [ -f "$path" ]; then
+    printf '%s\n' "$path" >> "$FOUND"
+  elif [ -e "$path" ]; then
+    detector_error "path $path is neither a file nor a folder"
+  else
+    detector_error "path $path does not exist"
+  fi
 }
 
-if [ "${#PATHS[@]}" -gt 0 ]; then
-  INPUT_FILES="${INPUT_FILES}$(discover_source_files "${PATHS[@]}")"$'\n'
+if [ -n "$FILE_LIST" ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -z "$line" ] || add_path "$line"
+  done < "$FILE_LIST"
 fi
+for p in ${PATHS[@]+"${PATHS[@]}"}; do
+  add_path "$p"
+done
 
-# Deduplicate.
-SEEN_TMP="$(mktemp -t gaia-pii-seen.XXXXXX)"
-DEDUPED_FILE="$(mktemp -t gaia-pii-deduped.XXXXXX)"
-FINDINGS_FILE="$(mktemp -t gaia-pii-findings.XXXXXX)"
-trap 'rm -f "$SEEN_TMP" "$DEDUPED_FILE" "$FINDINGS_FILE"' EXIT
+while IFS= read -r f; do
+  grep -Fxq -- "$f" "$INPUT_FILES" && continue
+  # Known from here on, so that it is named once.
+  printf '%s\n' "$f" >> "$INPUT_FILES"
+  [ -r "$f" ] || detector_error "file $f cannot be read"
+done < "$FOUND"
 
-while IFS= read -r f || [ -n "$f" ]; do
-  [ -z "$f" ] && continue
-  [ ! -f "$f" ] && continue
-  if ! grep -Fxq -- "$f" "$SEEN_TMP" 2>/dev/null; then
-    printf '%s\n' "$f" >> "$SEEN_TMP"
-    printf '%s\n' "$f" >> "$DEDUPED_FILE"
+# ---------- rules ----------
+# Each rule reads the file on stdin and prints the number of each line it finds,
+# with a message of its own where the rule has more than one.
+
+rule_email() {
+  awk '# rule email
+    /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z][A-Za-z]/ { print NR }
+  '
+}
+
+rule_ssn() {
+  # Strict ###-##-####
+  awk '# rule ssn
+    /(^|[^0-9-])[0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][0-9][0-9]([^0-9-]|$)/ { print NR }
+  '
+}
+
+rule_credit_card() {
+  # A run of digits is taken as a whole: 13 to 19 of them with a right Luhn
+  # check digit. From the right every second digit is doubled, minus 9 above 9.
+  awk '# rule credit-card
+    function luhn(digits,    n, i, d, sum) {
+      n = length(digits)
+      sum = 0
+      for (i = 1; i <= n; i++) {
+        d = substr(digits, n - i + 1, 1) + 0
+        if (i % 2 == 0) { d = d * 2; if (d > 9) d = d - 9 }
+        sum += d
+      }
+      return sum % 10 == 0
+    }
+    {
+      rest = $0
+      while (match(rest, /[0-9]+/)) {
+        digits = substr(rest, RSTART, RLENGTH)
+        rest = substr(rest, RSTART + RLENGTH)
+        if (length(digits) >= 13 && length(digits) <= 19 && luhn(digits)) print NR
+      }
+    }
+  '
+}
+
+rule_phone() {
+  # E.164 + North American (10-11 digits with separators)
+  awk '# rule phone
+    /\+[1-9][0-9][0-9][0-9][0-9][0-9][0-9]/ {
+      print NR "\thardcoded phone-number (E.164) pattern"
+      next
+    }
+    /\(?[2-9][0-9][0-9]\)?[-. ][0-9][0-9][0-9][-. ][0-9][0-9][0-9][0-9]/ {
+      print NR "\thardcoded phone-number (NANP) pattern"
+    }
+  '
+}
+
+rule_ip_address() {
+  # IPv4: four groups of 1 to 3 digits in a row. IPv6: five or more groups of 1
+  # to 4 hex digits in a row; a longer group can only begin or end such a row.
+  # Exactly six groups of two are a MAC address.
+  awk '# rule ip-address
+    function ipv4(rest,    run, group, n, i, size, row) {
+      while (match(rest, /[0-9.]+/)) {
+        run = substr(rest, RSTART, RLENGTH)
+        rest = substr(rest, RSTART + RLENGTH)
+        n = split(run, group, ".")
+        row = 0
+        for (i = 1; i <= n; i++) {
+          size = length(group[i])
+          row = (size >= 1 && size <= 3) ? row + 1 : 0
+          if (row == 4) return 1
+        }
+      }
+      return 0
+    }
+    function address(row, pairs) { return row >= 5 && !(row == 6 && pairs == 6) }
+    function ipv6(rest,    run, group, n, i, size, row, pairs) {
+      while (match(rest, /[0-9a-fA-F:]+/)) {
+        run = substr(rest, RSTART, RLENGTH)
+        rest = substr(rest, RSTART + RLENGTH)
+        n = split(run, group, ":")
+        row = 0
+        pairs = 0
+        for (i = 1; i <= n; i++) {
+          size = length(group[i])
+          if (size >= 1) row++
+          if (size == 2) pairs++
+          if (size >= 1 && size <= 4) continue
+          if (address(row, pairs)) return 1
+          row = size > 4 ? 1 : 0
+          pairs = 0
+        }
+        if (address(row, pairs)) return 1
+      }
+      return 0
+    }
+    ipv4($0) { print NR "\thardcoded IPv4 literal" }
+    ipv6($0) { print NR "\thardcoded IPv6 literal" }
+  '
+}
+
+# The pattern is data of a regime file.
+rule_regime() {
+  awk -v re="$1" '$0 ~ re { print NR }'
+}
+
+# A rule that does not find its sample is left out: its step stays unproved.
+RULES=""
+prove_base_rule() {
+  if detector_prove_rule "rule $1" "$2"; then
+    RULES="$RULES $1"
   fi
-done <<EOF
-${INPUT_FILES}
-EOF
+}
 
-# ---------- regime loading ----------
-# Resolves the active regime list, then loads each regime's privacy.patterns
-# from the rubric JSON. Patterns are stored as parallel arrays REGIME_RULES /
-# REGIME_REGEX. We do NOT use associative arrays (bash 3.2 compat).
+prove_base_rule email rule_email <<'SAMPLE'
++to = "alice@mail.example.com"
+-to = "alice@example"
+SAMPLE
+prove_base_rule ssn rule_ssn <<'SAMPLE'
++123-45-6789
++id = "123-45-6789";
+-id = "1123-45-6789";
+-id = "123-45-67890";
+SAMPLE
+prove_base_rule credit-card rule_credit_card <<'SAMPLE'
++card = "4111111111111111";
+-card = "4111111111111112";
++4222222222222
+-41111111111111110000
+2a 378282246310005 b 4111111111111111
+SAMPLE
+prove_base_rule phone rule_phone <<'SAMPLE'
++call "+14155551234"
+-call "+14155"
++(415) 555-1234
+-415-555-12
+SAMPLE
+prove_base_rule ip-address rule_ip_address <<'SAMPLE'
++host = "192.168.1.42";
+-version = "1.2.3";
++2001:0db8:85a3:0000:0000:8a2e:0370:7334
+-aa:bb:cc:dd:ee:ff
+-12:30:45
+SAMPLE
+
+base_message() {
+  case "$1" in
+    email) printf 'hardcoded email-address pattern' ;;
+    ssn) printf 'hardcoded SSN pattern' ;;
+    credit-card) printf 'hardcoded credit-card pattern (Luhn-valid)' ;;
+  esac
+}
+
+# ---------- compliance regimes ----------
 
 REGIME_RULES=()
 REGIME_REGEX=()
 
-resolve_regimes() {
-  if [ -n "${GAIA_COMPLIANCE_REGIMES:-}" ]; then
-    printf '%s' "$GAIA_COMPLIANCE_REGIMES"
+# Prints `rule<TAB>regex<TAB>example` for each entry of privacy.patterns, then
+# END. We do not parse generic JSON: the regime files have one key on each line
+# (see rubrics/regimes/gdpr.json). Anything else in that block, and an entry
+# without all three values, is printed as BAD with its line number.
+regime_patterns() {
+  awk '
+    function bad() { print "BAD\t" NR }
+    !privacy && /"privacy"[ \t]*:/ {
+      if ($0 ~ /\{[ \t]*$/) privacy = 1; else bad()
+      next
+    }
+    privacy && !list && /"patterns"[ \t]*:/ {
+      if ($0 ~ /\[[ \t]*$/) list = 1
+      else if ($0 !~ /\[[ \t]*\][ \t]*,?[ \t]*$/) bad()
+      next
+    }
+    privacy && !list && /^[ \t]*\}/ { privacy = 0 }
+    !list || /^[ \t]*$/ { next }
+    /^[ \t]*\][ \t]*,?[ \t]*$/ { list = 0; next }
+    /^[ \t]*\{[ \t]*$/ { rule = regex = example = ""; next }
+    /^[ \t]*\}[ \t]*,?[ \t]*$/ {
+      if (rule == "" || regex == "" || example == "") bad()
+      else print rule "\t" regex "\t" example
+      next
+    }
+    /^[ \t]*"[a-z_]+"[ \t]*:[ \t]*".*"[ \t]*,?[ \t]*$/ {
+      key = value = $0
+      sub(/^[ \t]*"/, "", key); sub(/".*$/, "", key)
+      sub(/^[ \t]*"[a-z_]+"[ \t]*:[ \t]*"/, "", value); sub(/"[^"]*$/, "", value)
+      if (key == "rule") rule = value
+      else if (key == "regex") regex = value
+      else if (key == "example") example = value
+      next
+    }
+    { bad() }
+    END { if (list) bad(); print "END" }
+  '
+}
+
+LOADER_PROVED=""
+prove_loader() {
+  LOADER_PROVED=no
+  detector_prove "regime patterns" $'one\t[0-9]{11}\t12345678901\ntwo\ta"b\ta"b\nBAD\t15\nEND' regime_patterns <<'SAMPLE' && LOADER_PROVED=yes
+{ "metadata": {
+  "privacy": {
+    "patterns": [
+      {
+        "rule": "one",
+        "regex": "[0-9]{11}",
+        "example": "12345678901"
+      },
+      {
+        "rule": "two", "regex": "x",
+        "rule": "two",
+        "regex": "a"b",
+        "example": "a"b"
+      },
+      { "rule": "three" }
+    ]
+  } },
+  "rule": "four"
+}
+SAMPLE
+  return 0
+}
+
+# regime_file <regime> — the path of its regime file. A key with any other
+# character than these has none.
+regime_file() {
+  case "$1" in
+    *[!a-z0-9.-]*) return 1 ;;
+  esac
+  [ -f "$PLUGIN_ROOT/rubrics/regimes/$1.json" ] || return 1
+  printf '%s\n' "$PLUGIN_ROOT/rubrics/regimes/$1.json"
+}
+
+# not_used <regime> <file> <reason>
+not_used() {
+  detector_finding "$2" 0 medium regime-not-used "compliance regime $1 was not used by this check: $3"
+}
+
+# load_regime <regime> <where> — <where> is `variable`, or the configuration
+# file that declares the regime.
+load_regime() {
+  local regime="$1" where="$2" file rule regex example unused=0 ended=0
+  if ! file="$(regime_file "$regime")"; then
+    not_used "$regime" "rubrics/regimes" "there is no regime file for it"
     return 0
   fi
-  # Optional fallback via resolve-config.sh.
-  local helper="${GAIA_RESOLVE_CONFIG:-resolve-config.sh}"
-  if command -v "$helper" >/dev/null 2>&1; then
-    "$helper" --get compliance.regimes 2>/dev/null || true
+  [ -n "$LOADER_PROVED" ] || prove_loader
+  [ "$LOADER_PROVED" = yes ] || return 0
+  detector_run "regime patterns of $regime" "$file" regime_patterns || return 0
+  cp "$DETECTOR_ROWS" "$DETECTOR_DIR/patterns"
+  while IFS=$'\t' read -r rule regex example; do
+    case "$rule" in
+      END) ended=1 ;;
+      BAD) detector_error "regime patterns of $regime: line $regex of ${file##*/} is no complete pattern entry" ;;
+      *)
+        if [ "$where" != variable ]; then
+          unused=1
+        elif detector_prove_rule "rule $rule of regime $regime" rule_regime "$regex" <<< "+$example"$'\n-'; then
+          REGIME_RULES+=("$rule")
+          REGIME_REGEX+=("$regex")
+        fi ;;
+    esac
+  done < "$DETECTOR_DIR/patterns"
+  [ "$ended" -eq 1 ] || detector_error "regime patterns of $regime: ${file##*/} was not read to its end"
+  [ "$unused" -eq 0 ] \
+    || not_used "$regime" "$where" "the project configuration declares it, and its privacy patterns were not loaded"
+}
+
+# The configuration files of the project: CONFIG_SHARED and CONFIG_LOCAL, empty
+# when there is none. Same order as resolve-config.sh; the folders above the
+# current one are searched too.
+find_configuration() {
+  local root dir
+  CONFIG_SHARED="${GAIA_SHARED_CONFIG:-}"
+  CONFIG_LOCAL="${GAIA_LOCAL_CONFIG:-}"
+  for root in "${PROJECT_ROOT:-}" "${CLAUDE_PROJECT_ROOT:-}" "$PWD"; do
+    [ -n "$root" ] || continue
+    for dir in "${root%/}/.gaia/config" "${root%/}/config"; do
+      [ -n "$CONFIG_SHARED" ] || [ ! -e "$dir/project-config.yaml" ] || CONFIG_SHARED="$dir/project-config.yaml"
+      [ -n "$CONFIG_LOCAL" ] || [ ! -e "$dir/global.yaml" ] || CONFIG_LOCAL="$dir/global.yaml"
+    done
+  done
+  root="$PWD"
+  if [ -z "${GAIA_NO_PROJECT_WALKUP:-}" ]; then
+    while [ -z "$CONFIG_SHARED" ] && [ "$root" != / ] && [ "$root" != "${HOME:-}" ]; do
+      root="$(dirname "$root")"
+      for dir in "${root%/}/.gaia/config" "${root%/}/config"; do
+        [ -n "$CONFIG_SHARED" ] || [ ! -e "$dir/project-config.yaml" ] || CONFIG_SHARED="$dir/project-config.yaml"
+        [ -n "$CONFIG_LOCAL" ] || [ ! -e "$dir/global.yaml" ] || CONFIG_LOCAL="$dir/global.yaml"
+      done
+    done
   fi
 }
 
-# Plugin root for rubric lookup (script lives at <root>/scripts/review-common/security/).
-PLUGIN_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
-
-load_regime_patterns() {
-  local regimes raw r rubric line rule regex
-  raw="$(resolve_regimes 2>/dev/null || true)"
-  [ -z "$raw" ] && return 0
-  IFS=',' read -r -a regimes <<< "$raw"
-  for r in "${regimes[@]}"; do
-    r="${r# }"; r="${r% }"
-    [ -z "$r" ] && continue
-    rubric="$PLUGIN_ROOT/rubrics/regimes/${r}.json"
-    [ ! -f "$rubric" ] && continue
-    # Extract { "rule": "...", "regex": "..." } pairs from the privacy.patterns
-    # array. We do not parse generic JSON — the rubric format is a deterministic
-    # one-pair-per-line layout (see rubrics/regimes/gdpr.json) so a small awk
-    # state machine is sufficient.
-    while IFS=$'\t' read -r rule regex; do
-      [ -z "$rule" ] && continue
-      [ -z "$regex" ] && continue
-      REGIME_RULES+=("$rule")
-      REGIME_REGEX+=("$regex")
-    done < <(awk '
-      BEGIN { in_priv=0; in_pat=0 }
-      /"privacy"[[:space:]]*:/ { in_priv=1; next }
-      in_priv && /"patterns"[[:space:]]*:/ { in_pat=1; next }
-      in_pat && /"rule"/ {
-        line=$0
-        sub(/^[^"]*"rule"[[:space:]]*:[[:space:]]*"/, "", line)
-        sub(/".*$/, "", line)
-        rule=line
-        next
-      }
-      in_pat && /"regex"/ {
-        line=$0
-        sub(/^[^"]*"regex"[[:space:]]*:[[:space:]]*"/, "", line)
-        sub(/"[[:space:]]*[,}\]].*$/, "", line)
-        sub(/"$/, "", line)
-        regex=line
-        if (rule != "" && regex != "") {
-          printf "%s\t%s\n", rule, regex
-          rule=""; regex=""
-        }
-      }
-      in_pat && /\][[:space:]]*[,}]/ { in_pat=0 }
-      in_priv && /^[[:space:]]*\}/ { in_priv=0 }
-    ' "$rubric" 2>/dev/null || true)
-  done
+# mentions_regimes <file> — needs no tool, so a project without regimes depends
+# on none.
+mentions_regimes() {
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    case "$line" in
+      '#'*) ;;
+      *regimes*) return 0 ;;
+    esac
+  done < "$1"
+  return 1
 }
 
-load_regime_patterns
+# regimes_of <file> — set REGIMES to what the file declares. Returns 1 when
+# that cannot be read.
+regimes_of() {
+  local file="$1" kind
+  REGIMES=""
+  if [ ! -f "$file" ] || [ ! -r "$file" ]; then
+    detector_error "compliance regimes: $file cannot be read"
+    return 1
+  fi
+  mentions_regimes "$file" || return 0
+  if [ -n "${GAIA_RESOLVE_CONFIG:-}" ]; then
+    REGIMES="$("$GAIA_RESOLVE_CONFIG" --field compliance.regimes)" || {
+      detector_error "compliance regimes: $GAIA_RESOLVE_CONFIG could not read them from $file"
+      return 1
+    }
+    [ -z "$REGIMES" ] || return 0
+  fi
+  if ! command -v yq >/dev/null 2>&1; then
+    detector_error "compliance regimes: yq is needed to read them from $file and is not installed"
+    return 1
+  fi
+  kind="$(yq -r '.compliance.regimes | type' "$file")" || kind=unreadable
+  case "$kind" in
+    '!!null'|null) return 0 ;;
+    '!!seq'|array) REGIMES="$(yq -r '.compliance.regimes[]' "$file")" && return 0 ;;
+  esac
+  detector_error "compliance regimes: $file does not hold a readable list"
+  return 1
+}
+
+SEEN_REGIMES=","
+# load_regimes <list> <where> — the list is separated by commas or lines.
+load_regimes() {
+  local regime
+  while IFS= read -r regime; do
+    regime="${regime#"${regime%%[![:space:]\"\']*}"}"
+    regime="${regime%"${regime##*[![:space:]\"\']}"}"
+    [ -n "$regime" ] || continue
+    case "$SEEN_REGIMES" in *",$regime,"*) continue ;; esac
+    SEEN_REGIMES="$SEEN_REGIMES$regime,"
+    load_regime "$regime" "$2"
+  done <<< "${1//,/$'\n'}"
+}
+
+load_regimes "${GAIA_COMPLIANCE_REGIMES:-}" variable
+
+find_configuration
+REGIMES=""
+# A list in the local file takes the place of the one in the shared file.
+if [ -n "$CONFIG_LOCAL" ] && regimes_of "$CONFIG_LOCAL" && [ -n "$REGIMES" ]; then
+  load_regimes "$REGIMES" "$CONFIG_LOCAL"
+elif [ -n "$CONFIG_SHARED" ] && regimes_of "$CONFIG_SHARED"; then
+  load_regimes "$REGIMES" "$CONFIG_SHARED"
+fi
 
 # ---------- file classification: test vs source ----------
 
 is_test_file() {
   # File-name based test markers (filename, not path).
-  local base
-  base="$(basename "$1")"
-  case "$base" in
+  case "${1##*/}" in
     *.test.*|*.spec.*|*_test.*|test_*.py|*Test.java|*Tests.java)
       return 0 ;;
   esac
@@ -233,164 +538,23 @@ is_test_file() {
   return 1
 }
 
-# ---------- finding emitter ----------
-
-json_escape() {
-  awk 'BEGIN{ORS=""} {
-    gsub(/\\/, "\\\\");
-    gsub(/"/,  "\\\"");
-    gsub(/\t/, "\\t");
-    gsub(/\r/, "\\r");
-    if (NR>1) printf "\\n";
-    printf "%s", $0;
-  }'
-}
-
-FINDING_COUNT=0
-emit_finding() {
-  local file="$1" line="$2" rule="$3" msg="$4" severity="$5"
-  local file_esc msg_esc
-  file_esc="$(printf '%s' "$file" | json_escape)"
-  msg_esc="$(printf '%s' "$msg"  | json_escape)"
-  if [ "$FINDING_COUNT" -gt 0 ]; then
-    printf ',' >> "$FINDINGS_FILE"
-  fi
-  printf '{"file":"%s","line":%s,"severity":"%s","rule":"%s","message":"%s","blocking":false,"category":"privacy-pii"}' \
-    "$file_esc" "$line" "$severity" "$rule" "$msg_esc" >> "$FINDINGS_FILE"
-  FINDING_COUNT=$((FINDING_COUNT + 1))
-}
-
-# ---------- Luhn check (BSD-awk compatible, integer arithmetic) ----------
-
-luhn_check() {
-  # Accepts a digit-only string on stdin, prints "1" if Luhn-valid else "0".
-  # Algorithm: from the right, double every second digit (i.e. the
-  # second-to-last, fourth-to-last, ...). Doubled digits > 9 have their
-  # digits summed (equivalently: subtract 9). Total mod 10 must be 0.
-  awk '{
-    s = $0
-    n = length(s)
-    sum = 0
-    for (i = 1; i <= n; i++) {
-      d = substr(s, n - i + 1, 1) + 0   # walk right-to-left
-      if (i % 2 == 0) {                  # every second digit from the right
-        d = d * 2
-        if (d > 9) d = d - 9
-      }
-      sum += d
-    }
-    if (n >= 13 && n <= 19 && sum % 10 == 0) print "1"; else print "0"
-  }'
-}
-
-# ---------- per-file scan ----------
-
-scan_file() {
-  local file="$1" sev="$2"
-  # We scan once per category. Each detection emits a TSV row:
-  #   file<TAB>line<TAB>rule<TAB>message
-  # and we then forward to emit_finding with the resolved severity.
-
-  # email
-  awk -v file="$file" '
-    /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/ {
-      printf "%s\t%d\temail\thardcoded email-address pattern\n", file, NR
-    }
-  ' "$file" 2>/dev/null || true
-
-  # SSN — strict ###-##-####
-  awk -v file="$file" '
-    /[^0-9-]([0-9]{3}-[0-9]{2}-[0-9]{4})[^0-9-]/ ||
-    /^([0-9]{3}-[0-9]{2}-[0-9]{4})[^0-9-]/ ||
-    /[^0-9-]([0-9]{3}-[0-9]{2}-[0-9]{4})$/ ||
-    /^([0-9]{3}-[0-9]{2}-[0-9]{4})$/ {
-      printf "%s\t%d\tssn\thardcoded SSN pattern\n", file, NR
-    }
-  ' "$file" 2>/dev/null || true
-
-  # credit-card — extract any 13..19-digit run, Luhn-check.
-  awk '{
-    s = $0
-    while (match(s, /[0-9]{13,19}/)) {
-      seq = substr(s, RSTART, RLENGTH)
-      print NR "\t" seq
-      s = substr(s, RSTART + RLENGTH)
-    }
-  }' "$file" 2>/dev/null | while IFS=$'\t' read -r ln seq; do
-    [ -z "$seq" ] && continue
-    valid="$(printf '%s' "$seq" | luhn_check)"
-    if [ "$valid" = "1" ]; then
-      printf "%s\t%d\tcredit-card\thardcoded credit-card pattern (Luhn-valid)\n" \
-        "$file" "$ln"
-    fi
-  done
-
-  # phone — E.164 + North American (10-11 digits with separators)
-  awk -v file="$file" '
-    /\+[1-9][0-9]{6,14}/ {
-      printf "%s\t%d\tphone\thardcoded phone-number (E.164) pattern\n", file, NR
-      next
-    }
-    /\(?[2-9][0-9]{2}\)?[-. ][0-9]{3}[-. ][0-9]{4}/ {
-      printf "%s\t%d\tphone\thardcoded phone-number (NANP) pattern\n", file, NR
-    }
-  ' "$file" 2>/dev/null || true
-
-  # ip-address — IPv4 + simple IPv6 pattern in string contexts (heuristic)
-  awk -v file="$file" '
-    /[^0-9]([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})[^0-9]/ ||
-    /^([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})[^0-9]/ ||
-    /[^0-9]([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})$/ {
-      # Reject obvious version strings like "1.2.3.4" only if no other digits — keep
-      # behavior simple: any 4-octet match is flagged. Reviewers can tier in 3B.
-      printf "%s\t%d\tip-address\thardcoded IPv4 literal\n", file, NR
-    }
-    /[0-9a-fA-F]{1,4}(:[0-9a-fA-F]{1,4}){4,7}/ {
-      printf "%s\t%d\tip-address\thardcoded IPv6 literal\n", file, NR
-    }
-  ' "$file" 2>/dev/null || true
-
-  # Regime patterns (looped). We pass each regex via -v and use awk's
-  # dynamic-regex match (which is BSD-awk compatible).
-  local i
-  for ((i=0; i<${#REGIME_RULES[@]}; i++)); do
-    local rrule="${REGIME_RULES[$i]}" rregex="${REGIME_REGEX[$i]}"
-    [ -z "$rrule" ] && continue
-    [ -z "$rregex" ] && continue
-    awk -v file="$file" -v rule="$rrule" -v re="$rregex" '
-      $0 ~ re {
-        printf "%s\t%d\t%s\thardcoded %s pattern (regime)\n", file, NR, rule, rule
-      }
-    ' "$file" 2>/dev/null || true
-  done
-}
-
 # ---------- main scan ----------
 
-while IFS= read -r f || [ -n "$f" ]; do
-  [ -z "$f" ] && continue
-  [ ! -f "$f" ] && continue
+while IFS= read -r f; do
+  [ -r "$f" ] || continue
   if is_test_file "$f"; then
     sev="medium"
   else
     sev="critical"
   fi
-  while IFS=$'\t' read -r ff fl rr mm; do
-    [ -z "$ff" ] && continue
-    emit_finding "$ff" "$fl" "$rr" "$mm" "$sev"
-  done < <(scan_file "$f" "$sev")
-done < "$DEDUPED_FILE"
+  for rule in $RULES; do
+    detector_run_rule "rule $rule" "$rule" "$sev" "$f" "$(base_message "$rule")" "rule_${rule//-/_}"
+  done
+  for ((i = 0; i < ${#REGIME_RULES[@]}; i++)); do
+    rule="${REGIME_RULES[$i]}"
+    detector_run_rule "rule $rule" "$rule" "$sev" "$f" "hardcoded $rule pattern (regime)" \
+      rule_regime "${REGIME_REGEX[$i]}"
+  done
+done < "$INPUT_FILES"
 
-# ---------- emit ----------
-
-if [ "$FINDING_COUNT" -gt 0 ]; then
-  STATUS="failed"
-else
-  STATUS="passed"
-fi
-
-printf '{"name":"pii-detector","scope":"file","status":"%s","findings":[' "$STATUS"
-cat "$FINDINGS_FILE"
-printf ']}\n'
-
-exit 0
+detector_finish

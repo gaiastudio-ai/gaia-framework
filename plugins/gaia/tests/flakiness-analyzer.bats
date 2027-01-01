@@ -9,8 +9,13 @@ bats_require_minimum_version 1.5.0
 setup() {
   common_setup
   SCRIPT="$SCRIPTS_DIR/review-common/flakiness-analyzer.sh"
+
+  # A project folder of its own, so that no configuration of the host is read.
+  export PROJECT_ROOT="$TEST_TMP" CLAUDE_PROJECT_ROOT="$TEST_TMP" GAIA_NO_PROJECT_WALKUP=1
+  unset GAIA_COMPLIANCE_REGIMES GAIA_RESOLVE_CONFIG GAIA_SHARED_CONFIG GAIA_LOCAL_CONFIG CLAUDE_SKILL_DIR
+  cd "$TEST_TMP"
 }
-teardown() { common_teardown; }
+teardown() { cd "$BATS_TEST_DIRNAME"; common_teardown; }
 
 assert_json_check_status() {
   printf '%s\n' "$1" | grep -F "\"status\":\"$2\"" >/dev/null
@@ -126,4 +131,110 @@ EOF
 @test ".11: unknown flag exits 1" {
   run "$SCRIPT" --bogus
   [ "$status" -eq 1 ]
+}
+
+# --- awk stand-ins ---
+
+# Put an awk of our own first on the PATH.
+install_awk() {
+  mkdir -p "$TEST_TMP/bin"
+  printf '#!/bin/sh\n%s\n' "$1" > "$TEST_TMP/bin/awk"
+  chmod +x "$TEST_TMP/bin/awk"
+  PATH="$TEST_TMP/bin:$PATH"
+}
+
+# mawk is the default awk of Debian and Ubuntu. macOS has its own system awk,
+# and the tests run with that one there. On Linux a missing mawk is a failure.
+use_mawk() {
+  [ "$(uname -s)" != Darwin ] || return 0
+  local mawk
+  mawk="$(command -v mawk)" || { echo "mawk is not installed"; return 1; }
+  install_awk "exec '$mawk' \"\$@\""
+}
+
+# An awk that fails for each program with <text> in its arguments.
+break_awk_for() {
+  local real
+  real="$(command -v awk)"
+  install_awk "for a in \"\$@\"; do case \"\$a\" in *'$1'*) echo 'awk: cannot run' >&2; exit 3;; esac; done
+exec '$real' \"\$@\""
+}
+
+# One whole JSON document, whatever else is wrong.
+assert_one_check() {
+  printf '%s\n' "$1" | jq -e -s 'length == 1 and (.[0].name | type) == "string"' >/dev/null
+}
+reason() { printf '%s\n' "$1" | jq -r '.error_reason // ""'; }
+rules() { printf '%s\n' "$1" | jq -r '[.findings[].rule] | join(" ")'; }
+
+scan() { run bash -c '"$@" 2>/dev/null' _ "$SCRIPT" "$@"; echo "exit=$status $output"; }
+
+setup_write() {
+  printf '%s\n' 'let userStore = [];' 'beforeAll(() => {' '  userStore.push({ id: 1 });' '});' > s.test.ts
+}
+
+@test "awk: a write in beforeAll is found with mawk" {
+  use_mawk
+  setup_write
+  scan s.test.ts
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s\n' "$output" | jq -c '[.findings[] | [.line, .rule, .message]]')" \
+    = '[[3,"shared-state-mutation","setup block writes to userStore without reset in teardown"]]' ]
+}
+
+@test "awk: the end of a block is found at up to four blanks" {
+  use_mawk
+  local end
+  # The write behind the block belongs to no setup; the reset counts.
+  for end in '}' '})' '    })' '  }  '; do
+    printf '%s\n' 'beforeEach(() => {' '  one = 1;' "$end" '  two = 2;' > s.test.ts
+    scan s.test.ts
+    [ "$(printf '%s\n' "$output" | jq -c '[.findings[].line]')" = '[2]' ]
+  done
+  printf '%s\n' 'beforeEach(() => {' '  one = 1;' '     })' '  two = 2;' > s.test.ts
+  scan s.test.ts
+  [ "$(printf '%s\n' "$output" | jq -c '[.findings[].line]')" = '[2,4]' ]
+  printf '%s\n' 'beforeEach(() => {' '  one = 1;' '})' 'afterEach(() => {' '  one = 0;' '})' > s.test.ts
+  scan s.test.ts
+  assert_json_check_status "$output" passed
+}
+
+@test "fail closed: an awk that fails or prints nothing gives an errored check that names the rules" {
+  setup_write
+  local how rule
+  for how in 'exit 2' 'exit 0'; do
+    ( install_awk "$how"
+      scan s.test.ts
+      [ "$status" -eq 2 ]
+      assert_one_check "$output"
+      assert_json_check_status "$output" errored
+      for rule in retry-heuristic time-dependent-assertion shared-state-mutation; do
+        [[ "$(reason "$output")" == *"$rule"* ]] || { echo "not named: $rule"; exit 1; }
+      done )
+  done
+}
+
+@test "fail closed: one broken rule is named and the findings of the others stay" {
+  local rule want
+  for rule in retry-heuristic time-dependent-assertion shared-state-mutation; do
+    ( break_awk_for "$rule"
+      printf '%s\n' 'it("x", { retries: 3 })' 'sleep(1); expect(1)' > s.test.ts
+      scan s.test.ts
+      [ "$status" -eq 2 ]
+      assert_one_check "$output"
+      assert_json_check_status "$output" errored
+      [[ "$(reason "$output")" == *"$rule"* ]] || { echo "not named: $rule"; exit 1; }
+      case "$rule" in retry-heuristic) want=time-dependent-assertion ;; *) want=retry-heuristic ;; esac
+      [[ " $(rules "$output") " == *" $want "* ]] || { echo "lost: $want"; exit 1; } )
+  done
+}
+
+@test "fail closed: a test file that cannot be read gives an errored check" {
+  [ "$(id -u)" -ne 0 ] || skip "root can read every file"
+  setup_write
+  chmod 000 s.test.ts
+  scan s.test.ts
+  [ "$status" -eq 2 ]
+  assert_json_check_status "$output" errored
+  [[ "$(reason "$output")" == *"s.test.ts"* ]]
 }
