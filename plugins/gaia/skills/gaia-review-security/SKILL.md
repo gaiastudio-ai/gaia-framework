@@ -110,8 +110,8 @@ scripts/review-common/security/scanner-evidence.sh \
   not stand in for it. The message says which exported lock file to
   put beside it; pass that on, and do not suggest another provider instead.
   The run is incomplete as well when packages of a lock file are not in the
-  report of osv-scanner; the message names the file, their number and up to
-  three of them.
+  report of osv-scanner, or when the file holds an entry that cannot be read;
+  the message names the file, their number and up to three of them.
   The run also stops, before any scanner starts, when a listed file does not
   exist: a scanner would leave it out without a message. The message names the
   files.
@@ -163,8 +163,10 @@ with the commit under review. The states are `scanned`, `scanned without call an
     came from a second scan. Their findings count like all others.
   - `packages not counted: <files>`: nobody compared the packages of these files
     (`requirements.txt`, `pom.xml`). Do not write that all of them were checked.
-  - `packages without a published version, not looked up: <file>: <names>`: they
-    come from a folder, an address or a code repository.
+  - `packages from a folder, an address or a code repository, not checked for certain: <file>: <names>`:
+    these do not come from a package registry. One with a version is looked up
+    by its name and version, which may belong to another package; one without
+    is not looked up at all. Do not write that they were checked.
   - `packages missing in the report: <file>: ...`: this file was not scanned
     completely. For a lock file of the story the run is incomplete.
   - `packages of the lock files not counted (evidence of an older version)`: run

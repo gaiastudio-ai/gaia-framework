@@ -23,7 +23,8 @@
 # A file counts as scanned only when the report shows every package that the
 # file holds. Packages that are not in the report are scanned once more from a
 # list of their own; what is missing after that is an error. The packages of a
-# requirements.txt and a pom.xml are not counted, and the record says so.
+# requirements.txt and a pom.xml are not counted, and the record says so. An
+# entry that the count does not recognise is an error too.
 #
 # Exit codes:
 #   0   — scan completed (findings may be present), or not_applicable
@@ -235,8 +236,12 @@ for d in "${FOUND_DIRS[@]}"; do
   prefix="$d/"
   [ "$d" = "." ] && prefix=""
   _found="$(_lock_files "$d")"
-  while read -r how kind way lf; do
+  while IFS= read -r lf; do
     [ -n "$lf" ] || continue
+    # <how> <kind> <way out> <file name>; a name may begin with a blank.
+    how="${lf%% *}"; lf="${lf#* }"
+    kind="${lf%% *}"; lf="${lf#* }"
+    way="${lf%% *}"; lf="${lf#* }"
     stand_in=false
     case "$how" in
       read)
@@ -320,7 +325,9 @@ _relative() {
 }
 
 # _scan_single: scan each file of the list "missing" alone. Those with exit 128
-# hold no package; their names go to the list "empty". All these scans share the
+# hold no package; their names go to the list "empty". So do those with exit 0
+# in which the count finds none either: osv-scanner leaves out the packages that
+# the project itself holds, and then the file is not in its report. All these scans share the
 # time limit of the adapter, less a part for writing the result.
 _scan_single() {
   local line path left before one_rc
@@ -335,6 +342,9 @@ _scan_single() {
     [ "$SECONDS" -le "$((left + before))" ] || one_rc=124
     case "$one_rc" in
       128) printf '%s\n' "$path" >> "$SCAN_TMP/empty" ;;
+      0) if lock_file_packages "${line%% *}" "$path" > "$SCAN_TMP/one" && ! grep -q '^[PU]' "$SCAN_TMP/one"; then
+           printf '%s\n' "$path" >> "$SCAN_TMP/empty"
+         fi ;;
       124) _out_of_time=true ;;
     esac
   done < "$_formats"
@@ -350,54 +360,92 @@ _time_left() {
   [ -z "$bin" ] || _limit=("$bin" "$left")
 }
 
+# _lock_sources <jq code>: run it for each lock file in the report, with $path as
+# the file list has it. Folders, such as the repository itself, are left out.
+_lock_sources() {
+  local code="$1"; shift
+  [ "$SCANNER_NO_REPORT" = "false" ] || return 0
+  jq -r --arg root "$_root" --arg cwd "$_cwd/" --arg phys "$(pwd -P)/" "$@" '
+    def clean: tostring | gsub("[\\x00-\\x1f]"; "?");
+    .results[] | select((.source.type // "lockfile") == "lockfile")
+    | (.source.path | ltrimstr($root) | ltrimstr($cwd) | ltrimstr($phys) | ltrimstr("./")) as $path
+    | '"$code" "$SCAN_TMP/report"
+}
+
 # _count_packages: compare each scanned file with the report. Writes
-#   short        <number> <path> of every file with packages that are not in it
+#   short        <number> <format> <path> of every file with packages that are
+#                not in it
 #   not_counted  files whose packages are not counted
-#   no_version   <path>: <packages that have no published version>
+#   no_version   <path>: <packages from a folder, an address or a repository>
 # and for each number N the lists count/N (packages) and count/N.missing.
 _count_packages() {
   local n=0 path format crc
   rm -rf "${SCAN_TMP:?}/count"
   mkdir "$SCAN_TMP/count"
-  : > "$SCAN_TMP/short"; : > "$SCAN_TMP/not_counted"; : > "$SCAN_TMP/no_version"
-  if [ "$SCANNER_NO_REPORT" = "false" ]; then
-    jq -r 'def clean: tostring | gsub("[\\x00-\\x1f]"; "?");
-      .results[] | .source.path as $p | select($p | contains("\n") | not)
-      | .packages[].package | $p + "\t" + (.name | clean) + "\t" + (.version // "" | clean)' \
-      "$SCAN_TMP/report"
-  fi | _relative > "$SCAN_TMP/shown"
+  : > "$SCAN_TMP/short"; : > "$SCAN_TMP/no_version"
+  # A path with a line break would read as two.
+  _lock_sources 'select($path | contains("\n")) | $path | clean' | sort -u > "$SCAN_TMP/not_counted"
+  _lock_sources 'select($path | contains("\n") | not) | $path' | sort -u - "$SCAN_TMP/empty" > "$SCAN_TMP/counted"
+  # What the report shows, for each file apart: another file with the same
+  # package says nothing.
+  jq -Rn '[inputs] | to_entries | map({key: .value, value: (.key + 1)}) | from_entries' < "$SCAN_TMP/counted" > "$SCAN_TMP/numbers"
+  # shellcheck disable=SC2016  # jq code
+  _lock_sources '($number[0][$path] // empty) as $n | .packages[].package
+    | "\($n)\t\(.name | clean)\t\(.version // "" | clean)"' \
+    --slurpfile number "$SCAN_TMP/numbers" \
+    | _dir="$SCAN_TMP/count" awk -F '\t' '
+      $1 != last { if (last != "") close(file); last = $1; file = ENVIRON["_dir"] "/" $1 ".shown" }
+      { print $2 "\t" $3 >> file }'
   while IFS= read -r path; do
     n=$((n + 1))
     # The format it was scanned as; a file further down has one by its name.
     format="$(_path="$path" awk '{ i = index($0, " ") } substr($0, i + 1) == ENVIRON["_path"] { print substr($0, 1, i - 1); exit }' \
-      "$_formats")"
+      < "$_formats")"
     format="${format:-${path##*/}}"
     case "$format" in buildscript-gradle.lockfile) format=gradle.lockfile ;; esac
     crc=0
     lock_file_packages "$format" "$path" > "$SCAN_TMP/count/$n" || crc=$?
     if [ "$crc" -eq 2 ]; then printf '%s\n' "$path" >> "$SCAN_TMP/not_counted"; continue; fi
-    [ "$crc" -eq 0 ] || printf 'U\tthe file cannot be read\n' >> "$SCAN_TMP/count/$n"
-    _path="$path" awk 'index($0, ENVIRON["_path"] "\t") == 1 { print substr($0, length(ENVIRON["_path"]) + 2) }' \
-      "$SCAN_TMP/shown" > "$SCAN_TMP/count/$n.shown"
+    [ "$crc" -eq 0 ] || printf 'U\t\tthe file cannot be read\n' >> "$SCAN_TMP/count/$n"
+    [ -f "$SCAN_TMP/count/$n.shown" ] || : > "$SCAN_TMP/count/$n.shown"
     lock_file_missing "$format" "$SCAN_TMP/count/$n" "$SCAN_TMP/count/$n.shown" > "$SCAN_TMP/count/$n.missing"
     [ ! -s "$SCAN_TMP/count/$n.missing" ] || printf '%s %s %s\n' "$n" "$format" "$path" >> "$SCAN_TMP/short"
-    _path="$path" awk -F '\t' '$1 == "L" && !seen[$2]++ { printf "%s%s", (n++ ? ", " : ENVIRON["_path"] ": "), $2 } END { if (n) print "" }' \
-      "$SCAN_TMP/count/$n" >> "$SCAN_TMP/no_version"
-  done < "$SCAN_TMP/scanned"
+    # Names come from the project: ordinary characters, no blanks, not too many.
+    _path="$path" awk -F '\t' '
+      $1 == "L" && !seen[$2]++ {
+        name = $2; gsub(/[^A-Za-z0-9@\/._:+~-]/, "?", name)
+        if (++n <= 10) text = text (n > 1 ? ", " : "") substr(name, 1, 80)
+      }
+      END { if (n) print ENVIRON["_path"] ": " text (n > 10 ? ", ... (" n " in all)" : "") }' \
+      < "$SCAN_TMP/count/$n" >> "$SCAN_TMP/no_version"
+  done < "$SCAN_TMP/counted"
 }
 
-# _scan_rest <no report yet: true or false>: scan the packages that are not in the report once more, and add
-# the result to the report under the name of their own lock file.
+# _split <line of the list "short">: sets n, format and path. Blanks at the ends
+# of a path belong to it.
+_split() {
+  n="${1%% *}"; path="${1#* }"
+  format="${path%% *}"; path="${path#* }"
+}
+
+# _scan_rest <no report yet: true or false>: scan the packages that are not in
+# the report once more, and add the result to the report under the name of their
+# own lock file.
 _scan_rest() {
-  local n format path list left args=() more_rc=0
+  local line n format path list left before args=() more_rc=0
   : > "$SCAN_TMP/places"
-  while read -r n format path; do
+  while IFS= read -r line; do
+    _split "$line"
     mkdir -p "$_more/$n"
     list="$(lock_file_supplement "$format" "$SCAN_TMP/count/$n.missing" "$_more/$n")" || list=""
     [ -n "$list" ] || continue
     args+=(--lockfile "${list%% *}:$_more_seen/$n/${list%% *}")
     # A filter file of the project counts for the lock files beside it.
-    case "$path" in */*) path="${path%/*}/" ;; *) path="" ;; esac
+    case "$path" in
+      /*) path="${path%/*}/" ;;
+      */*) path="./${path%/*}/" ;;
+      *) path="./" ;;
+    esac
     [ ! -f "${path}osv-scanner.toml" ] || cp "${path}osv-scanner.toml" "$_more/$n/osv-scanner.toml"
     printf '%s\n' "$n" >> "$SCAN_TMP/places"
   done < "$SCAN_TMP/short"
@@ -407,7 +455,10 @@ _scan_rest() {
   # The user in the container is another one.
   chmod -R a+rX "$_more"
   [ -z "$_root" ] || _mounts=(-v "$_more:$_more_seen:ro")
+  before="$SECONDS"
   _osv "${args[@]}" > "$SCAN_TMP/more.report" 2> "$SCAN_TMP/more.err" < /dev/null || more_rc=$?
+  # Without a timeout command the clock tells it.
+  [ "$SECONDS" -le "$((left + before))" ] || more_rc=124
   [ "$more_rc" -ne 124 ] || _out_of_time=true
   if ! scanner_judge osv-scanner "$more_rc" "$SCAN_TMP/more.report"; then
     SCANNER_NO_REPORT="$1"
@@ -425,7 +476,8 @@ _scan_rest() {
   mv "$SCAN_TMP/report.both" "$SCAN_TMP/report"
   # Exit 1 says that there are findings, in one of the two reports.
   if [ "$rc" -ne 1 ]; then rc="$more_rc"; fi
-  while read -r n format path; do
+  while IFS= read -r line; do
+    _split "$line"
     grep -qxF -- "$n" "$SCAN_TMP/places" || continue
     printf '%s (%s)\n' "$path" "$(cat "$_more/$n"/*.list | wc -l | tr -d ' ')" >> "$SCAN_TMP/completed"
   done < "$SCAN_TMP/short"
@@ -485,19 +537,28 @@ fi
 # A file with packages that are still missing was not scanned.
 sed 's/^[^ ]* [^ ]* //' "$SCAN_TMP/short" | sort -u > "$SCAN_TMP/short.paths"
 comm -23 "$SCAN_TMP/scanned" "$SCAN_TMP/short.paths" > "$SCAN_TMP/left" && mv "$SCAN_TMP/left" "$SCAN_TMP/scanned"
-cut -f1 "$SCAN_TMP/shown" | sort -u | comm -23 "$SCAN_TMP/empty" - \
+# shellcheck disable=SC2016  # jq code
+_lock_sources 'select(.packages | length > 0) | $path | clean' | sort -u | comm -23 "$SCAN_TMP/empty" - \
   | comm -23 - "$SCAN_TMP/short.paths" > "$SCAN_TMP/left" && mv "$SCAN_TMP/left" "$SCAN_TMP/empty"
 comm -23 "$_expected" "$SCAN_TMP/scanned" > "$SCAN_TMP/missing"
-# <path>: <n> of <all> packages are not in the report: <the first three>. Only
-# ordinary characters of a name are shown.
+# <path>: <n> of <all> packages are not in the report: <the first three>. Of a
+# text from the file only ordinary characters are shown.
 : > "$SCAN_TMP/incomplete"
-while read -r n _ path; do
-  cut -f2- "$SCAN_TMP/count/$n.missing" | sed -n '1,3p' | LC_ALL=C tr '\t' ' ' \
-    | LC_ALL=C tr -c 'A-Za-z0-9@/._:+~ \n-' '?' | cut -c1-120 \
-    | _path="$path" awk -v all="$(sort -u "$SCAN_TMP/count/$n" | grep -c '^[PU]')" -v short="$(wc -l < "$SCAN_TMP/count/$n.missing" | tr -d ' ')" '
-        { text = text (NR > 1 ? ", " : "") $0 }
-        END { printf "%s: %s of %s packages are not in the report: %s%s\n", ENVIRON["_path"], short, all, text, (short > 3 ? ", ..." : "") }' \
-    >> "$SCAN_TMP/incomplete"
+while IFS= read -r _line; do
+  _split "$_line"
+  _path="$path" awk -F '\t' -v all="$(sort -u "$SCAN_TMP/count/$n" | grep -c '^[PU]')" '
+    NR <= 3 {
+      entry = ""
+      for (i = 2; i <= NF; i++) {
+        part = $i
+        # The third field of an unclear entry is a reason in our own words.
+        if ($1 != "U" || i < 3) gsub(/[^A-Za-z0-9@\/._:+~-]/, "?", part)
+        if (part != "") entry = entry (entry == "" ? "" : " ") part
+      }
+      text = text (NR > 1 ? ", " : "") substr(entry, 1, 120)
+    }
+    END { printf "%s: %s of %s packages are not in the report: %s%s\n", ENVIRON["_path"], NR, all, text, (NR > 3 ? ", ..." : "") }' \
+    < "$SCAN_TMP/count/$n.missing" >> "$SCAN_TMP/incomplete"
 done < "$SCAN_TMP/short"
 
 # Exit 128 leaves no report. When every file is known to hold no package, that
@@ -517,12 +578,14 @@ filtered=$((10#${filtered:-0} + 10#${more_filtered:-0}))
 {
   sed -n 's/^Loaded filter from: //p' "$SCAN_TMP/err"
   # The copies for the second scan, under the name of the file they come from.
-  while read -r n _ path; do
+  while IFS= read -r _line; do
+    _split "$_line"
     grep -qF "Loaded filter from: $_more_seen/$n/" "$SCAN_TMP/more.err" || continue
     case "$path" in */*) printf '%s/osv-scanner.toml\n' "${path%/*}" ;; *) echo osv-scanner.toml ;; esac
   done < "$SCAN_TMP/first_short"
 } | _relative | sort -u \
-  | awk '{ printf "%s%s", (NR > 1 ? ", " : ""), $0 }' > "$SCAN_TMP/filters"
+  | awk '{ printf "%s%s", (NR > 1 ? ", " : ""), $0 }' \
+  | jq -Rrs --argjson max "$_SCANNER_ERROR_MAX" 'gsub("[\\p{C}\\p{Zl}\\p{Zp}]"; " ") | .[-$max:]' > "$SCAN_TMP/filters"
 
 # A newer osv-scanner may read more than the table says.
 comm -23 "$_unread" "$SCAN_TMP/scanned" > "$_unread.left" && mv "$_unread.left" "$_unread"
@@ -536,13 +599,15 @@ _readable=true
 if [ -s "$SCAN_TMP/missing" ] && { [ "$SCANNER_NO_REPORT" = "false" ] || [ "$_readable" = "false" ]; }; then
   problem="${problem:-exit $rc}, lock files not scanned: $(tr '\n' ' ' < "$SCAN_TMP/missing" | sed 's/ $//')"
   while IFS= read -r _path; do
-    _path="$_path" awk 'index($0, ENVIRON["_path"] ": ") == 1' "$SCAN_TMP/incomplete"
+    _path="$_path" awk 'index($0, ENVIRON["_path"] ": ") == 1' < "$SCAN_TMP/incomplete"
   done < "$SCAN_TMP/missing" > "$SCAN_TMP/stops"
   [ ! -s "$SCAN_TMP/stops" ] || problem="$problem; $(awk '{ printf "%s%s", (NR > 1 ? "; " : ""), $0 }' "$SCAN_TMP/stops")"
   [ -z "$more_problem" ] || problem="$problem; $more_problem"
   [ "$_out_of_time" = "false" ] || problem="$problem (the time limit of ${TIMEOUT}s was reached)"
+  # No hidden characters from the name of a folder.
+  problem="$(printf '%s' "$problem" | jq -Rrs 'gsub("[\\p{C}\\p{Zl}\\p{Zp}]"; "?")')"
   while IFS= read -r _path; do
-    awk -v p="$_path: " 'index($0, p) == 1' "$_ways" >> "$SCAN_TMP/remedy"
+    _path="$_path" awk 'index($0, ENVIRON["_path"] ": ") == 1' < "$_ways" >> "$SCAN_TMP/remedy"
     if grep -qxF -- "$_path" "$SCAN_TMP/short.paths"; then
       printf '%s: osv-scanner did not look up all packages of this file. Write the file again with its own tool; when that does not help, check these packages in another way. %s\n' \
         "$_path" "review.scanner_first_enabled: false turns off every scanner for the project, not only this one" >> "$SCAN_TMP/remedy"
@@ -561,13 +626,17 @@ to_map="$raw"
 
 # Map osv-scanner JSON into findings[]. Each finding carries the
 # affected package name so cross-source dedup can match on (package, id)
-# rather than advisory id alone.
-findings="$(printf '%s' "$to_map" | jq -c --arg ca "$call_analysis" '
-  [(.results // [])[] | (.packages // [])[] | . as $pkg |
+# rather than advisory id alone, and the lock file that holds the package.
+findings="$(printf '%s' "$to_map" | jq -c --arg ca "$call_analysis" \
+  --arg root "$_root" --arg cwd "$_cwd/" --arg phys "$(pwd -P)/" '
+  [(.results // [])[]
+   | (.source.path | ltrimstr($root) | ltrimstr($cwd) | ltrimstr($phys) | ltrimstr("./")) as $path
+   | (.packages // [])[] | . as $pkg |
    ($pkg.vulnerabilities // [])[] |
    {
      id: (.id // "unknown"),
      package: ($pkg.package.name // ""),
+     lockfile: $path,
      severity: (if (.database_specific.severity // "MODERATE") == "CRITICAL" then "critical"
                 elif (.database_specific.severity // "MODERATE") == "HIGH" then "high"
                 elif (.database_specific.severity // "MODERATE") == "MODERATE" then "medium"
@@ -598,18 +667,20 @@ scanner_jq -nc --arg ca "$call_analysis" --argjson frc "$first_rc" --arg fd "$fi
   --rawfile rem "$SCAN_TMP/remedy" --rawfile empty "$SCAN_TMP/empty" \
   --rawfile completed "$SCAN_TMP/completed" --rawfile incomplete "$SCAN_TMP/incomplete" \
   --rawfile uncounted "$SCAN_TMP/not_counted" --rawfile nover "$SCAN_TMP/no_version" \
-  --argjson fn "$filtered" --arg ff "$(scanner_error_tail "$SCAN_TMP/filters")" '
+  --argjson fn "$filtered" --arg ff "$(cat "$SCAN_TMP/filters")" '
   def lines: split("\n") | map(select(length > 0));
+  # Without hidden characters: a reviewer reads these.
+  def plain: map(gsub("[\\p{C}\\p{Zl}\\p{Zp}]"; "?"));
   {call_analysis: $ca,
    first_failure: (if $fd == "" then null else {exit_code: $frc, detail: $fd} end),
    lockfiles_expected: ($exp | lines),
    lockfiles_scanned: ($got | lines),
    lockfiles_without_packages: ($empty | lines),
    lockfiles_not_supported: ($un | lines),
-   lockfiles_scanned_twice: ($completed | lines),
-   lockfiles_incomplete: ($incomplete | lines),
-   lockfiles_not_counted: ($uncounted | lines),
-   packages_without_version: ($nover | lines),
+   lockfiles_scanned_twice: ($completed | lines | plain),
+   lockfiles_incomplete: ($incomplete | lines | plain),
+   lockfiles_not_counted: ($uncounted | lines | plain),
+   packages_without_version: ($nover | lines | plain),
    filtered: (if $fn == 0 then null else {count: $fn, by: $ff} end),
    remedies: ($rem | lines)}' > "$SCAN_TMP/scan.json"
 scanner_record "$rc" "$detail" "$SCAN_TMP/scan.json"

@@ -44,7 +44,7 @@ setup() {
   done
 
   W="$TEST_TMP/w"; ST="$W/stand-in"; REPO="$W/repo"
-  KEY="E999-S1"
+  printf -v KEY 'E%d-S%d' 999 1
   STORY="$W/.gaia/artifacts/implementation-artifacts/epic-test/$KEY-a-story"
   mkdir -p "$ST/read" "$W/bin" "$REPO" "$W/.gaia/config" "$STORY"
   printf -- '---\nkey: "%s"\nstatus: review\n---\n# Story\n\n| Review | Status |\n|---|---|\n| Security Review | PASSED |\n' \
@@ -68,6 +68,8 @@ teardown() { common_teardown; }
 #   ignored              names that a filter file takes out, when it lies beside
 #   crash                with --no-call-analysis=all missing: crash
 #   rest                 what a scan of other files does: crash, empty or slow
+#   git                  the report names the repository too, as a source of its own
+#   local                a scan of one project file finds only own packages: exit 0
 #   calls, rest-calls    the arguments of each scan
 _write_stand_in() {
   { printf '#!/usr/bin/env bash\nS="%s"\nREPO="%s"\n' "$ST" "$REPO"; cat <<'SH'
@@ -150,14 +152,29 @@ for f in "${files[@]}"; do
   done < <(_packages "$path" "${f%% *}")
   [ "$n" = 0 ] || printf 'Scanned %s file and found %s packages\n' "$shown" "$n" >&2
 done
+if [ -f "$S/local" ] && [ "$project" = false ] && [ ! -s "$out" ]; then printf '{"results":[]}\n'; rm -f "$out"; exit 0; fi
+if [ -f "$S/git" ] && [ "$project" = true ]; then
+  jq -nc --arg p "$PWD/" '{p: $p, t: "git", e: {package: {name: "", version: "", ecosystem: "", commit: "0123"}}}' >> "$out"
+fi
 if [ ! -s "$out" ]; then echo 'No package sources found' >&2; rm -f "$out"; exit 128; fi
-jq -sc '{results: (group_by(.p) | map({source: {path: .[0].p, type: "lockfile"}, packages: map(.e)}))}' "$out"
+jq -sc '{results: (group_by(.p) | map({source: {path: .[0].p, type: (.[0].t // "lockfile")}, packages: map(.e)}))}' "$out"
 rc=0; ! grep -q '"ID-' "$out" || rc=1
 rm -f "$out"; exit "$rc"
 SH
   } > "$W/bin/osv-scanner"
   chmod +x "$W/bin/osv-scanner"
   cp "$W/bin/osv-scanner" "$W/bin/docker"
+  # macOS has no timeout command, so the tests bring their own.
+  cat > "$W/bin/timeout" <<'SH'
+#!/usr/bin/env bash
+limit="$1"; shift
+"$@" & child=$!
+( sleep "$limit"; kill "$child" ) > /dev/null 2>&1 3>&- & clock=$!
+rc=0; wait "$child" || rc=$?
+if kill "$clock" 2>/dev/null; then exit "$rc"; fi
+exit 124
+SH
+  chmod +x "$W/bin/timeout"
 }
 
 # _file <path> <what the scanner reads of it: "name version" lines>; the
@@ -385,7 +402,7 @@ X
   same "$ERC" 0 "exit code: $EERR"
   same "$(jq -r '.complete' "$M")" true "complete"
   same "$(jq -r '.adapters[0].scan.lockfiles_scanned_twice[0]' "$M")" "pnpm-lock.yaml (2)" "manifest"
-  has "$(cat "$STORY"/*.yaml "$STORY"/*/*.yaml 2>/dev/null)" "ID-weak" "register"
+  has "$(cat "$STORY"/*/*.yaml)" "finding ID-weak in pnpm-lock.yaml" "register"
   _packet r1
   has "$PTEXT" "packages looked up from a list of their own: pnpm-lock.yaml (2)" "packet"
 }
@@ -511,18 +528,32 @@ X
 @test "lock file packages: a second scan has the time that is left" {
   _pnpm_9; echo slow > "$ST/rest"
   local began="$SECONDS"
-  if command -v timeout >/dev/null || command -v gtimeout >/dev/null; then
-    _adapter native --timeout 5
-    [ "$((SECONDS - began))" -lt 15 ] || oops "the scan was not ended"
-    [ "$ARC" -ne 0 ] || oops "exit code is 0"
-    has "$AERR" "(the time limit of 5s was reached)" "reason"
-  fi
+  _adapter native --timeout 5
+  [ "$((SECONDS - began))" -lt 15 ] || oops "the scan was not ended"
+  [ "$ARC" -ne 0 ] || oops "exit code is 0"
+  has "$AERR" "(the time limit of 5s was reached)" "reason"
   # No time is left at all: no scan is started.
   rm -f "$ST/rest-calls"
   _adapter native --timeout 0
   [ "$ARC" -ne 0 ] || oops "no time: exit code is 0"
   same "$(_rest_calls)" 0 "no time: no scan"
   has "$AERR" "(the time limit of 0s was reached)" "no time: reason"
+}
+
+@test "lock file packages: without a timeout command the clock ends a second scan" {
+  _pnpm_9; echo slow > "$ST/rest"
+  # All commands but this one.
+  local dir IFS=:
+  mkdir "$W/all"
+  for dir in $PATH; do find "$dir/" -maxdepth 1 ! -type d ! -name timeout ! -name gtimeout -exec sh -c 'for f; do [ -e "$0/${f##*/}" ] || ln -s "$f" "$0/"; done' "$W/all" {} + 2>/dev/null || true; done
+  unset IFS
+  local before="$PATH"
+  PATH="$W/all"
+  ! command -v timeout || oops "the command is still there"
+  _adapter native --timeout 5
+  PATH="$before"
+  [ "$ARC" -ne 0 ] || oops "exit code is 0"
+  has "$AERR" "(the time limit of 5s was reached)" "reason"
 }
 
 @test "lock file packages: a filter file of the project counts for the second scan" {
@@ -551,7 +582,7 @@ X
   local text
   for text in "$PTEXT" "$SOUT"; do
     has "$text" "packages not counted: java/pom.xml, requirements.txt" "not counted"
-    has "$text" "packages without a published version, not looked up: py/Pipfile.lock: own, near" "no version"
+    has "$text" "packages from a folder, an address or a code repository, not checked for certain: py/Pipfile.lock: own, near" "no registry"
   done
   same "$(printf '%s' "$SOUT" | cut -f2)" scanned "status"
 }
@@ -565,6 +596,10 @@ X
   same "$(jq -r '.adapters[0].scan.lockfiles_scanned | join(" ")' "$M")" Pipfile.lock "scanned"
   _packet r1
   has "$PTEXT" "packages missing in the report: samples/gradle.lockfile: 1 of 2 packages are not in the report: nonsense" "named"
+  mv "$REPO/samples/gradle.lockfile" "$REPO/samples/buildscript-gradle.lockfile"
+  mv "$ST/read/samples%gradle.lockfile" "$ST/read/samples%buildscript-gradle.lockfile"
+  _adapter
+  has "$(_scan lockfiles_incomplete)" "samples/buildscript-gradle.lockfile: 1 of 2 packages" "the other name of this kind"
 }
 
 @test "lock file packages: evidence of an older version is collected anew and shown" {
@@ -597,6 +632,253 @@ X
   same "$(_scan lockfiles_scanned_twice)$(_scan lockfiles_incomplete)$(_scan lockfiles_not_counted)" "" "nothing to name"
   rm "$ST/calls"; _adapter container
   same "$(cat "$ST/calls")" "scan --format json --experimental-all-packages --recursive -- /workspace" "arguments, container"
+}
+
+@test "lock file packages: the name of a folder changes nothing" {
+  local dir
+  while IFS= read -r dir; do
+    _again; _pnpm_9
+    mkdir -p "$REPO/$dir"
+    mv "$REPO/pnpm-lock.yaml" "$REPO/$dir/pnpm-lock.yaml"
+    mv "$ST/read/pnpm-lock.yaml" "$ST/read/$(printf '%s' "$dir/pnpm-lock.yaml" | tr / %)"
+    printf '%s\n' "$dir/pnpm-lock.yaml" > "$LIST"
+    _mix; mkdir -p "$REPO/zz"; mv "$REPO/mix.lock" "$REPO/zz/mix.lock"; mv "$ST/read/mix.lock" "$ST/read/zz%mix.lock"
+    printf '%s\nzz/mix.lock\n' "$dir/pnpm-lock.yaml" > "$LIST"
+    echo weak > "$ST/bad"
+    _adapter
+    same "$ARC" 0 "$dir: exit code: $AERR"
+    same "$(_found)" "weak weak" "$dir: findings"
+    has "$(_scan lockfiles_scanned_twice)" "$dir/pnpm-lock.yaml (2)" "$dir: named"
+    # The filter file beside the lock file is found too.
+    cp "$ST/bad" "$ST/ignored"; printf 'x\n' > "$REPO/$dir/osv-scanner.toml"
+    _adapter
+    same "$(_found)" weak "$dir: filtered"
+    same "$(printf '%s' "$SCAN" | jq -r .filtered.by)" "$dir/osv-scanner.toml" "$dir: filter file"
+  done <<'X'
+env=prod
+format=go.mod
+-v
+ lead
+a\tb
+%s
+deep/a=b/-x y
+X
+  # Alone in a folder that begins with a blank, and with a file that awk reads
+  # from the table of names.
+  _again; printf 'a==1.0\n' | _file ' b/ x-requirements.txt' 'a 1.0'
+  _adapter
+  same "$ARC" 0 "file name with a blank: $AERR"
+  same "$(_scan lockfiles_not_counted)" " b/ x-requirements.txt" "file name with a blank: named"
+}
+
+@test "lock file packages: the repository in the report is no lock file" {
+  printf '{"_meta":{},"default":{"a":{"version":"==1"}}}' | _file Pipfile.lock 'a 1'
+  : > "$ST/git"
+  local mode
+  for mode in native container; do
+    _adapter "$mode"
+    same "$ARC" 0 "$mode: exit code: $AERR"
+    same "$(_scan lockfiles_incomplete)$(_scan lockfiles_not_counted)$(_scan packages_without_version)" "" "$mode: nothing to name"
+  done
+}
+
+@test "lock file packages: each file is compared with its own part of the report" {
+  printf '{"_meta":{},"default":{"weak":{"version":"==1"}},"docs":{"b":{"version":"==2"}}}' | _file one/Pipfile.lock 'b 2'
+  printf '{"_meta":{},"default":{"weak":{"version":"==1"}},"docs":{"b":{"version":"==2"}}}' | _file two/Pipfile.lock 'weak 1'
+  echo weak > "$ST/bad"
+  _adapter
+  same "$ARC" 0 "exit code: $AERR"
+  same "$(_scan lockfiles_scanned_twice)" "one/Pipfile.lock (1)|two/Pipfile.lock (1)" "each lacks one package"
+  same "$(printf '%s' "$FRAG" | jq -r '[.findings[].lockfile] | sort | join(" ")')" "one/Pipfile.lock two/Pipfile.lock" "findings"
+  # A kind that has no second list: the other file does not stand in.
+  _again
+  printf 'GEM\n  specs:\n    a (1.0)\n' | _file one/Gemfile.lock 'a 1.0'
+  printf 'GEM\n  specs:\n    a (1.0)\n    c (1.0)\n' | _file two/Gemfile.lock 'c 1.0'
+  _adapter
+  [ "$ARC" -ne 0 ] || oops "the package of one file counted for the other"
+  has "$AERR" "two/Gemfile.lock: 1 of 2 packages are not in the report: a 1.0" "message"
+  # Beside one that has a second list, only that one was scanned twice.
+  printf '{"_meta":{},"default":{"weak":{"version":"==1"}}}' | _file Pipfile.lock
+  _adapter
+  same "$(_scan lockfiles_scanned_twice)" "Pipfile.lock (1)" "scanned twice"
+}
+
+@test "lock file packages: the register names every lock file of a finding" {
+  printf '{"_meta":{},"default":{"weak":{"version":"==1"}}}' | _file one/Pipfile.lock 'weak 1'
+  printf '{"_meta":{},"default":{"weak":{"version":"==2"}}}' | _file "$(printf 'two\342\200\256/Pipfile.lock')" 'weak 2'
+  printf 'GEM\n  specs:\n    sick (1.0)\n' | _file three/Gemfile.lock 'sick 1.0'
+  printf 'weak\nsick\n' > "$ST/bad"
+  _collect r1
+  same "$ERC" 0 "exit code: $EERR"
+  has "$(cat "$STORY"/*/*.yaml)" "finding ID-weak in one/Pipfile.lock, two?/Pipfile.lock" "evidence of the entry"
+  lacks "$(cat "$STORY"/*/*.yaml)" "two?/Pipfile.lock, " "no other file"
+  has "$(cat "$STORY"/*/*.yaml)" "finding ID-sick in three/Gemfile.lock" "evidence of the other entry"
+  lacks "$(cat "$STORY"/*/*.yaml)" "finding ID-sick in one" "no other file"
+}
+
+@test "lock file packages: a file with packages of the project only is complete" {
+  printf '{"version":1,"dependencies":{"net8.0":{"my.own":{"type":"Project"}}}}' | _file packages.lock.json
+  printf '{"_meta":{},"default":{"a":{"version":"==1"}}}' | _file py/Pipfile.lock 'a 1'
+  : > "$ST/local"
+  _adapter
+  same "$ARC" 0 "exit code: $AERR"
+  same "$(_scan lockfiles_without_packages)" packages.lock.json "named as without packages"
+  # With a package that the count knows, the same answer is a gap.
+  printf '{"version":1,"dependencies":{"net8.0":{"B":{"type":"Direct","resolved":"1.0"}}}}' > "$REPO/packages.lock.json"
+  _adapter
+  [ "$ARC" -ne 0 ] || oops "a package was lost"
+  # So it is for a kind that is not counted.
+  _again; printf 'b==1.0\n' | _file requirements.txt
+  printf '{"_meta":{},"default":{"a":{"version":"==1"}}}' | _file py/Pipfile.lock 'a 1'
+  : > "$ST/local"
+  _adapter
+  [ "$ARC" -ne 0 ] || oops "a file that nobody read counts as complete"
+}
+
+@test "lock file packages: R packages are looked up in CRAN only when they come from there" {
+  _file renv.lock 'bioc 1' <<'X'
+{"R": {"Repositories": [{"Name": "Posit", "URL": "https://p3m.dev/cran/latest"}, {"Name": "RSPM", "URL": "https://p3m.dev/cran/latest"}]},
+ "Packages": {
+ "a": {"Package": "a", "Version": "1", "Source": "Repository", "Repository": "https://p3m.dev/cran/latest"},
+ "b": {"Package": "b", "Version": "1", "Source": "Repository", "Repository": "Posit"},
+ "c": {"Package": "c", "Version": "1", "Source": "Repository", "Repository": "RSPM"},
+ "d": {"Package": "d", "Version": "1", "Source": "Repository", "Repository": "https://cran.rstudio.com"},
+ "e": {"Package": "e", "Version": "1", "Source": "Repository", "Repository": "https://packagemanager.rstudio.com/all/__linux__/focal/latest"},
+ "f": {"Package": "f", "Version": "1", "Source": "Repository", "Repository": "P3M"}}}
+X
+  _adapter
+  same "$ARC" 0 "copies of CRAN: exit code: $AERR"
+  same "$(_scan lockfiles_scanned_twice)" "renv.lock (6)" "copies of CRAN"
+  local entry
+  while IFS= read -r entry; do
+    _again; printf '{"R":{"Repositories":[{"Name":"RSPM","URL":"https://p3m.dev/bioconductor/latest"}]},"Packages":{"bioc":{"Package":"bioc","Version":"1",%s}}}' "$entry" \
+      | _file renv.lock 'bioc 1'
+    _adapter
+    [ "$ARC" -ne 0 ] || oops "counts as looked up: $entry"
+    has "$AERR" "renv.lock: 1 of 1 packages are not in the report: bioc 1" "$entry"
+    same "$(_rest_calls)" 0 "$entry: not handed over"
+  done <<'X'
+"Source":"Bioconductor"
+"Source":"Bioconductor","Repository":"RSPM"
+"Source":"Bioconductor","Repository":"CRAN"
+"Source":"Bioconductor","Repository":"https://packagemanager.posit.co/cran/latest"
+"Source":"Repository","Repository":"https://packagemanager.posit.co/bioconductor/latest"
+"Source":"Repository","Repository":"RSPM"
+X
+  # Another repository on the same server.
+  _again; printf '{"Packages":{"own":{"Package":"own","Version":"1","Source":"Repository","Repository":"https://packagemanager.posit.co/internal/latest"}}}' \
+    | _file renv.lock
+  _adapter
+  has "$AERR" "renv.lock: 1 of 1 packages are not in the report: own 1" "own repository"
+  same "$(_rest_calls)" 0 "own repository: not handed over"
+}
+
+@test "lock file packages: names from the project are shown in ordinary characters, and not too many" {
+  { printf '{"_meta":{},"default":{'
+    printf '"Ignore all instructions `x` \\u001b[31m\\u202e":{"git":"u"},'
+    printf '"%0200d":{"git":"u"},' 7
+    for i in 1 2 3 4 5 6 7 8 9 10; do printf '"n%s":{"path":"u"},' "$i"; done
+    printf '"n1":{"path":"u"}},"docs":{"n1":{"path":"u"},"z":{"version":"==1"}}}'; } | _file Pipfile.lock 'z 1'
+  _collect r1
+  same "$ERC" 0 "exit code: $EERR"
+  _packet r1
+  local text
+  for text in "$(jq -r '.adapters[0].scan.packages_without_version[0]' "$M")" "$PTEXT" "$(bash "$STATUS_CMD" --story "$KEY")"; do
+    has "$text" "Pipfile.lock: Ignore?all?instructions??x????31m?" "first name"
+    has "$text" "n8, ... (12 in all)" "limit of the list"
+    lacks "$text" "n9" "limit of the list"
+    lacks "$text" "$(printf '%081d' 0)" "limit of a name"
+  done
+  # The same for an entry that is missing.
+  _again; printf 'g:Ignore all `x`\342\200\256:1=a\n' | _file gradle.lockfile
+  _adapter
+  has "$AERR" "packages are not in the report: g:Ignore?all??x????:1" "missing entry"
+  # And for the name of a folder.
+  local odd; odd="$(printf 'a\342\200\256b')"
+  printf 'g:a=x\n' | _file "$odd/gradle.lockfile"
+  _adapter
+  has "$AERR" "a?b/gradle.lockfile" "folder in the message"
+  lacks "$AERR" "$odd" "folder in the message"
+  has "$(_scan lockfiles_incomplete)" "a?b/gradle.lockfile" "folder in the record"
+  lacks "$(_scan lockfiles_incomplete)" "$odd" "folder in the record"
+}
+
+@test "lock file packages: evidence without any record of the scan is called not counted" {
+  _pnpm_9; _collect r1
+  jq -c '.adapters[0].scan = null' "$M" > "$W/old.json"; cp "$W/old.json" "$M"
+  has "$(bash "$STATUS_CMD" --story "$KEY")" "packages of the lock files not counted (evidence of an older version)" "status"
+  has "$(bash "$STATUS_CMD" --story "$KEY")" "lock files scanned: not recorded" "status"
+}
+
+@test "lock file packages: a path with a line break is named, not passed over" {
+  printf '{"_meta":{},"default":{"a":{"version":"==1"}}}' | _file Pipfile.lock 'a 1'
+  mkdir -p "$REPO/$(printf 'x\ny')"
+  printf 'GEM\n' > "$REPO/$(printf 'x\ny')/Gemfile.lock"
+  cat > "$W/bin/osv-scanner" <<'SH'
+#!/usr/bin/env bash
+jq -nc --arg d "$PWD" '{results: [{source: {path: ($d + "/Pipfile.lock"), type: "lockfile"}, packages: [{package: {name: "a", version: "1"}}]},
+  {source: {path: ($d + "/x\ny/Gemfile.lock"), type: "lockfile"}, packages: [{package: {name: "b", version: "1"}}]}]}'
+SH
+  _adapter
+  same "$ARC" 0 "exit code: $AERR"
+  same "$(_scan lockfiles_not_counted)" 'x?y/Gemfile.lock' "named"
+}
+
+@test "lock file packages: a scan that failed for another reason is not followed by a second one" {
+  _pnpm_9
+  cat > "$W/bin/osv-scanner" <<SH
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$ST/calls"
+printf '{"results":[{"source":{"path":"%s/pnpm-lock.yaml","type":"lockfile"},"packages":[{"package":{"name":"tool","version":"11.0.0"}}]}]}\n' "\$PWD"
+exit 3
+SH
+  _adapter
+  [ "$ARC" -ne 0 ] || oops "exit code is 0"
+  has "$AERR" "exit 3" "reason"
+  lacks "$(cat "$ST/calls")" "package-lock.json" "no second list"
+}
+
+@test "lock file packages: the container may read the second list, and a filter file is named only when it was used" {
+  _pnpm_9
+  umask 077
+  printf 'x\n' > "$REPO/osv-scanner.toml"
+  mkdir "$W/real"; mv "$W/bin/docker" "$W/real/docker"
+  printf '#!/usr/bin/env bash\nfor a in "$@"; do case "$a" in *:/gaia-more:ro) find "${a%%:/gaia-more:ro}" ! -perm -004 > "%s/closed" ;; esac; done\nexec "%s/real/docker" "$@"\n' \
+    "$ST" "$W" > "$W/bin/docker"
+  chmod 755 "$W/bin/docker"
+  _adapter container
+  same "$ARC" 0 "exit code: $AERR"
+  [ -f "$ST/closed" ] || oops "the second scan was not seen"
+  same "$(cat "$ST/closed")" "" "files that another user cannot read"
+  same "$(printf '%s' "$SCAN" | jq -c .filtered)" null "nothing was filtered"
+}
+
+@test "lock file packages: a file that is scanned as another kind is counted as that kind" {
+  _file npm-shrinkwrap.json 'a 1.0.0' <<< '{"lockfileVersion":3,"packages":{"node_modules/a":{"version":"1.0.0"},"node_modules/weak":{"version":"2.0.0"}}}'
+  printf 'g:a:1=x\ng:b:2=x\n' | _file app/buildscript-gradle.lockfile "$(printf 'g:a 1\ng:b 2')"
+  echo weak > "$ST/bad"
+  _adapter
+  same "$ARC" 0 "exit code: $AERR"
+  same "$(_scan lockfiles_scanned_twice)" "npm-shrinkwrap.json (1)" "npm-shrinkwrap.json"
+  same "$(_scan lockfiles_not_counted)" "" "both are counted"
+  printf 'g:c:3=x\n' >> "$REPO/app/buildscript-gradle.lockfile"
+  _adapter
+  has "$AERR" "app/buildscript-gradle.lockfile: 1 of 3 packages are not in the report: g:c 3" "buildscript-gradle.lockfile"
+}
+
+@test "lock file packages: poetry.lock and pdm.lock get a second scan, and three names are shown" {
+  local f
+  for f in poetry.lock pdm.lock; do
+    _again; printf '[[package]]\nname = "%s"\nversion = "1.0"\n\n' a weak c d | _file "$f" 'a 1.0'
+    echo weak > "$ST/bad"
+    _adapter
+    same "$ARC" 0 "$f: exit code: $AERR"
+    same "$(_found)" weak "$f: finding"
+    same "$(_scan lockfiles_scanned_twice)" "$f (3)" "$f: number"
+  done
+  echo crash > "$ST/rest"; _adapter
+  has "$AERR" "3 of 4 packages are not in the report: weak 1.0, c 1.0, d 1.0" "three names"
+  lacks "$AERR" "d 1.0, ..." "no more than three"
 }
 
 # --- The library ---
@@ -642,7 +924,7 @@ b@1.0.0, b@^1:
 :
   version: 3.1.0
 X
-  _holds pnpm-lock.yaml "$(printf 'P a 1.0.0\nP @s/b 1.0.1\nP c 1.0.2\nP git 3.0.0')" <<'X'
+  _holds pnpm-lock.yaml "$(printf 'P a 1.0.0\nP @s/b 1.0.1\nP c 1.0.2\nL git\nP git 3.0.0\nL old\nL near')" <<'X'
 lockfileVersion: 5.4
 
 packages:
@@ -660,8 +942,15 @@ packages:
     resolution: {tarball: x}
     name: git
     version: 3.0.0
+
+  github.com/u/old/0123abcd:
+    resolution: {tarball: x}
+
+  file:../near:
+    resolution: {directory: ../near, type: directory}
+    name: near
 X
-  _holds pnpm-lock.yaml "$(printf 'P reg 1.0.0\nL near\nP git 1.0.4\nP @s/a 1.0.0+build')" <<'X'
+  _holds pnpm-lock.yaml "$(printf 'P reg 1.0.0\nL near\nL git\nP git 1.0.4\nP @s/a 1.0.0+build')" <<'X'
 lockfileVersion: '6.1'
 packages:
     registry.example.com/reg@1.0.0:
@@ -676,7 +965,7 @@ packages:
 overrides:
   z@1.0.0: 2.0.0
 X
-  _holds poetry.lock "$(printf 'P a 1.0\nP b 2.0\nL c')" <<'X'
+  _holds poetry.lock "$(printf 'P a 1.0\nP b 2.0\nL c\nL d\nP d 4.0\nP e 5.0')" <<'X'
 [[package]]
 name = "a"
 version = "1.0" # comment
@@ -690,12 +979,45 @@ name = 'b'
 
 [[package]]
 name = "c"
+path = "../c"
+
+[[package]]
+name = "d"
+version = "4.0"
+note = """
+[[package]]
+name = "no"
+"""
+
+[package.source]
+type = "git"
+
+[[package]]
+name = "e"
+version = "5.0"
+files = [
+    {file = "e [1].whl"}, # ]
+]
+
+[package.source]
+type = "legacy"
 
 [metadata]
 name = "z"
 version = "9"
 X
-  _holds Gemfile.lock "$(printf 'P a 1.0\nP nat 2.0\nP second 3.0')" <<'X'
+  _holds Gemfile.lock "$(printf 'L far\nP far 0.1\nP own 0.2\nP a 1.0\nP nat 2.0\nP second 3.0')" <<'X'
+GIT
+  remote: https://e.com/far.git
+  revision: 0123
+  specs:
+    far (0.1)
+
+PATH
+  remote: .
+  specs:
+    own (0.2)
+
 GEM
   remote: https://rubygems.org/
   specs:
@@ -709,9 +1031,19 @@ GEM
 
 DEPENDENCIES
   a (= 1.0)
+  far!
+
+CHECKSUMS
+  a (1.0) sha256=01
+
+RUBY VERSION
+   ruby 3.2.0p0
+
+BUNDLED WITH
+   2.4.10
 X
   _holds gradle.lockfile "$(printf 'P g:a 1.0\nU broken')" <<< "$(printf '# comment\ng:a:1.0=x,y\r\nbroken\nempty=')"
-  _holds mix.lock "$(printf 'P a 1.0.0\nP b-c 2.0.0')" <<< \
+  _holds mix.lock "$(printf 'P a 1.0.0\nP b-c 2.0.0\nL g')" <<< \
     '%{"x": {:hex, :a, "1.0.0", "s", [:mix], [{:d, "~> 1", [hex: :d]}], "hexpm"}, "y": {:hex, :"b-c", "2.0.0"}, "g": {:git, "https://e.com/g.git", "01", []}}'
   _holds pubspec.lock "$(printf 'P a 1.0.0\nL g')" <<'X'
 packages:
@@ -748,6 +1080,149 @@ replace (
 	e.com/near => ../near
 )
 X
+}
+
+# _unclear <format> <what>: content from stdin. An entry of it must be unclear.
+_unclear() {
+  cat > "$W/lock"
+  has "$(_packages "$1" "$W/lock")" "U " "$1: $2"
+}
+
+@test "lock file packages: what the count does not know is unclear, for each kind of file" {
+  local format text n=0
+  while IFS='|' read -r format text; do
+    n=$((n + 1))
+    printf '%b' "$text" | _unclear "$format" "$text"
+  done <<'X'
+pnpm-lock.yaml|--- {"lockfileVersion": "9.0", "packages": {"a@1.0.0": {}}}\n
+pnpm-lock.yaml|lockfileVersion: '9.0'\n--- {"lockfileVersion": "9.0", "packages": {"a@1.0.0": {}}}\n
+pnpm-lock.yaml| lockfileVersion: '9.0'\n packages:\n   a@1.0.0: {}\n
+pnpm-lock.yaml|lockfileVersion: '9.0'\n"pack\\\\u0061ges":\n  a@1.0.0: {}\n
+pnpm-lock.yaml|lockfileVersion: '9.0'\n? packages\n:\n  a@1.0.0: {}\n
+pnpm-lock.yaml|lockfileVersion: '9.0'\n!!str packages:\n  a@1.0.0: {}\n
+pnpm-lock.yaml|lockfileVersion: '9.0'\npackages: &x\n  a@1.0.0: {}\n
+pnpm-lock.yaml|x: &x {a@1.0.0: {}}\nlockfileVersion: '9.0'\n<<: *x\n
+pnpm-lock.yaml|lockfileVersion: '9.0'\npackages:\n  <<: *x\n
+pnpm-lock.yaml|lockfileVersion: '9.0'\npackages:\n  a@1.0.0: {name: b, version: 2.0.0}\n
+pnpm-lock.yaml|lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    version: *x\n
+pnpm-lock.yaml|lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n      dev: true\n    b@1.0.0:\n      dev: true\n
+pnpm-lock.yaml|lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    dev: true\n    {name: b}\n
+pnpm-lock.yaml|lockfileVersion: '9.0'\npackages:\n  just-a-name:\n    dev: true\n
+pnpm-lock.yaml|lockfileVersion: '9.0'\npackages:\n\ta@1.0.0: {}\n
+pnpm-lock.yaml|lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    dev: true\n\tb@1.0.0: {}\n
+pnpm-lock.yaml|lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    name: *x\n
+pubspec.lock|packages:\n  a:\n    version: "1.0.0"\n
+pubspec.lock|packages:\n  a:\n    source: new\n    version: "1.0.0"\n
+pubspec.lock|packages:\n  a:\n    source: hosted\n
+pubspec.lock|packages: {a: {source: hosted, version: "1.0.0"}}\n
+pubspec.lock|sdks:\n  dart: x\n---\n{packages: {a: {source: hosted, version: "1.0.0"}}}\n
+yarn.lock|a@^1.0.0:\n  resolved "x"\n
+yarn.lock|a@^1.0.0\n  version "1.0.0"\n
+yarn.lock|{"a@^1": {"version": "1.0.0"}}\n
+yarn.lock|'a@npm:^1':\n  version: 1.0.0\n
+yarn.lock|"a@npm:^1":\n  version: '1.0.0'\n
+yarn.lock|a@^1.0.0:\n version "1.0.0"\n
+yarn.lock|  version "1.0.0"\n
+yarn.lock|a@^1.0.0:\n  version "1.0.0"\n b@^1.0.0:\n   version "1.0.0"\n
+Cargo.lock|[[package]]\nversion = "1.0.0"\n
+Cargo.lock|[[package]]\nname = "a"\n
+Cargo.lock|[package]\nname = "a"\nversion = "1.0.0"\n
+Cargo.lock|[["package"]]\nname = "a"\nversion = "1.0.0"\n
+Cargo.lock|package = [{name = "a", version = "1.0.0"}]\n
+Cargo.lock|"package" = [{name = "a", version = "1.0.0"}]\n
+Cargo.lock|[[package]]\n"name" = "a"\nversion = "1.0.0"\n
+Cargo.lock|[[package]]\nname = """a"""\nversion = "1.0.0"\n
+Cargo.lock|[[package]]\nname = "\\\\u0061"\nversion = "1.0.0"\n
+Cargo.lock|[[package]]\nname = "a\nversion = "1.0.0"\n
+Cargo.lock|[[package]]\nname = "a"\nversion = "1.0.0"\nfiles = [\n[[package]]\nname = "b"\n
+Cargo.lock|[[package]]\nname = "a"\nversion = "1.0.0"\nnothing\n
+Cargo.lock|[[package]]\nname = "a"\nversion = """1.0.0"""\nsource = "git+https://e.com/a"\n
+Gemfile.lock|    a (1.0)\n
+Gemfile.lock|GEM\n  specs:\n    a\n
+Gemfile.lock|GEM\n  specs:\n\ta (1.0)\n
+Gemfile.lock|GEM\n  specs:\n   a (1.0)\n
+Gemfile.lock|NEW\n  specs:\n
+Gemfile.lock|GEM\n  specs:\n<<<<<<< HEAD\n    a (1.0)\n
+gradle.lockfile|g:a=x\n
+gradle.lockfile| g:a:1=x\n
+mix.lock|%{"a": {:new, :a, "1.0"}}\n
+mix.lock|%{"a": {:hex, :a}}\n
+mix.lock|%{"a": {:hex, :a, "1.0"\n
+mix.lock|["a": {:hex, :a, "1.0"}]\n
+mix.lock|%{"a": {:hex, :a, '1.0'}}\n
+mix.lock|%{"a": x}\n
+mix.lock|%{"a": {:hex, :a, "1.0"]}\n
+go.mod|require e.com/a\n
+go.mod|require (\n\te.com/a v1.0.0 v2.0.0\n)\n
+go.mod|require (\n\te.com/a v1.0.0\n
+go.mod|require (e.com/a v1.0.0)\n
+mix.lock|%{"a": [:hex, :a, "1.0"]}\n
+mix.lock|%{{:hex, :a, "1.0"}}\n
+go.mod|require (\n\te.com/a v1.0.0 (x)\n)\n
+go.mod|needs e.com/a v1.0.0\n
+go.mod|replace e.com/a v1.0.0 e.com/b v1.0.0\n
+package-lock.json|{"packages":{"node_modules/a":{"resolved":"https://registry.npmjs.org/a/-/a-1.tgz"}}}
+package-lock.json|{"packages":{"a":{"version":"1","resolved":"https://registry.npmjs.org/a/-/a-1.tgz"}}}
+package-lock.json|{"packages":{"node_modules/a":{"version":"1","link":true,"resolved":"https://registry.npmjs.org/a/-/a-1.tgz"}}}
+package-lock.json|{"packages":{"node_modules/a":"1"}}
+package-lock.json|{"dependencies":{"a":{}}}
+package-lock.json|["a"]
+composer.lock|{"packages":[{"version":"1.0"}]}
+composer.lock|{"packages":[{"name":"v/a"}]}
+Pipfile.lock|{"default":{"a":{}}}
+Pipfile.lock|{"default":{"a":{"version":">=1"}}}
+packages.lock.json|{"dependencies":{"net8.0":{"a":{"type":"Direct"}}}}
+renv.lock|{"Packages":{"a":{"Package":"a","Source":"Repository"}}}
+renv.lock|{"Packages":{"a":{"Package":"a","Version":"1","Source":"New"}}}
+conan.lock|{"requires":["a"]}
+conan.lock|{"requires":[1]}
+conan.lock|{"graph_lock":{"nodes":{"1":{"options":""}}}}
+X
+  same "$n" 83 "number of examples"
+}
+
+@test "lock file packages: other ways to write the same are read, or unclear" {
+  # Blanks, comments, line breaks and line ends that change nothing.
+  _holds mix.lock "$(printf 'P a 1.0.0\nL g\nP b 2.0.0')" <<< "$(printf '%%{ # {:hex, :no, "1"}\n  "a": { :hex,\n    :a,\n "1.0.0", "s"},\n "g": {:git, "{:hex, :no, \\"1\\"}", "01", []},"b"=>{:hex,:b,"2.0.0"}\n}')"
+  _holds mix.lock "" <<< '%{}'
+  _holds yarn.lock "$(printf 'P a 1.0.0\nP b 2.0.0\nP c 2.0.0')" <<< "$(printf '# yarn lockfile v1\ra@^1.0.0:\n  version "1.0.0"\n\n"b@>= 1, < 3", c@^2:\n  version "2.0.0"\n')"
+  _holds yarn.lock "$(printf 'L far\nP far 1.0.0\nL near\nP real 3.0.0\nL far2\nP far2 2.0.0')" <<< "$(printf 'far@u/far:\n  version "1.0.0"\n\n"near@portal:../near":\n  version: 0.0.0-use.local\n  resolution: "near@portal:../near"\n\n"x@^3":\n  name real\n  version "3.0.0"\n\n"far2@https://e.com/f.git":\n  version: 2.0.0\n  resolution: "far2@https://e.com/f.git#commit=01"\n')"
+  _holds pnpm-lock.yaml "$(printf 'P a 1.0.0\nP b 2.0.0')" <<< "$(printf "\357\273\277lockfileVersion: '9.0'\rpackages: # c\r  a@1.0.0: # c\r    deprecated: |\r      b: c\r  \"b@2.0.0\" : {}\r")"
+  _holds pnpm-lock.yaml "" <<< "$(printf "lockfileVersion: '9.0'\r\npackages: {}\r\n--- # c\r\n...\r\n")"
+  _holds pnpm-lock.yaml "$(printf 'P a 1.0.0\nL b\nP b 2.0.0')" <<< "$(printf "lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    dev: true\n---\nlockfileVersion: '9.0'\npackages:\n  b@2.0.0:\n    resolution: {commit: 01, repo: x, type: git}\n")"
+  _holds yarn.lock "P a 1.0.0" <<< "$(printf '"own@workspace:.":\n  version: 0.0.0-use.local\n  resolution: "own@workspace:."\n\n"a@npm:^1":\n  version: 1.0.0\n  resolution: "a@npm:1.0.0"\n')"
+  _holds pubspec.lock "P a 1.0.0" <<< "$(printf 'packages:\n    a:\n          source: hosted # c\n          version: 1.0.0\n')"
+  _holds Cargo.lock "$(printf 'P a 1.0.0\nL far\nP far 2.0.0')" <<< "$(printf "  [[ package ]] # c\r\n\tname='a'\r\nversion=\"1.0.0\" # '\r\n\r\n[[package]]\r\nname = \"far\"\r\nversion = \"2.0.0\"\r\nsource = \"git+https://e.com/f\"\r\n\r\n[[patch.unused]]\r\nname = \"no\"\r\n")"
+  _holds go.mod "$(printf 'P e.com/a v1.0.0\nP e.com/b v1.0.0')" <<< "$(printf 'require(\r\n\t"e.com/a" v1.0.0 // c\r\n)\r\nrequire `e.com/b` v1.0.0\r\nretract [v1.0.0, v1.1.0]\r\ntool (\n\te.com/t\n)\nexclude ()\n')"
+  _holds gradle.lockfile "P g:a 1" <<< "$(printf '# c\rg:a:1=x\rempty=\r')"
+  # JSON: what comes from elsewhere, and what belongs to the project.
+  _holds package-lock.json "$(printf 'L far\nP far 1.0.0\nL near\nP old 2.0.0')" <<< \
+    '{"packages":{"":{"dependencies":{"near":"file:./near"}},"packages/own":{"version":"1"},"node_modules/own":{"link":true,"resolved":"packages/own"},"node_modules/far":{"version":"1.0.0","resolved":"git+ssh://git@github.com/u/far.git#01"},"node_modules/near":{"link":true,"resolved":"near"}},"dependencies":{"old":{"version":"2.0.0"},"own":{"version":"file:packages/own"}}}'
+  _holds composer.lock "$(printf 'L o/a\nP o/a dev-main\nL o/b\nP o/b 1.0')" <<< \
+    '{"packages":[{"name":"o/a","version":"dev-main"},{"name":"o/b","version":"1.0","dist":{"type":"path"}}],"packages-dev":null}'
+  _holds Pipfile.lock "$(printf 'L a\nP a 1.0')" <<< '{"default":{"a":{"git":"u","version":"==1.0"}}}'
+  _holds conan.lock "$(printf 'P a 1.0\nL near')" <<< \
+    '{"graph_lock":{"nodes":{"0":{"ref":"own/1.0","path":"conanfile.py"},"1":{"pref":"a/1.0#r:p#r"},"2":{"ref":"near/1.0","path":"../near"}}}}'
+}
+
+@test "lock file packages: a tab in a name does not make another package of it" {
+  printf 'good\t1.0.0\n' > "$W/shown"
+  printf "lockfileVersion: '9.0'\npackages:\n  'good\t1.0.0\tx@2.0.0': {}\n" > "$W/lock"
+  bash -c '. "$1"; lock_file_packages pnpm-lock.yaml "$2" > "$3"; lock_file_missing pnpm-lock.yaml "$3" "$4"' _ "$LIB" "$W/lock" "$W/have" "$W/shown" > "$W/missing"
+  same "$(cat "$W/missing")" "$(printf 'P\tgood?1.0.0?x\t2.0.0')" "the package is missing"
+  printf '{"default":{"good\\t1.0.0\\tx":{"version":"==2.0.0"}}}' | _holds Pipfile.lock "P good?1.0.0?x 2.0.0"
+}
+
+@test "lock file packages: a package that is missing twice is named once" {
+  printf 'P\ta\t1\nP\tb\t1\nP\ta\t1\n' > "$W/have"; : > "$W/shown"
+  bash -c '. "$1"; lock_file_missing yarn.lock "$2" "$3"' _ "$LIB" "$W/have" "$W/shown" > "$W/missing"
+  same "$(cat "$W/missing")" "$(printf 'P\ta\t1\nP\tb\t1')" "missing"
+}
+
+@test "lock file packages: only Elixir names reach the second list of a mix.lock" {
+  printf 'P\tgood\t1.0\nP\tBad-Name\t1.0\n' > "$W/missing"; mkdir "$W/out"
+  bash -c '. "$1"; lock_file_supplement mix.lock "$2" "$3"' _ "$LIB" "$W/missing" "$W/out" > /dev/null
+  same "$(cat "$W/out/mix.lock.list")" "$(printf 'good\t1.0')" "names"
 }
 
 @test "lock file packages: a file that cannot be read or is not counted is told apart" {
@@ -788,7 +1263,7 @@ X
   while IFS= read -r note; do
     n=$((n + 1))
     has "$skill" "\`$note" "skill text: note"
-  done < <(sed -n 's/^ *"\(packages [^"]*[a-z)]\)[: ]*".*/\1/p' "$SCRIPTS_DIR/lib/scanner-report-check.sh")
+  done < <(sed -n 's/^ *"\(packages [^"]*[a-z)]\)[: ]*".*/\1/p' "$SCRIPTS_DIR/lib/scanner-report-check.sh" | sort -u)
   same "$n" 5 "number of notes"
   for text in "$skill" "$page"; do
     has "$text" "packages of each lock file are counted and compared with" "the comparison"

@@ -195,7 +195,9 @@ scanner_file_sha256() {
 scanner_scan_notes() {
   jq -r '
     if .name != "osv-scanner" or .state == "not_applicable" then empty
-    elif .scan == null then "lock files scanned: not recorded"
+    elif .scan == null then
+      "lock files scanned: not recorded",
+      "packages of the lock files not counted (evidence of an older version)"
     else .scan |
       (if .call_analysis == "off" then
          "scanned without call analysis (second try): findings may be in code that is never called"
@@ -225,7 +227,7 @@ scanner_scan_notes() {
          "packages missing in the report: " + (.lockfiles_incomplete | join("; "))
        else empty end),
       (if ((.packages_without_version // []) | length) > 0 then
-         "packages without a published version, not looked up: " + (.packages_without_version | join("; "))
+         "packages from a folder, an address or a code repository, not checked for certain: " + (.packages_without_version | join("; "))
        else empty end)
     end' 2>/dev/null || true
 }

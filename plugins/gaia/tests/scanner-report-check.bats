@@ -122,6 +122,10 @@ _lock() {
   mkdir -p "$1"
   case "${2:-}" in
     *gradle.lockfile) printf 'empty=\n' > "$1/$2" ;;
+    go.mod) printf 'module e.com/m\n' > "$1/$2" ;;
+    mix.lock) printf '%%{}\n' > "$1/$2" ;;
+    Gemfile.lock|gems.locked) printf 'GEM\n  specs:\n' > "$1/$2" ;;
+    yarn.lock|Cargo.lock|poetry.lock|pdm.lock) printf '# empty\n' > "$1/$2" ;;
     *) printf '{}\n' > "$1/${2:-package-lock.json}" ;;
   esac
 }
@@ -1039,6 +1043,7 @@ PAIRS
 
 @test "scanner report check: a lock file covered by a .gitignore rule is named with the cause" {
   printf 'package-lock.json\n' > "$REPO/.gitignore"
+  printf '{"packages":{"node_modules/p":{"version":"1"}}}\n' > "$REPO/package-lock.json"
   # The tool leaves the file out and finds nothing else.
   echo repo > "$ST/omit"
   _set osv-scanner 128
@@ -1154,6 +1159,7 @@ read python - x.txt"
 @test "scanner report check: a lock file that only a single scan reads is not called scanned" {
   _no_root_lock
   _lock "$REPO/a"; _lock "$REPO/left"
+  printf '{"packages":{"node_modules/p":{"version":"1"}}}\n' > "$REPO/left/package-lock.json"
   printf 'a/package-lock.json\nleft/package-lock.json\n' > "$LIST"
   echo left > "$ST/hide"
   _set osv-scanner 0 "$(_clean_report osv-scanner)"
@@ -1433,7 +1439,7 @@ _refused_list() {
     _adapter "$a"
     same "$ARC" 0 "$a: exit code: $AERR"
     case "$a" in
-      osv-scanner) want='[{"id":"GHSA-1","package":"lodash","severity":"high","message":"bad merge","source":"osv-scanner"}]'; raw="$(cat "$ST/osv-scanner.sent")" ;;
+      osv-scanner) want='[{"id":"GHSA-1","package":"lodash","lockfile":"/x/package-lock.json","severity":"high","message":"bad merge","source":"osv-scanner"}]'; raw="$(cat "$ST/osv-scanner.sent")" ;;
       semgrep) want='[{"id":"r1","severity":"high","message":"r1: bad at src/app.py:1","path":"src/app.py","line":1,"end_line":1,"source":"semgrep"}]' ;;
       gitleaks) want='[{"id":"generic-key","severity":"high","message":"generic-key in src/app.py (redacted)","source":"gitleaks"}]' ;;
       pa11y-a11y) want='[]' ;;
@@ -1498,7 +1504,7 @@ _big_report() {
   _packet big
   same "$PRC" 0 "packet: $PLOG"
   [ "$(wc -c < "$W/packet.md")" -gt 1000000 ] || oops "the packet does not hold the report"
-  has "$(tail -c 400 "$W/packet.md")" "text text" "end of the report in the packet"
+  has "$(tail -c 6000 "$W/packet.md")" "text text" "end of the report in the packet"
 }
 
 @test "scanner report check: a long list of lock files or a long error output stays a readable result" {

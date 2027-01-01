@@ -144,6 +144,13 @@ while [ "$i" -lt "$adapter_count" ]; do
 
     # Build the evidence string with the scanner source.
     evidence_text="scanner-first evidence: ${adapter_name} finding ${f_id}"
+    # All lock files in which the scanner found it: the dedup key makes one
+    # entry of them.
+    f_files="$(jq -r --arg id "$f_id" '
+      [.findings[] | select((.id // "unknown") == $id) | .lockfile // empty | select(. != "")
+       | gsub("[\\p{C}\\p{Zl}\\p{Zp}]"; "?")] | unique
+      | (.[0:10] | join(", ")) + (if length > 10 then ", and \(length - 10) more" else "" end)' "$frag_path")"
+    [ -z "$f_files" ] || evidence_text="$evidence_text in $f_files"
 
     _rw_rc=0
     "$REGISTER_WRITE" add \
