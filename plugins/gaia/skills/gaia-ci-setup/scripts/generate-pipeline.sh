@@ -43,7 +43,28 @@ _ENGINE_SCRIPTS_DIR="$(cd "$_SCRIPT_DIR/../../../scripts" && pwd)"
 SCRIPT_NAME="gaia-ci-setup/generate-pipeline.sh"
 _log()  { printf 'INFO: %s: %s\n' "$SCRIPT_NAME" "$*" >&2; }
 _warn() { printf 'WARNING: %s: %s\n' "$SCRIPT_NAME" "$*" >&2; }
-_die()  { printf 'ERROR: %s: %s\n' "$SCRIPT_NAME" "$*" >&2; exit "${2:-2}"; }
+_die()  { printf 'ERROR: %s: %s\n' "$SCRIPT_NAME" "$1" >&2; exit "${2:-2}"; }
+
+# ---------------------------------------------------------------------------
+# _names_docs_only ARGS... — whether --docs-only stands anywhere in a call, also
+# in the place of a value or misspelled at its end.  Looks at the words only.
+# ---------------------------------------------------------------------------
+_names_docs_only() {
+  local _a
+  for _a in "$@"; do
+    case "$_a" in --docs-only*) return 0 ;; esac
+  done
+  return 1
+}
+
+# _refuse_when_docs_only — the second lock.  Every function that writes pipeline
+# files calls it directly before its first write.  It reads the call itself, not
+# what a parser made of it.
+_refuse_when_docs_only() {
+  if _names_docs_only ${_CALL_ARGS[@]+"${_CALL_ARGS[@]}"}; then
+    _die "--docs-only is part of this call; nothing was generated" 2
+  fi
+}
 
 # ---------------------------------------------------------------------------
 # count_config_stacks CONFIG — count stacks[] entries in a project config.
@@ -114,6 +135,7 @@ _generate_selective_tests() {
   final_branch="$(_read_final_branch "$config")"
 
   local wf_dir="$project_root/.github/workflows"
+  _refuse_when_docs_only
   mkdir -p "$wf_dir"
   local wf="$wf_dir/selective-tests.yml"
 
@@ -280,6 +302,7 @@ _generate_release_workflow() {
   local project_root="$2"
 
   local wf_dir="$project_root/.github/workflows"
+  _refuse_when_docs_only
   mkdir -p "$wf_dir"
   local wf="$wf_dir/gaia-release.yml"
 
@@ -386,6 +409,7 @@ _vendor_engine_scripts() {
   local project_root="$2"
 
   local target_dir="$project_root/.gaia/ci-scripts"
+  _refuse_when_docs_only
   mkdir -p "$target_dir"
 
   # List of engine scripts to vendor (relative to _ENGINE_SCRIPTS_DIR)
@@ -444,6 +468,7 @@ EOF
 # Wrapped in a function for sourced-mode testability.
 # ---------------------------------------------------------------------------
 _parse_args() {
+  DOCS_ONLY=0
   PROVIDER=""
   STACK=""
   PROJECT_ROOT=""
@@ -501,6 +526,7 @@ _generate_single_stack() {
   esac
 
   local WORKFLOW="$PROJECT_ROOT/.github/workflows/gaia-pre-merge.yml"
+  _refuse_when_docs_only
   mkdir -p "$(dirname "$WORKFLOW")"
 
   # Refuse to overwrite a workflow that already exists AND lacks the
@@ -619,14 +645,14 @@ _check_jq() {
 
 # ---------------------------------------------------------------------------
 # jq program that builds the data model and renders ci-setup.md.
-# Input: { workflows: [{file,rel,data,error?}...],
+# Input: { workflows: [{file,rel,data,error?,unread?}...], unread says why,
 #           required_checks: [{branch,state,names,workflows,apps}...],
-#           promo_chain: [...], wf_list: "..." }
+#           promo_chain: [...], folders: ["<path>"...] }
 # Output: the full markdown document as a string.
 # ---------------------------------------------------------------------------
 # shellcheck disable=SC2016
 read -r -d '' _JQ_DOCS_ONLY <<'JQEOF' || true
-def esc: gsub("[|]";"\\|") | gsub("\r";" ") | gsub("\n";" ") | gsub("[`]";"\\`");
+def esc: gsub("\\\\";"\\\\") | gsub("[|]";"\\|") | gsub("\r";" ") | gsub("\n";" ") | gsub("[`]";"\\`");
 
 def has_expr: test("\\$\\{\\{");
 
@@ -681,6 +707,8 @@ def trigger_desc:
          else [] end) +
         (if $c.tags then ["tags: " + ($c.tags | name_list)]
          else [] end) +
+        [("branches-ignore", "tags-ignore", "types") as $k |
+         select($c[$k] != null) | $k + ": " + ($c[$k] | name_list)] +
         (if ($c | has("paths")) or ($c | has("paths-ignore")) then ["(path-filtered)"]
          else [] end)
        ) | join(" ")
@@ -772,24 +800,27 @@ def subst_matrix($combo; $unset):
   gsub("(?<all>\\$\\{\\{\\s*matrix(\\.(?<a>[A-Za-z_][A-Za-z0-9_-]*)|\\[\\s*'(?<b>[^']*)'\\s*\\])\\s*\\}\\})";
     $values[.a // .b | ascii_downcase] // $unset // .all);
 
-# Texts that are evaluated as expressions: every ${{ }} and every "if".
+# Texts of a workflow that are evaluated as expressions: every ${{ }}, and the
+# "if" of a job or a step.  Any other key called "if" is an input, a variable or
+# a matrix key.
 def expressions:
   [.. | strings | scan(expr_re)] +
-  [.. | objects | select(has("if")) | .["if"] | select(type == "string")];
+  [.jobs[] | objects | .["if"], (.steps | arrays | .[] | objects | .["if"]) | strings];
 
-# Extract secret names from expression contexts only.
-def extract_secrets:
+# Every use of the secrets context, as {name}; the name is null when it is not in
+# the file, such as secrets[matrix.name] or toJSON(secrets).  Spaces and quoted
+# text are taken out from left to right, so neither a text with this word nor a
+# job, step or output called "secrets" counts.
+def secret_uses:
   [expressions[] |
-   ([scan("(?<![a-zA-Z0-9_])secrets\\.([A-Za-z_][A-Za-z0-9_]*)") | .[0]] +
-    [scan("(?<![a-zA-Z0-9_])secrets\\[\\s*['\"]([^'\"]+)['\"]\\s*\\]") | .[0]]) | .[]
-  ] | unique;
+   gsub("(?<text>'[^']*')|\\s+"; .text // "") |
+   match("'[^']*'|(?<![a-z0-9_.-])(?<use>secrets)(?![a-z0-9_-])(?:\\.(?<a>[a-z_][a-z0-9_-]*)|\\['(?<b>[^']+)'\\]|\\[\"(?<c>[^\"]+)\"\\])?"; "gi") |
+   [.captures[] | {key: .name, value: .string}] | from_entries |
+   select(.use != null) | {name: (.a // .b // .c)}];
 
-# Whether a secret is used by a name that is not in the file, such as
-# secrets[matrix.name] or toJSON(secrets).
-def has_computed_secret:
-  any(expressions[];
-    gsub("\\[\\s*['\"][^'\"]*['\"]\\s*\\]"; ".name") | gsub("'[^']*'"; "") |
-    test("(?<![a-zA-Z0-9_.-])secrets(?!\\s*\\.\\s*[A-Za-z_]|[a-zA-Z0-9_-])"));
+def extract_secrets: [secret_uses[].name | values] | unique;
+
+def has_computed_secret: secret_uses | any(.name == null);
 
 # ---- Process a single workflow into a model ---------------------------------
 def trigger_names:
@@ -804,8 +835,9 @@ def trigger_names:
 #   pull_request, pull_request_target   the branch filter and the types decide
 #   pull_request_review                 yes, it has no branch filter
 #   push                                it runs for the branch the changes come
-#       from: yes when it runs for every branch, no when it runs only for tags or
-#       for the target branch itself, else maybe
+#       from: yes when it runs for every branch, no when it runs only for the
+#       target branch itself, else maybe.  A tag can be on the last commit of the
+#       pull request, so a push for tags is maybe
 #   merge_group, deployment, deployment_status   maybe: the file does not show
 #       whether there is a merge queue or a deployment
 #   events that GitHub does not evaluate for a pull request   no
@@ -877,17 +909,6 @@ def branch_filter($branch):
     end
   else "yes" end;
 
-# A path filter that some change can pass.
-def path_filter:
-  if has("paths") and has("paths-ignore") then "maybe"
-  elif has("paths") then
-    (.paths | filter_list) as $list |
-    if $list == null or all($list[]; startswith("!")) then "maybe" else "yes" end
-  elif has("paths-ignore") then
-    (.["paths-ignore"] | filter_list) as $list |
-    if $list == null or any($list[]; startswith("!") or startswith("**")) then "maybe" else "yes" end
-  else "yes" end;
-
 def type_filter:
   if has("types") | not then "yes"
   else
@@ -904,29 +925,31 @@ def push_filter($branch):
   elif has("branches") then
     (.branches | filter_list) as $list |
     if $list == null then "maybe"
-    elif all($list[]; . == $branch and (test("[*?+\\[\\]\\\\!]") | not)) then "no"
+    elif all($list[]; . == $branch and (test("[*?+\\[\\]\\\\!]") | not)) then
+      if has("tags") or has("tags-ignore") then "maybe" else "no" end
     elif ($list | rindex(["**"])) as $all |
          $all != null and all($list[$all + 1:][]; test("^![^*?+\\[\\]\\\\!]")) then "yes"
     else "maybe" end
   elif has("branches-ignore") then
     (.["branches-ignore"] | filter_list) as $list |
     if $list != null and all($list[]; test("^[^*?+\\[\\]\\\\!]")) then "yes" else "maybe" end
-  elif has("tags") or has("tags-ignore") then "no"
+  elif has("tags") or has("tags-ignore") then "maybe"
   else "yes" end;
 
-# One event with its settings $set.
+# One event with its settings $set.  A path filter is not looked at: a required
+# check that it leaves out stays pending, so the merge waits for it all the same.
 def event_runs($event; $set; $branch):
   ($set // {}) as $c |
   def only($allowed): ($c | type) == "object" and all($c | keys[]; one_of($allowed));
   if $event | one_of(other_events) then "no"
   elif $event == "pull_request" or $event == "pull_request_target" then
     if only(["branches", "branches-ignore", "paths", "paths-ignore", "types"]) then
-      every([$c | branch_filter($branch), path_filter, type_filter])
+      every([$c | branch_filter($branch), type_filter])
     else "maybe" end
   elif $event == "pull_request_review" and only(["types"]) then "yes"
   elif $event == "push" and
        only(["branches", "branches-ignore", "tags", "tags-ignore", "paths", "paths-ignore"]) then
-    every([$c | push_filter($branch), path_filter])
+    $c | push_filter($branch)
   else "maybe" end;
 
 # The value of "on" in ., for one branch.  A workflow_call runs when its caller
@@ -1000,7 +1023,7 @@ def job_checks($name; $runner; $matrix; $combos; $caller):
 def process_workflow($rcs):
   if .error then
     { file, rel, name: .file,
-      triggers: "unknown (parse error)",
+      triggers: ("unknown (" + .error + ")"),
       jobs: [], secrets: [], error: .error }
   elif .data == null or (.data | type) != "object" or (.data.jobs | type) != "object" then
     { file, rel,
@@ -1266,13 +1289,13 @@ def promo_section($pc):
        ((.id // "") | tostring | test("^(staging|stage)$"; "i")) or
        ((.name // "") | tostring | test("^(staging|stage)$"; "i"))
      )] | if length > 0 then
-       "- staging: " + (.[0].branch // "unknown" | tostring) else
+       "- staging: " + (.[0].branch // "unknown" | tostring | esc) else
        "- staging: unknown" end) + "\n" +
     ([$pc[] | select(
        ((.id // "") | tostring | test("^(production|prod)$"; "i")) or
        ((.name // "") | tostring | test("^(production|prod)$"; "i"))
      )] | if length > 0 then
-       "- production: " + (.[0].branch // "unknown" | tostring) else
+       "- production: " + (.[0].branch // "unknown" | tostring | esc) else
        "- production: unknown" end) + "\n" +
     "- rollback: unknown"
   end;
@@ -1281,7 +1304,9 @@ def promo_section($pc):
 [.required_checks[] |
  .by_key = (reduce .names[] as $n ({}; .[$n | key] += [$n]))] as $rcs |
 .promo_chain as $pc |
-.wf_list as $wl |
+([.workflows[] | select(.unread == null) | .rel | esc]) as $files_read |
+([.workflows[] | select(.unread != null) | (.rel | esc) + " (" + .unread + ")"] +
+ [.folders[] | esc + " (a folder)"]) as $files_not_read |
 
 [.workflows[] | process_workflow($rcs)] as $read |
 # Every caller is known when every file was read and every job that calls a
@@ -1356,7 +1381,7 @@ stage_jobs($wfs; "coverage") as $cov_jobs |
   (if .secrets_computed then
      "| (unknown) | " + ($wf.rel | esc) + " (computed name) |"
    else empty end),
-  (if .error == "parse error" then
+  (if .error then
      "| (unknown) | " + ($wf.rel | esc) + " (file could not be read) |"
    else empty end)
  ] | unique | join("\n")) as $secrets_rows |
@@ -1372,7 +1397,7 @@ stage_jobs($wfs; "coverage") as $cov_jobs |
   "Required checks supplied for " + ($rcs | length | tostring) + " branch(es): " +
   ([$rcs[] |
     ((.names | length) + (.apps | length)) as $n | (.workflows | length) as $w |
-    .branch + " (" +
+    (.branch | esc) + " (" +
     (if .state == "unknown" then "unknown"
      elif $n > 0 then ($n | tostring) + " required check" + (if $n != 1 then "s" else "" end)
      elif $w > 0 then "no required checks"
@@ -1419,8 +1444,23 @@ promo_section($pc) + "\n\n" +
 "Monitoring: unknown.\nFailure alerts: unknown.\nStatus badge: unknown.\n\n" +
 "## Pipeline Config\n\n" +
 "Documentation-only mode -- no pipeline files were generated or modified.\n" +
-"Workflow files read: " + $wl + ".\n"
+"Workflow files read: " + (if $files_read == [] then "none" else $files_read | join(", ") end) + ".\n" +
+(if $files_not_read == [] then ""
+ else "Workflow files not read: " + ($files_not_read | join(", ")) + ".\n" end)
 JQEOF
+
+# What the text of required checks can hold.  A list that cannot be used is
+# unknown: a name that is left out or misread would make a job non-blocking.
+# _rc_text turns zero bytes into a control character, bash would drop them.
+# jq turns bytes that are not UTF-8 into U+FFFD.
+# shellcheck disable=SC2016
+_JQ_RC_USABLE='
+  def is_json: ltrimstr("\ufeff") | (try (fromjson | type) catch "") | . == "array" or . == "object";
+  def text_lines: ltrimstr("\ufeff") | split("\n") | map(select(test("^\\s*$") | not));
+  def usable_name: (test("^\\s*$") or test("[\u0000-\u001f\u007f\ufffd]")) | not;
+  def usable_branch: . != "" and (test("[\\s\u0000-\u001f\u007f\ufffd]") | not);
+'
+_rc_text() { tr -d '\r' | tr '\000' '\001'; }
 
 # ---------------------------------------------------------------------------
 # _build_rc_json — build required-checks JSON array from parsed CLI args.
@@ -1445,6 +1485,21 @@ _build_rc_json() {
     fi
   }
 
+  # _rc_read_names BRANCH WHAT END — one name per line from stdin.  WHAT and END
+  # are the start and the end of a warning.
+  _rc_read_names() {
+    local _read
+    _read="$(_rc_text | jq -R -s -r "$_JQ_RC_USABLE"'
+      if is_json then "\tbad" else text_lines |
+      if . == [] then "\tempty" elif all(.[]; usable_name) then join("\n") else "\tbad" end end')"
+    # A usable name holds no TAB.
+    case "$_read" in
+      $'\tempty') _warn "required-checks $2 is empty$3"; _rc_add "$1" "unknown" ;;
+      $'\tbad')   _warn "required-checks $2 has a line that is not a check name$3"; _rc_add "$1" "unknown" ;;
+      *)          _rc_add "$1" "known" "$_read" ;;
+    esac
+  }
+
   # Process --required-checks entries from the indexed array.
   local _i=0
   while [ "$_i" -lt "${_RC_ENTRY_COUNT:-0}" ]; do
@@ -1458,52 +1513,33 @@ _build_rc_json() {
     elif [ "$_source" = "unknown" ]; then
       _rc_add "$_branch" "unknown"
     elif [ "$_source" = "-" ]; then
-      local _stdin_names
-      _stdin_names="$(cat | tr -d '\r' | grep -v '^[[:space:]]*$' || true)"
-      if [ -z "$_stdin_names" ]; then
-        _warn "required-checks stdin for branch '$_branch' is empty"
-        _rc_add "$_branch" "unknown"
-      else
-        _rc_add "$_branch" "known" "$_stdin_names"
-      fi
+      _rc_read_names "$_branch" "stdin for branch '$_branch'" ""
     elif [ ! -f "$_source" ] || [ ! -r "$_source" ]; then
       _warn "required-checks source for branch '$_branch' is missing or unreadable: $_source"
       _rc_add "$_branch" "unknown"
     else
-      local _content
-      _content="$(tr -d '\r' < "$_source" | grep -v '^[[:space:]]*$' || true)"
-      if [ -z "$_content" ]; then
-        _warn "required-checks source for branch '$_branch' is empty: $_source"
-        _rc_add "$_branch" "unknown"
-      else
-        _rc_add "$_branch" "known" "$_content"
-      fi
+      _rc_read_names "$_branch" "source for branch '$_branch'" ": $_source" < "$_source"
     fi
   done
 
   # Process --required-checks-stdin: group lines by branch.
   if [ "${_STDIN_CHECKS:-0}" -eq 1 ]; then
     local _stdin_raw
-    _stdin_raw="$(tr -d '\r' || true)"
+    _stdin_raw="$(_rc_text)"
     if [ -z "$(printf '%s' "$_stdin_raw" | grep -v '^[[:space:]]*$' || true)" ]; then
       _warn "required-checks-stdin: no usable input lines"
     else
       # Parse stdin into JSON, handling bad lines and empty names.
       local _stdin_json
-      _stdin_json="$(printf '%s' "$_stdin_raw" | jq -R -s '
-        split("\n") | map(select(length > 0 and (test("^\\s*$") | not))) |
-        # Partition: lines with TAB vs without
-        (map(select(contains("\t")))) as $tab_lines |
-        (map(select(contains("\t") | not)) |
-         map(select(length > 0))
-        ) as $bad_lines |
-        # Among TAB lines: separate valid (non-empty name) from empty-name
-        ($tab_lines |
-         map(split("\t") | {branch: .[0], name: (.[1:] | join("\t"))}) |
-         map(select(.branch != ""))
+      _stdin_json="$(printf '%s' "$_stdin_raw" | jq -R -s "$_JQ_RC_USABLE"'
+        text_lines |
+        # A line needs a TAB and a branch in front of it.
+        map(select((contains("\t") and (split("\t")[0] | usable_branch)) | not)) as $bad_lines |
+        (. - $bad_lines |
+         map(split("\t") | {branch: .[0], name: (.[1:] | join("\t"))})
         ) as $parsed |
-        ($parsed | map(select(.name == "")) | [.[].branch] | unique) as $empty_name_branches |
-        ($parsed | map(select(.name != "")) |
+        ($parsed | map(select(.name | usable_name | not)) | [.[].branch] | unique) as $unusable_branches |
+        ($parsed | map(select(.name | usable_name)) |
          # Order-preserving grouping (group_by sorts alphabetically).
          reduce .[] as $item ({order: [], map: {}};
            if .map[$item.branch] then
@@ -1514,15 +1550,15 @@ _build_rc_json() {
            end
          ) | [.order[] as $b | .map[$b]]
         ) as $grouped |
-        # Branches with any empty-name line become unknown; branches
-        # that appear ONLY with empty names still need an entry.
+        # A branch with any unusable name becomes unknown, also when it
+        # has no other line.
         # Collect all branch names in input order from $parsed.
         ($parsed | reduce .[] as $p ([];
           if any(. == $p.branch) then . else . + [$p.branch] end
         )) as $all_branches |
         ([$all_branches[] as $b |
           ($grouped | map(select(.branch == $b)) | first // null) as $g |
-          if ($b | IN($empty_name_branches[])) then
+          if ($b | IN($unusable_branches[])) then
             {branch: $b, state: "unknown", names: []}
           elif $g then
             {branch: $b, state: "known", names: $g.names}
@@ -1531,21 +1567,20 @@ _build_rc_json() {
           end
         ]) as $entries |
         {entries: $entries, bad_lines: $bad_lines,
-         empty_name_branches: $empty_name_branches}
+         unusable_branches: $unusable_branches}
       ')"
 
-      # Lines without TAB: refuse the entire input.
+      # A line without TAB or branch: refuse the entire input.
       local _bl
       _bl="$(printf '%s' "$_stdin_json" | jq -r '.bad_lines[]' 2>/dev/null || true)"
       if [ -n "$_bl" ]; then
         _die "required-checks-stdin: every non-blank line must be <branch><TAB><name>" 2
       fi
 
-      # Empty-name branches: warn
-      local _enb
-      _enb="$(printf '%s' "$_stdin_json" | jq -r '.empty_name_branches[]' 2>/dev/null || true)"
-      if [ -n "$_enb" ]; then
-        _warn "required-checks-stdin: empty check name makes branch unknown: $(printf '%s' "$_enb" | tr '\n' ' ')"
+      local _unusable
+      _unusable="$(printf '%s' "$_stdin_json" | jq -r '.unusable_branches | join(" ")' 2>/dev/null || true)"
+      if [ -n "$_unusable" ]; then
+        _warn "required-checks-stdin: an empty or unusable check name makes branch unknown: $_unusable"
       fi
 
       # Check for branch overlap with --required-checks.
@@ -1611,22 +1646,50 @@ _docs_only_generate() {
     _die "no .github/workflows directory found at $_repo_root" 1
   fi
 
-  # Collect workflow files into an array before creating any directories.
-  local _wf_files=""
-  local _pf
-  for _pf in "$_wf_dir"/*.yml "$_wf_dir"/*.yaml; do
-    [ -f "$_pf" ] || continue
-    _wf_files="${_wf_files:+${_wf_files}
-}${_pf}"
+  # The document must be a plain file, or not there yet, and its folder must not
+  # lead into the CI files.  A folder that is not there yet is made below the
+  # nearest one that is.
+  local _art_dir="$PROJECT_ROOT/.gaia/artifacts/test-artifacts"
+  local _art="$_art_dir/ci-setup.md"
+  if [ -L "$_art" ] || { [ -e "$_art" ] && [ ! -f "$_art" ]; }; then
+    _die "$_art is not a regular file; move it away first" 1
+  fi
+  local _near="$_art_dir" _real _ci
+  while [ ! -d "$_near" ]; do _near="$(dirname "$_near")"; done
+  _real="$(CDPATH="" cd "$_near" && pwd -P)"
+  for _ci in "$_repo_root/.github" "$PROJECT_ROOT/.github" \
+             "$_repo_root/.gaia/ci-scripts" "$PROJECT_ROOT/.gaia/ci-scripts"; do
+    [ -d "$_ci" ] || continue
+    case "$_real/" in
+      "$(CDPATH="" cd "$_ci" && pwd -P)"/*) _die "$_art_dir leads into the CI files ($_real)" 1 ;;
+    esac
   done
-  if [ -z "$_wf_files" ]; then
-    _die "no workflow files found in $_wf_dir" 1
+
+  # Collect the workflow files into arrays before creating any directories.
+  # A folder is no workflow file; it is only named.
+  if [ ! -r "$_wf_dir" ] || [ ! -x "$_wf_dir" ]; then
+    _die "$_wf_dir cannot be read" 1
+  fi
+  # shellcheck source=../../../scripts/lib/workflow-files.sh disable=SC1091
+  . "$_ENGINE_SCRIPTS_DIR/lib/workflow-files.sh"
+  local _wf_files=() _wf_kinds=() _wf_count=0 _folders="[]" _folder_names=""
+  local _kind _pf
+  while IFS= read -r -d '' _kind && IFS= read -r -d '' _pf; do
+    if [ "$_kind" = "folder" ]; then
+      _folder_names="$_folder_names; ${_pf##*/} ($(gaia_workflow_kind_text folder))"
+      _folders="$(printf '%s' "$_folders" | jq -c --arg r ".github/workflows/${_pf##*/}" '. + [$r]')"
+      continue
+    fi
+    _wf_files[_wf_count]="$_pf"
+    _wf_kinds[_wf_count]="$_kind"
+    _wf_count=$((_wf_count + 1))
+  done < <(gaia_workflow_files "$_wf_dir")
+  if [ "$_wf_count" -eq 0 ]; then
+    _die "no workflow files found in $_wf_dir$_folder_names" 1
   fi
 
-  # Artifact path and temp files (created only after all pre-checks).
-  local _art_dir="$PROJECT_ROOT/.gaia/artifacts/test-artifacts"
+  # Artifact folder and temp files (created only after all pre-checks).
   mkdir -p "$_art_dir"
-  local _art="$_art_dir/ci-setup.md"
   _DOCS_TMP=""
   _DOCS_JSONL=""
   _DOCS_JSONL="$(mktemp)"
@@ -1637,12 +1700,18 @@ _docs_only_generate() {
   trap 'rm -f "${_DOCS_TMP:-}" "${_DOCS_JSONL:-}" 2>/dev/null; trap - HUP;  kill -HUP  $$' HUP
 
   # Convert each workflow to JSON (single walk).
-  local _wf_list="" _f
-  while IFS= read -r _f; do
-    local _wf_base _wf_rel
-    _wf_base="$(basename "$_f")"
+  local _f _n=0
+  for _f in "${_wf_files[@]}"; do
+    local _wf_base _wf_rel _why
+    _wf_base="${_f##*/}"
     _wf_rel=".github/workflows/$_wf_base"
-    _wf_list="${_wf_list:+${_wf_list}, }${_wf_rel}"
+    _why="$(gaia_workflow_kind_text "${_wf_kinds[$_n]}")"
+    _n=$((_n + 1))
+    if [ -n "$_why" ]; then
+      jq -c -n --arg f "$_wf_base" --arg r "$_wf_rel" --arg w "$_why" \
+        '{file:$f,rel:$r,data:null,error:("not read: " + $w),unread:$w}' >> "$_DOCS_JSONL"
+      continue
+    fi
     # Read twice: once as it is, once with every number as the text in the file.
     local _d _raw _line=""
     if _d="$(yq -o=json '.' "$_f" 2>/dev/null)" &&
@@ -1655,11 +1724,9 @@ _docs_only_generate() {
       printf '%s\n' "$_line" >> "$_DOCS_JSONL"
     else
       jq -c -n --arg f "$_wf_base" --arg r "$_wf_rel" \
-        '{file:$f,rel:$r,data:null,error:"parse error"}' >> "$_DOCS_JSONL"
+        '{file:$f,rel:$r,data:null,error:"parse error",unread:"parse error"}' >> "$_DOCS_JSONL"
     fi
-  done <<EOF
-$_wf_files
-EOF
+  done
 
   # Build promotion-chain JSON from config
   local _pc_json="[]"
@@ -1669,8 +1736,8 @@ EOF
   fi
 
   # Run the jq program
-  jq -s --argjson rc "$_rc_json" --argjson pc "$_pc_json" --arg wl "$_wf_list" \
-    '{workflows:.,required_checks:$rc,promo_chain:$pc,wf_list:$wl}' \
+  jq -s --argjson rc "$_rc_json" --argjson pc "$_pc_json" --argjson fo "$_folders" \
+    '{workflows:.,required_checks:$rc,promo_chain:$pc,folders:$fo}' \
     "$_DOCS_JSONL" | jq -r "$_JQ_DOCS_ONLY" > "$_DOCS_TMP"
 
   # Fix permissions to follow umask (mktemp creates 0600).
@@ -1688,7 +1755,13 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
-# _parse_docs_only_args — parser for the --docs-only code path.
+# _parse_docs_only_args — the only parser for a call that names --docs-only.
+#
+# One rule for every option, in every order:
+#   - the options in the first list below take a value, the others take none
+#   - a value is never empty and never starts with "-"
+#   - an option without its value, or one that is not listed, is refused
+#   - --regenerate or --project-slice anywhere in the call is a conflict
 # ---------------------------------------------------------------------------
 _parse_docs_only_args() {
   PROVIDER=""
@@ -1697,8 +1770,6 @@ _parse_docs_only_args() {
   CONFIG=""
   REPO_ROOT=""
   DOCS_ONLY=0
-  _REGENERATE=0
-  _PROJECT_SLICE=0
   _RC_ENTRIES=()
   _RC_ENTRY_COUNT=0
   _RULE_KINDS=()
@@ -1707,29 +1778,32 @@ _parse_docs_only_args() {
   _STDIN_CHECKS=0
   _STDIN_SOURCE=0
 
+  # Conflicts come first, so that no other mistake in the call hides them.
+  local _a
+  for _a in "$@"; do
+    case "$_a" in
+      --regenerate|--regenerate=*)
+        _die "--docs-only and --regenerate are mutually exclusive" 2 ;;
+      --project-slice|--project-slice=*)
+        _die "--docs-only and --project-slice are mutually exclusive" 2 ;;
+    esac
+  done
+
   while [ $# -gt 0 ]; do
     case "$1" in
-      --provider)
-        [ $# -ge 2 ] || _die "--provider requires a value" 2
-        PROVIDER="$2"; shift 2 ;;
-      --stack)
-        [ $# -ge 2 ] || _die "--stack requires a value" 2
-        STACK="$2"; shift 2 ;;
-      --project-root)
-        [ $# -ge 2 ] || _die "--project-root requires a value" 2
-        PROJECT_ROOT="$2"; shift 2 ;;
-      --config)
-        [ $# -ge 2 ] || _die "--config requires a value" 2
-        CONFIG="$2"; shift 2 ;;
-      --repo-root)
-        [ $# -ge 2 ] || _die "--repo-root requires a value" 2
-        REPO_ROOT="$2"; shift 2 ;;
+      --provider|--stack|--project-root|--config|--repo-root|--required-checks|--required-workflow|--other-app-check)
+        case "${2:-}" in
+          ""|-*) _die "$1 requires a value" 2 ;;
+        esac ;;
+    esac
+    case "$1" in
+      --provider)     PROVIDER="$2"; shift 2 ;;
+      --stack)        STACK="$2"; shift 2 ;;
+      --project-root) PROJECT_ROOT="$2"; shift 2 ;;
+      --config)       CONFIG="$2"; shift 2 ;;
+      --repo-root)    REPO_ROOT="$2"; shift 2 ;;
       --docs-only)    DOCS_ONLY=1; shift ;;
-      --regenerate)   _REGENERATE=1; shift ;;
-      --project-slice) _PROJECT_SLICE=1
-        if [ $# -ge 2 ]; then shift 2; else shift; fi ;;
       --required-checks)
-        [ $# -ge 2 ] || _die "--required-checks requires a value" 2
         local _rcval="$2"
         # Validate format: must contain =
         case "$_rcval" in
@@ -1746,7 +1820,6 @@ _parse_docs_only_args() {
       --required-checks-stdin)
         _STDIN_CHECKS=1; shift ;;
       --required-workflow|--other-app-check)
-        [ $# -ge 2 ] || _die "$1 requires a value" 2
         case "$2" in
           =*|*=) _die "$1 value must be <branch>=<value> (got: $2)" 2 ;;
           *=*) : ;;
@@ -1779,12 +1852,6 @@ EOF
   done
 
   # Conflict checks before anything is read or written.
-  if [ "$DOCS_ONLY" -eq 1 ] && [ "$_REGENERATE" -eq 1 ]; then
-    _die "--docs-only and --regenerate are mutually exclusive" 2
-  fi
-  if [ "$DOCS_ONLY" -eq 1 ] && [ "$_PROJECT_SLICE" -eq 1 ]; then
-    _die "--docs-only and --project-slice are mutually exclusive" 2
-  fi
   if [ "$_STDIN_CHECKS" -eq 1 ] && [ "$_STDIN_SOURCE" -gt 0 ]; then
     _die "stdin can be read once; use --required-checks-stdin for multi-branch piping or --required-checks <branch>=- for a single branch, not both" 2
   fi
@@ -1806,28 +1873,11 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
-# _has_docs_only_flag — pre-scan argv for --docs-only without consuming args.
-# Skips value tokens after known argument-taking flags.  Guarded against
-# a flag at the end of argv without a value (never shift past $#).
-# ---------------------------------------------------------------------------
-_has_docs_only_flag() {
-  while [ $# -gt 0 ]; do
-    case "$1" in
-      --provider|--stack|--project-root|--config|--repo-root|--required-checks|--required-workflow|--other-app-check)
-        if [ $# -ge 2 ]; then shift 2; else shift; fi ;;
-      --docs-only) return 0 ;;
-      *) shift ;;
-    esac
-  done
-  return 1
-}
-
-# ---------------------------------------------------------------------------
 # main — entry point
 # ---------------------------------------------------------------------------
 main() {
-  # Pre-scan argv for --docs-only to select the parser.
-  if _has_docs_only_flag "$@"; then
+  _CALL_ARGS=("$@")
+  if _names_docs_only "$@"; then
     _parse_docs_only_args "$@"
   else
     _parse_args "$@"
