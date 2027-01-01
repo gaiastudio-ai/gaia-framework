@@ -533,6 +533,7 @@ listed-bats-file-executed.bats	137
 load-stack-persona-units.bats	2
 load-stack-persona.bats	4
 load-taxonomy.bats	1
+lock-file-packages.bats	30
 lock-helper.bats	197
 lock-review-gate-ledger.bats	3
 lock-sprint-state.bats	44

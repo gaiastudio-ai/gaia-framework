@@ -18,7 +18,12 @@
 #     scan:   null, or for osv-scanner {call_analysis: default|off,
 #             first_failure: null|{exit_code, detail}, lockfiles_expected,
 #             lockfiles_scanned, lockfiles_without_packages (scanned too),
-#             lockfiles_not_supported, filtered: null|{count, by}, remedies}.
+#             lockfiles_not_supported, lockfiles_scanned_twice,
+#             lockfiles_incomplete, lockfiles_not_counted,
+#             packages_without_version, filtered: null|{count, by}, remedies}.
+#             The packages of a lock file are compared with the report: in
+#             "scanned_twice" some came from a second scan, in "incomplete"
+#             some are still missing, in "not_counted" nobody compared them.
 #             "filtered" are findings that a filter file of the project took
 #             out, as the scanner says it; only for information. A remedy
 #             is the way out for a lock file that the scanner does not read;
@@ -181,8 +186,9 @@ _check_reusable() {
   local m_set; m_set="$(jq -r '.adapters[].name' "$manifest_file" 2>/dev/null | sort)" || return 1
   [ "$m_set" = "$(printf '%s\n' "${_scanner_set[@]}" | sort)" ] || return 1
   # An older version did not record which lock files were scanned, so a folder
-  # that it left out is not noticed. Scan again.
-  ! jq -e '.adapters[] | select(.name == "osv-scanner" and .state == "available" and .scan == null)' \
+  # that it left out is not noticed; the same when the packages of the lock
+  # files were not counted. Scan again.
+  ! jq -e '.adapters[] | select(.name == "osv-scanner" and .state == "available" and .scan.lockfiles_not_counted? == null)' \
     "$manifest_file" >/dev/null 2>&1 || return 1
   # Verify every fragment hash.
   local frag_name frag_sha256 frag_state
