@@ -116,8 +116,15 @@ _story() {
   } > "$d/story.md"
 }
 
-# _lock <dir> [name]: a lock file. The stand-in never reads its content.
-_lock() { mkdir -p "$1"; printf '{}\n' > "$1/${2:-package-lock.json}"; }
+# _lock <dir> [name]: a lock file without packages. The stand-in never reads its
+# content, the adapter does.
+_lock() {
+  mkdir -p "$1"
+  case "${2:-}" in
+    *gradle.lockfile) printf 'empty=\n' > "$1/$2" ;;
+    *) printf '{}\n' > "$1/${2:-package-lock.json}" ;;
+  esac
+}
 
 # _touch <path...>: files of the story, below the repository.
 _touch() { local f; for f in "$@"; do mkdir -p "$REPO/$(dirname "$f")"; printf 'x\n' > "$REPO/$f"; done; }

@@ -20,6 +20,11 @@
 # project, so it decides nothing. A file without packages is not in the report;
 # it is scanned once alone, and only exit 128 ("no packages") counts.
 #
+# A file counts as scanned only when the report shows every package that the
+# file holds. Packages that are not in the report are scanned once more from a
+# list of their own; what is missing after that is an error. The packages of a
+# requirements.txt and a pom.xml are not counted, and the record says so.
+#
 # Exit codes:
 #   0   — scan completed (findings may be present), or not_applicable
 #   1   — scanner errored, left no valid report, or left out a lock file
@@ -62,6 +67,8 @@ _check_lib="$(cd "$(dirname "$0")" && pwd)/../../lib/scanner-report-check.sh"
 [ -r "$_check_lib" ] || { echo "run.sh: scanner-report-check.sh not found" >&2; exit 1; }
 # shellcheck source=SCRIPTDIR/../../lib/scanner-report-check.sh
 . "$_check_lib"
+# shellcheck source=SCRIPTDIR/../../lib/lock-file-packages.sh
+. "$(dirname "$_check_lib")/lock-file-packages.sh" || { echo "run.sh: lock-file-packages.sh not found" >&2; exit 1; }
 
 [ -n "$INPUT" ] || { echo "run.sh: --input required" >&2; exit 1; }
 [ -r "$INPUT" ] || { echo "run.sh: input file not readable: $INPUT" >&2; exit 1; }
@@ -263,13 +270,19 @@ sort -u -o "$_unread" "$_unread"
 _root=""
 [ "$RUNTIME_PROFILE" != "container" ] || _root="/workspace/"
 _limit=()
+# The lists of packages that are scanned once more, and where the scanner sees
+# them. In container mode the folder is there only when a list exists.
+_more="$(cd "$SCAN_TMP" && pwd -P)/more"
+_more_seen="$_more"
+[ "$RUNTIME_PROFILE" != "container" ] || _more_seen="/gaia-more"
+_mounts=()
 
 # _osv <arguments>: one run of osv-scanner, on this computer or in the container.
 _osv() {
   set -- scan --format json --experimental-all-packages "$@"
   if [ "$RUNTIME_PROFILE" = "container" ]; then
     ${_limit[@]+"${_limit[@]}"} docker run --rm --network=none \
-      -v "${_cwd}:/workspace:ro" \
+      -v "${_cwd}:/workspace:ro" ${_mounts[@]+"${_mounts[@]}"} \
       "${GAIA_TOOLS_IMAGE:-ghcr.io/gaiastudio-ai/gaia-tools:latest}" osv-scanner "$@"
   elif command -v osv-scanner >/dev/null 2>&1; then
     ${_limit[@]+"${_limit[@]}"} osv-scanner "$@"
@@ -310,14 +323,11 @@ _relative() {
 # hold no package; their names go to the list "empty". All these scans share the
 # time limit of the adapter, less a part for writing the result.
 _scan_single() {
-  local line path left before bin="" one_rc
-  bin="$(command -v timeout || command -v gtimeout)" || bin=""
+  local line path left before one_rc
   while IFS= read -r line; do
     path="${line#* }"
     grep -qxF -- "$path" "$SCAN_TMP/missing" || continue
-    left=$((10#$TIMEOUT - 10#$TIMEOUT / 20 - 1 - SECONDS))
-    if [ "$left" -le 0 ]; then _out_of_time=true; return 0; fi
-    [ -z "$bin" ] || _limit=("$bin" "$left")
+    _time_left || return 0
     one_rc=0
     before="$SECONDS"
     _osv --lockfile "${line%% *}:$_root$path" > /dev/null 2>&1 < /dev/null || one_rc=$?
@@ -328,6 +338,97 @@ _scan_single() {
       124) _out_of_time=true ;;
     esac
   done < "$_formats"
+}
+
+# _time_left: seconds for a further scan, less a part for writing the result.
+# Sets _limit; 1 when the time is up.
+_time_left() {
+  local bin
+  left=$((10#$TIMEOUT - 10#$TIMEOUT / 20 - 1 - SECONDS))
+  if [ "$left" -le 0 ]; then _out_of_time=true; return 1; fi
+  bin="$(command -v timeout || command -v gtimeout)" || bin=""
+  [ -z "$bin" ] || _limit=("$bin" "$left")
+}
+
+# _count_packages: compare each scanned file with the report. Writes
+#   short        <number> <path> of every file with packages that are not in it
+#   not_counted  files whose packages are not counted
+#   no_version   <path>: <packages that have no published version>
+# and for each number N the lists count/N (packages) and count/N.missing.
+_count_packages() {
+  local n=0 path format crc
+  rm -rf "${SCAN_TMP:?}/count"
+  mkdir "$SCAN_TMP/count"
+  : > "$SCAN_TMP/short"; : > "$SCAN_TMP/not_counted"; : > "$SCAN_TMP/no_version"
+  if [ "$SCANNER_NO_REPORT" = "false" ]; then
+    jq -r 'def clean: tostring | gsub("[\\x00-\\x1f]"; "?");
+      .results[] | .source.path as $p | select($p | contains("\n") | not)
+      | .packages[].package | $p + "\t" + (.name | clean) + "\t" + (.version // "" | clean)' \
+      "$SCAN_TMP/report"
+  fi | _relative > "$SCAN_TMP/shown"
+  while IFS= read -r path; do
+    n=$((n + 1))
+    # The format it was scanned as; a file further down has one by its name.
+    format="$(_path="$path" awk '{ i = index($0, " ") } substr($0, i + 1) == ENVIRON["_path"] { print substr($0, 1, i - 1); exit }' \
+      "$_formats")"
+    format="${format:-${path##*/}}"
+    case "$format" in buildscript-gradle.lockfile) format=gradle.lockfile ;; esac
+    crc=0
+    lock_file_packages "$format" "$path" > "$SCAN_TMP/count/$n" || crc=$?
+    if [ "$crc" -eq 2 ]; then printf '%s\n' "$path" >> "$SCAN_TMP/not_counted"; continue; fi
+    [ "$crc" -eq 0 ] || printf 'U\tthe file cannot be read\n' >> "$SCAN_TMP/count/$n"
+    _path="$path" awk 'index($0, ENVIRON["_path"] "\t") == 1 { print substr($0, length(ENVIRON["_path"]) + 2) }' \
+      "$SCAN_TMP/shown" > "$SCAN_TMP/count/$n.shown"
+    lock_file_missing "$format" "$SCAN_TMP/count/$n" "$SCAN_TMP/count/$n.shown" > "$SCAN_TMP/count/$n.missing"
+    [ ! -s "$SCAN_TMP/count/$n.missing" ] || printf '%s %s %s\n' "$n" "$format" "$path" >> "$SCAN_TMP/short"
+    _path="$path" awk -F '\t' '$1 == "L" && !seen[$2]++ { printf "%s%s", (n++ ? ", " : ENVIRON["_path"] ": "), $2 } END { if (n) print "" }' \
+      "$SCAN_TMP/count/$n" >> "$SCAN_TMP/no_version"
+  done < "$SCAN_TMP/scanned"
+}
+
+# _scan_rest <no report yet: true or false>: scan the packages that are not in the report once more, and add
+# the result to the report under the name of their own lock file.
+_scan_rest() {
+  local n format path list left args=() more_rc=0
+  : > "$SCAN_TMP/places"
+  while read -r n format path; do
+    mkdir -p "$_more/$n"
+    list="$(lock_file_supplement "$format" "$SCAN_TMP/count/$n.missing" "$_more/$n")" || list=""
+    [ -n "$list" ] || continue
+    args+=(--lockfile "${list%% *}:$_more_seen/$n/${list%% *}")
+    # A filter file of the project counts for the lock files beside it.
+    case "$path" in */*) path="${path%/*}/" ;; *) path="" ;; esac
+    [ ! -f "${path}osv-scanner.toml" ] || cp "${path}osv-scanner.toml" "$_more/$n/osv-scanner.toml"
+    printf '%s\n' "$n" >> "$SCAN_TMP/places"
+  done < "$SCAN_TMP/short"
+  [ "${#args[@]}" -gt 0 ] || return 0
+  _time_left || return 0
+  [ "$call_analysis" = "default" ] || args+=(--no-call-analysis=all)
+  # The user in the container is another one.
+  chmod -R a+rX "$_more"
+  [ -z "$_root" ] || _mounts=(-v "$_more:$_more_seen:ro")
+  _osv "${args[@]}" > "$SCAN_TMP/more.report" 2> "$SCAN_TMP/more.err" < /dev/null || more_rc=$?
+  [ "$more_rc" -ne 124 ] || _out_of_time=true
+  if ! scanner_judge osv-scanner "$more_rc" "$SCAN_TMP/more.report"; then
+    SCANNER_NO_REPORT="$1"
+    more_problem="$(scanner_detail "the packages that were scanned once more: $SCANNER_PROBLEM" "$SCAN_TMP/more.err")"
+    return 0
+  fi
+  [ "$1" = "false" ] || printf '{"results":[]}\n' > "$SCAN_TMP/report"
+  jq -s --arg seen "$_more_seen/" --arg base "${_root:-$_cwd/}" --rawfile short "$SCAN_TMP/short" '
+    ($short | split("\n") | map(select(. != "") | capture("^(?<n>[^ ]+) [^ ]+ (?<path>.*)$") | {key: .n, value: .path})
+      | from_entries) as $paths
+    | .[0].results += [.[1].results[]
+        | (.source.path | ltrimstr($seen) | split("/")[0]) as $n
+        | select($paths[$n]) | .source.path = $base + $paths[$n]]
+    | .[0]' "$SCAN_TMP/report" "$SCAN_TMP/more.report" > "$SCAN_TMP/report.both"
+  mv "$SCAN_TMP/report.both" "$SCAN_TMP/report"
+  # Exit 1 says that there are findings, in one of the two reports.
+  if [ "$rc" -ne 1 ]; then rc="$more_rc"; fi
+  while read -r n format path; do
+    grep -qxF -- "$n" "$SCAN_TMP/places" || continue
+    printf '%s (%s)\n' "$path" "$(cat "$_more/$n"/*.list | wc -l | tr -d ' ')" >> "$SCAN_TMP/completed"
+  done < "$SCAN_TMP/short"
 }
 
 _scan
@@ -364,8 +465,41 @@ if [ "$SCANNER_NO_REPORT" = "false" ] || [ "$rc" -eq 128 ]; then
   _scan_single
   sort -u -o "$SCAN_TMP/empty" "$SCAN_TMP/empty"
   sort -u -o "$SCAN_TMP/scanned" "$SCAN_TMP/scanned" "$SCAN_TMP/empty"
-  comm -23 "$_expected" "$SCAN_TMP/scanned" > "$SCAN_TMP/missing"
 fi
+
+# Does the report show every package of the files?
+: > "$SCAN_TMP/completed"
+more_problem=""
+: > "$SCAN_TMP/more.err"
+_count_packages
+cp "$SCAN_TMP/short" "$SCAN_TMP/first_short"
+if [ -s "$SCAN_TMP/short" ] && { [ -z "$problem" ] || [ "$rc" -eq 128 ]; }; then
+  _before="$SCANNER_NO_REPORT"
+  _scan_rest "$_before"
+  if [ -s "$SCAN_TMP/completed" ]; then
+    SCANNER_NO_REPORT=false
+    problem=""
+    _count_packages
+  fi
+fi
+# A file with packages that are still missing was not scanned.
+sed 's/^[^ ]* [^ ]* //' "$SCAN_TMP/short" | sort -u > "$SCAN_TMP/short.paths"
+comm -23 "$SCAN_TMP/scanned" "$SCAN_TMP/short.paths" > "$SCAN_TMP/left" && mv "$SCAN_TMP/left" "$SCAN_TMP/scanned"
+cut -f1 "$SCAN_TMP/shown" | sort -u | comm -23 "$SCAN_TMP/empty" - \
+  | comm -23 - "$SCAN_TMP/short.paths" > "$SCAN_TMP/left" && mv "$SCAN_TMP/left" "$SCAN_TMP/empty"
+comm -23 "$_expected" "$SCAN_TMP/scanned" > "$SCAN_TMP/missing"
+# <path>: <n> of <all> packages are not in the report: <the first three>. Only
+# ordinary characters of a name are shown.
+: > "$SCAN_TMP/incomplete"
+while read -r n _ path; do
+  cut -f2- "$SCAN_TMP/count/$n.missing" | sed -n '1,3p' | LC_ALL=C tr '\t' ' ' \
+    | LC_ALL=C tr -c 'A-Za-z0-9@/._:+~ \n-' '?' | cut -c1-120 \
+    | _path="$path" awk -v all="$(sort -u "$SCAN_TMP/count/$n" | grep -c '^[PU]')" -v short="$(wc -l < "$SCAN_TMP/count/$n.missing" | tr -d ' ')" '
+        { text = text (NR > 1 ? ", " : "") $0 }
+        END { printf "%s: %s of %s packages are not in the report: %s%s\n", ENVIRON["_path"], short, all, text, (short > 3 ? ", ..." : "") }' \
+    >> "$SCAN_TMP/incomplete"
+done < "$SCAN_TMP/short"
+
 # Exit 128 leaves no report. When every file is known to hold no package, that
 # is a finished scan.
 nothing_inside=false
@@ -376,8 +510,18 @@ fi
 
 # Findings that a filter file of the project took out. The numbers come from the
 # error output, so they are shown and nothing else.
-filtered="$(sed -n 's/^Filtered \([0-9]\{1,9\}\) vulnerabilit[a-z]* from output$/\1/p' "$SCAN_TMP/err" | sort -n | tail -n 1)"
-sed -n 's/^Loaded filter from: //p' "$SCAN_TMP/err" | _relative | sort -u \
+_filtered() { sed -n 's/^Filtered \([0-9]\{1,9\}\) vulnerabilit[a-z]* from output$/\1/p' "$1" | sort -n | tail -n 1; }
+filtered="$(_filtered "$SCAN_TMP/err")"
+more_filtered="$(_filtered "$SCAN_TMP/more.err")"
+filtered=$((10#${filtered:-0} + 10#${more_filtered:-0}))
+{
+  sed -n 's/^Loaded filter from: //p' "$SCAN_TMP/err"
+  # The copies for the second scan, under the name of the file they come from.
+  while read -r n _ path; do
+    grep -qF "Loaded filter from: $_more_seen/$n/" "$SCAN_TMP/more.err" || continue
+    case "$path" in */*) printf '%s/osv-scanner.toml\n' "${path%/*}" ;; *) echo osv-scanner.toml ;; esac
+  done < "$SCAN_TMP/first_short"
+} | _relative | sort -u \
   | awk '{ printf "%s%s", (NR > 1 ? ", " : ""), $0 }' > "$SCAN_TMP/filters"
 
 # A newer osv-scanner may read more than the table says.
@@ -391,9 +535,18 @@ _readable=true
 : > "$SCAN_TMP/remedy"
 if [ -s "$SCAN_TMP/missing" ] && { [ "$SCANNER_NO_REPORT" = "false" ] || [ "$_readable" = "false" ]; }; then
   problem="${problem:-exit $rc}, lock files not scanned: $(tr '\n' ' ' < "$SCAN_TMP/missing" | sed 's/ $//')"
+  while IFS= read -r _path; do
+    _path="$_path" awk 'index($0, ENVIRON["_path"] ": ") == 1' "$SCAN_TMP/incomplete"
+  done < "$SCAN_TMP/missing" > "$SCAN_TMP/stops"
+  [ ! -s "$SCAN_TMP/stops" ] || problem="$problem; $(awk '{ printf "%s%s", (NR > 1 ? "; " : ""), $0 }' "$SCAN_TMP/stops")"
+  [ -z "$more_problem" ] || problem="$problem; $more_problem"
   [ "$_out_of_time" = "false" ] || problem="$problem (the time limit of ${TIMEOUT}s was reached)"
   while IFS= read -r _path; do
     awk -v p="$_path: " 'index($0, p) == 1' "$_ways" >> "$SCAN_TMP/remedy"
+    if grep -qxF -- "$_path" "$SCAN_TMP/short.paths"; then
+      printf '%s: osv-scanner did not look up all packages of this file. Write the file again with its own tool; when that does not help, check these packages in another way. %s\n' \
+        "$_path" "review.scanner_first_enabled: false turns off every scanner for the project, not only this one" >> "$SCAN_TMP/remedy"
+    fi
     if git check-ignore -q --no-index -- "$_path" 2>/dev/null; then
       printf '%s: a .gitignore rule covers this file, and osv-scanner leaves such files out. %s\n' \
         "$_path" "Take it out of .gitignore and commit it" >> "$SCAN_TMP/remedy"
@@ -443,7 +596,9 @@ fi
 scanner_jq -nc --arg ca "$call_analysis" --argjson frc "$first_rc" --arg fd "$first_detail" \
   --rawfile exp "$_expected" --rawfile got "$SCAN_TMP/scanned" --rawfile un "$_unread" \
   --rawfile rem "$SCAN_TMP/remedy" --rawfile empty "$SCAN_TMP/empty" \
-  --argjson fn "${filtered:-0}" --arg ff "$(scanner_error_tail "$SCAN_TMP/filters")" '
+  --rawfile completed "$SCAN_TMP/completed" --rawfile incomplete "$SCAN_TMP/incomplete" \
+  --rawfile uncounted "$SCAN_TMP/not_counted" --rawfile nover "$SCAN_TMP/no_version" \
+  --argjson fn "$filtered" --arg ff "$(scanner_error_tail "$SCAN_TMP/filters")" '
   def lines: split("\n") | map(select(length > 0));
   {call_analysis: $ca,
    first_failure: (if $fd == "" then null else {exit_code: $frc, detail: $fd} end),
@@ -451,6 +606,10 @@ scanner_jq -nc --arg ca "$call_analysis" --argjson frc "$first_rc" --arg fd "$fi
    lockfiles_scanned: ($got | lines),
    lockfiles_without_packages: ($empty | lines),
    lockfiles_not_supported: ($un | lines),
+   lockfiles_scanned_twice: ($completed | lines),
+   lockfiles_incomplete: ($incomplete | lines),
+   lockfiles_not_counted: ($uncounted | lines),
+   packages_without_version: ($nover | lines),
    filtered: (if $fn == 0 then null else {count: $fn, by: $ff} end),
    remedies: ($rem | lines)}' > "$SCAN_TMP/scan.json"
 scanner_record "$rc" "$detail" "$SCAN_TMP/scan.json"

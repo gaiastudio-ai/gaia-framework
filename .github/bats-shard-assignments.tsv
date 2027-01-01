@@ -101,6 +101,7 @@
 1	issue-1395-brownfield-walkthrough-tier2.bats	1
 1	issue-1396-test-strategy-artifact-home.bats	1
 1	issue-1405-epic-key-normalization.bats	1
+1	lock-file-packages.bats	30
 1	manual-test-docs.bats	1
 1	meeting-mode-b-dispatch-wiring.bats	1
 1	memory-writer-sweep.bats	1
