@@ -16,6 +16,13 @@ bats_require_minimum_version 1.5.0
 setup() {
   unset PROJECT_ROOT CLAUDE_PROJECT_ROOT GAIA_PROJECT_ROOT PROJECT_PATH
   unset GAIA_SESSION_DIR PPO_SESSION GAIA_SESSION_TRANSCRIPT GAIA_PROVENANCE_LOG
+  # Inherited, these would send the commits of the fixture into another
+  # repository, and the claims of a run into another sprint's resource ledger.
+  local v
+  for v in $(git rev-parse --local-env-vars) GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_NAMESPACE \
+    GIT_CEILING_DIRECTORIES GAIA_STATE_DIR ${!GAIA_LEDGER_@}; do
+    unset "$v"
+  done
   common_setup
   PLUGIN_ROOT="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"
   SCRIPTS="$PLUGIN_ROOT/scripts"
@@ -27,7 +34,6 @@ setup() {
   export HOME="$FX/home" TMPDIR="$FX/tmp" PROJECT_ROOT="$FX/proj" CLAUDE_PROJECT_ROOT="$FX/proj"
   export GAIA_PARALLEL_EXECUTION=1 GAIA_WORKTREE_MODE=1 GAIA_MODE_B_SUBSTRATE=available
   export GAIA_WORKTREE_PRUNE_ON_CREATE=0
-  local v
   for v in HOME TMPDIR PROJECT_ROOT; do
     case "${!v}" in /?*) ;; *) printf '%s is not absolute\n' "$v" >&2; return 1 ;; esac
   done
@@ -72,8 +78,10 @@ _mk_yaml() {
 
 # _provide_flock — parallel mode refuses to start without a flock command, and
 # macOS ships none. The real one is used when there is one; otherwise a stand-in
-# that always succeeds. That is enough here: every test admits from one process
-# at a time, so nothing competes for the lock, and no test has to be skipped.
+# that always succeeds. Every test admits from one process at a time, so nothing
+# competes for the lock, and no test has to be skipped. But with the stand-in no
+# test here notices a fault in the locking itself, such as a lock that is never
+# released: only a run with the real flock (Linux) does.
 _provide_flock() {
   command -v flock >/dev/null 2>&1 && return 0
   mkdir -p "$FX/flock-bin"
@@ -82,20 +90,20 @@ _provide_flock() {
   export PATH="$FX/flock-bin:$PATH"
 }
 
-# _path_without_flock — print a folder with every command of PATH but flock.
-_path_without_flock() {
-  local farm="$FX/no-flock" dir
+# _path_without <command> — print a folder with every other command of PATH.
+_path_without() {
+  local farm="$FX/no-$1" dir
   mkdir -p "$farm"
   while IFS= read -r -d : dir; do
     case "$dir" in /*) ln -s "$dir"/* "$farm/" 2>/dev/null || true ;; esac
   done <<<"$PATH:"
-  rm -f "$farm/flock"
+  rm -f "$farm/$1"
   printf '%s' "$farm"
 }
 
-# _admit_one — plan without a session variable, then admit one story with the
-# path given. Sets SESS to the session dir.
-_admit_one() {
+# _plan_one — plan a sprint of one story without a session variable. Admits
+# nothing. Sets SESS to the session dir.
+_plan_one() {
   local repo yaml
   repo="$(_mk_repo "$FX/repo")"
   yaml="$(_mk_yaml "$FX/sprint.yaml" "E900-S1:1:Alpha feature")"  # lint-pack:allow leaked-identifiers — made-up key
@@ -120,7 +128,15 @@ _fail_admission() {
 _has()   { [[ "$1" == *"$2"* ]] || { printf 'expected %s in:\n%s\n' "$2" "$1" >&2; return 1; }; }
 _hasnt() { [[ "$1" != *"$2"* ]] || { printf 'unexpected %s in:\n%s\n' "$2" "$1" >&2; return 1; }; }
 
-_locked() { [[ "$(git -C "$1" worktree list --porcelain)" == *"worktree $2"$'\n'*"locked"* ]]; }
+# _locked <repo> <worktree> — git lists this very worktree as locked. The record
+# of a worktree ends with an empty line; "locked" is a line of its own in it.
+_locked() {
+  git -C "$1" worktree list --porcelain | WT="worktree $2" awk '
+    $0 == ENVIRON["WT"] { mine = 1; next }
+    $0 == "" { mine = 0 }
+    mine && /^locked( |$)/ { found = 1 }
+    END { exit !found }'
+}
 
 # ---------------------------------------------------------------------------
 # Session directory export
@@ -177,7 +193,7 @@ _locked() { [[ "$(git -C "$1" worktree list --porcelain)" == *"worktree $2"$'\n'
 
 @test "a re-queue without a session variable shuts the teammate down and the story runs again" {
   local out rc=0
-  _admit_one
+  _plan_one
   _has "$(GAIA_SESSION_DIR="$SESS" "$BASH" "$ORCH" next 2>&1)" "dispatch story=E900-S1"  # lint-pack:allow leaked-identifiers — made-up key
   [ -f "$SESS/registry/tm-bash-dev-E900-S1" ]  # lint-pack:allow leaked-identifiers — made-up key
 
@@ -191,7 +207,7 @@ _locked() { [[ "$(git -C "$1" worktree list --porcelain)" == *"worktree $2"$'\n'
 
 @test "the exit trap without a session variable shuts the live teammate down and finishes" {
   local out
-  _admit_one
+  _plan_one
   # One process, as in a real run: the trap only shuts down its own teammates.
   out="$("$BASH" -c '
     . "$1"
@@ -207,6 +223,24 @@ _locked() { [[ "$(git -C "$1" worktree list --porcelain)" == *"worktree $2"$'\n'
     printf 'teammate still registered:\n%s\n' "$out" >&2; return 1; }
 }
 
+@test "the real run without a session variable shuts its live teammate down when it ends" {
+  local repo yaml out sess farm path
+  repo="$(_mk_repo "$FX/repo")"
+  farm="$(_path_without ps)"
+  [ -x "$farm/git" ] && [ ! -e "$farm/ps" ]
+  # Without a dispatch hook run admits once and returns; its own exit trap acts.
+  # The second time there is no ps command, as in a small container.
+  for path in "$PATH" "$farm"; do
+    yaml="$(_mk_yaml "$FX/sprint.yaml" "E900-S1:1:Alpha feature")"  # lint-pack:allow leaked-identifiers — made-up key
+    out="$(PATH="$path" "$BASH" "$ORCH" run --repo "$repo" --yaml "$yaml" --slots 2 2>&1)" || true
+    _has "$out" "dispatch story=E900-S1"  # lint-pack:allow leaked-identifiers — made-up key
+    sess="$(sed -n 's/^session=//p' <<<"$out")"
+    [ -d "$sess/registry" ] || { printf 'no registry folder under "%s":\n%s\n' "$sess" "$out" >&2; return 1; }
+    [ -z "$(find "$sess/registry" -type f)" ] || {
+      printf 'still registered, PATH=%s:\n' "$path" >&2; find "$sess/registry" -type f >&2; return 1; }
+  done
+}
+
 # ---------------------------------------------------------------------------
 # Admission-failure cleanup
 # ---------------------------------------------------------------------------
@@ -220,7 +254,10 @@ _locked() { [[ "$(git -C "$1" worktree list --porcelain)" == *"worktree $2"$'\n'
   git -C "$repo" worktree add -q "$wt" -b feat/E900-S1-alpha-feature
   git -C "$repo" worktree add -q "$sib" -b feat/E900-S2-beta-feature
   printf 'kept\n' > "$wt/work.txt"; git -C "$wt" add work.txt; git -C "$wt" commit -qm work
+  printf 'changed\n' > "$wt/seed.txt"; printf 'draft\n' > "$wt/draft.txt"
   git -C "$repo" worktree lock "$wt"
+  _locked "$repo" "$wt"
+  ! _locked "$repo" "$sib" || { printf 'the check calls an unlocked worktree locked\n' >&2; return 1; }
   before_wt="$(git -C "$wt" rev-parse HEAD)"; before_sib="$(git -C "$sib" rev-parse HEAD)"
 
   out="$(_fail_admission "$FX/sess" "$repo" "$yaml")"
@@ -228,7 +265,9 @@ _locked() { [[ "$(git -C "$1" worktree list --porcelain)" == *"worktree $2"$'\n'
   [ -f "$wt/work.txt" ] || { printf 'pre-existing worktree was removed:\n%s\n' "$out" >&2; return 1; }
   _has "$out" "event=worktree_preserved_preexisting story=E900-S1 path=$wt reason=no-admission-marker"
   [ "$(git -C "$wt" rev-parse HEAD)" = "$before_wt" ]
-  [ -z "$(git -C "$wt" status --porcelain)" ]
+  # Work that was not committed is still there, in a changed and in a new file.
+  [ "$(cat "$wt/seed.txt")" = changed ]
+  [ "$(cat "$wt/draft.txt")" = draft ]
   _locked "$repo" "$wt" || { printf 'pre-existing worktree lost its lock\n' >&2; return 1; }
   [ -d "$sib" ] && [ "$(git -C "$sib" rev-parse HEAD)" = "$before_sib" ]
 }
@@ -262,16 +301,55 @@ _locked() { [[ "$(git -C "$1" worktree list --porcelain)" == *"worktree $2"$'\n'
   _has "$out" "event=worktree_preserved_dirty story=E900-S1 path=$wt"
 }
 
+@test "untracked work is kept also when the git settings hide untracked files" {
+  local repo yaml out wt
+  repo="$(_mk_repo "$FX/repo")"
+  git -C "$repo" config status.showUntrackedFiles no
+  yaml="$(_mk_yaml "$FX/sprint.yaml" "E900-S1:1:Alpha feature")"  # lint-pack:allow leaked-identifiers — made-up key
+  wt="$FX/.gaia-worktrees/E900-S1"  # lint-pack:allow leaked-identifiers — made-up key
+  out="$(_fail_admission "$FX/sess" "$repo" "$yaml" "printf 'draft\\n' > '$wt/draft.txt'")"
+  [ -f "$wt/draft.txt" ] || { printf 'hidden untracked work was removed:\n%s\n' "$out" >&2; return 1; }
+  _has "$out" "event=worktree_preserved_dirty story=E900-S1 path=$wt"  # lint-pack:allow leaked-identifiers — made-up key
+  # The report at the end names it too.
+  out="$("$BASH" -c '. "$1"; ppo_report_preserved "$2"' _ "$ORCH" "$repo" 2>&1)"
+  _has "$out" "preserved worktree: $wt"
+
+  # The same work on a leftover branch that plan cleans up.
+  wt="$FX/.gaia-worktrees/E900-S2"  # lint-pack:allow leaked-identifiers — made-up key
+  git -C "$repo" worktree add -q "$wt" -b feat/E900-S2-slug  # lint-pack:allow leaked-identifiers — made-up key
+  printf 'draft\n' > "$wt/draft.txt"
+  out="$(GAIA_SESSION_DIR="$FX/sess2" "$BASH" "$ORCH" plan --repo "$repo" --yaml "$yaml" --slots 2 2>&1)"
+  [ -f "$wt/draft.txt" ] || { printf 'plan removed hidden untracked work:\n%s\n' "$out" >&2; return 1; }
+  _has "$out" "event=worktree_preserved_dirty branch=feat/E900-S2-slug path=$wt"  # lint-pack:allow leaked-identifiers — made-up key
+}
+
+@test "a created worktree whose status cannot be read is kept and reported" {
+  local repo yaml out wt
+  repo="$(_mk_repo "$FX/repo")"
+  yaml="$(_mk_yaml "$FX/sprint.yaml" "E900-S1:1:Alpha feature")"  # lint-pack:allow leaked-identifiers — made-up key
+  wt="$FX/.gaia-worktrees/E900-S1"  # lint-pack:allow leaked-identifiers — made-up key
+  out="$(_fail_admission "$FX/sess" "$repo" "$yaml" "printf 'gitdir: $FX/gone\\n' > '$wt/.git'")"
+  _has "$out" "event=admission_failure story=E900-S1"  # lint-pack:allow leaked-identifiers — made-up key
+  [ -f "$wt/seed.txt" ] || { printf 'unreadable worktree was removed:\n%s\n' "$out" >&2; return 1; }
+  _has "$out" "event=worktree_preserved_dirty story=E900-S1 path=$wt"  # lint-pack:allow leaked-identifiers — made-up key
+}
+
 @test "a clean worktree this admission created is still removed, and the session dir survives" {
   local repo yaml out wt sess="$FX/sess"
+  # The script makes the folders again right after the cleanup; only a file of
+  # an earlier moment shows that they were never away.
+  # plan empties ppo itself, so that file is written during the admission.
+  mkdir -p "$sess"
+  printf 'kept\n' > "$sess/keep.txt"
   repo="$(_mk_repo "$FX/repo")"
   yaml="$(_mk_yaml "$FX/sprint.yaml" "E900-S1:1:Alpha feature")"
   wt="$FX/.gaia-worktrees/E900-S1"
-  out="$(_fail_admission "$sess" "$repo" "$yaml")"
+  out="$(_fail_admission "$sess" "$repo" "$yaml" "printf 'kept\\n' > '$sess/ppo/keep.txt'")"
   _has "$out" "event=admission_failure story=E900-S1"
   _hasnt "$out" "worktree_preserved"
   [ ! -e "$wt" ] || { printf 'created worktree not removed:\n%s\n' "$out" >&2; return 1; }
-  [ -d "$sess" ] && [ -d "$sess/ppo" ]
+  [ "$(cat "$sess/keep.txt")" = kept ] || { printf 'the session folder was removed or emptied:\n%s\n' "$out" >&2; return 1; }
+  [ "$(cat "$sess/ppo/keep.txt")" = kept ] || { printf 'the folder ppo was removed or emptied:\n%s\n' "$out" >&2; return 1; }
   [ ! -e "$sess/slots/E900-S1" ]
 }
 
@@ -294,7 +372,7 @@ _locked() { [[ "$(git -C "$1" worktree list --porcelain)" == *"worktree $2"$'\n'
   wt="$FX/.gaia-worktrees/E900-S1"  # lint-pack:allow leaked-identifiers — made-up key
   git -C "$repo" worktree add -q "$wt" -b feat/E900-S1-alpha-feature  # lint-pack:allow leaked-identifiers — made-up key
   git -C "$repo" worktree lock "$wt"
-  farm="$(_path_without_flock)"
+  farm="$(_path_without flock)"
   [ -x "$farm/git" ] && [ ! -e "$farm/flock" ]
 
   out="$(PATH="$farm" GAIA_SESSION_DIR="$FX/sess" "$BASH" "$ORCH" plan --repo "$repo" --yaml "$yaml" --slots 2 2>&1)"

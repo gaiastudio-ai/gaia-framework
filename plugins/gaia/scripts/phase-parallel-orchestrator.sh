@@ -728,10 +728,11 @@ _ppo_is_bogus_slug_branch() {
 
 # _ppo_worktree_is_dirty <worktree> — return 0 when the worktree holds
 # uncommitted or untracked work, or when its status cannot be read at all
-# (an unreadable tree is treated as dirty so it is never removed).
+# (an unreadable tree is treated as dirty so it is never removed). Untracked
+# files count also when the user's git settings hide them from `git status`.
 _ppo_worktree_is_dirty() {
   local wt="${1:-}" st=""
-  st="$(git -C "$wt" status --porcelain 2>/dev/null)" || return 0
+  st="$(git -C "$wt" status --porcelain --untracked-files=normal 2>/dev/null)" || return 0
   [ -n "$st" ]
 }
 
@@ -2110,7 +2111,7 @@ ppo_report_preserved() {
         current="${line#worktree }"
         case "$current" in
           *"/.gaia-worktrees/"*)
-            if [ -n "$(git -C "$current" status --porcelain 2>/dev/null)" ]; then
+            if [ -n "$(git -C "$current" status --porcelain --untracked-files=normal 2>/dev/null)" ]; then
               printf 'preserved worktree: %s\n' "$current"
               printf '  recover with: git -C "%s" worktree unlock "%s" && git -C "%s" worktree remove --force "%s"\n' \
                 "$repo" "$current" "$repo" "$current"
@@ -2579,7 +2580,9 @@ _ppo_run_pgid_owned() {
 _ppo_run_kill_children() {
   local f pid self_pid self_pgid line valid_pgids
   self_pid=$$
-  self_pgid="$(ps -o pgid= -p "$self_pid" 2>/dev/null | tr -d ' ')"
+  # Without ps this must not end the trap: no group is then signalled, but the
+  # teammates still have to be shut down.
+  self_pgid="$(ps -o pgid= -p "$self_pid" 2>/dev/null | tr -d ' ')" || self_pgid=""
   f="$(_ppo_engine_dir)/run-pgids"
   if [ -f "$f" ]; then
     # Validated ONCE per sweep (not re-parsed per phase below): every raw
