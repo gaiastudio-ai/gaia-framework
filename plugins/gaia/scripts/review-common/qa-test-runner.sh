@@ -646,10 +646,18 @@ listed_story_tests() {
         continue ;;
     esac
     # A path outside the tree is never an object of its commit.
-    if [ "$(git -C "$tree" cat-file -t "HEAD:$rel" 2>/dev/null)" != "blob" ] || [ ! -f "$tree/$rel" ] || [ -L "$tree/$rel" ]; then
-      local _lst_loc
-      _lst_loc="$(_listed_location "$STORY_FILE" "$rel" ".bats" "$(_listed_way_out "written from the top of the repository")")"
-      LISTED_TESTS_ERROR="listed test $src is not a file of the code tree's current commit$_lst_loc"
+    if [ "$(git -C "$tree" cat-file -t "HEAD:$rel" 2>/dev/null)" != "blob" ]; then
+      LISTED_TESTS_ERROR=commit
+    elif [ ! -e "$tree/$rel" ] && [ ! -L "$tree/$rel" ]; then
+      LISTED_TESTS_ERROR=disk
+    elif [ ! -f "$tree/$rel" ] || [ -L "$tree/$rel" ]; then
+      LISTED_TESTS_ERROR=commit
+    fi
+    if [ "$LISTED_TESTS_ERROR" = disk ]; then
+      LISTED_TESTS_ERROR="$(_gone_from_disk "$rel" .bats)"
+      return 1
+    elif [ -n "$LISTED_TESTS_ERROR" ]; then
+      LISTED_TESTS_ERROR="listed test $src is not a file of the code tree's current commit$(_listed_location "$STORY_FILE" "$rel" ".bats" "$(_listed_way_out "written from the top of the repository")")"
       return 1
     fi
     case "
@@ -1212,85 +1220,72 @@ _count_files_named() {
 
 # _listed_location STORY ENTRY ENDING WAY_OUT — the line/form/way-out suffix for a
 # refusal.  Looks up ENTRY in the File List of STORY with ENDING (the ending that
-# found it; empty when the entry has no ending).  Returns:
-#   ; it stands in line N of the story file (<text>); <form>; <way_out>
-# The text is the raw story line, control characters removed, cut at 60 characters
-# on a character boundary.  When the entry is not found in the listing the
-# line part is omitted.  WAY_OUT is appended as-is; the caller chooses the words.
+# found it; empty when the entry has no ending).  Prints:
+#   ; it stands in line N of the story file; <form>; <way_out>
+# N is the first line that names the file, in any spelling.  The text of the line is
+# never shown: it can hold a secret or characters that steer the terminal.  Without a
+# line that names the entry the line part is left out.  WAY_OUT is appended as it is.
 _listed_location() {
-  local _ll_story="$1" _ll_entry="$2" _ll_ending="${3-}" _ll_way="$4"
-  local _ll_nr="" _ll_text="" _ll_out=""
-  local _ll_tab=$'\t' _ll_all _ll_row _ll_kind _ll_path _ll_rnr _ll_pass
-  # Read the listing once with line numbers.
-  _ll_all="$(_listed_mentions "$_ll_story" "$_ll_ending" lines)" || true
-  # One loop, two passes: exact match first, then resolver fallback.
-  for _ll_pass in exact resolved; do
-    if [ "$_ll_pass" = "resolved" ]; then
-      local _rb_tree="${_rb_tree:-${_project_path-}}" _rb_commit="${_rb_commit:-${_run_commit-}}"
-      local _rb_prefix="${_rb_prefix:-${_product_prefix-}}" _rb_inner="${_rb_inner-}"
-      if [ -n "$_rb_tree" ] && [ -z "$_rb_inner" ] && [ -n "$_rb_commit" ]; then
-        _rb_inner="$(git -C "$_rb_tree" rev-parse --show-prefix 2>/dev/null)" || true
-        _rb_inner="${_rb_inner%/}"
-      fi
-      [ -n "$_rb_prefix" ] || _rb_prefix="${_rb_tree##*/}"
-      local _ll_entry_rel=""
-      _resolve_listed_path "$_ll_entry"
-      case "$_RB_STATE" in present|deleted) _ll_entry_rel="$_RB_REL" ;; esac
-      [ -n "$_ll_entry_rel" ] || break
+  local _ll_entry="$2" _ll_ending="${3-}" _ll_way="$4" _ll_nr="" _ll_all _ll_row _ll_rnr _ll_kind
+  local _ll_tab=$'\t' _ll_word _ll_words _ll_entry_id="" _ll_id
+  _ll_all="$(_listed_mentions "$1" "$_ll_ending" lines)" || true
+  while IFS= read -r _ll_row; do
+    _ll_rnr="${_ll_row%%"$_ll_tab"*}"; _ll_row="${_ll_row#*"$_ll_tab"}"
+    _ll_kind="${_ll_row%%"$_ll_tab"*}"; _ll_row="${_ll_row#*"$_ll_tab"}"
+    case "$_ll_kind" in PATH|SPAN|GLOB) _ll_row="${_ll_row#*"$_ll_tab"}" ;; *) continue ;; esac
+    if _names_entry "$_ll_row"; then
+      _ll_nr="$_ll_rnr"; break
     fi
-    while IFS= read -r _ll_row; do
-      [ -n "$_ll_row" ] || continue
-      _ll_rnr="${_ll_row%%"$_ll_tab"*}"; _ll_row="${_ll_row#*"$_ll_tab"}"
-      _ll_kind="${_ll_row%%"$_ll_tab"*}"; _ll_row="${_ll_row#*"$_ll_tab"}"
-      case "$_ll_kind" in PATH|SPAN|GLOB) _ll_row="${_ll_row#*"$_ll_tab"}"; _ll_path="$_ll_row" ;;
-        *) continue ;; esac
-      if [ "$_ll_pass" = "exact" ]; then
-        if [ "$_ll_path" = "$_ll_entry" ]; then
-          _ll_nr="$_ll_rnr"; break 2
-        fi
-        # A SPAN holds several words; match the entry against each one.
-        if [ "$_ll_kind" = "SPAN" ]; then
-          case " $_ll_path " in *" $_ll_entry "*) _ll_nr="$_ll_rnr"; break 2 ;; esac
-        fi
-      else
-        _resolve_listed_path "$_ll_path"
-        case "$_RB_STATE" in present|deleted) ;; *) continue ;; esac
-        if [ "$_RB_REL" = "$_ll_entry_rel" ]; then
-          _ll_nr="$_ll_rnr"; break 2
-        fi
-      fi
-    done <<EOF
+    # As in resolve_listed_files: the words count only when the whole text is no file.
+    [ "$_ll_kind" = "SPAN" ] || continue
+    IFS=$' \t' read -r -a _ll_words <<<"$_ll_row"
+    for _ll_word in "${_ll_words[@]}"; do
+      _names_entry "$_ll_word" || continue
+      _file_id "$_ll_row"
+      case "$_ll_id" in known*) break ;; esac
+      _ll_nr="$_ll_rnr"; break 2
+    done
+  done <<EOF
 $_ll_all
 EOF
-  done
-  # Get the raw text from the story file at that line number.
-  if [ -n "$_ll_nr" ]; then
-    _ll_text="$(sed -n "${_ll_nr}p" "$_ll_story")"
-    # Remove control characters and cut at 60 characters on a character
-    # boundary.  A continuation byte (0x80-0xbf) never starts a UTF-8
-    # character; counting non-continuation bytes counts characters.
-    _ll_text="$(printf '%s' "$_ll_text" | LC_ALL=C awk '{
-      gsub(/[\001-\011\013-\037\177]/, "")
-      t = $0; gsub(/[\200-\277]/, "", t); n = length(t)
-      if (n <= 60) { printf "%s", $0; exit }
-      out = ""; chars = 0
-      for (i = 1; i <= length($0); i++) {
-        c = substr($0, i, 1)
-        if (c !~ /[\200-\277]/) chars++
-        if (chars > 60) { printf "%s...", out; exit }
-        out = out c
-      }
-      printf "%s", out
-    }')"
+  [ -z "$_ll_nr" ] || printf '; it stands in line %s of the story file' "$_ll_nr"
+  printf '; %s' "$_LISTED_FORM${_ll_way:+; $_ll_way}"
+}
+
+# _names_entry PATH — does PATH name the file of _listed_location's entry? Two spellings
+# of one file have the same file name, so git is asked only for those.
+_names_entry() {
+  [ "$1" != "$_ll_entry" ] || return 0
+  [ "${1##*/}" = "${_ll_entry##*/}" ] || return 1
+  if [ -z "$_ll_entry_id" ]; then
+    _file_id "$_ll_entry"
+    _ll_entry_id="$_ll_id"
   fi
-  # Build the suffix.
-  if [ -n "$_ll_nr" ]; then
-    _ll_out="; it stands in line $_ll_nr of the story file ($_ll_text); $_LISTED_FORM"
-  else
-    _ll_out="; $_LISTED_FORM"
+  _file_id "$1"
+  [ "$_ll_id" = "$_ll_entry_id" ]
+}
+
+# _file_id PATH — set _ll_id to a text that is the same for every spelling of one file.
+_file_id() {
+  local _rb_tree="${_rb_tree:-${_project_path-}}" _rb_commit="${_rb_commit:-${_run_commit-}}"
+  local _rb_prefix="${_rb_prefix:-${_product_prefix-}}" _rb_inner="${_rb_inner-}" _RB_REL _RB_STATE _RB_WHY
+  if [ -z "$_rb_inner" ] && [ -n "$_rb_commit" ]; then
+    _rb_inner="$(git -C "$_rb_tree" rev-parse --show-prefix 2>/dev/null)" || true
+    _rb_inner="${_rb_inner%/}"
   fi
-  [ -z "$_ll_way" ] || _ll_out="$_ll_out; $_ll_way"
-  printf '%s' "$_ll_out"
+  [ -n "$_rb_prefix" ] || _rb_prefix="${_rb_tree##*/}"
+  _resolve_listed_path "$1"
+  case "$_RB_STATE" in
+    present|deleted) _ll_id="known $_RB_REL" ;;
+    *) _ll_id="unknown $(_canonical_rel "${1#"$_rb_tree"/}")" || _ll_id="as written $1" ;;
+  esac
+}
+
+# _gone_from_disk REL ENDING — the refusal of a listed file that the reviewed commit has
+# and the checkout has not.
+_gone_from_disk() {
+  printf 'listed test %s is in the reviewed commit but not on disk%s' "$1" \
+    "$(_listed_location "$STORY_FILE" "$1" "$2" "$_LISTED_WAY_RESTORE")"
 }
 
 # _emit_listed LINE — print a line of the listing once. Uses _rb_seen.
@@ -3003,6 +2998,10 @@ collect_other_tests() {
           _read_config "${path%%: *}" || OTHER_TESTS_ERROR="$PICK_WHY"
           return 1 ;;
         *)
+          if [ -n "$_run_commit" ] && [ ! -e "$line" ] && [ ! -L "$line" ]; then
+            OTHER_TESTS_ERROR="$(_gone_from_disk "${line#"$_project_path"/}" "$ending")"
+            return 1
+          fi
           if [ -z "$_run_commit" ] || [ ! -f "$line" ] || [ -L "$line" ]; then
             local _cot_rel="${line#"$_project_path"/}" _cot_loc
             _cot_loc="$(_listed_location "$STORY_FILE" "$_cot_rel" "$ending" "$(_listed_way_out "written from the top of the repository")")"
@@ -4014,25 +4013,22 @@ EOF
 $_file_list
 EOF
       while IFS= read -r _line; do
+        _in_commit=true
         case "$_line" in
           '') continue ;;
           DELETED:*) info "listed test was deleted, not run: ${_line#DELETED:}"; continue ;;
           REFUSED:*)
+            _in_commit=false
             _why="${_line#REFUSED:}"; _line="${_why%%: *}"
             # A file that is only not in the commit yet runs when it is on disk.
             if [ "$REQUIRE_SCOPE" = "true" ] && [ "$LISTED_ONLY" = "false" ] && [ ! -f "$_line" ] && [ ! -f "$_project_path/$_line" ]; then
               refuse_unscoped "listed test $_why"
             fi ;;
         esac
-        # A resolved path (always absolute) that is not on disk: the file is
-        # in the commit but gone from the checkout.
-        if [ "$REQUIRE_SCOPE" = "true" ] && [ "$LISTED_ONLY" = "false" ]; then
-          case "$_line" in /*)
-            if [ ! -f "$_line" ]; then
-              _gone_rel="${_line#"$_project_path"/}"
-              _gone_loc="$(_listed_location "$STORY_FILE" "$_gone_rel" ".bats" "$_LISTED_WAY_RESTORE")"
-              refuse_unscoped "listed test $_gone_rel is in the reviewed commit but not on disk$_gone_loc"
-            fi ;; esac
+        # A resolved path that is not on disk: the file is in the commit but gone from
+        # the checkout. With a relative project_path it is relative too.
+        if [ "$REQUIRE_SCOPE:$LISTED_ONLY:$_in_commit" = true:false:true ] && [ ! -f "$_line" ]; then
+          refuse_unscoped "$(_gone_from_disk "${_line#"$_project_path"/}" .bats)"
         fi
         _files+=("$_line")
         case "$_line" in /*) ;; *) _line="$_project_path/$_line" ;; esac

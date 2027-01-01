@@ -451,7 +451,7 @@
 4	e74-s5-google-play-store-rubric.bats	2
 4	e77-s16-plugin-detection.bats	1
 4	escape-boundary-markers.bats	1
-4	file-list-test-lines.bats	44
+4	file-list-test-lines.bats	52
 4	gaia-add-feature-setup.bats	1
 4	gaia-dev-story.bats	4
 4	gaia-edit-ux.bats	3

@@ -1313,9 +1313,9 @@ jobs:
           292 -       plugins/gaia/tests/listed-bats-file-executed.bats
           277 -       plugins/gaia/tests/test-automate-check-merged-go.bats
           218 -       plugins/gaia/tests/scanner-report-check.bats
+          200 -       plugins/gaia/tests/file-list-test-lines.bats
           172 -       plugins/gaia/tests/ci-setup-docs-only.bats
           139 -       plugins/gaia/tests/register-carry-gate.bats
-          130 -       plugins/gaia/tests/file-list-test-lines.bats
           123 with    plugins/gaia/tests/findings-register.bats
           104 -       plugins/gaia/tests/test-automate-phase2.bats
           97  -       plugins/gaia/tests/qa-tests-map-integration-ref.bats

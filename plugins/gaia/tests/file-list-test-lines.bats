@@ -99,55 +99,33 @@ _line_of() {
   printf '%s' "$n"
 }
 
-# _says_where <line_nr> <line_text> [elsewhere|pattern]: read $output and check
-# that ONE output line holds the line, the form and the way out.  The number is
-# matched as a whole word.  "it stands in line" appears exactly once.
+# _says_where <line_nr> <entry> [elsewhere|pattern|gone]: one line of $output names the
+# entry, then the line of the story file, the form and the way out, and nothing between
+# them: the text of the story line is never shown.
 _says_where() {
-  local n="$1" text="$2" kind="${3-}"
-  local out="$output" found_line="" count
-  # Find the first output line that holds "it stands in line N of the story file".
-  found_line="$(printf '%s\n' "$out" | grep -F "it stands in line $n of the story file" | head -1)" \
-    || { printf 'missing "it stands in line %s of the story file" in:\n%s\n' "$n" "$out" >&2; return 1; }
-  # Exactly once on that line (a single output line cannot hold it twice normally,
-  # but check to be sure).
-  count="$(printf '%s\n' "$found_line" | grep -oF "it stands in line" | grep -c .)" || true
-  [ "$count" -eq 1 ] \
-    || { printf '"it stands in line" appears %s times on one line, expected 1:\n%s\n' "$count" "$found_line" >&2; return 1; }
-  # The line text must be on the same output line.
-  case "$found_line" in
-    *"$text"*) ;;
-    *) printf 'missing line text "%s" on the line:\n%s\n' "$text" "$found_line" >&2; return 1 ;;
+  local want="; it stands in line $1 of the story file; write one test per line, its path in backquotes and a note behind it: - \`tests/add.bats\` (run, not changed)"
+  case "${3-}" in
+    elsewhere|pattern) ;;   # These keep their own advice in front of the line.
+    gone) want="$want; restore the file in the checkout, or commit its deletion" ;;
+    *) want="$want; correct the path in the File List (written from the top of the repository) and give the test its own line, or remove the mention when it is no test of this story" ;;
   esac
-  # Form in full on the same line.
-  local form_full='write one test per line, its path in backquotes and a note behind it: - `tests/add.bats` (run, not changed)'
-  case "$found_line" in
-    *"$form_full"*) ;;
-    *) printf 'missing form text on the line:\n%s\n' "$found_line" >&2; return 1 ;;
-  esac
-  # Way out on the same line, depends on the kind.
-  case "$kind" in
-    elsewhere)
-      # Elsewhere keeps its own advice; no "remove the mention".
-      ;;
-    pattern)
-      # Pattern refusals: only line and form are required.
-      ;;
-    gone)
-      # Gone from disk: the way out is to restore or commit the deletion.
-      local way_out='restore the file in the checkout, or commit its deletion'
-      case "$found_line" in
-        *"$way_out"*) ;;
-        *) printf 'missing way-out text on the line:\n%s\n' "$found_line" >&2; return 1 ;;
-      esac
-      ;;
-    *)
-      local way_out='correct the path in the File List (written from the top of the repository) and give the test its own line, or remove the mention when it is no test of this story'
-      case "$found_line" in
-        *"$way_out"*) ;;
-        *) printf 'missing way-out text on the line:\n%s\n' "$found_line" >&2; return 1 ;;
-      esac
-      ;;
-  esac
+  local found
+  found="$(grep -F -- "$want" <<< "$output")" \
+    || { printf 'missing "%s" in:\n%s\n' "$want" "$output" >&2; return 1; }
+  [[ "${found%%"$want"*}" == *"$2"* ]] \
+    || { printf 'the entry "%s" is not named before the line in:\n%s\n' "$2" "$found" >&2; return 1; }
+}
+
+# _refused_in_line <line_nr> <entry> [kind]: both runs refuse and name this line, and no
+# test ran.
+_refused_in_line() {
+  _check
+  [ "$status" -eq 3 ] || { printf 'merged: exit %s, expected 3\n%s\n' "$status" "$output" >&2; return 1; }
+  _says_where "$@" || return 1
+  _qa
+  [ "$status" -eq 3 ] || { printf 'qa: exit %s, expected 3\n%s\n' "$status" "$output" >&2; return 1; }
+  _says_where "$@" || return 1
+  _qa_is '.skipped == true and .suites == []'
 }
 
 # _run_form <line>: test one form in both merged and QA modes, always both.
@@ -718,12 +696,12 @@ YAML
 
   _check
   [ "$status" -eq 3 ] || { printf 'merged: exit %s, expected 3\n%s\n' "$status" "$output" >&2; return 1; }
-  _says_where "$n" 'a,b'
+  _says_where "$n" 'b.bats'
 
   _story_with '- `tests/a,b.bats`'
   _qa
   [ "$status" -eq 3 ] || { printf 'qa: exit %s, expected 3\n%s\n' "$status" "$output" >&2; return 1; }
-  _says_where "$n" 'a,b'
+  _says_where "$n" 'b.bats'
 }
 
 @test "a name with a quote is refused and names the line" {
@@ -733,96 +711,163 @@ YAML
 
   _check
   [ "$status" -eq 3 ] || { printf 'merged: exit %s, expected 3\n%s\n' "$status" "$output" >&2; return 1; }
-  _says_where "$n" "a'"
+  _says_where "$n" 'b.bats'
 
   _story_with "- \`tests/a'b.bats\`"
   _qa
   [ "$status" -eq 3 ] || { printf 'qa: exit %s, expected 3\n%s\n' "$status" "$output" >&2; return 1; }
-  _says_where "$n" "a'"
+  _says_where "$n" 'b.bats'
 }
 
 # --- Control characters, long multi-byte, and special characters ---
 
-@test "control characters in the line are stripped from the shown text" {
+@test "the text of the line is never shown: no secret, no control character, no long line" {
+  # A made-up key, ESC, BEL, DEL, U+009B, a right-to-left mark and invalid UTF-8.
   local line
-  line="$(printf -- '- \x1b[31m\ttests/nowhere.bats\x07: run')"
+  line="$(printf -- '- \x1b[31m\xc2\x9b\xe2\x80\xae\x80\x80 `tests/nowhere.bats`\x07\x7f: made-up-key-4711 100%% %%s')"
   _story_with "$line"
   local n
-  n="$(_line_of 'tests/nowhere.bats')" || return 1
-
-  _check
-  [ "$status" -eq 3 ] || { printf 'merged: exit %s, expected 3\n%s\n' "$status" "$output" >&2; return 1; }
-  _says_where "$n" 'tests/nowhere.bats'
-  local cleaned
-  cleaned="$(printf '%s' "$output" | tr -d '\001-\011\013-\037\177')"
-  [ "$cleaned" = "$(printf '%s' "$output")" ] \
-    || { printf 'control characters in merged output\n' >&2; return 1; }
-
-  _story_with "$line"
+  n="$(LC_ALL=C _line_of 'tests/nowhere.bats')" || return 1
+  _refused_in_line "$n" 'tests/nowhere.bats' || return 1
+  # The listing that the review gate reads and prints, without any cleaning of its own.
+  run bash "$RUNNER" --list-bats-files --story-file "$STORY" --config "$CONFIG" --code-tree "$TREE"
+  [ "$status" -eq 0 ]
+  _says_where "$n" 'tests/nowhere.bats' || return 1
+  [ -z "$(printf '%s' "$output" | LC_ALL=C tr -d '\012\040-\176')" ] \
+    || { printf 'other than plain characters in the listing\n' >&2; return 1; }
   _qa
-  [ "$status" -eq 3 ] || { printf 'qa: exit %s, expected 3\n%s\n' "$status" "$output" >&2; return 1; }
-  _says_where "$n" 'tests/nowhere.bats'
-  cleaned="$(printf '%s' "$output" | tr -d '\001-\011\013-\037\177')"
-  [ "$cleaned" = "$(printf '%s' "$output")" ] \
-    || { printf 'control characters in qa output\n' >&2; return 1; }
+  local told="$output"
+  _check
+  [[ "$told$output" != *4711* ]] || { printf 'the text of the line is shown\n' >&2; return 1; }
+  ! grep -rqF 4711 "$OUT" || { printf 'the text of the line is in evidence or report\n' >&2; return 1; }
 }
 
-@test "a long multi-byte line is shortened to at most 60 characters of valid UTF-8" {
-  # 100 two-byte characters (accented-e = 0xc3 0xa9) placed before the path.
-  # Odd byte offset (200 bytes of multi-byte + 2 bytes "- " = 202) so a byte-cut
-  # would split inside a character.
-  local long_mb=""
-  local i=0
-  while [ "$i" -lt 100 ]; do
-    long_mb="${long_mb}$(printf '\xc3\xa9')"
-    i=$((i + 1))
+@test "a line of one million bytes gives a short message" {
+  { printf '%s\n\n- `tests/nowhere.bats` ' '### File List'; head -c 1000000 /dev/zero | tr '\0' '\200'; echo; } | _story_raw
+  _refused_in_line 11 'tests/nowhere.bats' || return 1
+  [ "${#output}" -lt 3000 ] || { printf 'the message has %s characters\n' "${#output}" >&2; return 1; }
+}
+
+# --- The right line for every spelling ---
+
+@test "an entry with a leading ./ names its line" {
+  _story_with '- ./tests/nowhere.bats'
+  _refused_in_line 12 './tests/nowhere.bats'
+}
+
+@test "an entry with a leading ./ is named, not the same file in the next line" {
+  _story '- ./tests/nowhere.bats' '- tests/nowhere.bats'
+  _refused_in_line 11 './tests/nowhere.bats'
+}
+
+@test "a test that is on disk, not in the commit, and written with ./ names its line" {
+  cp "$TREE/tests/good.bats" "$TREE/tests/new.bats"
+  _story_with '- `./tests/new.bats`'
+  _qa --listed-tests-only
+  [ "$status" -eq 3 ] || { printf 'exit %s\n%s\n' "$status" "$output" >&2; return 1; }
+  _says_where 12 './tests/new.bats'
+}
+
+# _gone: a test of the commit that the checkout has lost.
+_gone() {
+  cp "$TREE/tests/zz.bats" "$TREE/tests/gone.bats"
+  _commit_then_remove tests/gone.bats
+}
+
+@test "a command in backquotes names its line, with ./ and with the project folder" {
+  _gone
+  local way
+  for way in ./tests/gone.bats tree/tests/gone.bats tests//gone.bats; do
+    _story "- \`bats $way\`" '- `tests/gone.bats`'
+    _qa
+    [ "$status" -eq 3 ] || { printf '%s: exit %s\n%s\n' "$way" "$status" "$output" >&2; return 1; }
+    _says_where 11 tests/gone.bats gone || { printf 'for %s\n' "$way" >&2; return 1; }
   done
-  _story "- ${long_mb}"' `tests/nowhere.bats`'
-  local n
-  n="$(_line_of 'tests/nowhere.bats')" || return 1
-
-  _check
-  [ "$status" -eq 3 ] || { printf 'merged: exit %s, expected 3\n%s\n' "$status" "$output" >&2; return 1; }
-  # The shown text must start with the first 40 characters of the line.
-  local first40=""
-  i=0; while [ "$i" -lt 40 ]; do first40="${first40}$(printf '\xc3\xa9')"; i=$((i + 1)); done
-  _says_where "$n" "$first40"
-  # Extract the shown text between "story file (" and the first ");".
-  local shown
-  shown="$(printf '%s\n' "$output" | sed -n 's/.*story file (\([^)]*\));.*/\1/p' | head -1)" || true
-  [ -n "$shown" ] || { printf 'could not extract shown text from:\n%s\n' "$output" >&2; return 1; }
-  # Count characters: drop continuation bytes (0x80-0xbf), then count bytes.
-  local char_count
-  char_count="$(printf '%s' "$shown" | tr -d '\200-\277' | wc -c)" || true
-  char_count="${char_count##* }"
-  [ "$char_count" -le 63 ] \
-    || { printf 'shown text has %s characters (max 60+mark):\n%s\n' "$char_count" "$shown" >&2; return 1; }
-  # Must be valid UTF-8.
-  printf '%s' "$output" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 \
-    || { printf 'output is not valid UTF-8\n' >&2; return 1; }
-
-  _story "- ${long_mb}"' `tests/nowhere.bats`'
-  _qa
-  [ "$status" -eq 3 ] || { printf 'qa: exit %s, expected 3\n%s\n' "$status" "$output" >&2; return 1; }
-  _says_where "$n" "$first40"
-  printf '%s' "$output" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 \
-    || { printf 'qa output is not valid UTF-8\n' >&2; return 1; }
 }
 
-@test "percent, pipe, printf-format and backslash are shown literally" {
-  _story_with '- `tests/nowhere.bats` | notes 100% %s \\'
-  local n
-  n="$(_line_of 'tests/nowhere.bats')" || return 1
+@test "a tab between command and path names the line" {
+  _story_with "$(printf -- '- `bats\ttests/nowhere.bats`')"
+  _refused_in_line 12 'tests/nowhere.bats' || return 1
+  _gone
+  _story_with "$(printf -- '- `bats\t./tests/gone.bats`')"
+  _qa
+  [ "$status" -eq 3 ]
+  _says_where 12 'tests/gone.bats' gone
+}
 
-  _check
-  [ "$status" -eq 3 ] || { printf 'merged: exit %s, expected 3\n%s\n' "$status" "$output" >&2; return 1; }
-  _says_where "$n" 'tests/nowhere.bats'
-  [[ "$output" == *'| notes 100%'* ]] \
-    || { printf 'missing "| notes 100%%" in:\n%s\n' "$output" >&2; return 1; }
-  [[ "$output" == *'%s'* ]] \
-    || { printf 'missing "%%s" in:\n%s\n' "$output" >&2; return 1; }
-  [[ "$output" == *'\\'* ]] \
-    || { printf 'missing backslash in:\n%s\n' "$output" >&2; return 1; }
+@test "one file in two spellings: the first line is named" {
+  _gone
+  _story '- `tree/tests/gone.bats`' '- `tests/gone.bats`'
+  _qa
+  [ "$status" -eq 3 ]
+  _says_where 11 'tests/gone.bats' gone || return 1
+  _story '- `tests/gone.bats`' '- `tree/tests/gone.bats`'
+  _qa
+  _says_where 11 'tests/gone.bats' gone
+}
+
+@test "a file whose name holds blanks does not stand for its last word" {
+  cp "$TREE/tests/good.bats" "$TREE/tests/a b.bats"
+  git -C "$TREE" add -A; git -C "$TREE" commit -qm blank
+  HEAD_X="$(git -C "$TREE" rev-parse HEAD)"
+  _story '- `tests/a b.bats`' '- `b.bats`'
+  _refused_in_line 12 'b.bats'
+}
+
+@test "a test of the same name in another folder, not in the commit yet, is another file" {
+  mkdir "$TREE/tests/sub"
+  cp "$TREE/tests/good.bats" "$TREE/tests/sub/nowhere.bats"
+  _story '- `tests/sub/nowhere.bats`' '- `tests/nowhere.bats`'
+  _qa
+  [ "$status" -eq 3 ] || { printf 'exit %s\n%s\n' "$status" "$output" >&2; return 1; }
+  _says_where 12 'tests/nowhere.bats'
+}
+
+@test "the line is right in a story with CR LF" {
+  printf '### File List\r\n\r\n- `tests/good.bats`\r\n- `./tests/nowhere.bats`\r\n' | _story_raw
+  _refused_in_line 12 './tests/nowhere.bats'
+}
+
+# --- A listed file that the checkout has lost ---
+
+@test "a run of only the listed tests says restore it too when the checkout has lost the file" {
+  _gone
+  _story_with '- `./tests/gone.bats`'
+  _qa --listed-tests-only
+  [ "$status" -eq 3 ] || { printf 'exit %s\n%s\n' "$status" "$output" >&2; return 1; }
+  _says_where 12 'tests/gone.bats is in the reviewed commit but not on disk' gone
+}
+
+@test "a relative project path: a file that is not on disk stops the run" {
+  _gone
+  _story_with '- `tests/gone.bats`'
+  sed -i.bak 's/^project_path: .*/project_path: ./' "$CONFIG"
+  _here() { ( cd "$TREE" && bash "$RUNNER" --story-key "$KEY" --workdir "$OUT/qa" --config "$CONFIG" --context local \
+    --story-file "$STORY" --require-story-scope ); }
+  run _here
+  [ "$status" -eq 3 ] || { printf 'exit %s\n%s\n' "$status" "$output" >&2; return 1; }
+  _says_where 12 'tests/gone.bats is in the reviewed commit but not on disk' gone || return 1
+  _story_with '- `tests/zz.bats`'
+  run _here
+  [ "$status" -eq 0 ] || { printf 'exit %s\n%s\n' "$status" "$output" >&2; return 1; }
+  _qa_is '.suites[0].pass_count == 1 and .suites[0].fail_count == 1'
+}
+
+@test "a pytest or TypeScript test that is not on disk: restore it, the path is right" {
+  _py_runner
+  export PATH="$TEST_TMP/py/bin:$PATH"
+  [ -z "${BATS_SAVED_PATH:-}" ] || export BATS_SAVED_PATH="$TEST_TMP/py/bin:$BATS_SAVED_PATH"
+  _py_file tests/test_gone.py 'pass test_one'
+  printf 'test("one", () => {});\n' > "$TREE/tests/gone.test.ts"
+  _commit_then_remove tests/test_gone.py
+  rm "$TREE/tests/gone.test.ts"
+  local file
+  for file in tests/test_gone.py tests/gone.test.ts; do
+    _story_with "- \`$file\`"
+    _qa
+    [ "$status" -eq 3 ] || { printf 'exit %s\n%s\n' "$status" "$output" >&2; return 1; }
+    _says_where 12 "$file is in the reviewed commit but not on disk" gone || return 1
+  done
 }
 
 # --- Guards: behaviour that must stay ---
