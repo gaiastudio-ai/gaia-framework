@@ -167,6 +167,7 @@ check-story-layout-sync.bats	1
 check-tests-need-script.bats	4
 checkpoint.bats	2
 ci-config-slice.bats	1
+ci-existing-files-kept.bats	35
 ci-fast-feedback-cap.bats	3
 ci-junit-ingestion.bats	16
 ci-prefix-detection.bats	1
