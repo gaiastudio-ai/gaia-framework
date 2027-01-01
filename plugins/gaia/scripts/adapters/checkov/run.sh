@@ -104,8 +104,12 @@ raw="$(cat "$REPORT_TMP")"
 to_map="$raw"
 [ "$SCANNER_NO_REPORT" = "false" ] || to_map=""
 
-# Map checkov JSON into findings[].
-findings="$(printf '%s' "$to_map" | jq -c '
+# Map checkov JSON into findings[]. file_path is relative to the folder that all
+# checked files share, so it can leave out folders; repo_file_path holds them.
+# In the container the project lies in /workspace.
+scan_root=""
+[ "$RUNTIME_PROFILE" != "container" ] || scan_root="/workspace/"
+findings="$(printf '%s' "$to_map" | jq -c --arg root "$scan_root" '
   def map_sev: if . == "CRITICAL" then "critical"
                elif . == "HIGH" then "high"
                elif . == "MEDIUM" then "medium"
@@ -116,7 +120,9 @@ findings="$(printf '%s' "$to_map" | jq -c '
     {
       id: (.check_id // "unknown"),
       severity: ((.severity // "MEDIUM") | map_sev),
-      message: (.check_id + ": " + (.name // "check failed") + " in " + (.file_path // "unknown")
+      message: (.check_id + ": " + (.name // "check failed") + " in "
+                + ([.repo_file_path, .file_path, "unknown" | select(type == "string" and . != "")] | first
+                   | if $root != "" and startswith($root) then "/" + ltrimstr($root) else . end)
                 + (if (.file_line_range | type) == "array" and (.file_line_range[0] | type) == "number"
                    then ":\(.file_line_range[0])" else "" end)),
       source: "checkov"

@@ -92,7 +92,9 @@ scripts/review-common/security/scanner-evidence.sh \
 - **Exit 0 (complete or turned off):** read the `evidence-manifest.json` and
   each fragment before proceeding. Scanner findings are automatically added
   to the findings register (one entry for each finding of a run, commit
-  and scanner; the same evidence again changes no entry). Only hits on lines the story added or changed
+  and scanner; the same evidence again changes no entry). File names and
+  messages are written as the scanner gives them, so a secret in a file name or
+  in a quoted line of code reaches the register. Only hits on lines the story added or changed
   (against the merge base) are registered; hits on older lines of the same
   files stay in the fragment with `in_diff: false` and do not block the
   story. The scanner evidence is mandatory input for the

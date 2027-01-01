@@ -837,13 +837,16 @@ SH
   # Stub resolve-story-file.sh so story lookup works.
   printf '#!/usr/bin/env bash\necho "%s/story.md"\n' "$STORY_DIR" > "$tree/resolve-story-file.sh"
   chmod +x "$tree/resolve-story-file.sh"
-  printf '#!/usr/bin/env bash\nexit 1\n' > "$rw_dir/register-write.sh"
+  printf '#!/usr/bin/env bash\necho called >> "%s/writer-calls"\nexit 1\n' "$WORK_TMP" > "$rw_dir/register-write.sh"
   chmod +x "$rw_dir/register-write.sh"
+  cp "$PLUGIN_DIR/scripts/resolve-review-report-path.sh" "$tree/"
 
   BUILTIN_ADAPTERS_DIR="$STUB_ADAPTERS" \
   PATH="$WORK_TMP/fakebin:$PATH" \
     run "$sec_dir/scanner-evidence.sh" --story E999-S1 --run-id failreg1 --repo "$REPO_DIR"
 
+  # The run got as far as the writer, and no other step failed before it.
+  [ "$(grep -c called "$WORK_TMP/writer-calls")" -eq 1 ]
   # A register write failure makes the run incomplete (exit 2) because
   # a finding that never reaches the register would be invisible to the
   # verdict resolver.

@@ -59,6 +59,9 @@ _check_lib="$(cd "$(dirname "$0")" && pwd)/../../lib/scanner-report-check.sh"
 # In container mode, files are copied (symlinks dangle inside the container).
 # In native mode, files are symlinked for efficiency.
 SCAN_TMP="$(mktemp -d -t gitleaks-scan-XXXXXX)"
+# gitleaks reports clean paths. TMPDIR can hold a double slash or a link, and
+# then the folder would not be found in them.
+SCAN_TMP="$(cd -- "$SCAN_TMP" && pwd -P)"
 REPORT_TMP="$(mktemp -t gitleaks-report-XXXXXX.json)"
 ERR_TMP="$(mktemp -t gitleaks-err-XXXXXX)"
 _cleanup() { rm -rf "${SCAN_TMP:?}" "${REPORT_TMP:?}" "${ERR_TMP:?}" 2>/dev/null || true; }
@@ -136,15 +139,21 @@ to_map="$raw"
 [ "$SCANNER_NO_REPORT" = "false" ] || to_map=""
 
 # Map gitleaks JSON into findings[]. The message names the file as it was
-# listed, without the scan folder, whose name is new in every scan.
-findings="$(printf '%s' "$to_map" | jq -c '
+# listed, without the scan folder, whose name is new in every scan. Only the
+# folder of this scan is cut off: a project folder can have a name like it, and
+# two files must not get one name.
+# Limit: the secret itself is hidden, but a file name is written as it is, also
+# when it holds a secret.
+scan_root="$SCAN_TMP"
+[ "$RUNTIME_PROFILE" != "container" ] || scan_root="/workspace"
+findings="$(printf '%s' "$to_map" | jq -c --arg root "$scan_root/" '
   if type == "array" then
     [.[] | {
       id: (.RuleID // "unknown"),
       severity: "high",
       message: ((.RuleID // "leak") + " in "
                 + ([.SymlinkFile, .File, "unknown" | select(. != null and . != "")] | first
-                   | sub("^(.*/gitleaks-scan-[^/]+|/workspace)/"; ""))
+                   | ltrimstr($root))
                 + (if (.StartLine | type) == "number" then ":\(.StartLine)" else "" end)
                 + " (redacted)"),
       source: "gitleaks"

@@ -119,15 +119,19 @@ to_map="$raw"
 # Map semgrep JSON into findings[].
 # semgrep --json exits 0 with findings present; the results object is
 # {"results": [...], "errors": [...]}.
-findings="$(printf '%s' "$to_map" | jq -c '
+# In the container the project lies in /workspace. Elsewhere a path that starts
+# so belongs to another folder and stays as it is.
+scan_root=""
+[ "$RUNTIME_PROFILE" != "container" ] || scan_root="/workspace/"
+findings="$(printf '%s' "$to_map" | jq -c --arg root "$scan_root" '
   [(.results // [])[] | {
     id: (.check_id // "unknown"),
     severity: (if (.extra.severity // "WARNING") == "ERROR" then "high"
                elif (.extra.severity // "WARNING") == "WARNING" then "medium"
                else "low" end),
     message: ((.check_id // "finding") + ": " + (.extra.message // "issue detected") +
-              " at " + (.path // "unknown") + ":" + ((.start.line // 0) | tostring)),
-    path: ((.path // "") | sub("^/workspace/"; "")),
+              " at " + ((.path // "unknown") | ltrimstr($root)) + ":" + ((.start.line // 0) | tostring)),
+    path: ((.path // "") | ltrimstr($root)),
     line: (.start.line // null),
     end_line: (.end.line // .start.line // null),
     source: "semgrep"

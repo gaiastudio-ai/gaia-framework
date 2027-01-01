@@ -174,6 +174,8 @@ fi
 # CVE identifier; severity maps from CVSS3.baseSeverity (CRITICAL/HIGH -> "error",
 # MEDIUM -> "warning", LOW/INFO -> "info"). A missing or unreadable report is an
 # error, also after exit 0: it does not show that anything was scanned.
+# fileName has no folder, so two files of one name would look the same. filePath
+# has it, below the scan folder /src; the name follows when it says more.
 report="$ODC_OUTDIR/dependency-check-report.json"
 problem=""
 findings_json=""
@@ -185,7 +187,11 @@ else
       (.dependencies // [])[] as $d
       | ($d.vulnerabilities // [])[]
       | {
-          file: ($d.fileName // ""),
+          file: (($d.fileName // "") as $name
+                 | if ($d.filePath | type) == "string" and $d.filePath != ""
+                   then ($d.filePath | ltrimstr("/src/"))
+                        | if . == $name or endswith("/" + $name) or $name == "" then . else . + " (" + $name + ")" end
+                   else $name end),
           line: 0,
           severity: (
             (.cvssv3.baseSeverity // .severity // "")

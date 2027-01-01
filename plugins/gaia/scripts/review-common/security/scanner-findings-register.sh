@@ -107,22 +107,31 @@ _is_known() {
 
 # What the register needs of a finding, one line of JSON for each. The label is
 # the id, else the rule, else the message. The text names the place, unless it
-# ends with it already, and the package.
+# ends by naming it already, and the package.
+#
+# Older versions gave all findings with one id in one fragment one entry, with
+# the text of the first. old_owner marks that first finding (and its equals):
+# the old entry counts for it and for no other. It is read from the whole list,
+# so it does not change with what is registered or left out by now.
 _FINDINGS_QUERY='
   def text: if type == "string" then . elif . == null then "" else tostring end;
   def line: gsub("[\\x00-\\x1f\\x7f]+"; " ");
-  .findings[]
+  def old_id: .id // "unknown" | text;
+  def said: del(.in_diff);
+  (reduce (.findings[] | select(.in_diff != false)) as $f ({};
+     ($f | old_id) as $k | if has($k) then . else .[$k] = ($f | said) end)) as $first
+  | .findings[]
   | (.message | text) as $msg | (.package | text) as $pkg
   | ((.path // .file) | text) as $file
   | (if $file == "" then "" elif (.line | type) == "number" and .line > 0
      then "\($file):\(.line)" else $file end) as $place
-  | {finding: ., old_id: (.id // "unknown" | text), package: $pkg,
+  | {finding: ., old_id: old_id, old_owner: ($first[old_id] == said), package: $pkg,
      severity: (.severity // "medium" | text), in_diff: (.in_diff != false),
      message: (if .message == null then "scanner finding" else $msg end),
      label: ([(.id | text), (.rule | text), $msg | select(. != "" and . != "unknown")]
              | (first // "unknown") | line | .[0:120])}
   | .text = .message
-      + (if $place == "" or (.message | endswith($place)) then "" else " at " + $place end)
+      + (if $place == "" or .message == $place or (.message | endswith(" at " + $place)) then "" else " at " + $place end)
       + (if $pkg == "" then "" else " [package " + $pkg + "]" end)'
 
 # Build the osv-scanner (package, advisory) pair set for cross-adapter dedup.
@@ -173,6 +182,7 @@ while [ "$i" -lt "$adapter_count" ]; do
   while IFS= read -r finding; do
     [ -n "$finding" ] || continue
     f_id="$(printf '%s\n' "$finding" | jq -r '.old_id')"
+    f_old_owner="$(printf '%s\n' "$finding" | jq -r '.old_owner')"
     f_pkg="$(printf '%s\n' "$finding" | jq -r '.package')"
     f_sev="$(printf '%s\n' "$finding" | jq -r '.severity')"
     f_msg="$(printf '%s\n' "$finding" | jq -r '.message')"
@@ -200,9 +210,9 @@ while [ "$i" -lt "$adapter_count" ]; do
     [ "${#f_hash}" -eq 64 ] || die "no sha256 of a finding (shasum or sha256sum is needed)"
     dedup="scanner:${run_id}:${head_sha:-$frag_sha}:${adapter_name}:${f_label}:${f_hash}"
 
-    # Older versions gave all findings of one rule in one fragment one entry.
-    # It counts for the finding whose text it holds.
-    if _is_known "$dedup" || _is_known "scanner:${run_id}:${frag_sha}:${f_id}" "$f_msg"; then
+    # The entry of an older version counts for its own finding only.
+    if _is_known "$dedup" || { [ "$f_old_owner" = "true" ] \
+         && _is_known "scanner:${run_id}:${frag_sha}:${f_id}" "$f_msg"; }; then
       present=$((present + 1))
       continue
     fi
