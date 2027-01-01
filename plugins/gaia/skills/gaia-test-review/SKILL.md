@@ -170,12 +170,18 @@ Phase 3A is the **evidence layer**. Output: `analysis-results.json` written to `
 **Severity mode.** Findings emit at `info` (Suggestion) by default — they surface in `analysis-results.json` but DO NOT escalate Phase 3A verdicts. Strict mode upgrades severity to `warning` (factored into the LLM Phase 3B judgment but still non-blocking). Strict-mode resolution precedence (highest first): CLI `--strict` flag → `GAIA_TEST_TAGGING_STRICT=1` env override → `test_tagging.strict: true` in `.gaia/config/project-config.yaml` → default false. `phase3a-test-review.sh` propagates `GAIA_TEST_TAGGING_STRICT` to `tag-conformance-detector.sh` so a single env toggle flips the project-wide tagging regime.
 
 ```bash
+_review_dir="${PROJECT_ROOT:-.}/.gaia/state/review/test-review/{story_key}"
+mkdir -p "$_review_dir"
+# A regular file: every scanner reads the list, so a pipe does not work here.
+printf '%s\n' "${file_list[@]}" > "$_review_dir/file-list.txt"
 ${CLAUDE_PLUGIN_ROOT}/scripts/review-common/phase3a-test-review.sh \
   --story-key "{story_key}" \
   --stack "<canonical-stack>" \
   --max-lines 500 \
-  --file-list <(printf '%s\n' "${file_list[@]}")
+  --file-list "$_review_dir/file-list.txt" > "$_review_dir/analysis-results.json"
 ```
+
+**A scanner that did not do its work.** The driver exits 0 and prints the whole document also when a scanner failed; only a caller error gives exit 1 and no document. An `errored` check is taken over whatever the exit code of its scanner is. No output, output that is not one valid check, and a `passed` or `failed` check with an exit code other than 0 become an `errored` check with the scanner's name. `flakiness-analyzer.sh` is `errored` (exit 2) when one of its rules could not run or a test file could not be read to its end; its `error_reason` names it, and the findings of the other rules stay in the check. A listed file that does not exist (the change deletes it), and a link in a folder that leads out of it or to nothing, are named by a finding `not-scanned` (warning, not blocking), so the check is not `passed`. The verdict resolver answers BLOCKED for such a document: report the `error_reason`, and never read the check as clean or leave it out.
 
 The four scanners cover the analyzers below (1–3 plus the new tag-conformance scanner that complements smell/flakiness/fixture coverage):
 
@@ -309,7 +315,7 @@ ${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh add \
 ${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh record-run \
   --story {story_key} --run-id {run_id} --gate test-review --outcome completed
 ${CLAUDE_PLUGIN_ROOT}/scripts/verdict-resolver.sh \
-  --register {register_path} --gate test-review \
+  --register "{register_path}" --gate test-review \
   --analysis-results .gaia/state/review/test-review/{story_key}/analysis-results.json
 ```
 
