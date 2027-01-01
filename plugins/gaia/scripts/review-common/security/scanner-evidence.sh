@@ -25,7 +25,8 @@
 #             lockfiles_not_supported are those that another file stands in
 #             for. "off" means that
 #             the first try failed and the report comes from a second one
-#             without call analysis.
+#             without call analysis. With osv-scanner 2.x there is also
+#             filter_files: the filter files of the project that were read.
 #             error also stands beside adapters when the run stopped before
 #             any scanner was started: no diff base, or a listed file that
 #             does not exist.

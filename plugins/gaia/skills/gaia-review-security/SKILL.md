@@ -158,6 +158,16 @@ with the commit under review. The states are `scanned`, `scanned without call an
   project (`osv-scanner.toml`) took findings out. They are not in the evidence.
   Say so in the report, and check the file and its reasons when the story
   changed it.
+- When the detail says `filter file in use: <file>`, osv-scanner 2.x read a
+  filter file of the project. With `PackageOverrides` it can leave out whole
+  packages or their findings and gives no number. Read the file and say in the
+  report what it leaves out.
+- osv-scanner 1.7.4 and 2.x both work; another major version stops the run and
+  is named. With both, packages are looked up at osv.dev only. Packages
+  that a `pom.xml` brings in through its dependencies are not looked up: 2.x
+  could do it, but would send the names to deps.dev, so the review turns it off.
+  Versions 1.8 and 1.9 do it and ask deps.dev; the review does not change that.
+  2.x does not report findings in the Go version that a `go.mod` names.
 
 ### Step 2 — OWASP Top 10 Scan
 

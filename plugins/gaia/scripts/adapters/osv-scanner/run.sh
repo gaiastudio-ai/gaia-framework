@@ -15,14 +15,17 @@
 # also one of a kind that osv-scanner does not read. The table below says which
 # files are lock files; a file with any other name is not noticed.
 #
-# Only the JSON report shows what was scanned: --experimental-all-packages names
+# Works with osv-scanner 1.7.4 and 2.x; the version decides the options.
+#
+# Only the JSON report shows what was scanned: the option for all packages names
 # every package with its file. The error output also carries text of the scanned
 # project, so it decides nothing. A file without packages is not in the report;
 # it is scanned once alone, and only exit 128 ("no packages") counts.
 #
 # Exit codes:
 #   0   — scan completed (findings may be present), or not_applicable
-#   1   — scanner errored, left no valid report, or left out a lock file
+#   1   — scanner errored, left no valid report, left out a lock file, or has a
+#         major version that is not known here
 #         (not "findings found" — that is exit 0)
 #   127 — osv-scanner not found on PATH
 
@@ -264,9 +267,10 @@ _root=""
 [ "$RUNTIME_PROFILE" != "container" ] || _root="/workspace/"
 _limit=()
 
-# _osv <arguments>: one run of osv-scanner, on this computer or in the container.
+# _osv <arguments>: one scan of osv-scanner, on this computer or in the
+# container. With --version alone it only asks for the version.
 _osv() {
-  set -- scan --format json --experimental-all-packages "$@"
+  [ "$*" = --version ] || set -- scan --format json "${_options[@]}" "$@"
   if [ "$RUNTIME_PROFILE" = "container" ]; then
     ${_limit[@]+"${_limit[@]}"} docker run --rm --network=none \
       -v "${_cwd}:/workspace:ro" \
@@ -278,6 +282,28 @@ _osv() {
     return 127
   fi
 }
+
+# 2.x has another name for the option and looks up the packages that a pom.xml
+# or a requirements.txt brings in. For that it sends names to a second service,
+# deps.dev; --no-resolve keeps it from that, and the lookup is the one of 1.7.4.
+# Without a readable version the option of 1.x is used: 2.x refuses it, so that
+# this is never taken for a scan.
+_options=(--experimental-all-packages)
+_version="$(_osv --version 2>/dev/null < /dev/null \
+  | sed -n 's/^osv-scanner version: v\{0,1\}\([0-9][0-9A-Za-z.+-]*\).*$/\1/p')" || true
+_version="${_version%%"$_nl"*}"
+_major="${_version%%.*}"
+case "$_major" in
+  ''|1) ;;
+  2) _options=(--all-packages --no-resolve) ;;
+  *)
+    _detail="osv-scanner $_version is not known here: only 1.x and 2.x are. Nothing was scanned. Install a 2.x version"
+    echo "run.sh: $_detail" >&2
+    scanner_record 1 "$_detail"
+    fragment="$(jq -nc --arg d "$_detail" '{name: "osv-scanner", status: "errored", findings: [], error_detail: $d}')"
+    if [ -n "$OUTPUT" ]; then printf '%s\n' "$fragment" > "$OUTPUT"; else printf '%s\n' "$fragment"; fi
+    exit 1 ;;
+esac
 
 # _scan [<extra flag>]: scan all folders. Sets rc; report and error output in
 # SCAN_TMP, apart from each other.
@@ -307,8 +333,10 @@ _relative() {
 }
 
 # _scan_single: scan each file of the list "missing" alone. Those with exit 128
-# hold no package; their names go to the list "empty". All these scans share the
-# time limit of the adapter, less a part for writing the result.
+# hold no package; their names go to the list "empty". So does a go.mod with exit
+# 0 and an empty report: 2.x reads the Go version in it and leaves that out. All
+# these scans share the time limit of the adapter, less a part for writing the
+# result.
 _scan_single() {
   local line path left before bin="" one_rc
   bin="$(command -v timeout || command -v gtimeout)" || bin=""
@@ -320,12 +348,17 @@ _scan_single() {
     [ -z "$bin" ] || _limit=("$bin" "$left")
     one_rc=0
     before="$SECONDS"
-    _osv --lockfile "${line%% *}:$_root$path" > /dev/null 2>&1 < /dev/null || one_rc=$?
+    _osv --lockfile "${line%% *}:$_root$path" > "$SCAN_TMP/single" 2>/dev/null < /dev/null || one_rc=$?
     # Without a timeout command the clock tells it.
     [ "$SECONDS" -le "$((left + before))" ] || one_rc=124
     case "$one_rc" in
       128) printf '%s\n' "$path" >> "$SCAN_TMP/empty" ;;
       124) _out_of_time=true ;;
+      0)
+        if [ "$_major" = 2 ] && [ "${line%% *}" = go.mod ] \
+          && jq -e '.results == []' "$SCAN_TMP/single" > /dev/null 2>&1; then
+          printf '%s\n' "$path" >> "$SCAN_TMP/empty"
+        fi ;;
     esac
   done < "$_formats"
 }
@@ -350,6 +383,12 @@ if ! scanner_judge osv-scanner "$rc" "$SCAN_TMP/report" && [ "$SCANNER_NO_REPORT
   scanner_judge osv-scanner "$rc" "$SCAN_TMP/report" || true
 fi
 problem="$SCANNER_PROBLEM"
+# 2.x keeps the findings it has when the lookup breaks off, and then ends with
+# exit 1 as after a full one. Only the error output tells it. Text of the
+# project that looks like this line can stop a review, but never pass one.
+if [ -z "$problem" ] && [ "$_major" = 2 ] && grep -q '^Error running vulnmatch/' "$SCAN_TMP/err"; then
+  problem="exit $rc, the lookup of the packages broke off"
+fi
 
 # Which lock files were scanned (see the top). A path with a line break would
 # read as two, so it does not count.
@@ -443,6 +482,7 @@ fi
 scanner_jq -nc --arg ca "$call_analysis" --argjson frc "$first_rc" --arg fd "$first_detail" \
   --rawfile exp "$_expected" --rawfile got "$SCAN_TMP/scanned" --rawfile un "$_unread" \
   --rawfile rem "$SCAN_TMP/remedy" --rawfile empty "$SCAN_TMP/empty" \
+  --arg major "$_major" \
   --argjson fn "${filtered:-0}" --arg ff "$(scanner_error_tail "$SCAN_TMP/filters")" '
   def lines: split("\n") | map(select(length > 0));
   {call_analysis: $ca,
@@ -452,7 +492,9 @@ scanner_jq -nc --arg ca "$call_analysis" --argjson frc "$first_rc" --arg fd "$fi
    lockfiles_without_packages: ($empty | lines),
    lockfiles_not_supported: ($un | lines),
    filtered: (if $fn == 0 then null else {count: $fn, by: $ff} end),
-   remedies: ($rem | lines)}' > "$SCAN_TMP/scan.json"
+   remedies: ($rem | lines)}
+  # 2.x can leave out whole packages by a filter file and gives no number.
+  + (if $major == "2" and $ff != "" then {filter_files: $ff} else {} end)' > "$SCAN_TMP/scan.json"
 scanner_record "$rc" "$detail" "$SCAN_TMP/scan.json"
 
 fragment="$(scanner_jq -nc \

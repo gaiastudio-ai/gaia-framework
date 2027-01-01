@@ -209,6 +209,9 @@ scanner_scan_notes() {
       (if .filtered != null then
          "\(.filtered.count) finding\(if .filtered.count == 1 then "" else "s" end) filtered by \(.filtered.by)"
        else empty end),
+      (if .filter_files != null then
+         "filter file in use: \(.filter_files) (osv-scanner 2 can leave out packages and findings by it without a number)"
+       else empty end),
       (if ((.lockfiles_not_supported // []) | length) > 0 then
          "files the scanner does not read: " + (.lockfiles_not_supported | join(", "))
        else empty end)
