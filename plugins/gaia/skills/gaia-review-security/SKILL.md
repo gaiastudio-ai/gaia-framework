@@ -228,8 +228,10 @@ feeds the Step 5 verdict resolver. Each scanner is a pure evidence collector
 follows the canonical `analysis-results.json` schema.
 
 Run this block from the project root, as it is written. `{target}` stands for
-the quoted paths captured in Step 1, `{story_key}` for the story key (leave it
-empty when the review has no story), `{model}` for the model of this review.
+the paths captured in Step 1, each in single quotes, `{story_key}` for the story
+key (leave it empty when the review has no story), `{model}` for the model of
+this review. Never use double quotes for a path: the shell would run a command
+that stands in a file name. A single quote in a name is written as `'\''`.
 When the paths come from a diff, leave deleted files out
 (`git diff --name-only --diff-filter=d ...`): a path that does not exist makes
 the check `errored`.
@@ -265,8 +267,9 @@ privacy_check() {
   privacy_check retention-policy-check
 } | jq -s --arg key "$_story_key" --arg model "{model}" '{schema_version: "1.0", story_key: $key,
   skill: "gaia-review-security", model: $model, model_temperature: 0, checks: .}' \
-  > "$_review_dir/analysis-results.json"
-echo "analysis document: $_review_dir/analysis-results.json"
+  > "$_review_dir/analysis-results.json" \
+  && echo "analysis document: $_review_dir/analysis-results.json" \
+  || { echo "the analysis document could not be written: $_review_dir/analysis-results.json" >&2; exit 1; }
 ```
 
 Each script emits a single `checks[]` fragment to stdout, and the block puts the
@@ -274,7 +277,8 @@ three fragments into the `checks` array of one `analysis-results.json`, under
 categories `privacy-pii`, `privacy-data-handling`, and `privacy-retention`. The
 last line names the document. Step 6c gives it to the verdict resolver, with and
 without a story key. Never repair, replace or leave out an `errored` check by
-hand.
+hand. When the block names no document and ends with exit 1, stop the review and
+say so: a document that lies there is the one of an earlier review.
 
 #### `pii-detector.sh` (privacy-pii)
 
@@ -283,10 +287,18 @@ Detects hardcoded PII patterns: `email`, `ssn`, `credit-card` (Luhn-plausible),
 non-test source files, **Medium** for files matching test markers (`*.test.*`,
 `*.spec.*`, `*_test.*`, `__tests__/...`).
 
-The check is `errored` and the exit code is 2 when a rule could not run or a
-path does not exist or cannot be read. The `error_reason` names the rule or the
+The check is `errored` and the exit code is 2 when a rule could not run, or when
+a path does not exist or could not be read to its end, also when a file is
+removed or changed during the scan. The `error_reason` names the rule or the
 path, and the findings of everything else are still in the check. The verdict is
 then BLOCKED, never a clean result.
+
+A folder is read with all its source files, also when it is given as a link. What
+is not read in it on purpose is named by a finding `not-scanned` (medium, not
+blocking), and the status is then `failed`, not `passed`: a link that leads out
+of the folder or to nothing, and a pipe or a device with the name of a source
+file. Name these findings in the report. To have the content read, give the
+folder the link leads to as a path of its own.
 
 #### `data-handling-lint.sh` (privacy-data-handling)
 

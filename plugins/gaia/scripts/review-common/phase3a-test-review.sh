@@ -87,9 +87,11 @@ done
 
 [ -n "$STORY_KEY" ] || die "--story-key is required"
 [ -n "$STACK" ] || die "--stack is required"
-case "$STORY_KEY" in
-  E[0-9]*-S[0-9]*) ;;
-  *) die "--story-key must match E<N>-S<N> (got: $STORY_KEY)" ;;
+# Both stand in the frame of the document. A wrong one would break it for every
+# check, and the schema test below would then blame the checks.
+[[ "$STORY_KEY" =~ ^E[0-9]+-S[0-9]+$ ]] || die "--story-key must match E<N>-S<N> (got: $STORY_KEY)"
+case "$MODEL" in
+  ''|*[\"\\[:cntrl:]]*) die "--model must be a plain name (got: $MODEL)" ;;
 esac
 
 if [ -z "$FILE_LIST" ] && [ "${#PATHS[@]}" -eq 0 ]; then
@@ -163,15 +165,18 @@ esac
 # thresholds key absent nothing is added, so existing projects see no change.
 MUT_CHECK="$SCRIPT_DIR/mutation-evidence-check.sh"
 MUT_OUT=""
+_tr_mut_due=""
 if [ -x "$MUT_CHECK" ]; then
   # shellcheck source=../lib/mutation-config.sh
   . "$SCRIPT_DIR/../lib/mutation-config.sh"
   _tr_config="$(mutation_config_path)"
   if ! _tr_mut_thresholds="$(mutation_read_thresholds "$_tr_config" 2>&1)"; then
     printf '%s: %s\n' "$SCRIPT_NAME" "$_tr_mut_thresholds" >&2
+    _tr_mut_due=1
     MUT_OUT="$("$MUT_CHECK" --story-key "$STORY_KEY" --config-error "$_tr_mut_thresholds")" \
       || MUT_OUT="$(errored_check mutation-score "mutation-evidence-check.sh failed")"
   elif [ -n "$_tr_mut_thresholds" ]; then
+    _tr_mut_due=1
     _tr_code_tree="${PROJECT_PATH:-$(pwd)}"
     _tr_mut_commit="$(git -C "$_tr_code_tree" rev-parse HEAD 2>/dev/null || echo unknown)"
     _tr_story_file="$("$SCRIPT_DIR/../resolve-story-file.sh" "$STORY_KEY" 2>/dev/null || true)"
@@ -186,6 +191,10 @@ if [ -x "$MUT_CHECK" ]; then
       --priority "$_tr_mut_priority" \
       --thresholds "$_tr_mut_thresholds" \
       --zero-kill)" || MUT_OUT="$(errored_check mutation-score "mutation-evidence-check.sh failed")"
+  fi
+  # A check that is due and prints nothing is not one that is not set up.
+  if [ -n "$_tr_mut_due" ] && [ -z "$MUT_OUT" ]; then
+    MUT_OUT="$(errored_check mutation-score "mutation-evidence-check.sh printed nothing")"
   fi
 fi
 

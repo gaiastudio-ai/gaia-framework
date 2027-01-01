@@ -238,3 +238,88 @@ setup_write() {
   assert_json_check_status "$output" errored
   [[ "$(reason "$output")" == *"s.test.ts"* ]]
 }
+
+# --- what is to be read is read to its end, or named ---
+
+@test "paths: a listed file that the change deletes is named and blocks nothing" {
+  setup_write
+  printf 'gone.test.ts\ns.test.ts' > list
+  scan --file-list list
+  [ "$status" -eq 0 ]
+  assert_json_check_status "$output" failed
+  [ "$(printf '%s\n' "$output" | jq -r '.findings[] | .file + " " + .rule + " " + .severity + " " + (.blocking | tostring)')" \
+    = $'gone.test.ts not-scanned warning false\ns.test.ts shared-state-mutation warning false' ]
+}
+
+@test "during the scan: a test file that goes away is an errored check" {
+  setup_write
+  printf 'const x = 1;\n' > z.test.ts
+  local real; real="$(command -v awk)"
+  install_awk "rm -f z.test.ts
+exec '$real' \"\$@\""
+  scan s.test.ts z.test.ts
+  [ "$status" -eq 2 ]
+  assert_json_check_status "$output" errored
+  [[ "$(reason "$output")" == *"z.test.ts"* ]]
+  [ "$(rules "$output")" = shared-state-mutation ]
+}
+
+@test "paths: a linked folder and a folder in a file list are read" {
+  mkdir -p real
+  setup_write
+  mv s.test.ts real/
+  ln -s real link
+  scan link
+  [ "$(rules "$output")" = shared-state-mutation ]
+  printf 'real\n' > list
+  scan --file-list list
+  [ "$(rules "$output")" = shared-state-mutation ]
+}
+
+@test "paths: a link that leads out of the folder is named" {
+  mkdir -p src other
+  ln -s ../other src/out
+  scan src
+  [ "$status" -eq 0 ]
+  assert_json_check_status "$output" failed
+  [ "$(rules "$output")" = not-scanned ]
+}
+
+@test "paths: a folder name that looks like an option of find is a name" {
+  setup_write
+  mkdir -p ./-daystart
+  printf '%s\n' -daystart > list
+  scan --file-list list
+  [ "$status" -eq 0 ]
+  assert_json_check_status "$output" passed
+}
+
+@test "paths: a call without any path is refused" {
+  run "$SCRIPT"
+  [ "$status" -eq 1 ]
+}
+
+@test "awk: a reset counts in every form of a teardown line" {
+  use_mawk
+  local line
+  for line in '  one = 0;' $'\tone=0' '  two = one = 0;' '  if (x) one  = 0;' '  other = 1; one = 2'; do
+    printf '%s\n' 'beforeEach(() => {' '  one = 1;' '})' 'afterEach(() => {' "$line" '})' > s.test.ts
+    scan s.test.ts
+    assert_json_check_status "$output" passed
+  done
+  for line in '  x.one = 0;' '  someone = 0;' '  one();' '  ones = 1' '  delete one' '  ones = one'; do
+    printf '%s\n' 'beforeEach(() => {' '  one = 1;' '})' 'afterEach(() => {' "$line" '})' > s.test.ts
+    scan s.test.ts
+    [ "$(rules "$output")" = shared-state-mutation ]
+  done
+}
+
+@test "awk: a time API counts only inside the brackets of expect" {
+  use_mawk
+  printf '%s\n' 'expect(Date.now() - a)' 'f(1) expect (b, performance.now' > s.test.ts
+  scan s.test.ts
+  [ "$(printf '%s\n' "$output" | jq -c '[.findings[] | select(.message | test("directly")) | .line]')" = '[1,2]' ]
+  printf '%s\n' 'expect(a) Date.now()' 'performance.now(); expect(b)' > s.test.ts
+  scan s.test.ts
+  [ "$(printf '%s\n' "$output" | jq -c '[.findings[] | select(.message | test("directly")) | .line]')" = '[]' ]
+}

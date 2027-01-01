@@ -15,11 +15,13 @@
 #   - iban            : IBAN (regime-loaded — only active when GDPR declared)
 #   - regime-not-used : a declared compliance regime whose patterns this check
 #                       did not use
+#   - not-scanned     : something in a folder that is not read on purpose: a
+#                       link that leads out of the folder or to nothing, a pipe
 #
 # Severity policy:
 #   - Critical : PII pattern in non-test source file
 #   - Medium   : PII pattern in a test file (path matches /__tests__/, .test.,
-#                .spec., ...), and regime-not-used
+#                .spec., ...), regime-not-used and not-scanned
 #
 # Regime-aware loading:
 #   The script reads `GAIA_COMPLIANCE_REGIMES` (comma-separated regime keys),
@@ -44,8 +46,9 @@
 # Exit codes:
 #   0  the scan is complete (also with findings)
 #   1  caller error (unknown flag, no path given)
-#   2  the check is errored: a rule could not run or a path could not be read.
-#      The error_reason names it; the findings of everything else are kept.
+#   2  the check is errored: a rule could not run, or a path could not be read
+#      to its end, also when that happens during the scan. The error_reason
+#      names it; the findings of everything else are kept.
 #
 # POSIX discipline: bash + set -euo pipefail + LC_ALL=C; macOS bash 3.2 + BSD
 # awk compatible (no associative arrays, no 3-arg match); no jq dependency.
@@ -109,66 +112,34 @@ PLUGIN_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 
 # shellcheck source=../../lib/detector-steps.sh
 . "$PLUGIN_ROOT/scripts/lib/detector-steps.sh"
-detector_begin pii-detector privacy-pii
+detector_begin pii-detector privacy-pii medium
 
 # ---------- discover input files ----------
 
-FOUND="$DETECTOR_DIR/found"
-INPUT_FILES="$DETECTOR_DIR/files"
-: > "$FOUND"
-: > "$INPUT_FILES"
+# shellcheck disable=SC2034  # read by the shared frame
+DETECTOR_NAMES=('*.ts' '*.tsx' '*.js' '*.jsx' '*.py' '*.go' '*.java' '*.kt'
+  '*.rb' '*.rs' '*.php' '*.cs' '*.scala' '*.swift' '*.m' '*.mm')
 
-# A path that is not there or cannot be read is named, never passed over.
-add_path() {
-  local path="$1" said
-  if [ -d "$path" ]; then
-    find "$path" -type f \( \
-      -name '*.ts' -o -name '*.tsx' -o -name '*.js' -o -name '*.jsx' \
-      -o -name '*.py' -o -name '*.go' -o -name '*.java' -o -name '*.kt' \
-      -o -name '*.rb' -o -name '*.rs' -o -name '*.php' -o -name '*.cs' \
-      -o -name '*.scala' -o -name '*.swift' -o -name '*.m' -o -name '*.mm' \
-    \) >> "$FOUND" 2> "$DETECTOR_DIR/find-errors" || {
-      said="$(cat "$DETECTOR_DIR/find-errors")"
-      detector_error "folder $path could not be read completely: ${said//$'\n'/, }"
-    }
-  elif [ -f "$path" ]; then
-    printf '%s\n' "$path" >> "$FOUND"
-  elif [ -e "$path" ]; then
-    detector_error "path $path is neither a file nor a folder"
-  else
-    detector_error "path $path does not exist"
-  fi
-}
-
-if [ -n "$FILE_LIST" ]; then
-  while IFS= read -r line || [ -n "$line" ]; do
-    [ -z "$line" ] || add_path "$line"
-  done < "$FILE_LIST"
-fi
+[ -z "$FILE_LIST" ] || detector_add_list "$FILE_LIST"
 for p in ${PATHS[@]+"${PATHS[@]}"}; do
-  add_path "$p"
+  detector_add_path "$p"
 done
-
-while IFS= read -r f; do
-  grep -Fxq -- "$f" "$INPUT_FILES" && continue
-  # Known from here on, so that it is named once.
-  printf '%s\n' "$f" >> "$INPUT_FILES"
-  [ -r "$f" ] || detector_error "file $f cannot be read"
-done < "$FOUND"
 
 # ---------- rules ----------
 # Each rule reads the file on stdin and prints the number of each line it finds,
 # with a message of its own where the rule has more than one.
 
 rule_email() {
-  awk '# rule email
-    /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z][A-Za-z]/ { print NR }
+  # One character before the @ is enough; a + there would make an awk try every
+  # start of a long word up to its end.
+  detector_awk '# rule email
+    /[A-Za-z0-9._%+-]@[A-Za-z0-9.-]+\.[A-Za-z][A-Za-z]/ { print NR }
   '
 }
 
 rule_ssn() {
   # Strict ###-##-####
-  awk '# rule ssn
+  detector_awk '# rule ssn
     /(^|[^0-9-])[0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][0-9][0-9]([^0-9-]|$)/ { print NR }
   '
 }
@@ -176,7 +147,10 @@ rule_ssn() {
 rule_credit_card() {
   # A run of digits is taken as a whole: 13 to 19 of them with a right Luhn
   # check digit. From the right every second digit is doubled, minus 9 above 9.
-  awk '# rule credit-card
+  # A long line is taken in pieces, so that the time grows with its length and
+  # not with the square of it. A run at the end of a piece goes to the next one;
+  # from 20 digits on it is no card number, however many follow.
+  detector_awk '# rule credit-card
     function luhn(digits,    n, i, d, sum) {
       n = length(digits)
       sum = 0
@@ -187,12 +161,28 @@ rule_credit_card() {
       }
       return sum % 10 == 0
     }
-    {
-      rest = $0
+    function cards(rest,    digits) {
       while (match(rest, /[0-9]+/)) {
         digits = substr(rest, RSTART, RLENGTH)
         rest = substr(rest, RSTART + RLENGTH)
         if (length(digits) >= 13 && length(digits) <= 19 && luhn(digits)) print NR
+      }
+    }
+    $0 !~ /[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]/ { next }
+    {
+      size = length($0)
+      held = ""
+      for (at = 1; at <= size; at += 2000) {
+        part = held substr($0, at, 2000)
+        held = ""
+        if (at + 2000 <= size) {
+          end = length(part)
+          n = 0
+          while (n < 20 && n < end && substr(part, end - n, 1) ~ /[0-9]/) n++
+          held = substr(part, end - n + 1)
+          if (n < 20) part = substr(part, 1, end - n)
+        }
+        if (part ~ /[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]/) cards(part)
       }
     }
   '
@@ -200,7 +190,7 @@ rule_credit_card() {
 
 rule_phone() {
   # E.164 + North American (10-11 digits with separators)
-  awk '# rule phone
+  detector_awk '# rule phone
     /\+[1-9][0-9][0-9][0-9][0-9][0-9][0-9]/ {
       print NR "\thardcoded phone-number (E.164) pattern"
       next
@@ -214,104 +204,62 @@ rule_phone() {
 rule_ip_address() {
   # IPv4: four groups of 1 to 3 digits in a row. IPv6: five or more groups of 1
   # to 4 hex digits in a row; a longer group can only begin or end such a row.
-  # Exactly six groups of two are a MAC address.
-  awk '# rule ip-address
-    function ipv4(rest,    run, group, n, i, size, row) {
-      while (match(rest, /[0-9.]+/)) {
-        run = substr(rest, RSTART, RLENGTH)
-        rest = substr(rest, RSTART + RLENGTH)
-        n = split(run, group, ".")
-        row = 0
-        for (i = 1; i <= n; i++) {
-          size = length(group[i])
-          row = (size >= 1 && size <= 3) ? row + 1 : 0
-          if (row == 4) return 1
-        }
-      }
-      return 0
-    }
-    function address(row, pairs) { return row >= 5 && !(row == 6 && pairs == 6) }
-    function ipv6(rest,    run, group, n, i, size, row, pairs) {
-      while (match(rest, /[0-9a-fA-F:]+/)) {
-        run = substr(rest, RSTART, RLENGTH)
-        rest = substr(rest, RSTART + RLENGTH)
-        n = split(run, group, ":")
-        row = 0
-        pairs = 0
-        for (i = 1; i <= n; i++) {
-          size = length(group[i])
-          if (size >= 1) row++
-          if (size == 2) pairs++
-          if (size >= 1 && size <= 4) continue
-          if (address(row, pairs)) return 1
-          row = size > 4 ? 1 : 0
-          pairs = 0
-        }
-        if (address(row, pairs)) return 1
-      }
-      return 0
-    }
-    ipv4($0) { print NR "\thardcoded IPv4 literal" }
-    ipv6($0) { print NR "\thardcoded IPv6 literal" }
+  # Six or more groups that all have two digits are no IPv6 address but a MAC
+  # address, an EUI-64 or a fingerprint. Each pattern says it in one piece, so
+  # that the time grows with the length of a line and not with the square of it.
+  local d='[0-9][0-9]?[0-9]?' h='[0-9a-fA-F]' no='[^0-9a-fA-F]' none='[^0-9a-fA-F:]' g odd row mixed five
+  g="$h$h?$h?$h?"
+  # A group that has not two digits.
+  odd="($h|$h$h$h$h?)"
+  row="$h:$g:$g:$g:$h"
+  # Five groups in a row, one of them odd: the first, one in the middle, the last.
+  mixed="(^|$no)$row|$h$h$row|$h:$odd:$g:$g:$h|$h:$g:$odd:$g:$h|$h:$g:$g:$odd:$h|$row($no|$)|$row$h$h"
+  # Five pairs and no sixth group beside them.
+  five="(^|$none|(^|$no):)$h$h:$h$h:$h$h:$h$h:$h$h($|$none|:($|$no))"
+  detector_awk '# rule ip-address
+    /(^|[^0-9])'"$d\\.$d\\.$d\\.$d"'([^0-9]|$)/ { print NR "\thardcoded IPv4 literal" }
+    /'"$row"'/ && /'"$mixed|$five"'/ { print NR "\thardcoded IPv6 literal" }
   '
 }
 
 # The pattern is data of a regime file.
 rule_regime() {
-  awk -v re="$1" '$0 ~ re { print NR }'
+  detector_awk '$0 ~ re { print NR }' -v re="$1"
 }
 
-# A rule that does not find its sample is left out: its step stays unproved.
-RULES=""
-prove_base_rule() {
-  if detector_prove_rule "rule $1" "$2"; then
-    RULES="$RULES $1"
-  fi
-}
-
-prove_base_rule email rule_email <<'SAMPLE'
+detector_add_rule "rule email" email "hardcoded email-address pattern" rule_email <<'SAMPLE'
 +to = "alice@mail.example.com"
 -to = "alice@example"
 SAMPLE
-prove_base_rule ssn rule_ssn <<'SAMPLE'
+detector_add_rule "rule ssn" ssn "hardcoded SSN pattern" rule_ssn <<'SAMPLE'
 +123-45-6789
 +id = "123-45-6789";
 -id = "1123-45-6789";
 -id = "123-45-67890";
 SAMPLE
-prove_base_rule credit-card rule_credit_card <<'SAMPLE'
+detector_add_rule "rule credit-card" credit-card "hardcoded credit-card pattern (Luhn-valid)" rule_credit_card <<'SAMPLE'
 +card = "4111111111111111";
 -card = "4111111111111112";
 +4222222222222
 -41111111111111110000
 2a 378282246310005 b 4111111111111111
 SAMPLE
-prove_base_rule phone rule_phone <<'SAMPLE'
+detector_add_rule "rule phone" phone "" rule_phone <<'SAMPLE'
 +call "+14155551234"
 -call "+14155"
 +(415) 555-1234
 -415-555-12
 SAMPLE
-prove_base_rule ip-address rule_ip_address <<'SAMPLE'
+detector_add_rule "rule ip-address" ip-address "" rule_ip_address <<'SAMPLE'
 +host = "192.168.1.42";
 -version = "1.2.3";
 +2001:0db8:85a3:0000:0000:8a2e:0370:7334
 -aa:bb:cc:dd:ee:ff
 -12:30:45
++10:20:30:40:50
 SAMPLE
 
-base_message() {
-  case "$1" in
-    email) printf 'hardcoded email-address pattern' ;;
-    ssn) printf 'hardcoded SSN pattern' ;;
-    credit-card) printf 'hardcoded credit-card pattern (Luhn-valid)' ;;
-  esac
-}
-
 # ---------- compliance regimes ----------
-
-REGIME_RULES=()
-REGIME_REGEX=()
 
 # Prints `rule<TAB>regex<TAB>example` for each entry of privacy.patterns, then
 # END. We do not parse generic JSON: the regime files have one key on each line
@@ -404,6 +352,7 @@ load_regime() {
   fi
   [ -n "$LOADER_PROVED" ] || prove_loader
   [ "$LOADER_PROVED" = yes ] || return 0
+  detector_due
   detector_run "regime patterns of $regime" "$file" regime_patterns || return 0
   cp "$DETECTOR_ROWS" "$DETECTOR_DIR/patterns"
   while IFS=$'\t' read -r rule regex example; do
@@ -413,39 +362,55 @@ load_regime() {
       *)
         if [ "$where" != variable ]; then
           unused=1
-        elif detector_prove_rule "rule $rule of regime $regime" rule_regime "$regex" <<< "+$example"$'\n-'; then
-          REGIME_RULES+=("$rule")
-          REGIME_REGEX+=("$regex")
+        else
+          detector_add_rule "rule $rule of regime $regime" "$rule" "hardcoded $rule pattern (regime)" \
+            rule_regime "$regex" <<< "+$example"$'\n-'
         fi ;;
     esac
   done < "$DETECTOR_DIR/patterns"
-  [ "$ended" -eq 1 ] || detector_error "regime patterns of $regime: ${file##*/} was not read to its end"
+  if [ "$ended" -eq 1 ]; then
+    detector_done
+  else
+    detector_error "regime patterns of $regime: ${file##*/} was not read to its end"
+  fi
   [ "$unused" -eq 0 ] \
     || not_used "$regime" "$where" "the project configuration declares it, and its privacy patterns were not loaded"
+}
+
+# configuration_below <root> — the configuration files of one root. A folder that
+# may not be entered could hold one, and a link that leads nowhere is one.
+configuration_below() {
+  local root="${1%/}" dir
+  for dir in "$root/.gaia" "$root/.gaia/config" "$root/config"; do
+    [ ! -d "$dir" ] || [ -x "$dir" ] || detector_error "compliance regimes: folder $dir cannot be entered"
+  done
+  for dir in "$root/.gaia/config" "$root/config"; do
+    if [ -z "$CONFIG_SHARED" ] && { [ -e "$dir/project-config.yaml" ] || [ -L "$dir/project-config.yaml" ]; }; then
+      CONFIG_SHARED="$dir/project-config.yaml"
+    fi
+    if [ -z "$CONFIG_LOCAL" ] && { [ -e "$dir/global.yaml" ] || [ -L "$dir/global.yaml" ]; }; then
+      CONFIG_LOCAL="$dir/global.yaml"
+    fi
+  done
 }
 
 # The configuration files of the project: CONFIG_SHARED and CONFIG_LOCAL, empty
 # when there is none. Same order as resolve-config.sh; the folders above the
 # current one are searched too.
 find_configuration() {
-  local root dir
+  local root seen=""
   CONFIG_SHARED="${GAIA_SHARED_CONFIG:-}"
   CONFIG_LOCAL="${GAIA_LOCAL_CONFIG:-}"
   for root in "${PROJECT_ROOT:-}" "${CLAUDE_PROJECT_ROOT:-}" "$PWD"; do
-    [ -n "$root" ] || continue
-    for dir in "${root%/}/.gaia/config" "${root%/}/config"; do
-      [ -n "$CONFIG_SHARED" ] || [ ! -e "$dir/project-config.yaml" ] || CONFIG_SHARED="$dir/project-config.yaml"
-      [ -n "$CONFIG_LOCAL" ] || [ ! -e "$dir/global.yaml" ] || CONFIG_LOCAL="$dir/global.yaml"
-    done
+    [ -n "$root" ] && [ "$root" != "$seen" ] || continue
+    seen="$root"
+    configuration_below "$root"
   done
   root="$PWD"
   if [ -z "${GAIA_NO_PROJECT_WALKUP:-}" ]; then
     while [ -z "$CONFIG_SHARED" ] && [ "$root" != / ] && [ "$root" != "${HOME:-}" ]; do
       root="$(dirname "$root")"
-      for dir in "${root%/}/.gaia/config" "${root%/}/config"; do
-        [ -n "$CONFIG_SHARED" ] || [ ! -e "$dir/project-config.yaml" ] || CONFIG_SHARED="$dir/project-config.yaml"
-        [ -n "$CONFIG_LOCAL" ] || [ ! -e "$dir/global.yaml" ] || CONFIG_LOCAL="$dir/global.yaml"
-      done
+      configuration_below "$root"
     done
   fi
 }
@@ -458,6 +423,26 @@ mentions_regimes() {
     line="${line#"${line%%[![:space:]]*}"}"
     case "$line" in
       '#'*) ;;
+      *regimes*) return 0 ;;
+    esac
+  done < "$1"
+  return 1
+}
+
+# may_declare_regimes <file> — a closer look, for a computer without yq. An
+# empty list declares nothing, and neither does a comment behind a value; that
+# is cut off only on a line without a quote, where nothing else can look like it.
+may_declare_regimes() {
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    case "$line" in
+      *[\"\']*) ;;
+      *[[:space:]]'#'*) line="${line%%[[:space:]]#*}" ;;
+    esac
+    line="${line%"${line##*[![:space:]]}"}"
+    case "$line" in
+      '#'*|'regimes: []') ;;
       *regimes*) return 0 ;;
     esac
   done < "$1"
@@ -482,6 +467,7 @@ regimes_of() {
     [ -z "$REGIMES" ] || return 0
   fi
   if ! command -v yq >/dev/null 2>&1; then
+    may_declare_regimes "$file" || return 0
     detector_error "compliance regimes: yq is needed to read them from $file and is not installed"
     return 1
   fi
@@ -521,7 +507,9 @@ fi
 
 # ---------- file classification: test vs source ----------
 
-is_test_file() {
+# shellcheck disable=SC2034  # read by the shared frame
+severity_of() {
+  SEVERITY=medium
   # File-name based test markers (filename, not path).
   case "${1##*/}" in
     *.test.*|*.spec.*|*_test.*|test_*.py|*Test.java|*Tests.java)
@@ -535,26 +523,10 @@ is_test_file() {
   case "$1" in
     */__tests__/*) return 0 ;;
   esac
-  return 1
+  SEVERITY=critical
 }
 
 # ---------- main scan ----------
 
-while IFS= read -r f; do
-  [ -r "$f" ] || continue
-  if is_test_file "$f"; then
-    sev="medium"
-  else
-    sev="critical"
-  fi
-  for rule in $RULES; do
-    detector_run_rule "rule $rule" "$rule" "$sev" "$f" "$(base_message "$rule")" "rule_${rule//-/_}"
-  done
-  for ((i = 0; i < ${#REGIME_RULES[@]}; i++)); do
-    rule="${REGIME_RULES[$i]}"
-    detector_run_rule "rule $rule" "$rule" "$sev" "$f" "hardcoded $rule pattern (regime)" \
-      rule_regime "${REGIME_REGEX[$i]}"
-  done
-done < "$INPUT_FILES"
-
+detector_scan severity_of
 detector_finish

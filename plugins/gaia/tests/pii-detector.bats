@@ -272,6 +272,57 @@ scan() { run bash -c '"$@" 2>/dev/null' _ "$SCRIPT" "$@"; echo "exit=$status $ou
     = '[[1,"ip-address"],[2,"ip-address"],[3,"credit-card"],[5,"iban"]]' ]
 }
 
+@test "awk: fingerprints and labelled MAC addresses are no IPv6 address, five pairs and capital letters are" {
+  use_mawk
+  mkfile src/a.ts 'mac:aa:bb:cc:dd:ee:ff' '00:25:96:ff:fe:12:34:56' \
+    'AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01' '10:20:30:40:50' \
+    '2001:0DB8:85A3:0000:0000:8A2E:0370:7334' 'aa:bb:cc:dd:ee:ff 1:22:33:44:55:66' '11:22:33:44:55:667' \
+    '123:22:33:44:55' '11:2:33:44:55' '11:22:3:44:55' '11:22:33:4:55' '11:22:33:44:555'
+  scan src/a.ts
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s\n' "$output" | jq -c '[.findings[] | select(.rule == "ip-address") | .line]')" = '[4,5,6,7,8,9,10,11,12]' ]
+}
+
+@test "awk: a card number is found wherever it stands on a long line" {
+  use_mawk
+  local blanks i
+  blanks="$(printf '%2100s' '')"
+  : > a.ts
+  for ((i = 1960; i <= 2004; i++)); do
+    printf '%sa4111111111111111b\n' "${blanks:0:i}" >> a.ts
+    # 20 digits and more are none, wherever the line is cut.
+    printf '%s41111111111111110000%s\n' "${blanks:0:i}" "${blanks// /1}" >> a.ts
+  done
+  scan a.ts
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s\n' "$output" | jq -c '[.findings[] | select(.rule == "credit-card") | .line] | [length, (map(select(. % 2 == 0)) | length)]')" = '[45,0]' ]
+}
+
+@test "awk: the time for a long line grows with its length, not with the square of it" {
+  use_mawk
+  # Two to four million characters each. Before, each line took minutes.
+  { head -c 4000000 /dev/zero | tr '\000' a
+    echo
+    head -c 4000000 /dev/zero | tr '\000' 1
+    echo
+    awk 'BEGIN { for (i = 0; i < 200000; i++) printf "{\"id\":17%011d}", i * 7 + 1; print ""
+      for (i = 0; i < 200000; i++) printf "a@b:cd1 1:2"; print "" }'
+  } > a.ts
+  SECONDS=0
+  "$SCRIPT" a.ts > out.json
+  echo "seconds: $SECONDS"
+  jq -e '.status == "failed" and ([.findings[].rule] | unique) == ["credit-card"]' out.json >/dev/null
+  [ "$SECONDS" -lt 30 ]
+}
+
+@test "awk: a finding behind a NUL is found" {
+  mkdir -p src
+  printf 'x\000 alice@example.com\n' > src/a.ts
+  scan src/a.ts
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s\n' "$output" | jq -c '[.findings[] | [.line, .rule]]')" = '[[1,"email"]]' ]
+}
+
 # --- a rule that did not run is never "passed" ---
 
 @test "fail closed: an awk that always fails gives an errored check" {
@@ -379,6 +430,88 @@ if grep -q STOPHERE \"\$t\"; then echo oops; else '$real' \"\$@\" < \"\$t\"; fi;
   [[ "$(reason "$output")" == *"src/b.ts"* ]]
 }
 
+@test "fail closed: a rule that does not read a file to its end is named with the file" {
+  local real; real="$(command -v awk)"
+  local how
+  # Silent at the file with the marker, or done with it after the first line.
+  for how in ':' "head -n 1 \"\$t\" | '$real' \"\$@\""; do
+    ( install_awk "t=\$(mktemp); cat > \"\$t\"
+if grep -q STOPHERE \"\$t\"; then $how; else '$real' \"\$@\" < \"\$t\"; fi; rm -f \"\$t\""
+      mkfile src/b.ts 'const x = 1;' '// STOPHERE' 'a alice@example.com'
+      scan src/b.ts
+      [ "$status" -eq 2 ]
+      assert_one_check "$output"
+      [[ "$(reason "$output")" == *"did not read src/b.ts to its end"* ]] )
+  done
+}
+
+@test "fail closed: find, cat, cmp and tr have to do their work" {
+  mkfile src/a.ts 'a alice@example.com'
+  mkdir -p bin
+  local tool
+  for tool in find cat cmp tr; do
+    echo "tool: $tool"
+    printf '#!/bin/sh\nexit 0\n' > "bin/$tool"
+    chmod +x "bin/$tool"
+    PATH="$TEST_TMP/bin:$PATH" run bash -c '"$@" 2>/dev/null' _ "$SCRIPT" src
+    rm "bin/$tool"
+    [ "$status" -eq 2 ]
+    [ "$(printf '%s\n' "$output" | head -c 60)" = '{"name":"pii-detector","scope":"file","status":"errored","er' ]
+  done
+}
+
+# --- a file that changes during the scan ---
+
+# An awk that first runs <command>. The files are listed before the first awk
+# starts and read after it.
+meanwhile() {
+  local real; real="$(command -v awk)"
+  install_awk "$1
+exec '$real' \"\$@\""
+}
+
+@test "during the scan: a file that goes away or loses its rights is named, never passed over" {
+  local how
+  for how in 'rm -f src/b.ts' 'rm -f src/b.ts; mkdir -p src/b.ts' 'chmod 000 src/b.ts'; do
+    [ "$(id -u)" -ne 0 ] || [ "$how" != 'chmod 000 src/b.ts' ] || continue
+    echo "case: $how"
+    ( rm -rf src
+      mkfile src/a.ts 'a alice@example.com'
+      mkfile src/b.ts '4111111111111111'
+      meanwhile "$how"
+      scan src
+      [ "$status" -eq 2 ]
+      assert_one_check "$output"
+      assert_status "$output" errored
+      [[ "$(reason "$output")" == *"src/b.ts"* ]]
+      [[ "$(reason "$output")" != *"src/a.ts"* ]]
+      [ "$(rules "$output")" = email ] )
+  done
+}
+
+@test "during the scan: a file that changes while it is read is named" {
+  mkfile src/a.ts 'a alice@example.com'
+  mkfile src/b.ts 'const x = 1;'
+  # A cat that is overtaken by somebody who writes to the file.
+  mkdir -p bin
+  printf '#!/bin/sh\n%s "$@"\n[ ! -f src/b.ts ] || echo "// more" >> src/b.ts\n' "$(command -v cat)" > bin/cat
+  chmod +x bin/cat
+  PATH="$TEST_TMP/bin:$PATH" scan src
+  [ "$status" -eq 2 ]
+  [[ "$(reason "$output")" == *"src/b.ts changed while it was read"* ]]
+  [[ "$(reason "$output")" != *"src/a.ts"* ]]
+}
+
+@test "during the scan: a file without rights is named once" {
+  [ "$(id -u)" -eq 0 ] || {
+    mkfile src/a.ts 'a alice@example.com'
+    chmod 000 src/a.ts
+    scan src src/a.ts
+    [ "$status" -eq 2 ]
+    [ "$(reason "$output")" = "file src/a.ts cannot be read" ]
+  }
+}
+
 # --- paths that cannot be read ---
 
 @test "paths: a path that is neither a file nor a folder is named" {
@@ -446,6 +579,131 @@ if grep -q STOPHERE \"\$t\"; then echo oops; else '$real' \"\$@\" < \"\$t\"; fi;
   [ "$(rules "$output")" = email ]
 }
 
+@test "paths: a link to a folder is read, as a path and in a file list" {
+  mkfile real/a.ts 'a alice@example.com'
+  ln -s real link
+  ln -s "$TEST_TMP/real" full
+  local path
+  for path in link full link/ ./link; do
+    echo "path: $path"
+    scan "$path"
+    [ "$status" -eq 0 ]
+    [ "$(rules "$output")" = email ]
+  done
+  printf 'link' > list
+  scan --file-list list
+  [ "$(printf '%s\n' "$output" | jq -r '.findings[].file')" = link/a.ts ]
+}
+
+@test "paths: a link in a folder is read, or named when it leads out of the folder or nowhere" {
+  mkfile src/deep/a.ts 'const x = 1;'
+  mkfile other/b.ts 'b bob@example.com'
+  # These stay in the folder, or have no name of a source file.
+  ln -s deep src/in
+  ln -s .. src/deep/up
+  ln -s ../other/readme src/readme
+  scan src
+  [ "$status" -eq 0 ]
+  assert_status "$output" passed
+  ln -s ../other/b.ts src/file.ts
+  scan src
+  [ "$(printf '%s\n' "$output" | jq -r '.findings[] | .file + " " + .rule')" = "src/file.ts email" ]
+  rm src/file.ts
+  ln -s ../other src/out
+  ln -s ../gone src/gone.ts
+  mkfifo src/pipe.ts
+  ln -s pipe.ts src/topipe.ts
+  scan src
+  [ "$status" -eq 0 ]
+  assert_status "$output" failed
+  [ "$(printf '%s\n' "$output" | jq -r '[.findings[] | .file + " " + .rule + " " + .severity + " " + (.blocking | tostring)] | sort | join(",")')" \
+    = "src/gone.ts not-scanned medium false,src/out not-scanned medium false,src/pipe.ts not-scanned medium false,src/topipe.ts not-scanned medium false" ]
+}
+
+@test "paths: a link to a folder that is another path is not named" {
+  mkfile src/a.ts 'const x = 1;'
+  mkfile other/deep/b.ts 'b bob@example.com'
+  ln -s ../other/deep src/out
+  local paths
+  for paths in 'src other' 'other src'; do
+    # shellcheck disable=SC2086  # two paths
+    scan $paths
+    [ "$(rules "$output")" = email ]
+  done
+  mkdir other-more
+  ln -s ../other-more src/more
+  scan src other
+  [ "$(rules "$output")" = "not-scanned email" ]
+}
+
+@test "paths: a folder name that looks like an option of find is a name" {
+  mkfile a.ts 'a alice@example.com'
+  mkfile ./-daystart/in.ts 'const x = 1;'
+  ln -s ./-daystart ./-depth
+  printf '%s\n' -daystart -depth > list
+  scan --file-list list
+  [ "$status" -eq 0 ]
+  assert_status "$output" passed
+  scan -- -daystart -depth
+  [ "$status" -eq 0 ]
+  assert_status "$output" passed
+  mkfile ./-daystart/in.ts '123-45-6789'
+  scan -- -daystart
+  [ "$(printf '%s\n' "$output" | jq -r '.findings[] | .file + " " + .rule')" = "-daystart/in.ts ssn" ]
+}
+
+@test "paths: a file name with a line break hides nothing" {
+  # Both halves of the name are files of their own.
+  mkfile src/c.ts 'const x = 1;'
+  mkfile b.ts 'const x = 1;'
+  mkfile $'src/c.ts\nb.ts' 'a alice@example.com'
+  scan src
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s\n' "$output" | jq -r '.findings[].file')" = $'src/c.ts\nb.ts' ]
+}
+
+@test "paths: a file that is named twice is read once, a last line without a line end counts" {
+  mkfile src/a.ts 'a alice@example.com'
+  mkfile src/b.ts '123-45-6789'
+  printf 'src\nsrc/a.ts\nsrc/b.ts' > list
+  scan --file-list list src/a.ts
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s\n' "$output" | jq -r '[.findings[].rule] | sort | join(" ")')" = "email ssn" ]
+  printf 'src/b.ts' > list
+  scan --file-list list
+  [ "$(rules "$output")" = ssn ]
+}
+
+@test "paths: files whose names have the same hash are all read" {
+  # Aa and BB give the same number in the list of the names seen.
+  mkfile src/Aa.ts 'a alice@example.com'
+  mkfile src/BB.ts '123-45-6789'
+  scan src src/BB.ts
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s\n' "$output" | jq -r '[.findings[].rule] | sort | join(" ")')" = "email ssn" ]
+}
+
+@test "paths: a file list that cannot be read gives an errored check" {
+  [ "$(id -u)" -eq 0 ] || {
+    mkfile src/a.ts 'a alice@example.com'
+    printf 'src/a.ts\n' > list
+    chmod 000 list
+    scan --file-list list
+    [ "$status" -eq 2 ]
+    [[ "$(reason "$output")" == *"file list list cannot be read"* ]]
+  }
+}
+
+@test "paths: no temporary folder is left behind" {
+  mkdir -p temp
+  mkfile src/a.ts 'a alice@example.com'
+  TMPDIR="$TEST_TMP/temp" scan src gone.ts
+  [ "$status" -eq 2 ]
+  TMPDIR="$TEST_TMP/temp" scan src
+  [ "$status" -eq 0 ]
+  [ -z "$(ls -A temp)" ]
+}
+
 @test "paths: a call without any path is refused" {
   run "$SCRIPT"
   [ "$status" -eq 1 ]
@@ -454,10 +712,12 @@ if grep -q STOPHERE \"\$t\"; then echo oops; else '$real' \"\$@\" < \"\$t\"; fi;
 # --- the pattern form that some awks cannot run ---
 
 @test "patterns: no awk program of the review scanners has a range" {
-  # The ranges {n,m} and {n,} are missed or matched too short by mawk.
+  # The ranges {n,m} and {n,} are missed or matched too short by mawk, and it
+  # stops at a count behind a group.
   local found
-  found="$(cd "$SCRIPTS_DIR" && grep -nE '[])a-zA-Z0-9.]\{[0-9]+,[0-9]*\}' lib/detector-steps.sh \
-    review-common/*.sh review-common/security/*.sh | grep -vE ':[0-9]+:[[:space:]]*#' | grep -vE 'grep -|=~' || true)"
+  found="$(cd "$SCRIPTS_DIR" && find lib/detector-steps.sh review-common -name '*.sh' -exec \
+    grep -nE '[])a-zA-Z0-9.]\{[0-9]+,[0-9]*\}|\)\{[0-9]+\}' /dev/null {} + \
+    | grep -vE ':[0-9]+:[[:space:]]*#' | grep -vE 'grep -|=~' || true)"
   echo "$found"
   [ -z "$found" ]
 }

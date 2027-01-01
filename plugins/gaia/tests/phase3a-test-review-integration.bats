@@ -26,7 +26,7 @@ make_workspace() {
   cat > "$TEST_TMP/tests/bad.test.ts" <<'EOF'
 it("should call API and return 200 and parse JSON and set state", { retries: 3 }, () => {
   const data = "../../fixtures/users.json";
-  expect(true).toBe(true);
+  expect(data).toBe(data);
 });
 EOF
   awk 'BEGIN{ for (i=0; i<600; i++) print "{}" }' > "$TEST_TMP/fixtures/big.json"
@@ -150,10 +150,17 @@ with_scanner() {
 }
 
 drive() {
-  printf 'it("works", () => {});\n' > a.test.ts
+  printf 'it("works", body);\n' > a.test.ts
   run bash -c '"$@" 2>/dev/null' _ "$DRIVER" --story-key E1-S1 --stack ts-dev a.test.ts  # lint-pack:allow leaked-identifiers — made-up example key
   echo "exit=$status $output"
   printf '%s\n' "$output" > doc.json
+}
+
+# The document fits the schema. Without a validator the key is looked at.
+valid_document() {
+  local rc=0
+  "$SCRIPTS_DIR/lib/validate-artifact-schema.sh" "$SCHEMA" doc.json || rc=$?
+  [ "$rc" -eq 0 ] || { [ "$rc" -eq 3 ] && jq -e '.story_key | test("^E[0-9]+-S[0-9]+$")' doc.json >/dev/null; }
 }
 
 # The document is whole, has the four checks, and the verdict is BLOCKED.
@@ -163,6 +170,7 @@ expect_blocked_by() {
     = '["smell-detector","flakiness-analyzer","fixture-analyzer","tag-conformance-detector"]' ]
   [ "$(jq -r '[.checks[] | select(.status == "errored") | .name] | join(" ")' doc.json)" = "$1" ]
   [ "$(jq -r '[.checks[] | select(.status == "errored") | .error_reason | select(length > 0)] | length' doc.json)" -eq 1 ]
+  valid_document
   printf '{"findings":[]}\n' > llm.json
   [ "$("$SCRIPTS_DIR/verdict-resolver.sh" --analysis-results doc.json --llm-findings llm.json)" = BLOCKED ]
 }
@@ -216,9 +224,13 @@ expect_blocked_by() {
 @test "driver: an errored mutation check is kept" {
   mkdir -p .gaia/config
   printf 'test_execution:\n  mutation_thresholds: 5\n' > .gaia/config/project-config.yaml
-  with_scanner mutation-evidence-check 'exit 1'
-  drive
-  [ "$status" -eq 0 ]
+  local body
+  for body in 'exit 1' 'exit 0'; do
+    with_scanner mutation-evidence-check "$body"
+    drive
+    [ "$status" -eq 0 ]
+    [ "$(jq -r '.checks[4] | .name + " " + .status' doc.json)" = "mutation-score errored" ]
+  done
   printf '%s\n' 'test_execution:' '  mutation_thresholds: [' > .gaia/config/project-config.yaml
   drive
   [ "$status" -eq 0 ]
@@ -227,7 +239,7 @@ expect_blocked_by() {
 
 @test "page: the command of the skill page runs as it is written" {
   local page="$BATS_TEST_DIRNAME/../skills/gaia-test-review/SKILL.md"
-  printf 'it("works", () => {});\n' > a.test.ts
+  printf 'it("works", body);\n' > a.test.ts
   awk '/^```bash$/ { block = ""; inside = 1; next } /^```$/ { if (inside && block ~ /phase3a-test-review\.sh/) { printf "%s", block; exit } inside = 0 } inside { block = block $0 "\n" }' "$page" \
     | sed -e 's/{story_key}/E1-S1/g' -e 's/<canonical-stack>/ts-dev/g' > block.sh
   grep -q 'phase3a-test-review.sh' block.sh
@@ -238,4 +250,22 @@ expect_blocked_by() {
   local doc=".gaia/state/review/test-review/E1-S1/analysis-results.json"  # lint-pack:allow leaked-identifiers — made-up example key
   [ "$(jq -r '[.checks[] | select(.status == "errored")] | length' "$doc")" -eq 0 ]
   [ "$(jq -r '.checks | length' "$doc")" -eq 4 ]
+  # The deleted file is named, so the check does not look complete.
+  [ "$(jq -r '.checks[] | select(.name == "flakiness-analyzer") | .status + " " + .findings[0].file + " " + .findings[0].rule' "$doc")" \
+    = "failed gone.test.ts not-scanned" ]
+}
+
+@test "driver: a story key or a model that breaks the document is refused, the checks are not blamed" {
+  printf 'it("works", body);\n' > a.test.ts
+  local key
+  for key in E1-S1-slug E1x-S1 E1-S; do  # lint-pack:allow leaked-identifiers — made-up example key
+    run "$DRIVER" --story-key "$key" --stack ts-dev a.test.ts
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"--story-key"* ]]
+  done
+  for key in 'a"b' 'a\b' ''; do
+    run "$DRIVER" --story-key E1-S1 --stack ts-dev --model "$key" a.test.ts  # lint-pack:allow leaked-identifiers — made-up example key
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"--model"* ]]
+  done
 }

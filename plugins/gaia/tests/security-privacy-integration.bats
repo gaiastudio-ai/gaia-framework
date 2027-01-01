@@ -117,7 +117,7 @@ review() {
     printf 'schema_version: 1\nstory_key: %s\nentries: []\ngate_runs: []\n' "$1" > register.yaml
     run_block verdict-with-story register_path="$TEST_TMP/register.yaml" analysis_document="$DOC"
   else
-    run_block verdict-without-story llm_findings='' analysis_document="$DOC"
+    run_block verdict-without-story llm_findings="${LLM:-}" analysis_document="$DOC"
   fi
   [ "$status" -eq 0 ]
   VERDICT="$(printf '%s\n' "$output" | tail -n 1)"
@@ -186,4 +186,47 @@ valid_document() {
   review '' '"src/a.ts"'
   [ ! -e .gaia ]
   [[ "$DOC" != "$TEST_TMP/.gaia"* ]]
+}
+
+@test "page: a critical finding of the review counts without a story" {
+  mkfile src/a.ts 'const x = 1;'
+  LLM='{"severity":"critical","message":"x"}' review '' "'src/a.ts'"
+  [ "$VERDICT" = REQUEST_CHANGES ]
+}
+
+@test "page: a file name with a command in it is only a name" {
+  local name target
+  IFS= read -r name <<'NAME'
+src/$(touch started)`touch started`'.ts
+NAME
+  # The same name in single quotes, as the page asks for it.
+  IFS= read -r target <<'TARGET'
+'src/$(touch started)`touch started`'\''.ts'
+TARGET
+  mkfile "$name" 'const e = "a@example.com";'
+  review '' "$target"
+  [ ! -e started ]
+  [ "$(jq -r '.checks[0].findings[0].file' "$DOC")" = "$name" ]
+  grep -F 'each in single quotes' "$PAGE_DIR/SKILL.md" >/dev/null
+}
+
+@test "page: a document that cannot be written is not replaced by the one of an earlier review" {
+  mkfile src/a.ts 'const x = 1;'
+  # A folder with the name of the document: nobody can write it, root neither.
+  mkdir -p .gaia/state/review/security-review/E1-S1/analysis-results.json  # lint-pack:allow leaked-identifiers — made-up example key
+  run_block privacy-checks story_key=E1-S1 target="'src/a.ts'" model=test-model  # lint-pack:allow leaked-identifiers — made-up example key
+  [ "$status" -eq 1 ]
+  [[ "$output" != *"analysis document: "* ]]
+  [[ "$output" == *"could not be written"* ]]
+}
+
+@test "page: a linked folder is read and a link that leads out of a folder is named" {
+  mkfile real/a.ts 'const e = "a@example.com";'
+  mkdir -p src
+  ln -s real link
+  ln -s ../real src/out
+  review '' "'link'"
+  [ "$(jq -r '.checks[0].findings[0].rule' "$DOC")" = email ]
+  review '' "'src'"
+  [ "$(jq -r '.checks[0] | .status + " " + .findings[0].rule' "$DOC")" = "failed not-scanned" ]
 }

@@ -323,7 +323,7 @@ expect_not_used() {
   local dir tool oldifs="$IFS"
   IFS=:
   for dir in $PATH; do
-    for tool in awk basename bash cat dirname env find grep mktemp rm sh; do
+    for tool in awk basename bash cat cmp dirname env find grep ln mkdir mktemp rm sh tr; do
       [ -e "tools/$tool" ] || [ ! -x "$dir/$tool" ] || ln -s "$dir/$tool" "tools/$tool"
     done
   done
@@ -332,9 +332,19 @@ expect_not_used() {
   PATH="$TEST_TMP/tools" run bash -c '"$@" 2>/dev/null' _ "$SCRIPT" a.ts
   [ "$status" -eq 2 ]
   [[ "$(reason "$output")" == *"yq"* ]]
-  config 'compliance:' '  # regimes: [gdpr]' '  ui_present: false'
-  PATH="$TEST_TMP/tools" run bash -c '"$@" 2>/dev/null' _ "$SCRIPT" a.ts
-  [ "$status" -eq 0 ]
+  local form
+  for form in '  # regimes: [gdpr]' '  regimes: []' '  regimes: []   # none' '  domain: x  # no regimes yet'; do
+    echo "form: $form"
+    config 'compliance:' "$form" '  ui_present: false'
+    PATH="$TEST_TMP/tools" run bash -c '"$@" 2>/dev/null' _ "$SCRIPT" a.ts
+    [ "$status" -eq 0 ]
+  done
+  for form in '  note: "a # b", regimes: [gdpr]' '  regimes: [gdpr] # all' '  regimes:  # below'; do
+    echo "form: $form"
+    config 'compliance:' "$form" '    - gdpr'
+    PATH="$TEST_TMP/tools" run bash -c '"$@" 2>/dev/null' _ "$SCRIPT" a.ts
+    [ "$status" -eq 2 ]
+  done
 }
 
 @test "regime not used: a given configuration reader is asked, and its failure is no clean result" {
@@ -353,4 +363,63 @@ expect_not_used() {
   GAIA_RESOLVE_CONFIG="$TEST_TMP/reader" scan a.ts
   [ "$status" -eq 2 ]
   [ "$(state "$output")" = errored ]
+}
+
+# --- where the configuration stands ---
+
+@test "configuration: each place where it can stand is looked at" {
+  mkfile a.ts 'const x = 1;'
+  mkdir -p one two three
+  local root folder
+  for root in one two three; do
+    for folder in .gaia/config config; do
+      echo "place: $root/$folder"
+      mkfile "$root/$folder/project-config.yaml" 'compliance:' '  regimes: [gdpr]'
+      cd three
+      PROJECT_ROOT="$TEST_TMP/one" CLAUDE_PROJECT_ROOT="$TEST_TMP/two" scan ../a.ts
+      cd ..
+      expect_not_used gdpr
+      rm -r "${root:?}/${folder%%/*}"
+    done
+  done
+  mkfile own.yaml 'compliance:' '  regimes: [gdpr]'
+  GAIA_LOCAL_CONFIG="$TEST_TMP/own.yaml" scan a.ts
+  expect_not_used gdpr
+}
+
+@test "configuration: a local file without regimes does not hide the shared one" {
+  mkfile a.ts 'const x = 1;'
+  config 'compliance:' '  regimes: [gdpr]'
+  mkfile .gaia/config/global.yaml 'x: 1'
+  scan a.ts
+  expect_not_used gdpr
+}
+
+@test "configuration: a last line without a line end counts" {
+  mkfile a.ts 'const x = 1;'
+  mkdir -p .gaia/config
+  printf 'compliance: {regimes: [gdpr]}' > .gaia/config/project-config.yaml
+  scan a.ts
+  expect_not_used gdpr
+}
+
+@test "configuration: a folder that may not be entered and a link that leads nowhere give an errored check" {
+  mkfile a.ts 'const x = 1;'
+  mkdir -p .gaia/config
+  ln -s gone.yaml .gaia/config/project-config.yaml
+  scan a.ts
+  [ "$status" -eq 2 ]
+  [[ "$(reason "$output")" == *"project-config.yaml"* ]]
+  rm .gaia/config/project-config.yaml
+  if [ "$(id -u)" -ne 0 ]; then
+    config 'compliance:' '  regimes: [gdpr]'
+    local folder
+    for folder in .gaia .gaia/config; do
+      chmod 000 "$folder"
+      scan a.ts
+      chmod 700 "$folder"
+      [ "$status" -eq 2 ]
+      [[ "$(reason "$output")" == *"/$folder "* ]]
+    done
+  fi
 }

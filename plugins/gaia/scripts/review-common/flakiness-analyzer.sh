@@ -23,17 +23,20 @@
 #     "name": "flakiness-analyzer",
 #     "scope": "file",
 #     "status": "passed|failed|errored",
-#     "error_reason": "<only when errored: the rule that could not run>",
+#     "error_reason": "<only when errored: the rule or file that is not done>",
 #     "findings": [
 #       {"file":"<path>","line":<int>,"severity":"warning",
-#        "rule":"<retry-heuristic|time-dependent-assertion|shared-state-mutation>",
+#        "rule":"<retry-heuristic|time-dependent-assertion|shared-state-mutation|
+#                 not-scanned>",
 #        "message":"<text>","blocking":false,"category":"flakiness"}
 #     ]
 #   }
 #
 # Status `failed` whenever ≥1 finding is emitted, exit 0. When a rule could not
-# run or a test file could not be read, the status is `errored`, the findings of
-# the other rules are kept, and the exit code is 2. Caller error: exit 1.
+# run or a test file could not be read to its end, the status is `errored`, the
+# findings of the other rules are kept, and the exit code is 2. Caller error:
+# exit 1. A path that does not exist is named by a finding `not-scanned`: the
+# file list of a change also names the files it deletes.
 #
 # Invocation
 # ----------
@@ -85,56 +88,29 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+[ -n "$FILE_LIST" ] || [ "${#PATHS[@]}" -gt 0 ] || die "no path given"
 if [ -n "$FILE_LIST" ] && [ ! -f "$FILE_LIST" ]; then
   die "file list not found: $FILE_LIST"
 fi
 
 # shellcheck source=../lib/detector-steps.sh
 . "$(cd "$(dirname "$0")" && pwd)/../lib/detector-steps.sh"
-detector_begin flakiness-analyzer flakiness
+detector_begin flakiness-analyzer flakiness warning
 
 # ---------- discover input files ----------
 
-discover_test_files() {
-  local p
-  for p in "$@"; do
-    if [ -f "$p" ]; then
-      printf '%s\n' "$p"
-    elif [ -d "$p" ]; then
-      find "$p" -type f \( \
-        -name '*.test.ts' -o -name '*.test.tsx' -o -name '*.test.js' -o -name '*.test.jsx' \
-        -o -name '*.spec.ts' -o -name '*.spec.tsx' -o -name '*.spec.js' -o -name '*.spec.jsx' \
-        -o -name 'test_*.py' -o -name '*_test.py' \
-        -o -name '*Test.java' -o -name '*Tests.java' \
-        -o -name '*_test.go' \
-      \) 2>/dev/null
-    fi
-  done
-}
+# shellcheck disable=SC2034  # read by the shared frame
+DETECTOR_NAMES=('*.test.ts' '*.test.tsx' '*.test.js' '*.test.jsx'
+  '*.spec.ts' '*.spec.tsx' '*.spec.js' '*.spec.jsx'
+  'test_*.py' '*_test.py' '*Test.java' '*Tests.java' '*_test.go')
+# The file list of a change also names the files it deletes.
+# shellcheck disable=SC2034  # read by the shared frame
+DETECTOR_GONE=note
 
-INPUT_FILES=""
-if [ -n "$FILE_LIST" ]; then
-  while IFS= read -r line || [ -n "$line" ]; do
-    [ -z "$line" ] && continue
-    INPUT_FILES="${INPUT_FILES}${line}"$'\n'
-  done < "$FILE_LIST"
-fi
-if [ "${#PATHS[@]}" -gt 0 ]; then
-  INPUT_FILES="${INPUT_FILES}$(discover_test_files "${PATHS[@]}")"$'\n'
-fi
-
-DEDUPED_FILE="$DETECTOR_DIR/files"
-: > "$DEDUPED_FILE"
-
-while IFS= read -r f || [ -n "$f" ]; do
-  [ -z "$f" ] && continue
-  [ ! -f "$f" ] && continue
-  if ! grep -Fxq -- "$f" "$DEDUPED_FILE"; then
-    printf '%s\n' "$f" >> "$DEDUPED_FILE"
-  fi
-done <<EOF
-${INPUT_FILES}
-EOF
+[ -z "$FILE_LIST" ] || detector_add_list "$FILE_LIST"
+for p in ${PATHS[@]+"${PATHS[@]}"}; do
+  detector_add_path "$p"
+done
 
 # Each rule reads the file on stdin and prints a line number, a tab and a message
 # for each finding.
@@ -142,7 +118,7 @@ EOF
 # ---------- detector: retry-heuristic ----------
 
 detect_retry() {
-  awk '# rule retry-heuristic
+  detector_awk '# rule retry-heuristic
     {
       ln = NR
       # JS/TS / Mocha / Vitest / Jest
@@ -173,7 +149,16 @@ detect_retry() {
 # Heuristic: a time-API call within 5 lines of an assertion call.
 
 detect_time_dependent() {
-  awk '# rule time-dependent-assertion
+  detector_awk '# rule time-dependent-assertion
+    # A time API between `expect(` and the next `)`, in one pass over the line.
+    function time_in_expect(line,    part, n, i) {
+      n = split(line, part, ")")
+      for (i = 1; i <= n; i++) {
+        if (match(part[i], /expect[[:space:]]*\(/) &&
+            substr(part[i], RSTART + RLENGTH) ~ /Date\.now|performance\.now|System\.currentTimeMillis/) return 1
+      }
+      return 0
+    }
     BEGIN { window = 5 }
     {
       ln = NR
@@ -192,7 +177,7 @@ detect_time_dependent() {
         }
       }
       # Direct time-in-assertion (single-line forms like `expect(Date.now() - start)`).
-      if ($0 ~ /expect[[:space:]]*\([^)]*(Date\.now|performance\.now|System\.currentTimeMillis)/) {
+      if (/Date\.now|performance\.now|System\.currentTimeMillis/ && /expect[[:space:]]*\(/ && time_in_expect($0)) {
         printf "%d\ttime API used directly in assertion expression\n", ln
       }
     }
@@ -207,25 +192,27 @@ detect_time_dependent() {
 # reset to a literal) in a teardown block.
 
 detect_shared_state() {
-  awk '# rule shared-state-mutation
+  detector_awk '# rule shared-state-mutation
     BEGIN {
-      in_setup = 0; setup_block = ""; setup_line = 0
-      in_teardown = 0; teardown_block = ""
+      in_setup = 0; setup_line = 0
+      in_teardown = 0
       n_assign = 0
     }
-    function flush_setup(   i, name, line, found, t) {
-      # For each name assigned in setup_block, check if same name is in
-      # teardown_block (as a re-assignment).
+    # Keep each name that stands before a "=" in a teardown block.
+    function note_resets(line,    part, n, i) {
+      n = split(line, part, "=")
+      for (i = 1; i < n; i++) {
+        sub(/[[:space:]]+$/, "", part[i])
+        if (match(" " part[i], /[[:space:]][A-Za-z0-9_]+$/)) reset[substr(part[i], RSTART)] = 1
+      }
+    }
+    function flush_setup(   i, name, line) {
+      # For each name assigned in a setup block, check if a teardown block
+      # assigns the same name.
       for (i = 1; i <= n_assign; i++) {
         name = assign_name[i]
         line = assign_line[i]
-        found = 0
-        # Reset all teardown_block lines and look for "name ="
-        if (teardown_block ~ ("[[:space:]]" name "[[:space:]]*=") ||
-            teardown_block ~ ("^" name "[[:space:]]*=")) {
-          found = 1
-        }
-        if (!found) {
+        if (!(name in reset)) {
           printf "%d\tsetup block writes to %s without reset in teardown\n", line, name
         }
       }
@@ -250,7 +237,6 @@ detect_shared_state() {
       }
       # Inside setup: capture variable assignments at module scope (no leading "let|const|var" keyword in the LHS context).
       if (in_setup) {
-        setup_block = setup_block "\n" raw
         # Pattern: `<NAME> = <something>` or `<NAME>.push(...)` or `<NAME>.<key> = ...`
         if (raw ~ /^[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*(\.[A-Za-z_][A-Za-z0-9_]*[[:space:]]*)?(=|\.push[[:space:]]*\(|\.append[[:space:]]*\(|\.add[[:space:]]*\()/ ) {
           # Extract the leading identifier.
@@ -275,7 +261,7 @@ detect_shared_state() {
         }
       }
       if (in_teardown) {
-        teardown_block = teardown_block "\n" raw
+        note_resets(raw)
         if (raw ~ /^[[:space:]]?[[:space:]]?[[:space:]]?[[:space:]]?\}\)?[[:space:]]*$/) {
           in_teardown = 0
         }
@@ -288,23 +274,14 @@ detect_shared_state() {
 }
 
 # ---------- main scan ----------
-# A rule that does not find its sample is left out: its step stays unproved.
-
-RULES=""
-prove_rule() {
-  if detector_prove_rule "rule $1" "$2"; then
-    RULES="$RULES $1:$2"
-  fi
-}
-
-prove_rule retry-heuristic detect_retry <<'SAMPLE'
-+it("a", { retries: 3 }, () => {});
+detector_add_rule "rule retry-heuristic" retry-heuristic "" detect_retry <<'SAMPLE'
++it("a", { retries: 3 }, body);
 +@RepeatedTest(5)
 +@pytest.mark.flaky
 +require.Eventually(t, done, wait, tick)
--it("b", () => {});
+-it("b", body);
 SAMPLE
-prove_rule time-dependent-assertion detect_time_dependent <<'SAMPLE'
+detector_add_rule "rule time-dependent-assertion" time-dependent-assertion "" detect_time_dependent <<'SAMPLE'
 -expect(0);
 -start = Date.now();
 +expect(elapsed);
@@ -315,7 +292,7 @@ prove_rule time-dependent-assertion detect_time_dependent <<'SAMPLE'
 -expect(late);
 2expect(Date.now() - start);
 SAMPLE
-prove_rule shared-state-mutation detect_shared_state <<'SAMPLE'
+detector_add_rule "rule shared-state-mutation" shared-state-mutation "" detect_shared_state <<'SAMPLE'
 -beforeAll(() => {
 +  store.push(1);
 -  kept = 1;
@@ -326,10 +303,7 @@ prove_rule shared-state-mutation detect_shared_state <<'SAMPLE'
 -}
 SAMPLE
 
-while IFS= read -r f; do
-  for entry in $RULES; do
-    detector_run_rule "rule ${entry%%:*}" "${entry%%:*}" warning "$f" "" "${entry#*:}"
-  done
-done < "$DEDUPED_FILE"
-
+# shellcheck disable=SC2034  # read by the shared frame
+severity_of() { SEVERITY=warning; }
+detector_scan severity_of
 detector_finish
