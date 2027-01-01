@@ -808,6 +808,41 @@ acme/other 2.0.0'
   has "$(_scan remedies)" "sub/package-lock.json: this file is a link" "named"
 }
 
+@test "lock file packages: a link to nowhere as the only lock file of a story is named and not clean" {
+  local version name
+  for version in 1.7.4 2.8.1; do
+    echo "$version" > "$ST/version"
+    for name in package-lock.json app/uv.lock app/requirements-dev.txt; do
+      rm -rf "${REPO:?}"/*; mkdir -p "$REPO/app/src"; echo x > "$REPO/app/src/a.js"
+      echo app/src/a.js > "$LIST"
+      ln -s nowhere "$REPO/$name"
+      _collect "dead-$version-${name##*/}"
+      same "$ERC" 2 "$version, $name: exit code of the evidence run"
+      has "$EERR" "lock files not scanned: $name: a link that leads to no file" "$version, $name: reason"
+      has "$EERR" "$name: this link leads to no file. Put the real lock file there" "$version, $name: way out"
+      same "$(jq -c '[.complete, .adapters[0].state, .adapters[0].scan.lockfiles_expected]' "$M")" \
+        "[false,\"ran_and_errored\",[\"$name\"]]" "$version, $name: manifest"
+    done
+    # In a circle, to a folder, and the link itself as the changed file.
+    rm -rf "${REPO:?}"/*; mkdir "$REPO/dir"
+    ln -s yarn.lock "$REPO/yarn.lock"; ln -s dir "$REPO/go.mod"; echo yarn.lock > "$LIST"
+    _adapter
+    same "$ARC" 1 "$version: circle and folder: exit code"
+    has "$AERR" "lock files not scanned: go.mod, yarn.lock: a link" "$version: circle and folder"
+    # Another folder of the story has a lock file: named, as beside one.
+    rm -rf "${REPO:?}"/*; mkdir "$REPO/a" "$REPO/web"; echo x > "$REPO/a/a.js"
+    ln -s nowhere "$REPO/a/package-lock.json"
+    printf '{"lockfileVersion":3,"packages":{"node_modules/inner":{"version":"1.0.0"}}}' > "$REPO/web/package-lock.json"
+    # A link that leads to a file is not named, also of a file that is not read.
+    echo x > "$REPO/web/list"; ln -s list "$REPO/web/bun.lock"
+    echo 'inner 1.0.0' > "$ST/read/web%package-lock.json"
+    printf 'a/a.js\nweb/package-lock.json\n' > "$LIST"
+    _adapter
+    same "$ARC" 0 "$version: another folder: exit code: $AERR"
+    same "$(_scan lockfiles_incomplete)" "a/package-lock.json: a link to a file that is missing or outside the project, not read" "$version: another folder"
+  done
+}
+
 @test "lock file packages: what osv-scanner 2 leaves out by itself is looked up again" {
   echo 2.8.1 > "$ST/version"
   _file Cargo.lock 'dep 1.0.0' <<'X'

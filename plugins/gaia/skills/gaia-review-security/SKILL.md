@@ -180,7 +180,8 @@ can end with `, <N> packages not looked up`; see below.
     completely. For a lock file of the story the run is incomplete. A file
     further down can also be `a link to a file that is missing or outside the
     project, not read`; 1.7.4 reads a file outside the project, and its findings
-    count. With 2.x the line can also name a part that was passed over and does
+    count. When a link that leads to no file is the only lock file in the folders
+    of the story, the run is incomplete and names it. With 2.x the line can also name a part that was passed over and does
     not stop the run: dependencies of a `pom.xml` below `dependencyManagement`,
     profiles or plugins (`not looked up for this file: <number>`), or an entry of
     a .NET project without `Include`. Look at that part in the review.

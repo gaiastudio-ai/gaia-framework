@@ -169,6 +169,21 @@ _lock_files() {
   done <<< "$_lock_table"
 }
 
+# _dead_links <dir>: the links in the folder that have the name of a known lock
+# file and lead to no file.
+_dead_links() {
+  local pattern f
+  while read -r pattern _; do
+    [ -n "$pattern" ] || continue
+    # shellcheck disable=SC2231  # the pattern may hold a *
+    for f in "$1"/$pattern; do
+      if [ -L "$f" ] && [ ! -f "$f" ]; then
+        f="${f#./}"; printf '%s\n' "${f//$_nl/?}"
+      fi
+    done
+  done <<< "$_lock_table"
+}
+
 # _way_out <path> <file to add or ->: what the project can do.
 _way_out() {
   local how=""
@@ -190,6 +205,7 @@ _way_out() {
 _cwd="$(pwd)"
 _walked="$_nl"
 FOUND_DIRS=()
+: > "$SCAN_TMP/dead"
 while IFS= read -r _line || [ -n "$_line" ]; do
   [ -n "$_line" ] || continue
   _line="${_line#"$_cwd"/}"
@@ -207,6 +223,7 @@ while IFS= read -r _line || [ -n "$_line" ]; do
     _walked="$_walked$d$_nl"
     _found="$(_lock_files "$d")"
     [ -z "$_found" ] || FOUND_DIRS+=("$d")
+    _dead_links "$d" >> "$SCAN_TMP/dead"
     case "$_nl$_found" in *"${_nl}read "*|*"${_nl}build "*) break ;; esac
     # Already at the root — stop.
     if [ "$d" = "." ]; then
@@ -222,6 +239,24 @@ while IFS= read -r _line || [ -n "$_line" ]; do
   done
 done < "$INPUT"
 
+sort -u -o "$SCAN_TMP/dead" "$SCAN_TMP/dead"
+if [ "${#FOUND_DIRS[@]}" -eq 0 ] && [ -s "$SCAN_TMP/dead" ]; then
+  # A lock file is meant to be here, so "no lock file" would be wrong.
+  detail="$(jq -Rrs '"lock files not scanned: " + (split("\n") | map(select(. != "") | gsub("[\\p{C}\\p{Zl}\\p{Zp}]"; "?"))
+    | (.[:10] | join(", ")) + (if length > 10 then " and \(length - 10) more" else "" end))
+    + ": a link that leads to no file"' "$SCAN_TMP/dead")"
+  echo "run.sh: osv-scanner: $detail" >&2
+  jq -Rs '(split("\n") | map(select(. != ""))) as $links
+    | {call_analysis: "default", first_failure: null, lockfiles_expected: $links, lockfiles_scanned: [],
+       lockfiles_without_packages: [], lockfiles_not_supported: [], lockfiles_scanned_twice: [],
+       lockfiles_incomplete: [], lockfiles_not_counted: [], packages_without_version: [], filtered: null,
+       remedies: ($links | map(. + ": this link leads to no file. Put the real lock file there and commit it, or take the link away"))}' \
+    "$SCAN_TMP/dead" > "$SCAN_TMP/scan.json"
+  scanner_record null "$detail" "$SCAN_TMP/scan.json"
+  fragment="$(jq -nc --arg err "$detail" '{name: "osv-scanner", status: "errored", findings: [], error_detail: $err}')"
+  if [ -n "$OUTPUT" ]; then printf '%s\n' "$fragment" > "$OUTPUT"; else printf '%s\n' "$fragment"; fi
+  exit 1
+fi
 if [ "${#FOUND_DIRS[@]}" -eq 0 ]; then
   # No known lock file — not applicable. Emit a status fragment.
   fragment="$(jq -nc '{name:"osv-scanner",status:"not_applicable",reason:"no known lock file found",findings:[]}')"
@@ -908,7 +943,7 @@ while IFS= read -r _line; do
 done < "$SCAN_TMP/short"
 while IFS= read -r path; do
   grep -qxF -- "$path" "$_expected" || printf '%s: a link to a file that is missing or outside the project, not read\n' "$path"
-done < "$SCAN_TMP/links" >> "$SCAN_TMP/incomplete"
+done < <(sort -u "$SCAN_TMP/links" "$SCAN_TMP/dead") >> "$SCAN_TMP/incomplete"
 cat "$SCAN_TMP/parts" >> "$SCAN_TMP/incomplete"
 
 # Exit 128 leaves no report. When every file is known to hold no package, that
