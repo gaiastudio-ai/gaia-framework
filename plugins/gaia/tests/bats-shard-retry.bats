@@ -436,3 +436,146 @@ DRIVER
   # The always-fail file should have been retried and still failed
   grep -qi "retry" "$summary"
 }
+
+# --- The shard step of the workflow, run with a stand-in for bats ---
+# These tests take the shell code of the step out of the workflow and run it in
+# a small repository, so they prove what the job does and not how it is written.
+
+_shard_repo() {
+  # Args: "file<TAB>time" lines of both tables, all files in shard 1.
+  FAKE="$TEST_TMP/repo"
+  mkdir -p "$FAKE/.github/scripts" "$FAKE/plugins/gaia/tests"
+  cp "$REPO_ROOT"/.github/scripts/*.sh "$FAKE/.github/scripts/"
+  local row
+  printf '#file\twall_seconds\n' > "$FAKE/.github/bats-file-timing.tsv"
+  printf '# shard\tfile\twall_seconds\n' > "$FAKE/.github/bats-shard-assignments.tsv"
+  for row in "$@"; do
+    : > "$FAKE/plugins/gaia/tests/${row%%	*}"
+    printf '%s\n' "$row" >> "$FAKE/.github/bats-file-timing.tsv"
+    printf '1\t%s\n' "$row" >> "$FAKE/.github/bats-shard-assignments.tsv"
+  done
+  PER_FILE="$FAKE/profiling/shard-1-per-file-timing.tsv"
+}
+
+_shard_mock() {
+  # Args: "file seconds failures": how long the file takes, in how many runs it
+  # fails. Like bats, the stand-in replaces the report in its output folder.
+  printf '%s\n' "$@" > "$TEST_TMP/plan"
+  cat > "$TEST_TMP/mockbin/bats" <<MOCK
+#!/usr/bin/env bash
+TMP="$TEST_TMP"
+MOCK
+  cat >> "$TEST_TMP/mockbin/bats" <<'MOCK'
+dir="" prev="" rc=0 body=""
+for a in "$@"; do
+  case "$prev" in -o|--output) dir="$a" ;; esac
+  prev="$a"
+  case "$a" in *.bats) ;; *) continue ;; esac
+  name="$(basename "$a")"
+  echo "$name" >> "$TMP/started"
+  runs="$(grep -cx "$name" "$TMP/started")"
+  secs=1 bad=0
+  while read -r f s n; do
+    if [ "$f" = "$name" ]; then secs="$s"; [ "$runs" -gt "$n" ] || bad=1; fi
+  done < "$TMP/plan"
+  # A repeated file is quick, so a mix-up of the two reports is visible.
+  [ "$runs" -eq 1 ] || secs=1
+  [ "$bad" -eq 0 ] || rc=1
+  body="$body<testsuite name=\"$name\" tests=\"3\" failures=\"$bad\" errors=\"0\" time=\"$secs\"></testsuite>"
+done
+[ -d "$dir" ] || exit 2
+printf '<?xml version="1.0"?>\n<testsuites>%s</testsuites>\n' "$body" > "$dir/report.xml"
+exit "$rc"
+MOCK
+  chmod +x "$TEST_TMP/mockbin/bats"
+}
+
+_shard_run() {
+  # Run the step as the runner does; the summary lands in $SUMMARY_FILE.
+  command -v yq > /dev/null
+  yq '.jobs.bats-shard.steps[] | select(.name == "Run shard*") | .run' \
+    "$REPO_ROOT/.github/workflows/plugin-ci.yml" \
+    | sed 's/\${{ matrix.shard }}/1/g' > "$TEST_TMP/step.sh"
+  grep -q 'bats-shard-retry.sh' "$TEST_TMP/step.sh"
+  chmod +x "$FAKE"/.github/scripts/*.sh
+  run env PATH="$TEST_TMP/mockbin:$PATH" BATS_JOBS=2 \
+    GITHUB_STEP_SUMMARY="$SUMMARY_FILE" bash -c 'cd "$1" && bash -e "$2"' _ "$FAKE" "$TEST_TMP/step.sh"
+}
+
+@test "shard step: after a repeat every file keeps the time of the first run" {
+  _shard_repo "a.bats	10" "flaky.bats	30" "z.bats	12"
+  _shard_mock "a.bats 11 0" "flaky.bats 31 1" "z.bats 12.4 0"
+  _shard_run
+  [ "$status" -eq 0 ]
+  grep -q 'Retrying 1 failed file' "$SUMMARY_FILE"
+  # Only the failed file ran a second time.
+  [ "$(sort "$TEST_TMP/started" | uniq -c | tr -s ' ' | tr '\n' ',')" = " 1 a.bats, 2 flaky.bats, 1 z.bats," ]
+  [ "$(sort "$PER_FILE")" = "a.bats	3	11
+file	tests	wall_seconds
+flaky.bats	3	31
+z.bats	3	13" ]
+}
+
+@test "shard step: a file that fails twice fails the shard and all times are kept" {
+  _shard_repo "a.bats	10" "broken.bats	30" "z.bats	12"
+  _shard_mock "a.bats 11 0" "broken.bats 31 2" "z.bats 12 0"
+  _shard_run
+  [ "$status" -eq 1 ]
+  [ "$(grep -cx 'broken.bats' "$TEST_TMP/started")" -eq 2 ]
+  [ "$(sort "$PER_FILE")" = "a.bats	3	11
+broken.bats	3	31
+file	tests	wall_seconds
+z.bats	3	12" ]
+}
+
+@test "shard step: the file with the longest time starts first, wherever its line stands" {
+  _shard_repo "a.bats	10" "b.bats	200" "c.bats	9" "d.bats	10" "new-and-long.bats	1000"
+  _shard_mock "a.bats 10 0"
+  _shard_run
+  [ "$status" -eq 0 ]
+  [ "$(cat "$TEST_TMP/started")" = "new-and-long.bats
+b.bats
+a.bats
+d.bats
+c.bats" ]
+}
+
+@test "shard step: files that became slower are named with both times, the job stays green" {
+  _shard_repo "slow.bats	20" "short.bats	2" "limit.bats	40" "above.bats	41" "faster.bats	90"
+  # short: ten times as long, but not over 20 s. limit: exactly half as long again.
+  _shard_mock "slow.bats 40 0" "short.bats 20 0" "limit.bats 60 0" "above.bats 62 0" "faster.bats 60 0"
+  _shard_run
+  [ "$status" -eq 0 ]
+  grep -E 'slow\.bats.*40.*20' "$SUMMARY_FILE"
+  grep -E 'above\.bats.*62.*41' "$SUMMARY_FILE"
+  local f
+  for f in short limit faster; do
+    if grep -F "$f.bats" "$SUMMARY_FILE"; then return 1; fi
+  done
+}
+
+@test "shard step: a notice that cannot be made is said and leaves the job green" {
+  _shard_repo "slow.bats	20"
+  printf 'broken line\n' >> "$FAKE/.github/bats-file-timing.tsv"
+  _shard_mock "slow.bats 40 0"
+  _shard_run
+  [ "$status" -eq 0 ]
+  grep -F '::warning::' <<< "$output"
+  grep -F 'line 3' <<< "$output"
+}
+
+@test "shard step: a shard without files or with an unreadable table fails" {
+  _shard_repo "a.bats	10"
+  _shard_mock "a.bats 10 0"
+  printf '1 b.bats 5\n' >> "$FAKE/.github/bats-shard-assignments.tsv"
+  _shard_run
+  [ "$status" -ne 0 ]
+  grep -F 'line 3' <<< "$output"
+  [ ! -e "$TEST_TMP/started" ]
+
+  printf '2\ta.bats\t10\n' > "$FAKE/.github/bats-shard-assignments.tsv"
+  _shard_run
+  [ "$status" -ne 0 ]
+  grep -F 'shard 1 has no files' <<< "$output"
+  [ ! -e "$TEST_TMP/started" ]
+}

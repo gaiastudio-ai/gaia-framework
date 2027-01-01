@@ -504,9 +504,12 @@ verdict() {
 }
 
 @test "the test file runs in the macOS bash 3.2 job and has a shard (AC6)" {
-  ci="$BATS_TEST_DIRNAME/../../../.github/workflows/plugin-ci.yml"
-  shards="$BATS_TEST_DIRNAME/../../../.github/bats-shard-assignments.tsv"
-  job="$(awk '/^  macos-bash32-suites:/ { on = 1; next } on && /^  [a-z0-9_-]+:/ { exit } on' "$ci")"
-  [[ "$job" == *"bats plugins/gaia/tests/ac-coverage-evidence.bats"* ]] || false
+  local check="$BATS_TEST_DIRNAME/../../../.github/scripts/check-macos-bash32-tests.sh"
+  local shards="$BATS_TEST_DIRNAME/../../../.github/bats-shard-assignments.tsv"
+  local fpath="plugins/gaia/tests/ac-coverage-evidence.bats"
+  [ -x "$check" ] || { echo "checker not found"; return 1; }
+  local printed
+  printed="$(bash "$check" --print)" || { echo "--print failed"; return 1; }
+  grep -qxF "$fpath" <<< "$printed" || { echo "$fpath not in --print output (whole line)"; return 1; }
   awk -F '\t' '$2 == "ac-coverage-evidence.bats" { found = 1 } END { exit !found }' "$shards"
 }

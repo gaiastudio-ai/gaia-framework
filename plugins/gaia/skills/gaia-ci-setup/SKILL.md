@@ -26,6 +26,7 @@ This skill is the native Claude Code conversion of the legacy `_gaia/testing/wor
 
 - Knowledge fragments are bundled in this skill's `knowledge/` directory -- load them JIT when referenced by a step.
 - Before scaffolding, check for existing CI config files (`.github/workflows/`, `.gitlab-ci.yml`, `Jenkinsfile`, `.circleci/config.yml`). If found, warn the user and offer to merge or overwrite rather than silently replacing (AC-EC1).
+- **An existing CI file is changed or replaced only after a clear yes of the user for this file AND a complete copy.** This holds for every provider, also when you write the file yourself, and for merge as well as overwrite. Before the first change run `cd "<project root>" && ${CLAUDE_PLUGIN_ROOT}/scripts/ci-regen-backup.sh <file>` and tell the user the folder it prints. When it fails, leave the file as it is and say so. Without a user to ask (YOLO, headless), leave the file as it is and name it.
 - The `validate-gate.sh` foundation script MUST be present and executable at `plugins/gaia/scripts/validate-gate.sh`. If missing or not executable, HALT with: "validate-gate.sh not found or not executable -- the foundation script must be installed first" (AC-EC3, AC-EC5).
 - The `resolve-config.sh` foundation script MUST be present and executable. If missing, HALT with dependency error.
 - The promotion chain written to `global.yaml` MUST use the canonical field order: id, name, branch, ci_provider, merge_strategy, ci_checks (AC4).
@@ -55,7 +56,7 @@ When the invocation contains `--project-slice <service>`:
 
    The slice contains the service's own `stacks[]` entries (selected by `repository` match, or by stack `name`) PLUS the **transitive `cross_refs` closure**, and carries `ci_cd.promotion_chain`, `release`, `environments`, `platforms`, and `project_name` verbatim — so the promotion-push full-suite rail still fires and version-bump still resolves inside the service repo.
 
-3. The script is **idempotent** — re-run it whenever the central config changes to refresh each service repo's slice. The emitted slice carries a `DO NOT EDIT BY HAND` header naming the source + the regenerate command.
+3. The script is **idempotent** — re-run it whenever the central config changes to refresh each service repo's slice. The emitted slice carries a `DO NOT EDIT BY HAND` header naming the source + the regenerate command. With `--out`, only an earlier slice is replaced: one that differs is copied to `.gaia-backup/` first, and any other file stays (exit 1).
 4. Exit codes: `0` ok, `1` usage/IO error, `2` no stack matches the service. On exit 2, name the available `stacks[].repository` / `name` values so the operator can pick a valid service id.
 
 **Mapping prerequisite:** each stack that lives in its own repo SHOULD declare `stacks[].repository: owner/repo` in the central config (added to the schema for this purpose). Stacks without a `repository` are assumed to live in the same repo as the central config (the single-repo default), and can still be sliced by `name`.
@@ -84,7 +85,9 @@ When the checkout is a subdirectory of a non-git project root, `--project-root` 
 
 ### What it does
 
-1. Reads every `.yml` / `.yaml` file under `<repo-root>/.github/workflows/` using yq (mikefarah v4) and jq.
+1. Reads every `.yml` / `.yaml` file in `<repo-root>/.github/workflows/` using yq (mikefarah v4) and jq, also those whose name starts with a dot: GitHub runs them too.
+   - What is not read is named with the reason under "Workflow files not read": a link, an extension with capital letters such as `.YML`, a file without read permission or that is not a regular file, and a file that is not valid YAML. Whether GitHub runs the first two is not known. Such a file counts as unknown: a required check without a matching job may be in it. When `.github` or `.github/workflows` itself is a link, every file in it counts as a link.
+   - A folder with such a name is named there too, but it changes no status.
 2. Extracts job names, check names (with static matrix expansion), triggers, runners, timeouts, secret references (by name only), and environment declarations.
 3. Classifies each job as blocking, non-blocking, or unknown per branch based on the required-checks input.
    - Blocking is written only when a required check has exactly a name that the job reports, in a workflow that can run for a pull request to that branch.
@@ -93,7 +96,7 @@ When the checkout is a subdirectory of a non-git project root, `--project-root` 
    - Whether a workflow runs for a pull request to a branch is read from its triggers. When that is not certain and the job has a required name, the status is unknown: `unknown (main, could be: test, depends on the trigger)`.
      - `pull_request` and `pull_request_target` run when their branch filter fits the branch. With only the type `closed` they do not count.
      - `pull_request_review` runs for every branch.
-     - `push` counts when it runs for every branch, or for every branch except named ones, because it then runs for the branch the pull request comes from. A push only to the target branch itself, or only for tags, does not count. A push to other chosen branches is not certain.
+     - `push` counts when it runs for every branch, or for every branch except named ones, because it then runs for the branch the pull request comes from. A push only to the target branch itself does not count. A push to other chosen branches or for tags is not certain: a tag can be on the last commit of the pull request.
      - `merge_group`, `deployment`, `deployment_status` and events the skill does not know are not certain.
      - All other events, such as `schedule`, `workflow_dispatch` and `release`, do not count: GitHub does not evaluate their checks for a pull request.
      - A path filter does not change the answer. When it leaves out a workflow with a required check, the pull request waits for that check.
@@ -125,9 +128,9 @@ When the checkout is a subdirectory of a non-git project root, `--project-root` 
 - `--required-checks staging=-` -- read names from stdin (one branch only).
 - `--required-workflow main=.github/workflows/scan.yml@42` -- a workflow that a rule requires as a whole; `@42` is the id of its repository and may be left out. Repeatable.
 - `--other-app-check main=license` -- a required check that must come from another app than GitHub Actions. Repeatable.
-- `--required-checks-stdin` -- read `<branch><TAB><name>` lines from stdin (multi-branch). A line with an empty name makes the named branch unknown. Any non-blank line without a TAB is refused (exit 2).
+- `--required-checks-stdin` -- read `<branch><TAB><name>` lines from stdin (multi-branch). A line with an empty or unusable name makes the named branch unknown. A non-blank line without a TAB, or without a branch in front of it, is refused (exit 2).
 
-`--required-checks` is repeatable (one per branch). A branch must not appear in both `--required-checks` and `--required-checks-stdin`. Missing, unreadable, or empty input is NOT "none": the status is unknown for that branch with a warning on stderr.
+`--required-checks` is repeatable (one per branch). A branch must not appear in both `--required-checks` and `--required-checks-stdin`. Missing, unreadable, or empty input is NOT "none": the status is unknown for that branch with a warning on stderr. So is a list with a line that is not a check name: one with a TAB or another control character, or text that is not UTF-8. A file whose whole text is a JSON array or object is no list of names either. A byte order mark at the start is ignored.
 
 ### Reading required checks from GitHub (read-only)
 
@@ -268,6 +271,18 @@ When a project has two or more entries in `stacks[]` (or a deployable shape with
 
 Single-stack projects (`stacks[]` with exactly one entry, or explicit `--stack` flag) continue to receive only `gaia-pre-merge.yml` — no selective-tests, no release workflow, no engine-script delivery.
 
+### Files that exist already
+
+The generator never replaces a file that could hold something of the user:
+
+- **Not written by GAIA** (the first line does not name `/gaia-ci-setup`, `/gaia-init` or `/gaia-config-ci`), a link or a folder: it stays, always. To have the file generated, the user moves or renames it.
+- **Written by GAIA, but different from what would be written now**: the user may have changed it, or another version wrote it. That cannot be told apart, so it stays, and a warning names it with the option for replacing it: `--replace selective-tests.yml`, `gaia-release.yml`, `gaia-pre-merge.yml` or `ci-scripts` (the engine scripts). With that option it is copied to `.gaia-backup/` first, and the message names the copy.
+- **Certainly unchanged**: the placeholder of `/gaia-init` and engine scripts that match `MANIFEST.sha256` are replaced without asking.
+
+While a file is replaced, it has a private name for a moment, in a folder `<file>.gaia-swap.*` beside it. When such a folder is left after a crash, the user's file is in it: tell the user, and do not remove it.
+
+For every warning `... is kept`, tell the user which file was not written and why. When the warning names `--replace`, show the difference on request and ask with `AskUserQuestion` whether to replace the file; only after a yes for this file run the generator again with `--replace <name>`. In `gaia-release.yml` the user's own release command gets lost that way: say so in the question, and carry it over from the copy afterwards. Never pass `--replace` without having asked.
+
 The multi-stack detection is automatic when `--config` is passed to the generator. The detection counts `stacks[].name` entries in the provided project config and routes accordingly.
 
 ## Tracked in-repo CI config slice (`gen-ci-config.sh`)
@@ -291,8 +306,8 @@ The CI config-resolution precedence is: `GAIA_CONFIG` → `.gaia/ci-config.yaml`
 
 ### Step 1 -- Detect CI Platform
 
-- Scan for existing CI config files in the project: `.github/workflows/`, `.gitlab-ci.yml`, `Jenkinsfile`, `.circleci/config.yml`.
-- If existing config found: warn the user and present options -- merge with existing, overwrite, or abort (AC-EC1).
+- Scan for existing CI config files in the project: `.github/workflows/` (also files whose name starts with a dot), `.gitlab-ci.yml`, `Jenkinsfile`, `.circleci/config.yml`.
+- If existing config found: warn the user and present options -- merge with existing, overwrite, or abort (AC-EC1). For merge and overwrite, each file is copied first (see Critical Rules).
 - If no config found: note that no existing CI platform was detected.
 - Ask which CI platform to use: GitHub Actions, GitLab CI, Jenkins, CircleCI, or other.
 
@@ -370,8 +385,9 @@ The CI config-resolution precedence is: `GAIA_CONFIG` → `.gaia/ci-config.yaml`
 
   # Deterministic generator — supports github-actions + python/node/go/jvm.
   # Other (provider, stack) combos fall through cleanly; the LLM authoring
-  # path below handles them. The generator REFUSES to overwrite a workflow
-  # the operator hand-edited (it checks for the init-stub marker line).
+  # path below handles them. The generator keeps every file that is not
+  # certainly its own unchanged output and names it in a warning (see
+  # "Files that exist already").
   #
   # Multi-stack detection: when --config is provided and the config has 2+
   # stacks[], the generator produces selective-tests.yml (affected-set
@@ -391,7 +407,10 @@ The CI config-resolution precedence is: `GAIA_CONFIG` → `.gaia/ci-config.yaml`
   no-ops for unsupported ones), if the generated workflow still carries
   the init-stub marker line `GAIA pre-merge gate is not yet configured`,
   the orchestrating LLM authors the pipeline by hand for the unsupported
-  (provider, stack) combo. The LLM authoring step is REQUIRED when the
+  (provider, stack) combo. A file that the generator kept is no reason to
+  author it: ask as described under "Files that exist already". A placeholder
+  that the user has changed, and every other existing file, is copied first
+  (see Critical Rules). The LLM authoring step is REQUIRED when the
   generator returned non-zero; for supported combos the generator's
   output is canonical.
 - Validate the generated config syntax. The validation step is wrapped in the retry loop documented below under [Schema Validation Retry Loop](#schema-validation-retry-loop) -- see that subsection for entry, body, exit, and abort semantics. The loop wraps `validate-gate.sh` (do not duplicate its logic inline).
@@ -445,7 +464,7 @@ Multiple violations are emitted as an ordered list. Field names use dotted-path 
 
 - Generate the CI/CD pipeline configuration document at `.gaia/artifacts/test-artifacts/ci-setup.md`.
 - Include: pipeline stages, quality gates, secrets management, deployment strategy, monitoring setup.
-- When the generated workflow is written to disk (e.g. `.github/workflows/gaia-pre-merge.yml`), prepend the four-line header emitted by `${CLAUDE_PLUGIN_ROOT}/scripts/lib/ci-regen-header.sh emit <hash>` where `<hash>` is the sha256 of the CI-relevant config sections (computed via the same helper's `hash` subcommand). The header records: attribution, DO NOT EDIT warning referencing `--regenerate`, source-hash, and the ISO-8601 generated-at timestamp.
+- When the generated workflow is written to disk in this run (never for a file that was kept; e.g. `.github/workflows/gaia-pre-merge.yml`), prepend the four-line header emitted by `${CLAUDE_PLUGIN_ROOT}/scripts/lib/ci-regen-header.sh emit <hash>` where `<hash>` is the sha256 of the CI-relevant config sections (computed via the same helper's `hash` subcommand). The header records: attribution, DO NOT EDIT warning referencing `--regenerate`, source-hash, and the ISO-8601 generated-at timestamp.
 - Immediately after the workflow file is written, invoke `${CLAUDE_PLUGIN_ROOT}/scripts/ci-regen-user-steps.sh scaffold <ci-file>` to drop a sibling `*.user-steps.yml` scaffold next to it (no-op when the user-steps file already exists). This is the AC8 first-run scaffold path.
 
 > `!${CLAUDE_PLUGIN_ROOT}/scripts/write-checkpoint.sh gaia-ci-setup 9 ci_provider="$CI_PROVIDER" ci_config_path="$CI_CONFIG_PATH" stage=output-generated --paths .gaia/artifacts/test-artifacts/ci-setup.md`
@@ -499,23 +518,34 @@ steps_after_gaia:
 
 The `gaia_auto_rename_migration` helper at `${CLAUDE_PLUGIN_ROOT}/scripts/lib/auto-rename-migration.sh` is **decision-driven** — it consumes a per-file decision from the env-var `GAIA_MIGRATE_DECISION_{basename_with_underscores}` (e.g., `GAIA_MIGRATE_DECISION_ci_yml=y`). The production caller (the LLM running `/gaia-config-ci --regenerate`) is responsible for the interactive orchestration:
 
-1. **Pre-flight enumerate.** Source the helper and call `gaia_auto_rename_migration` with no decisions set — it will list candidates and (default-to-skip) write `.gaia/memory/.config-stale` for each. Read the list of candidates from `.github/workflows/*.yml` filtered through `gaia_ci_classify == unprefixed`.
+1. **Pre-flight enumerate.** Source the helper and call `gaia_auto_rename_migration` with no decisions set — it will list candidates and (default-to-skip) write `.gaia/memory/.config-stale` for each. Read the candidates from its messages (`deferred migration for <file>`), not from a listing with `*.yml`, which leaves out names that start with a dot. Tell the user about every file it reports as `not renamed`: `.yaml` files, links and other files the migration leaves alone. Lines with `NAME TAKEN` say which new name exists already, for `user-` and for `gaia-`; the run then ends with exit code 3, and nothing is renamed. That is no error but a question for the user (step 3).
 2. **Per-file `AskUserQuestion`.** For EACH candidate, dispatch `AskUserQuestion` with the canonical three options:
    - **`y` — gaia-rename + overlays** — managed by GAIA; you keep custom logic via overlay stubs.
    - **`n` — user-rename** — file is yours; GAIA will never modify it again.
    - **`s` — skip-all** — defer the decision; `.gaia/memory/.config-stale` is written and `/gaia-help` will surface the deferred migration.
-3. **Set decision env-var + re-invoke.** Export `GAIA_MIGRATE_DECISION_{basename_with_underscores}=<choice>` for each resolved decision, then re-invoke `gaia_auto_rename_migration` to execute the renames + backups.
-4. **Y-branch regen step.** AFTER the helper renames a file to `gaia-{base}.yml`, the orchestrator MUST re-enter Sub-flow C for that file: generate the canonical body (Sub-flow C step 1), stitch overlays (step 2), apply `template_overrides` (step 4), prepend header (step 5). The helper itself does NOT regenerate the body — it only renames + scaffolds the empty overlay stubs.
+3. **A taken name: ask before the first rename.** When a new name for the chosen prefix is reported as `NAME TAKEN`, dispatch a second `AskUserQuestion` for this file. Show both names as the message gives them, the file to be renamed and the entry that is in the way, and offer:
+   - **Another new name** — the free name from the line `choose:`, or one that the user types. The line gives the name as a shell reads it, so copy it unchanged and put nothing around it; a name that the user types goes between single quotes. It begins with the prefix of the decision (`gaia-` for `y`, `user-` for `n`), ends in `.yml` and holds no slash and no control character. Export it as `GAIA_MIGRATE_NEW_NAME_{basename_with_underscores}=<file name>` beside the decision.
+   - **Leave the file as it is** — the decision becomes `s`.
+
+   Never offer to write over the existing file, and never move or delete it to make room.
+4. **Set decision env-var + re-invoke.** Export `GAIA_MIGRATE_DECISION_{basename_with_underscores}=<choice>` (and the new name from step 3, quoted as said there) for each resolved decision (every character except letters, digits and `_` becomes `_`: `.my ci.yml` gives `_my_ci_yml`), then re-invoke `gaia_auto_rename_migration` to execute the renames + backups. Exit code 0: every file was handled as decided. 3: a new name is taken or cannot be used (`NAME TAKEN`, `NAME REFUSED`); ask step 3 for the files in the last line, `NOT RENAMED`, and call again. 1: a file could not be backed up, renamed or marked; tell the user the reason from the message. In both cases the other files were handled and the named ones are unchanged, or hold what another program saved in them during the rename. When the message says that a file was saved anew and both names exist, let the user decide which one stays.
+5. **Y-branch regen step.** AFTER the helper renames a file to `gaia-{base}.yml` (or to the other `gaia-` name that the user chose), the orchestrator MUST re-enter Sub-flow C for that file: generate the canonical body (Sub-flow C step 1), stitch overlays (step 2), apply `template_overrides` (step 4), prepend header (step 5). The backup of the rename is the copy of the user's content: tell the user its path from the line `<file> as it was:`, because this step replaces the body. The helper itself does NOT regenerate the body — it only renames + scaffolds the empty overlay stubs.
 
 ### Three branches (helper-level behavior)
 
-- **(y)** Rename to `gaia-{base}.yml` + scaffold empty overlay stubs (`gaia-{base}.user-jobs.yml`, `gaia-{base}.user-steps.yml`). **Body regen is the orchestrator's responsibility** (see step 4 of the orchestration contract above) — the helper does NOT call back into the canonical template generator.
+- **(y)** Rename to `gaia-{base}.yml` + scaffold empty overlay stubs (`gaia-{base}.user-jobs.yml`, `gaia-{base}.user-steps.yml`). **Body regen is the orchestrator's responsibility** (see step 5 of the orchestration contract above) — the helper does NOT call back into the canonical template generator.
 - **(n)** Rename to `user-{base}.yml` (byte-identical content; the file is now user-owned).
 - **(s)** Skip-all — leave the file untouched and write `.gaia/memory/.config-stale`. The deferred migration is surfaced by `/gaia-help`.
 
+### Nothing is written over
+
+A file is not renamed when its new name is taken, and no file is written for it. Taken means: the workflow folder has an entry with this name, be it a file, a folder or a link, or another file of the same run gets the name. Names that differ only in capital and small letters count as the same on every computer. For `gaia-{base}.yml` the two overlay names count as well. The other files of the run are renamed as decided. With another new name, the overlay files are named after it.
+
+A file that another program saves while it is being renamed is not renamed: the new version stays under the old name. For the rename the file has a private name for a moment, in a folder `<file>.gaia-rename.*` beside it. When such a folder is left after a crash, the file is in it, and in the backup.
+
 ### Backup contract
 
-Backup-first BEFORE any rename: `.gaia-backup/ci-regen-{ISO-8601-timestamp}/` at PROJECT_ROOT (NOT under `.gaia/`), mode 0755, files mode 0644, sha256-verified byte-identical copy of every file the migration is about to mutate.
+Backup-first BEFORE any rename: `.gaia-backup/ci-regen-{ISO-8601-timestamp}/` at PROJECT_ROOT (NOT under `.gaia/`), mode 0755, files mode 0644, sha256-verified byte-identical copy of every file the migration is about to mutate. Every run has a folder of its own; a second run in the same second gets one that ends in `-2`. When a backup cannot be written or checked, for example because `shasum` is missing, this file is not renamed and the message says why. The backup holds only files that were to be renamed: files that were in the way are not touched and not in it.
 
 ### Non-interactive guard
 
@@ -575,7 +605,7 @@ The interpreter runs against the **already-stitched** workflow stream (the `ci-w
 | Classification | Match rule (first match wins) | Regen behavior |
 |---|---|---|
 | `overlay` | `gaia-*.user-jobs.yml` OR `gaia-*.user-steps.yml` | NEVER overwrite. Stitch via `ci-regen-user-steps.sh` (see Sub-flow C step 2). |
-| `generated` | basename starts with `gaia-` (and did not match overlay) | Eligible for regen. Header + body fully overwritten. |
+| `generated` | basename starts with `gaia-` (and did not match overlay) | Eligible for regen. Header + body fully overwritten, after a copy. |
 | `user-authored` | basename starts with `user-` | NEVER touch. Refuse with actionable error. |
 | `unprefixed` | none of the above | NEVER touch. Route through the auto-rename migration prompt. |
 
@@ -600,9 +630,11 @@ When the user invokes `/gaia-config-ci --regenerate`, this mode replaces Steps 1
 **Sub-flow A — Manual-edit detection.**
 For each generated workflow file (`.github/workflows/gaia-*.yml`), run `${CLAUDE_PLUGIN_ROOT}/scripts/ci-regen-detect-edit.sh <file>`. The exit code drives the next sub-flow:
 
-- `0` (clean) — no manual edits. Proceed silently to sub-flow C (regenerate in place). NO prompt is shown — this is the silent regen path; no manual edit means no user prompt.
+- `0` (clean) — no manual edits. Proceed silently to sub-flow C (regenerate in place, with a copy). NO prompt is shown — this is the silent regen path; no manual edit means no user prompt.
 - `1` (edited) — proceed to sub-flow B (backup-or-merge prompt).
 - `2` (no header) — treat as edited; proceed to sub-flow B.
+
+A project with two or more stacks also has `selective-tests.yml`, and both it and `gaia-release.yml` come from the generator script: refresh them by running it as in Step 8 and handle what it keeps as described under "Files that exist already".
 
 **Sub-flow B — Backup-or-merge prompt.**
 Present the four-option prompt with `b` as the default option:
@@ -612,16 +644,16 @@ The generated CI workflow has manual edits. Choose how to proceed:
   (d) show diff      — preview the difference, then re-prompt.
   (b) backup         — copy current file to .gaia-backup/{ci-file}-{ts}/, then regenerate. (default)
   (m) merge manually — cancel; you reconcile by hand.
-  (f) force overwrite — proceed without backup.
+  (f) force overwrite — regenerate without further questions; the copy is made all the same.
 [d/b/m/f] (default: b):
 ```
 
 Resolve the answer:
 
 - `d` — render `diff -u <file> <regenerated-content>` and re-issue the prompt.
-- `b` — invoke `${CLAUDE_PLUGIN_ROOT}/scripts/ci-regen-backup.sh <file>` to create the backup directory, then proceed to sub-flow C. The backup directory uses the convention `.gaia-backup/{ci-file}-{ISO-8601-timestamp}/` at project root.
+- `b` — proceed to sub-flow C, which copies the file first with `${CLAUDE_PLUGIN_ROOT}/scripts/ci-regen-backup.sh <file>`. The backup directory uses the convention `.gaia-backup/{ci-file}-{ISO-8601-timestamp}/` at project root.
 - `m` — abort the regen for this file. Write the `.gaia/memory/.config-stale` flag via `${CLAUDE_PLUGIN_ROOT}/scripts/ci-regen-stale-flag.sh write` so subsequent commands surface the stale-config warning.
-- `f` — proceed to sub-flow C without creating a backup.
+- `f` — the same as `b`, also for the other edited files of this run, without asking again. There is no way to replace a file without a copy.
 
 **Sub-flow C — Regenerate the workflow.**
 Compute the canonical content for the workflow:
@@ -630,7 +662,7 @@ Compute the canonical content for the workflow:
 2. **Overlay stitching.** Source `${CLAUDE_PLUGIN_ROOT}/scripts/lib/ci-workflow-stitcher.sh` and call `gaia_ci_stitch <managed-yml>` against the generated workflow. The stitcher composes the four-phase order: GAIA scaffold → `steps_before_gaia` → GAIA jobs ∪ `user-jobs.yml` → `steps_after_gaia`. The legacy `${CLAUDE_PLUGIN_ROOT}/scripts/ci-regen-user-steps.sh extract-before`/`extract-after` primitives remain available for callers that need the raw blocks; the canonical entry-point for full stitching is `gaia_ci_stitch`.
 3. **Write protection.** BEFORE writing any file, pass the prospective target through `${CLAUDE_PLUGIN_ROOT}/scripts/ci-regen-user-steps.sh assert-protected <path>` — the helper exits non-zero for any `*.user-steps.yml` path so the regenerate flow CANNOT touch a user-steps file regardless of which option (d/b/m/f) the user chose.
 4. **Apply `template_overrides:`.** Source `${CLAUDE_PLUGIN_ROOT}/scripts/lib/template-overrides.sh` and call `gaia_apply_template_overrides <stitched-yml> <project-config.yaml>` against the stitched workflow stream. The interpreter performs the three passes (`disable`, `timeout_overrides`, `adapter_versions`) and enforces the closed-enum disable allowlist. On non-zero exit, ABORT the regen for this file — no partial write, no header prepended, the user must fix project-config.yaml and re-run.
-5. Compute the body sha256 via `${CLAUDE_PLUGIN_ROOT}/scripts/lib/ci-regen-header.sh hash` (over the CI-relevant config sections), prepend the four-line header via `... emit <hash>`, and write the result back to the workflow file. The header lines are:
+5. Compute the body sha256 via `${CLAUDE_PLUGIN_ROOT}/scripts/lib/ci-regen-header.sh hash` (over the CI-relevant config sections), prepend the four-line header via `... emit <hash>`. When the file exists and differs, run `${CLAUDE_PLUGIN_ROOT}/scripts/ci-regen-backup.sh <file>` from the project root now, unless a copy of exactly this content was made in this run, and tell the user the folder; when it fails, ABORT for this file. Then write the result back to the workflow file. The header lines are:
    - `# Generated by /gaia-config-ci from project-config.yaml`
    - `# DO NOT EDIT this file by hand — run \`/gaia-config-ci --regenerate\` to refresh.`
    - `# Source hash: sha256:<hex>`
