@@ -2614,6 +2614,8 @@ _assert_stops() {
     _write_plan_lists "$story_key" '[]' "$text"
     _run_listed "$story_key" --report "$FIXTURE_REPORT_PATH"
     [ "$status" -eq 0 ] || { echo "$label: exit $status"; return 1; }
+    # From the second run on the evidence can lie in another folder.
+    P2P_EVIDENCE="$(printf '%s\n' "$output" | sed -n 's/.*evidence file written to \(.*\) (bridge_status.*/\1/p')"
     [ "$(jq -r '[.suites[].name] | join(" ")' "$P2P_EVIDENCE")" = "a.test.bats b.test.bats" ] \
       || { echo "$label: not every file ran"; return 1; }
     [ "$(extract_rg_cell "$FIXTURE_STORY_PATH" "Test Automation" 3)" = "FAILED" ] \
@@ -2652,6 +2654,8 @@ FORMS
   _setup_plan_lists "$story_key" unchanged
   _write_plan_lists "$story_key" $'\n  - path: SRC_A\n    sha256: "sha256:HASH_A"\n    last_modified: 2026-01-01T00:00:00Z' \
     $'\n  - test_file: TEST_A'
+  # Below the frontmatter any character is allowed.
+  printf 'one\rtwo \xc2\x85 \xef\xbb\xbf \f\n' >> "$P2P_PLAN"
   _run_listed "$story_key" --report "$FIXTURE_REPORT_PATH"
   [ "$status" -eq 0 ]
   [[ "$output" == *"all analyzed_sources[] SHA-256 checksums match"* ]] || false
@@ -2677,23 +2681,165 @@ sources are a number|analyzed_sources is not a list|5|[]
 entry without a test_file|proposed_tests[1] has no test_file|[]|[{"test_file":"TEST_A"},{"file":"TEST_B"}]
 entry is a text|proposed_tests[1] has no test_file|[]|[{"test_file":"TEST_A"},"TEST_B"]
 empty test_file|proposed_tests[0] has no test_file|[]|[{"test_file":""}]
-test_file is a map|proposed_tests[0] has no test_file|[]|[{"test_file":{"test_file":"TEST_A"}}]
+test_file is a map|proposed_tests[0].test_file is not a text|[]|[{"test_file":{"test_file":"TEST_A"}}]
 second test_file deeper in the entry|proposed_tests[0] holds another test_file|[]|[{"test_file":"TEST_A","test_cases":[{"test_file":"TEST_B"}]}]
 source without a path|analyzed_sources[0] has no path|[{"sha256":"HASH_A"}]|[{"test_file":"TEST_A"}]
 source without a hash|analyzed_sources[1] has no sha256|[{"path":"SRC_A","sha256":"HASH_A"},{"path":"SRC_B"}]|[{"test_file":"TEST_A"}]
-key twice in an entry|proposed_tests holds a key twice|[]|[{"test_file":"TEST_A","test_file":"TEST_B"}]
+key twice in an entry|proposed_tests[0].test_file is there twice|[]|[{"test_file":"TEST_A","test_file":"TEST_B"}]
 list twice|proposed_tests is there twice|[]|[{"test_file":"TEST_A"}]\n"proposed_tests": [{"test_file":"TEST_B"}]
 source list twice|analyzed_sources is there twice|[]\nanalyzed_sources: [{"path":"SRC_B","sha256":"0000"}]|[{"test_file":"TEST_A"}]
-alias|proposed_tests uses a YAML alias|[]|\n  - &a {test_file: TEST_A}\n  - *a
-merge key|proposed_tests uses a YAML alias|[]|\n  - &a {test_file: TEST_A}\n  - {<<: *a, name: x}
-merge key without an alias|proposed_tests uses a YAML alias or merge key|[]|\n  - test_file: TEST_A\n    <<: {name: x}
+alias|proposed_tests[1] uses a YAML alias|[]|\n  - &a {test_file: TEST_A}\n  - *a
+merge key|proposed_tests[1].<< is a YAML merge key|[]|\n  - &a {test_file: TEST_A}\n  - {<<: *a, name: x}
+merge key without an alias|proposed_tests[0].<< is a YAML merge key|[]|\n  - test_file: TEST_A\n    <<: {name: x}
 second document|more than one YAML document|[]|[{"test_file":"TEST_A"}]\n...\nproposed_tests: [{"test_file":"TEST_B"}]
-document line with a comment|cannot be read as YAML|[]|\n  - test_file: TEST_A\n--- # more\n- test_file: TEST_B
+document line with a comment|more than one YAML document|[]|\n  - test_file: TEST_A\n--- # more\n- test_file: TEST_B
 path with a line break|proposed_tests[0].test_file holds a control character|[]|\n  - test_file: \x7c\n      TEST_A\n      TEST_B
 source path with a line break|analyzed_sources[0].path holds a control character|[{"path":"SRC_A\\nSRC_B","sha256":"HASH_A"}]|[]
 escaped NUL in a path|proposed_tests[0].test_file holds a control character|[]|[{"test_file":"TEST_A\\0"}]
+first of the upper control characters in a path|proposed_tests[0].test_file holds a control character|[]|[{"test_file":"TEST_A\\x80"}]
+last of the upper control characters in a source path|analyzed_sources[0].path holds a control character|[{"path":"SRC_A\\x9f","sha256":"HASH_A"}]|[]
 FORMS
-  [ "$n" -eq 24 ]
+  [ "$n" -eq 26 ]
+}
+
+@test "a_plan_whose_frontmatter_is_not_plain_yaml_stops" {
+  local story_key="E$((900))-S$((79))" label want sources tests n=0
+  _setup_plan_lists "$story_key" notplain
+  while IFS='|' read -r label want sources tests; do
+    n=$((n + 1))
+    printf -v sources '%b' "$sources"
+    printf -v tests '%b' "$tests"
+    _write_plan_lists "$story_key" "$sources" "$tests"
+    _assert_stops "$story_key" "$label" "plan_unreadable" "$want"
+  done <<'FORMS'
+merge key hides a failing test|<< is a YAML merge key|[]|[{"test_file":"TEST_B"}]\n<<: {proposed_tests: [{"test_file":"TEST_A"}]}
+merge key hides a changed source|<< is a YAML merge key|[{"path":"SRC_B","sha256":"0000"}]\n<<: {analyzed_sources: []}|[{"test_file":"TEST_A"}]
+merge key in quotes|<< is a YAML merge key|[]|[{"test_file":"TEST_A"}]\n"<<": {proposed_tests: [{"test_file":"TEST_B"}]}
+entry with a tag holds test_file twice|proposed_tests[0] has a YAML tag (!x)|[]|[!x {"test_file":"TEST_B","test_file":"TEST_A"}]
+source list with a null tag|analyzed_sources has a YAML tag (!!null)|!!null [{"path":"SRC_B","sha256":"0000"}]|[{"test_file":"TEST_A"}]
+entry behind an empty key|holds a key that is empty|[]|\n  - test_file: TEST_A\n: - test_file: TEST_B
+tag outside the lists|more[1].note has a YAML tag (!x)|[]\nmore: [1, {note: !x text}]|[{"test_file":"TEST_A"}]
+FORMS
+  [ "$n" -eq 7 ]
+}
+
+# Helper: put TEXT at the start of the frontmatter and take the source list out.
+# \r, \xNN and the like are resolved; SOURCES is a list with a changed source.
+_put_first() {
+  local list="analyzed_sources: [{\"path\":\"$TEST_TMP/src/two.sh\",\"sha256\":\"0000\"}]" text
+  text="${1//SOURCES/$list}"
+  { printf -- '---\n%b' "$text"; sed -e 1d -e '/^analyzed_sources: /d' "$P2P_PLAN"; } > "$TEST_TMP/plan.new"
+  mv "$TEST_TMP/plan.new" "$P2P_PLAN"
+}
+
+@test "a_source_list_behind_an_odd_line_end_or_start_is_never_passed_over" {
+  local story_key="E$((900))-S$((81))" label want text n=0
+  _setup_plan_lists "$story_key" lineends
+  while IFS='|' read -r label want text; do
+    n=$((n + 1))
+    _write_plan_lists "$story_key" '[]' '[{"test_file":"TEST_A"}]'
+    _put_first "$text"
+    grep -q 'two.sh' "$P2P_PLAN" || { echo "$label: no source in the plan"; return 1; }
+    _assert_stops "$story_key" "$label" "$want"
+  done <<'FORMS'
+return in the first comment|plan_unreadable — line 2 of the plan holds a carriage return|# note\rSOURCES\n
+return in the second comment|plan_unreadable — line 3 of the plan holds a carriage return|# one\n# two\rSOURCES\n
+return after an empty line|plan_unreadable — line 3 of the plan holds a carriage return|\n  # note\rSOURCES\n
+two returns before the line feed|plan_unreadable — line 2 of the plan holds a carriage return|# note\r\r\nSOURCES\n
+return in a later comment|plan_unreadable — line 3 of the plan holds a carriage return|other: 1\n# note\rSOURCES\n
+next line character|plan_unreadable — line 2 of the plan holds the line break U+0085|# note\xc2\x85SOURCES\n
+line separator|plan_unreadable — line 2 of the plan holds the line break U+2028|# note\xe2\x80\xa8SOURCES\n
+paragraph separator|plan_unreadable — line 2 of the plan holds the line break U+2029|# note\xe2\x80\xa9SOURCES\n
+form feed|plan_unreadable — line 2 of the plan holds a control character|# note\fSOURCES\n
+byte order mark before the list|plan_unreadable — line 2 of the plan holds a byte order mark|\xef\xbb\xbfSOURCES\n
+delete character before the list|plan_unreadable — line 2 of the plan holds a control character|\x7fSOURCES\n
+U+0080 before the list|plan_unreadable — line 2 of the plan holds a control character|\xc2\x80SOURCES\n
+U+009F before the list|plan_unreadable — line 2 of the plan holds a control character|\xc2\x9fSOURCES\n
+U+FFFE before the list|plan_unreadable — line 2 of the plan holds a character that YAML does not allow|\xef\xbf\xbeSOURCES\n
+byte that is no UTF-8|plan_unreadable — line 2 of the plan is not valid UTF-8|\xffSOURCES\n
+document line with a comment|more than one YAML document|--- # note\nSOURCES\n
+document end|more than one YAML document|# note\n...\nSOURCES\n
+YAML directive|cannot be read as YAML|%YAML 1.1\nSOURCES\n
+comment with a line feed|plan_drift|# note\nSOURCES\n
+comment with a Windows line end|plan_drift|# note\r\nSOURCES\r\n
+empty lines and comments|plan_drift|\n\n# one\n\n  # two\nSOURCES\n
+FORMS
+  [ "$n" -eq 21 ]
+}
+
+@test "a_listed_test_behind_a_hidden_character_is_never_passed_over" {
+  local story_key="E$((900))-S$((84))" c
+  _setup_plan_lists "$story_key" hiddensign
+  for c in '\x01' '\x7f' '\xc2\x80' '\xc2\x9f' '\xef\xbf\xbf' '\xed\xa0\x80' '\xc3'; do
+    _write_plan_lists "$story_key" '[]' \
+      "$(printf '\n  - test_file: TEST_A\n  %b- test_file: TEST_B' "$c")"
+    _assert_stops "$story_key" "second entry behind $c" "plan_unreadable" " of the plan "
+  done
+}
+
+@test "a_source_list_with_a_tab_in_or_beside_its_name_is_never_passed_over" {
+  local story_key="E$((900))-S$((85))" name
+  _setup_plan_lists "$story_key" tabname
+  for name in 'analyzed_\tsources' 'analyzed_sources\t' '"analyzed_sources\\t"'; do
+    _write_plan_lists "$story_key" '[{"path":"SRC_B","sha256":"0000"}]' '[{"test_file":"TEST_A"}]'
+    { printf -- '---\n%b' "$name"; sed -n 's/^analyzed_sources//p' "$P2P_PLAN"
+      sed -e 1d -e '/^analyzed_sources/d' "$P2P_PLAN"; } > "$TEST_TMP/plan.new"
+    mv "$TEST_TMP/plan.new" "$P2P_PLAN"
+    grep -q 'two.sh' "$P2P_PLAN" || { echo "$name: no source in the plan"; return 1; }
+    _assert_stops "$story_key" "$name" "plan_unreadable — line 2 of the plan holds a tab"
+  done
+}
+
+@test "a_test_list_behind_an_odd_line_end_is_never_passed_over" {
+  local story_key="E$((900))-S$((82))"
+  _setup_plan_lists "$story_key" lineendtest
+  _write_plan_lists "$story_key" '[]' '[{"test_file":"TEST_A"}]'
+  # The second list with the failing test is hidden from the check for equal keys too.
+  _put_first "# note\rproposed_tests: [{\"test_file\":\"$P2P_ALLOW/b.test.bats\"}]\n"
+  _assert_stops "$story_key" "hidden test list" "plan_unreadable" "line 2 of the plan"
+}
+
+@test "a_plan_that_does_not_begin_with_its_frontmatter_stops" {
+  local story_key="E$((900))-S$((83))" label first n=0
+  _setup_plan_lists "$story_key" begin
+  while IFS='|' read -r label first; do
+    n=$((n + 1))
+    _write_plan_lists "$story_key" '[{"path":"SRC_A","sha256":"HASH_A"}]' '[{"test_file":"TEST_A"}]'
+    # A reader sees the first block, with the failing test; the run took the second.
+    { printf '%b\nproposed_tests: [{"test_file":"%s"}]\n' "$first" "$P2P_ALLOW/b.test.bats"
+      cat "$P2P_PLAN"; } > "$TEST_TMP/plan.new"
+    mv "$TEST_TMP/plan.new" "$P2P_PLAN"
+    _assert_stops "$story_key" "$label" "plan_unreadable" "line 1 of the plan is not ---"
+  done <<'FORMS'
+byte order mark|\xef\xbb\xbf---
+document line with a comment|--- # plan
+text|Plan
+empty line|\n---x
+FORMS
+  [ "$n" -eq 4 ]
+}
+
+@test "the_lists_come_from_the_text_that_was_approved" {
+  local story_key="E$((900))-S$((80))" swap="$TEST_TMP/swap.sh"
+  _setup_plan_lists "$story_key" swap
+  _write_plan_lists "$story_key" '[]' '[{"test_file":"TEST_A"}]'
+  mv "$P2P_PLAN" "$TEST_TMP/plan.other"
+  _write_plan_lists "$story_key" '[]' '[{"test_file":"TEST_A"},{"test_file":"TEST_B"}]'
+  # Another plan takes the place of the file after the approval check, when
+  # phase 2 looks for the tool that reads the lists.
+  cat > "$swap" <<'SWAP'
+unset BASH_ENV
+command() {
+  case "$*" in "-v yq") [ ! -e "$SWAP_FROM" ] || mv "$SWAP_FROM" "$SWAP_TO" ;; esac
+  builtin command "$@"
+}
+SWAP
+  SWAP_FROM="$TEST_TMP/plan.other" SWAP_TO="$P2P_PLAN" BASH_ENV="$swap" \
+    _run_listed "$story_key" --report "$FIXTURE_REPORT_PATH"
+  [ "$status" -eq 0 ]
+  [ ! -e "$TEST_TMP/plan.other" ]
+  [ "$(jq -r '[.suites[].name] | join(" ")' "$P2P_EVIDENCE")" = "a.test.bats b.test.bats" ]
+  [ "$(extract_rg_cell "$FIXTURE_STORY_PATH" "Test Automation" 3)" = "FAILED" ]
 }
 
 @test "a_plan_with_a_nul_byte_stops" {
@@ -2709,20 +2855,23 @@ FORMS
 }
 
 @test "a_host_without_the_yaml_reader_stops" {
-  local story_key="E$((900))-S$((75))" no_yq="$TEST_TMP/no-yq.sh"
+  local story_key="E$((900))-S$((75))" no_tool="$TEST_TMP/no-tool.sh" tool
   _setup_plan_lists "$story_key" noreader
   _write_plan_lists "$story_key" '[]' '[{"test_file":"TEST_A"}]'
-  # bash reads this file before it runs phase 2: yq cannot be found on any host.
-  cat > "$no_yq" <<'NOYQ'
+  # bash reads this file before it runs phase 2: the tool cannot be found on any host.
+  cat > "$no_tool" <<'NOTOOL'
 unset BASH_ENV
 command() {
-  case "$*" in "-v yq"|"-V yq") return 1 ;; esac
+  case "$*" in "-v $NO_TOOL"|"-V $NO_TOOL") return 1 ;; esac
   builtin command "$@"
 }
-yq() { return 127; }
-NOYQ
-  export BASH_ENV="$no_yq"
-  _assert_stops "$story_key" "no yq" "plan_unreadable" "yq" "not installed"
+eval "$NO_TOOL() { return 127; }"
+NOTOOL
+  export BASH_ENV="$no_tool" NO_TOOL
+  for tool in yq jq; do
+    NO_TOOL="$tool"
+    _assert_stops "$story_key" "no $tool" "plan_unreadable" "$tool is not installed"
+  done
 }
 
 @test "a_path_with_a_comma_bracket_or_brace_is_used_exactly" {

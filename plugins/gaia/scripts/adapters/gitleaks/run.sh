@@ -68,7 +68,7 @@ _use_copy="false"
 [ "$RUNTIME_PROFILE" = "container" ] && _use_copy="true"
 
 file_count=0
-while IFS= read -r _line; do
+while IFS= read -r _line || [ -n "$_line" ]; do
   [ -n "$_line" ] || continue
   if [ -f "$_line" ]; then
     # Use parameter expansion instead of dirname/basename to avoid
@@ -167,7 +167,7 @@ if [ -n "$problem" ]; then
 fi
 scanner_record "$rc" "$detail"
 
-fragment="$(jq -nc \
+fragment="$(scanner_jq -nc \
   --arg name "gitleaks" \
   --argjson findings "$findings" \
   --arg raw "$raw" \

@@ -36,20 +36,26 @@ PROJECT_ROOT="${PROJECT_ROOT:-${CLAUDE_PROJECT_ROOT:-${PROJECT_PATH:-}}}"
 # Override $IMPLEMENTATION_ARTIFACTS to retarget the search root (defaults to
 # .gaia/artifacts/implementation-artifacts/ relative to CWD).
 
+# _resolve_story_root
+#   Print the folder that holds the story files.
+#   Prefer .gaia/artifacts/implementation-artifacts/ when present on disk;
+#   fall back to legacy docs/ during the deprecation window.
+#   IMPLEMENTATION_ARTIFACTS env-var override wins over both.
+#   Uses file-scope PROJECT_ROOT.
+_resolve_story_root() {
+    if [[ -n "${IMPLEMENTATION_ARTIFACTS:-}" ]]; then
+        printf '%s\n' "$IMPLEMENTATION_ARTIFACTS"
+    elif [[ -d "${PROJECT_ROOT:+${PROJECT_ROOT%/}/}.gaia/artifacts/implementation-artifacts" ]]; then
+        printf '%s\n' "${PROJECT_ROOT:+${PROJECT_ROOT%/}/}.gaia/artifacts/implementation-artifacts"
+    else
+        printf '%s\n' "docs/implementation-artifacts"
+    fi
+}
+
 resolve_story_file() {
     local story_key="${1:?usage: resolve_story_file <story_key>}"
-    # Uses file-scope PROJECT_ROOT.
-    # Prefer .gaia/artifacts/implementation-artifacts/ when present on disk;
-    # fall back to legacy docs/ during the deprecation window.
-    # IMPLEMENTATION_ARTIFACTS env-var override wins over both.
     local impl_root
-    if [[ -n "${IMPLEMENTATION_ARTIFACTS:-}" ]]; then
-        impl_root="$IMPLEMENTATION_ARTIFACTS"
-    elif [[ -d "${PROJECT_ROOT:+${PROJECT_ROOT%/}/}.gaia/artifacts/implementation-artifacts" ]]; then
-        impl_root="${PROJECT_ROOT:+${PROJECT_ROOT%/}/}.gaia/artifacts/implementation-artifacts"
-    else
-        impl_root="docs/implementation-artifacts"
-    fi
+    impl_root="$(_resolve_story_root)"
 
     if [[ ! -d "$impl_root" ]]; then
         printf 'error: implementation-artifacts root not found: %s\n' "$impl_root" >&2

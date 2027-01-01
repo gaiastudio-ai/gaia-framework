@@ -180,9 +180,10 @@ _rw_validate_disposition() {
   esac
 }
 
-# Validate the reason for resolving a finding or for its new severity: not
-# blank, one line of UTF-8 without control and hidden characters, at most 500
-# characters. Two arguments follow the text: the option and what requires it.
+# Validate the reason for resolving a finding or for its new severity: at
+# least one letter or digit, one line of UTF-8 without control and hidden
+# characters, at most 500 characters. Two arguments follow the text: the option
+# and what requires it.
 _rw_validate_reason() {
   local reason="$1" option="$2" what="$3" hex length
   case "$reason" in
@@ -199,9 +200,10 @@ _rw_validate_reason() {
   if grep -qE ' c2 [89][0-9a-f]| c2 ad| d8 9c| e2 80 (8[bef]|a[89a-e])| e2 81 (a[0-9a-f])| ef bb bf| f3 a0 8[01]' <<< "$hex"; then
     _rw_die 1 "$option must be a single line without hidden characters"
   fi
-  # Blank: spaces of any width, the joiners and the filler letters.
-  hex="$(sed -E 's/ 20| c2 a0| e1 9a 80| e2 80 (8[0-9a-d]|af)| e2 81 9f| e3 80 80| e1 85 (9f|a0)| e3 85 a4| ef be a0//g' <<< "$hex")"
-  [ -n "$hex" ] || _rw_die 1 "$what"
+  # At least one letter or digit, in any script. The four filler letters are
+  # letters for Unicode, but nobody sees them.
+  printf '%s' "$reason" | jq -Rse \
+    'test("(?![\\x{115F}\\x{1160}\\x{3164}\\x{FFA0}])[\\p{L}\\p{N}]")' >/dev/null 2>&1 || _rw_die 1 "$what"
   # Count characters, not bytes: leave out the second and later bytes.
   length="$(printf '%s' "$reason" | tr -d '\200-\277' | wc -c | tr -d ' ')"
   [ "$length" -le 500 ] || _rw_die 1 "$option has $length characters, at most 500 characters are allowed"
@@ -742,6 +744,37 @@ _rw_resolve_story_file() {
 # Subcommand: add
 # ---------------------------------------------------------------------------
 
+# _rw_keep_unrated_blocks <file> <entry index> <number of new ratings> [reopened]
+# Some blocks stand in no rating: a severity resolution raised the finding, or
+# only the flag of the entry says so. Such a block counts for every gate of the
+# entry, and it would be lost for them when the resolution goes away or another
+# gate rates the entry. So it is written into the latest rating of each gate.
+# The new ratings at the end of the list are left alone. An entry that is
+# lowered with a reason has no such block, nor one that is resolved, unless
+# the caller reopens it.
+_rw_keep_unrated_blocks() {
+  local kept
+  kept="$(yq -o=json ".entries[$2]" "$1" | jq -c --argjson new "$3" --arg how "${4:-}" '
+    . as $e | (.gate_ratings | length - $new) as $n | .gate_ratings[:$n] as $r
+    | (.severity_resolution.resolved_blocking? == true) as $raised
+    | (.blocking == true and (has("severity_resolution") | not)
+       and ($r | any(.blocking == true or .material == true) | not)) as $flag
+    | (.material == true and ($r | any(.material == true) | not)) as $material
+    | ("kept: " + (if $raised then $e.severity_resolution.rationale else $e.blocking_rationale end // "")) as $note
+    | if (.disposition == "resolved" and $how != "reopened") or (($raised or $flag or $material) | not) then empty
+      else reduce (((.originating_gates // []) + [$r[].gate]) | unique[]) as $g ($r;
+          ({gate: $g, severity: $e.severity, material: false}
+            + (map(select(.gate == $g)) | last // {})) as $last
+          | (map(.gate == $g) | rindex(true) // length) as $at
+          | if $material then .[$at] = $last + {blocking: true, material: true, note: $note}
+            elif any(.[]; .gate == $g and .blocking == true) then .
+            else .[$at] = $last + {blocking: true, note: $note} end)
+        | . + $e.gate_ratings[$n:]
+      end')" || return 1
+  [ -n "$kept" ] || return 0
+  _RW_KEPT="$kept" yq -i ".entries[$2].gate_ratings = (strenv(_RW_KEPT) | from_json)" "$1"
+}
+
 _rw_cmd_add() {
   local key="" defect="" ftype="" severity="" gate="" evidence="" impact=""
   local reproduction="" material=false blocking="" blocking_rationale=""
@@ -1050,6 +1083,10 @@ _rw_dedup_merge() {
     unset _RW_CHK_GATE
   fi
 
+  if [ "$has_sr" != "true" ] || [ "$_archive_sr" = "true" ]; then
+    _rw_keep_unrated_blocks "$tmp" "$idx" 1 reopened || _rw_die 1 "add: cannot keep the block of the entry"
+  fi
+
   if [ "$_archive_sr" = "true" ]; then
     export _RW_HIST_TIMESTAMP="$_RW_TIMESTAMP"
     export _RW_HIST_GATE="$gate"
@@ -1166,6 +1203,29 @@ _rw_cmd_merge() {
     survivor_id="$source_id"
   fi
 
+  # A resolved target is reopened below, unless the source is resolved as well.
+  local reopened=""
+  [ "$(yq ".entries[$src_idx].disposition" "$tmp")" = "resolved" ] || reopened="reopened"
+  _rw_keep_unrated_blocks "$tmp" "$src_idx" 0 && _rw_keep_unrated_blocks "$tmp" "$tgt_idx" 0 "$reopened" \
+    || _rw_die 1 "merge: cannot keep the block of the entries"
+  # A blocking source makes the target block, and the reason names the source.
+  # The severity is the higher one of the two.
+  local merged
+  merged="$(yq -o=json '.entries' "$tmp" | jq -c --argjson s "$src_idx" --argjson t "$tgt_idx" --arg id "$source_id" '
+    def rank: {critical: 4, high: 3, medium: 2, low: 1}[. // ""] // 0;
+    .[$s] as $src | .[$t] as $tgt
+    | ($src.disposition != "resolved" and ($src.material == true or
+        (if $src | has("severity_resolution") then $src.severity_resolution.resolved_blocking == true
+         else any($src.gate_ratings[]; .blocking == true) end))) as $blocks
+    | {severity: (if ($src.severity | rank) > ($tgt.severity | rank) then $src.severity else $tgt.severity end),
+       blocking: ($blocks or $tgt.blocking == true),
+       blocking_rationale: (if $blocks then
+           [(if $tgt.blocking == true then $tgt.blocking_rationale else null end),
+            "merged from \($id): " + (if $src.severity_resolution.resolved_blocking? == true
+              then $src.severity_resolution.rationale else $src.blocking_rationale end // "")]
+           | map(select(. != null and . != "")) | join("; ")
+         else $tgt.blocking_rationale // "" end)}')" || _rw_die 1 "merge: cannot read the entries"
+
   # Union originating_gates from source into target.
   local src_gates
   src_gates="$(yq ".entries[$src_idx].originating_gates[]" "$tmp" 2>/dev/null)" || src_gates=""
@@ -1184,21 +1244,9 @@ _rw_cmd_merge() {
   fi
 
   # Union gate_ratings from source into target.
-  local src_gr_len
-  src_gr_len="$(yq ".entries[$src_idx].gate_ratings | length" "$tmp" 2>/dev/null)" || src_gr_len="0"
-  _rw_require_integer "$src_gr_len" "source gate_ratings length"
-  local i=0
-  while [ "$i" -lt "$src_gr_len" ]; do
-    local gr_yaml
-    gr_yaml="$(yq -o=json ".entries[$src_idx].gate_ratings[$i]" "$tmp" 2>/dev/null)" || gr_yaml=""
-    if [ -n "$gr_yaml" ]; then
-      export _RW_GR_JSON="$gr_yaml"
-      yq -i ".entries[$tgt_idx].gate_ratings += [env(_RW_GR_JSON) | from_json]" "$tmp" 2>/dev/null || \
-        yq -i ".entries[$tgt_idx].gate_ratings += [strenv(_RW_GR_JSON) | from_json]" "$tmp" 2>/dev/null || true
-      unset _RW_GR_JSON
-    fi
-    i=$(( i + 1 ))
-  done
+  _RW_MERGED="$merged" yq -i ".entries[$tgt_idx].gate_ratings += .entries[$src_idx].gate_ratings
+    | .entries[$tgt_idx] *= (strenv(_RW_MERGED) | from_json)" "$tmp" \
+    || _rw_die 1 "merge: cannot join the ratings"
 
   # Keep the reasons and the history of the source, which is removed below.
   export _RW_MERGE_FROM="$source_id" _RW_MERGE_AT

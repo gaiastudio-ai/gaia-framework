@@ -22,6 +22,7 @@ plugins/gaia/tests/auto-rename-migration.bats
 plugins/gaia/tests/brain-index-schema.bats
 plugins/gaia/tests/brownfield-critical-class.bats
 plugins/gaia/tests/brownfield-gap-entry-claim-type.bats
+plugins/gaia/tests/ci-existing-files-kept.bats
 plugins/gaia/tests/ci-prefix-detection.bats
 plugins/gaia/tests/ci-setup-docs-only.bats
 plugins/gaia/tests/ci-workflow-stitcher.bats
@@ -64,6 +65,7 @@ plugins/gaia/tests/e55-s6-security-invariants.bats
 plugins/gaia/tests/e76-s23-clarify-mode.bats
 plugins/gaia/tests/escape-boundary-markers.bats
 plugins/gaia/tests/execution-mode-b.bats
+plugins/gaia/tests/findings-register.bats
 plugins/gaia/tests/forbidden-sentinel-scan.bats
 plugins/gaia/tests/gaia-paths.bats
 plugins/gaia/tests/gaia-sprint-close.bats

@@ -72,10 +72,21 @@ _IC_CONFIG_REL="${_IC_GAIA_DIR}/config/project-config.yaml"
 _IC_PLANNING_DEFAULT="${_IC_GAIA_DIR}/artifacts/planning-artifacts"
 _IC_TEST_DEFAULT="${_IC_GAIA_DIR}/artifacts/test-artifacts"
 
+# Cached config output (set once in main before any resolver call).
+_IC_CONFIG_TEXT=""
+_IC_CONFIG_RC=""
+
 # Temp directory for graph data (set in main, cleaned on exit).
 _IC_TMPDIR=""
-_ic_cleanup() { [ -z "$_IC_TMPDIR" ] || rm -rf "$_IC_TMPDIR" 2>/dev/null || true; }
-trap '_ic_cleanup' EXIT INT TERM
+# Cache staging directory (set in _ic_run_rules_cd, cleaned on exit).
+_IC_CACHE_STAGE=""
+_ic_cleanup() {
+  [ -z "$_IC_CACHE_STAGE" ] || rm -rf "$_IC_CACHE_STAGE" 2>/dev/null || true
+  [ -z "$_IC_TMPDIR" ] || rm -rf "$_IC_TMPDIR" 2>/dev/null || true
+}
+_ic_cleanup_exit() { _ic_cleanup; exit 1; }
+trap '_ic_cleanup' EXIT
+trap '_ic_cleanup_exit' INT TERM
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -327,42 +338,94 @@ _ic_is_known_key() {
   return 1
 }
 
+# _ic_keys_not_in_files <keys_file>
+#   Read file names on stdin, one per line. Print the keys of <keys_file>
+#   that occur in none of these files as a whole word (the rule of
+#   grep -Fw). Every key must have the form E<digits>-S<digits>.
+#   The files are read once, whatever the number of keys.
+_ic_keys_not_in_files() {
+  awk -v kf="$1" '
+    BEGIN { while ((getline k < kf) > 0) if (k != "") want[k] = 1; close(kf) }
+    {
+      fn = $0
+      while ((getline ln < fn) > 0) {
+        before = ""
+        while (match(ln, /E[0-9]+-S[0-9]+/)) {
+          k = substr(ln, RSTART, RLENGTH)
+          if (RSTART > 1) before = substr(ln, RSTART - 1, 1)
+          ln = substr(ln, RSTART + RLENGTH)
+          if ((k in want) && before !~ /[[:alnum:]_]/ && substr(ln, 1, 1) !~ /[[:alnum:]_]/)
+            delete want[k]
+          before = "0"
+        }
+      }
+      close(fn)
+    }
+    END { for (k in want) print k }
+  '
+}
+
+# _ic_keys_without_story_file <keys_file>
+#   Print the keys of <keys_file> for which resolve_story_file finds no
+#   story file or more than one. Same three layouts, same precedence, but
+#   one search of the folder for all keys.
+_ic_keys_without_story_file() {
+  local keys_file="$1" impl_root flat
+  impl_root="$(_resolve_story_root)"
+  if [ ! -d "$impl_root" ]; then
+    cat "$keys_file"
+    return 0
+  fi
+  {
+    for flat in "$impl_root"/E*-S*-*.md; do
+      [ -f "$flat" ] || continue
+      flat="${flat##*/}"
+      printf 'flat/%s\0' "$flat"
+    done
+    find "$impl_root" -type f \( -path "${impl_root%/}/epic-*/E*-S*-*/story.md" \
+      -o -path "*/stories/E*-S*-*.md" \) -print0 2>/dev/null || true
+  } | tr '\n\000' '\001\n' | awk -F/ -v kf="$keys_file" '
+    function key_of(name) {
+      return match(name, /^E[0-9]+-S[0-9]+-/) ? substr(name, 1, RLENGTH - 1) : ""
+    }
+    BEGIN { while ((getline k < kf) > 0) if (k != "") want[k] = 1; close(kf) }
+    $1 == "flat" && NF == 2 { flat[key_of($2)]++; next }
+    $NF == "story.md" { if (index($0, "/stories/") == 0) perstory[key_of($(NF - 1))]++; next }
+    $(NF - 1) == "stories" { nested[key_of($NF)]++ }
+    END {
+      for (k in want) {
+        n = perstory[k] ? perstory[k] : (nested[k] ? nested[k] : flat[k])
+        if (n != 1) print k
+      }
+    }
+  '
+}
+
 # ---------------------------------------------------------------------------
 # Resolve epics file and shards directory paths.
 # ---------------------------------------------------------------------------
 _ic_resolve_planning_paths() {
-  local resolve_config="${_IC_SCRIPT_DIR}/resolve-config.sh"
   local planning_dir="" resolved_root=""
-  if [ -x "$resolve_config" ]; then
-    local _all_out
-    local _rc=0
-    _all_out="$(PROJECT_ROOT="$_IC_PROJECT_ROOT" \
-                CLAUDE_PROJECT_ROOT="$_IC_PROJECT_ROOT" \
-                "$resolve_config" --all 2>/dev/null)" || _rc=$?
-    if [ "$_rc" -ne 0 ]; then
-      printf 'FAIL indeterminate: config resolver failed (exit %d)\n' "$_rc" >&2
-      return 1
-    fi
-    if [ -n "$_all_out" ]; then
-      # Decode shell_escape's '\'' sequences.
-      local _line _q="'" _esc="'\\''";
-      _line="$(/usr/bin/grep "^project_root=" <<< "$_all_out")" || _line=""
-      resolved_root="${_line#project_root=}"
-      resolved_root="${resolved_root#\'}"; resolved_root="${resolved_root%\'}"
-      resolved_root="${resolved_root//"$_esc"/$_q}"
-      _line="$(/usr/bin/grep "^planning_artifacts=" <<< "$_all_out")" || _line=""
-      planning_dir="${_line#planning_artifacts=}"
-      planning_dir="${planning_dir#\'}"; planning_dir="${planning_dir%\'}"
-      planning_dir="${planning_dir//"$_esc"/$_q}"
-    fi
+  if [ "$_IC_CONFIG_RC" -ne 0 ] 2>/dev/null; then
+    printf 'FAIL indeterminate: config resolver failed (exit %d)\n' "$_IC_CONFIG_RC" >&2
+    return 1
+  fi
+  if [ -n "$_IC_CONFIG_TEXT" ]; then
+    # Decode shell_escape's '\'' sequences.
+    local _line _q="'" _esc="'\\''";
+    _line="$(/usr/bin/grep "^project_root=" <<< "$_IC_CONFIG_TEXT")" || _line=""
+    resolved_root="${_line#project_root=}"
+    resolved_root="${resolved_root#\'}"; resolved_root="${resolved_root%\'}"
+    resolved_root="${resolved_root//"$_esc"/$_q}"
+    _line="$(/usr/bin/grep "^planning_artifacts=" <<< "$_IC_CONFIG_TEXT")" || _line=""
+    planning_dir="${_line#planning_artifacts=}"
+    planning_dir="${planning_dir#\'}"; planning_dir="${planning_dir%\'}"
+    planning_dir="${planning_dir//"$_esc"/$_q}"
   fi
   # Fail closed on values truncated by a newline in the path.
-  # A newline inside a resolver value breaks the line-oriented grep parsing:
-  # the grep captures only the first physical line, losing the rest. Detect
-  # this by checking the raw output for lines that do not match key='...'.
-  if [ -n "$_all_out" ]; then
+  if [ -n "$_IC_CONFIG_TEXT" ]; then
     local _bad_line
-    _bad_line="$(/usr/bin/grep -v "^[a-zA-Z_][a-zA-Z0-9_.]*=" <<< "$_all_out" | head -1)" || _bad_line=""
+    _bad_line="$(/usr/bin/grep -v "^[a-zA-Z_][a-zA-Z0-9_.]*=" <<< "$_IC_CONFIG_TEXT" | head -1)" || _bad_line=""
     if [ -n "$_bad_line" ]; then
       printf 'FAIL indeterminate: resolver output contains a malformed line (possible newline in path): %s\n' \
         "$_bad_line" >&2
@@ -581,53 +644,30 @@ _expand_globs() {
 
   : > "$output_file"
 
-  # Build -path predicates for find.
-  local find_preds="" first=1
+  # One argument per pattern; find gets each pattern as plain text.
+  local pr="${project_root%/}" pattern
+  local find_args=()
   while IFS= read -r pattern || [ -n "$pattern" ]; do
     [ -n "$pattern" ] || continue
-    if [ "$first" -eq 1 ]; then
-      find_preds="-path ${project_root%/}/${pattern}"
-      first=0
-    else
-      find_preds="${find_preds} -o -path ${project_root%/}/${pattern}"
+    if [ "${#find_args[@]}" -gt 0 ]; then
+      find_args+=(-o)
     fi
+    find_args+=(-path "$pr/$pattern")
   done < "$patterns_file"
 
-  if [ "$first" -eq 1 ]; then
+  if [ "${#find_args[@]}" -eq 0 ]; then
     # No patterns to expand.
     return 0
   fi
 
-  # Write the find command into a temp script to avoid arg-length issues
-  # and to properly handle spaces in PROJECT_ROOT.
-  local find_script="${output_file}.find-cmd"
-  {
-    printf '#!/usr/bin/env bash\n'
-    printf 'set -euo pipefail\n'
-    printf 'PR=%s\n' "$(printf '%q' "${project_root%/}")"
-    printf 'find "$PR" '
-    printf '  -name .git -prune -o '
-    printf '  -name node_modules -prune -o '
-    printf '  -path "$PR/.gaia-worktrees" -prune -o '
-    printf '  \\( '
-    first=1
-    while IFS= read -r pattern || [ -n "$pattern" ]; do
-      [ -n "$pattern" ] || continue
-      if [ "$first" -eq 1 ]; then
-        printf '    -path %s ' "$(printf '"$PR/%s"' "$pattern")"
-        first=0
-      else
-        printf '    -o -path %s ' "$(printf '"$PR/%s"' "$pattern")"
-      fi
-    done < "$patterns_file"
-    printf '  \\) -print\n'
-  } > "$find_script"
-  chmod +x "$find_script"
-
   local rc=0
   local find_stderr="${output_file}.stderr"
-  exec_with_timeout "$timeout_s" bash "$find_script" > "$output_file" 2>"$find_stderr" || rc=$?
-  rm -f "$find_script"
+  exec_with_timeout "$timeout_s" find "$pr" \
+    -name .git -prune -o \
+    -name node_modules -prune -o \
+    -path "$pr/.gaia-worktrees" -prune -o \
+    \( "${find_args[@]}" \) -print \
+    > "$output_file" 2>"$find_stderr" || rc=$?
 
   # Fail closed on find permission errors (partial expansion is unsafe).
   if [ "$rc" -eq 0 ] && [ -s "$find_stderr" ]; then
@@ -653,39 +693,32 @@ _expand_globs() {
 #   Resolve planning_artifacts and test_artifacts via resolve-config.sh.
 #   Prints: planning_dir<TAB>test_dir
 _ic_resolve_artifact_dirs() {
-  local resolve_config="${_IC_SCRIPT_DIR}/resolve-config.sh"
   local planning_dir="" test_dir="" resolved_root=""
 
-  if [ -x "$resolve_config" ]; then
-    # Single --all call (one fork) instead of three separate calls.
-    local _all_out
-    local _rc=0
-    _all_out="$(PROJECT_ROOT="$_IC_PROJECT_ROOT" \
-                CLAUDE_PROJECT_ROOT="$_IC_PROJECT_ROOT" \
-                "$resolve_config" --all 2>/dev/null)" || _rc=$?
-    if [ "$_rc" -ne 0 ]; then
-      printf 'FAIL indeterminate: config resolver failed (exit %d)\n' "$_rc" >&2
-      return 1
-    fi
-    if [ -n "$_all_out" ]; then
-      # Extract key='value' lines and decode shell_escape's '\'' sequences.
-      local _line _q="'" _esc="'\\''";
-      _line="$(/usr/bin/grep "^project_root=" <<< "$_all_out")" || _line=""
-      resolved_root="${_line#project_root=}"
-      resolved_root="${resolved_root#\'}"; resolved_root="${resolved_root%\'}"
-      resolved_root="${resolved_root//"$_esc"/$_q}"
-      _line="$(/usr/bin/grep "^planning_artifacts=" <<< "$_all_out")" || _line=""
-      planning_dir="${_line#planning_artifacts=}"
-      planning_dir="${planning_dir#\'}"; planning_dir="${planning_dir%\'}"
-      planning_dir="${planning_dir//"$_esc"/$_q}"
-      _line="$(/usr/bin/grep "^test_artifacts=" <<< "$_all_out")" || _line=""
-      test_dir="${_line#test_artifacts=}"
-      test_dir="${test_dir#\'}"; test_dir="${test_dir%\'}"
-      test_dir="${test_dir//"$_esc"/$_q}"
-    fi
-    # Fail closed on values truncated by a newline in the path.
+  if [ "$_IC_CONFIG_RC" -ne 0 ] 2>/dev/null; then
+    printf 'FAIL indeterminate: config resolver failed (exit %d)\n' "$_IC_CONFIG_RC" >&2
+    return 1
+  fi
+  if [ -n "$_IC_CONFIG_TEXT" ]; then
+    # Extract key='value' lines and decode shell_escape's '\'' sequences.
+    local _line _q="'" _esc="'\\''";
+    _line="$(/usr/bin/grep "^project_root=" <<< "$_IC_CONFIG_TEXT")" || _line=""
+    resolved_root="${_line#project_root=}"
+    resolved_root="${resolved_root#\'}"; resolved_root="${resolved_root%\'}"
+    resolved_root="${resolved_root//"$_esc"/$_q}"
+    _line="$(/usr/bin/grep "^planning_artifacts=" <<< "$_IC_CONFIG_TEXT")" || _line=""
+    planning_dir="${_line#planning_artifacts=}"
+    planning_dir="${planning_dir#\'}"; planning_dir="${planning_dir%\'}"
+    planning_dir="${planning_dir//"$_esc"/$_q}"
+    _line="$(/usr/bin/grep "^test_artifacts=" <<< "$_IC_CONFIG_TEXT")" || _line=""
+    test_dir="${_line#test_artifacts=}"
+    test_dir="${test_dir#\'}"; test_dir="${test_dir%\'}"
+    test_dir="${test_dir//"$_esc"/$_q}"
+  fi
+  # Fail closed on values truncated by a newline in the path.
+  if [ -n "$_IC_CONFIG_TEXT" ]; then
     local _bad_line
-    _bad_line="$(/usr/bin/grep -v "^[a-zA-Z_][a-zA-Z0-9_.]*=" <<< "$_all_out" | head -1)" || _bad_line=""
+    _bad_line="$(/usr/bin/grep -v "^[a-zA-Z_][a-zA-Z0-9_.]*=" <<< "$_IC_CONFIG_TEXT" | head -1)" || _bad_line=""
     if [ -n "$_bad_line" ]; then
       printf 'FAIL indeterminate: resolver output contains a malformed line (possible newline in path): %s\n' \
         "$_bad_line" >&2
@@ -763,108 +796,100 @@ _ic_realpath_owner() {
   ' "$kf" "$rmap"
 }
 
-# _ic_classify_family <rel_path> <planning_dir> <test_dir>
-#   Classify a PROJECT_ROOT-relative path into a planning-artifact family.
-#   Prints the family name or empty if unclassified.
+# _ic_path_owner <keys_file> <resolved_dir> <path>
+#   Print the first story key of <keys_file> whose resolved paths hold <path>.
+_ic_path_owner() {
+  _IC_RD="$2" _IC_P="$3" awk '
+    {
+      f = ENVIRON["_IC_RD"] "/" $0 ".txt"
+      while ((getline line < f) > 0) if ((line "") == (ENVIRON["_IC_P"] "")) { print; exit }
+      close(f)
+    }
+  ' "$1"
+}
+
+# _ic_shared_family <cand_keys> <act_keys> <type_dir> <resolved_dir> <section_dir> <planning_dir> <test_dir>
+#   Compare the planning-artifact families that two sprints touch, in one
+#   awk for all stories. Prints nothing, or for the first shared family:
+#     family<TAB><name>      both touch this family
+#     section<TAB><name>     both touch this section of the config file
+#     config<TAB>file        both touch the config file, one without sections
 #   A directory literal (trailing /) that is a parent of a family anchor
-#   matches EVERY family beneath it — caller collects all matches.
-_ic_classify_family() {
-  local path="$1" pdir="$2" tdir="$3"
-  local families_found=""
-
-  # Config file family.
-  if [ "$path" = "$_IC_CONFIG_REL" ]; then
-    printf 'config\n'
-    return 0
-  fi
-
-  # Architecture family: {pdir}/architecture/architecture.md + {pdir}/architecture/*
-  case "$path" in
-    "${pdir}/architecture/"*|"${pdir}/architecture/architecture.md")
-      families_found="${families_found:+${families_found}
-}architecture"
-      ;;
-  esac
-
-  # PRD family: {pdir}/prd/prd.md + {pdir}/prd/*
-  case "$path" in
-    "${pdir}/prd/"*|"${pdir}/prd/prd.md")
-      families_found="${families_found:+${families_found}
-}prd"
-      ;;
-  esac
-
-  # Epics family: {pdir}/epics-and-stories.md + {pdir}/epics/*
-  case "$path" in
-    "${pdir}/epics-and-stories.md"|"${pdir}/epics/"*)
-      families_found="${families_found:+${families_found}
-}epics"
-      ;;
-  esac
-
-  # Test-plan family: {pdir}/test-plan.md, {tdir}/test-plan.md, {tdir}/strategy/test-plan.md
-  case "$path" in
-    "${pdir}/test-plan.md"|"${tdir}/test-plan.md"|"${tdir}/strategy/test-plan.md")
-      families_found="${families_found:+${families_found}
-}test-plan"
-      ;;
-  esac
-
-  # Threat-model family: {pdir}/threat-model.md
-  case "$path" in
-    "${pdir}/threat-model.md")
-      families_found="${families_found:+${families_found}
-}threat-model"
-      ;;
-  esac
-
-  # Traceability family: {pdir}/traceability-matrix.md, {tdir}/traceability-matrix.md,
-  #                       {tdir}/strategy/traceability-matrix.md
-  case "$path" in
-    "${pdir}/traceability-matrix.md"|"${tdir}/traceability-matrix.md"|"${tdir}/strategy/traceability-matrix.md")
-      families_found="${families_found:+${families_found}
-}traceability"
-      ;;
-  esac
-
-  # Directory literal parent classification: if path ends in / and is a prefix
-  # of any family anchor, classify into those families.
-  case "$path" in
-    */)
-      # Check each family anchor against this directory prefix.
-      local anchors="${pdir}/architecture/ ${pdir}/prd/ ${pdir}/epics-and-stories.md ${pdir}/epics/ ${pdir}/test-plan.md ${pdir}/threat-model.md ${pdir}/traceability-matrix.md ${tdir}/test-plan.md ${tdir}/strategy/test-plan.md ${tdir}/traceability-matrix.md ${tdir}/strategy/traceability-matrix.md ${_IC_CONFIG_REL}"
-      local anchor family_for_anchor
-      for anchor in $anchors; do
-        case "$anchor" in
-          "${path}"*)
-            # This directory is a parent of the anchor. Determine which family.
-            case "$anchor" in
-              "${pdir}/architecture/"*) family_for_anchor="architecture" ;;
-              "${pdir}/prd/"*) family_for_anchor="prd" ;;
-              "${pdir}/epics-and-stories.md"|"${pdir}/epics/"*) family_for_anchor="epics" ;;
-              "${pdir}/test-plan.md"|"${tdir}/test-plan.md"|"${tdir}/strategy/test-plan.md") family_for_anchor="test-plan" ;;
-              "${pdir}/threat-model.md") family_for_anchor="threat-model" ;;
-              "${pdir}/traceability-matrix.md"|"${tdir}/traceability-matrix.md"|"${tdir}/strategy/traceability-matrix.md") family_for_anchor="traceability" ;;
-              "${_IC_CONFIG_REL}") family_for_anchor="config" ;;
-              *) continue ;;
-            esac
-            # Avoid duplicates.
-            case "$families_found" in
-              *"$family_for_anchor"*) ;;
-              *)
-                families_found="${families_found:+${families_found}
-}${family_for_anchor}"
-                ;;
-            esac
-            ;;
-        esac
-      done
-      ;;
-  esac
-
-  if [ -n "$families_found" ]; then
-    printf '%s\n' "$families_found"
-  fi
+#   belongs to EVERY family beneath it.
+_ic_shared_family() {
+  _IC_TD="$3" _IC_RD="$4" _IC_SD="$5" _IC_PD="$6" _IC_XD="$7" _IC_CFG="$_IC_CONFIG_REL" awk '
+    function anchor(fam, path, folder) { an++; afam[an] = fam; apath[an] = path; afolder[an] = folder }
+    function add(fam, key) {
+      has[side, fam] = 1
+      if (fam == "config" && !((side, key) in seen)) { seen[side, key] = 1; cfg[side, ++ncfg[side]] = key }
+    }
+    function classify(path, key,    i, dir) {
+      if (path == "") return
+      if (path == config) { add("config", key); return }
+      dir = (path ~ /\/$/)
+      for (i = 1; i <= an; i++) {
+        if (path == apath[i] || (afolder[i] && index(path, apath[i]) == 1) || (dir && index(apath[i], path) == 1))
+          add(afam[i], key)
+      }
+    }
+    # Sort the config stories of one side by key.
+    function sort_cfg(s,    i, j, v) {
+      for (i = 2; i <= ncfg[s]; i++) {
+        v = cfg[s, i]
+        for (j = i - 1; j >= 1 && (cfg[s, j] "") > (v ""); j--) cfg[s, j + 1] = cfg[s, j]
+        cfg[s, j + 1] = v
+      }
+    }
+    function load_sections(key,    f, line) {
+      if (key in nsec) return
+      nsec[key] = 0; f = ENVIRON["_IC_SD"] "/" key ".txt"
+      while ((getline line < f) > 0) sec[key, ++nsec[key]] = line
+      close(f)
+    }
+    # Compare two stories that both touch the config file. Prints a result
+    # and returns 1 when they share a section or one of them names none.
+    function config_pair(x, y,    i, v, n, best, found) {
+      load_sections(x); load_sections(y)
+      if (!nsec[x] || !nsec[y]) { print "config\tfile"; return 1 }
+      split("", n)
+      for (i = 1; i <= nsec[x]; i++) n[sec[x, i]]++
+      for (i = 1; i <= nsec[y]; i++) n[sec[y, i]]++
+      for (v in n) if (n[v] > 1 && (!found || (v "") < (best ""))) { best = v; found = 1 }
+      if (found) print "section\t" best
+      return found
+    }
+    BEGIN {
+      pd = ENVIRON["_IC_PD"]; td = ENVIRON["_IC_XD"]; config = ENVIRON["_IC_CFG"]
+      anchor("architecture", pd "/architecture/", 1)
+      anchor("prd", pd "/prd/", 1)
+      anchor("epics", pd "/epics-and-stories.md", 0); anchor("epics", pd "/epics/", 1)
+      anchor("test-plan", pd "/test-plan.md", 0); anchor("test-plan", td "/test-plan.md", 0)
+      anchor("test-plan", td "/strategy/test-plan.md", 0)
+      anchor("threat-model", pd "/threat-model.md", 0)
+      anchor("traceability", pd "/traceability-matrix.md", 0); anchor("traceability", td "/traceability-matrix.md", 0)
+      anchor("traceability", td "/strategy/traceability-matrix.md", 0)
+      anchor("config", config, 0)
+    }
+    $0 != "" {
+      key = $0; f = ENVIRON["_IC_TD"] "/" key "_type.txt"
+      while ((getline line < f) > 0) { sub(/\t.*/, "", line); classify(line, key) }
+      close(f)
+      f = ENVIRON["_IC_RD"] "/" key ".txt"
+      while ((getline line < f) > 0) classify(line, key)
+      close(f)
+    }
+    END {
+      nf = split("architecture config epics prd test-plan threat-model traceability", fams, " ")
+      for (i = 1; i <= nf; i++) {
+        fam = fams[i]
+        if (!((1, fam) in has) || !((2, fam) in has)) continue
+        if (fam != "config") { print "family\t" fam; exit }
+        sort_cfg(1); sort_cfg(2)
+        for (a = 1; a <= ncfg[1]; a++) for (b = 1; b <= ncfg[2]; b++)
+          if (config_pair(cfg[1, a], cfg[2, b])) exit
+      }
+    }
+  ' side=1 "$1" side=2 "$2"
 }
 
 # _ic_run_rules_cd <candidate_id> <active_csv> <membership_file> <resolved_file> <tmpdir>
@@ -916,10 +941,12 @@ _ic_run_rules_cd() {
     _ic_die "missing file: $missing_key"
   fi
 
-  # ---- Cache layer (AC9 warm-start optimisation) ----
+  # ---- Cache layer ----
   # When GAIA_IC_CACHE_DIR is set, cache parsed touch-set data per story
-  # file, invalidated by mtime+size. A warm start re-parses only changed
-  # files, giving ~40x speedup on the parse phase for 45 stories.
+  # file. Format: line 1 = "V2 <data_line_count> <cksum of lines 2..N>",
+  # line 2 = cksum of the story file, lines 3..N = data, last data line =
+  # META. Validated on read; a damaged or old-format entry is re-read.
+  # All md5 and cksum calls are batched.
   local all_parsed="$tmpdir/all_parsed.tsv"
   : > "$all_parsed"
   local pr_prefix="${_IC_PROJECT_ROOT%/}/"
@@ -932,47 +959,129 @@ _ic_run_rules_cd() {
     : > "$cached_parsed"
     : > "$uncached_input"
 
+    # Batch md5: write each path to a numbered file, one md5 call.
+    local _md5_dir="$tmpdir/md5_in"
+    mkdir -p "$_md5_dir"
+    local _pi=0
     while IFS=$'\t' read -r _ck _cs _cf; do
       [ -n "$_ck" ] || continue
-      # Cache key: content checksum (cksum is POSIX, always available).
-      # mtime+size is a cheap pre-filter; content hash is authoritative
-      # so a same-size edit within the same second always invalidates.
-      local _stat_key="" _content_key=""
-      _stat_key="$(stat -c '%Y %s' "$_cf" 2>/dev/null || stat -f '%m %z' "$_cf" 2>/dev/null || echo "0 0")"
-      local _cache_id=""
-      _cache_id="$(printf '%s' "$_cf" | md5 2>/dev/null || printf '%s' "$_cf" | md5sum 2>/dev/null | cut -d' ' -f1)"
-      local _cache_file="${_ic_cache_dir}/${_cache_id}"
-
-      # Refuse symlinked cache files — a symlink at the cache path could
-      # point outside the cache directory and read arbitrary content.
-      if [ -L "$_cache_file" ]; then
-        rm -f "$_cache_file" 2>/dev/null || true
-        printf '%s\t%s\t%s\n' "$_ck" "$_cs" "$_cf" >> "$uncached_input"
-        continue
-      fi
-      if [ -f "$_cache_file" ]; then
-        local _cached_stat="" _cached_cksum=""
-        _cached_stat="$(sed -n '1p' "$_cache_file")"
-        _cached_cksum="$(sed -n '2p' "$_cache_file")"
-        # Always verify content hash — stat is only informational.
-        # A same-size edit within the same second changes content but not
-        # mtime+size, so stat alone is never sufficient.
-        _content_key="$(cksum < "$_cf" 2>/dev/null || echo "0 0")"
-        if [ "$_cached_cksum" = "$_content_key" ]; then
-          # Content identical — use cache. Update stat if it drifted.
-          if [ "$_cached_stat" != "$_stat_key" ]; then
-            local _tmp_cf2="${_cache_file}.tmp"
-            { printf '%s\n%s\n' "$_stat_key" "$_content_key"; tail -n +3 "$_cache_file"; } > "$_tmp_cf2"
-            mv -f "$_tmp_cf2" "$_cache_file"
-          fi
-          tail -n +3 "$_cache_file" >> "$cached_parsed"
-          continue
-        fi
-      fi
-      # Cache miss: needs parsing.
-      printf '%s\t%s\t%s\n' "$_ck" "$_cs" "$_cf" >> "$uncached_input"
+      _pi=$((_pi + 1))
+      # Zero-pad so glob order matches input order.
+      printf -v _padded '%06d' "$_pi"
+      printf '%s' "$_cf" > "$_md5_dir/$_padded"
     done < "$parse_input"
 
+    local _md5_map="$tmpdir/md5_map.tsv"
+    : > "$_md5_map"
+    if [ "$_pi" -gt 0 ]; then
+      local _md5_out
+      if command -v md5 >/dev/null 2>&1; then
+        _md5_out="$(cd "$_md5_dir" && md5 -q ./* 2>/dev/null)" || _md5_out=""
+      else
+        _md5_out="$(cd "$_md5_dir" && md5sum ./* 2>/dev/null)" || _md5_out=""
+      fi
+      if [ -n "$_md5_out" ]; then
+        local _md5_lines _expected_lines="$_pi"
+        _md5_lines="$(printf '%s\n' "$_md5_out" | wc -l | tr -d ' ')"
+        if [ "$_md5_lines" -eq "$_expected_lines" ]; then
+          # Single awk joins parse_input with md5 output by position.
+          local _md5_raw="$tmpdir/md5_raw.txt"
+          printf '%s\n' "$_md5_out" > "$_md5_raw"
+          if command -v md5 >/dev/null 2>&1; then
+            awk -F'\t' 'NR==FNR { hash[NR]=$0; next } { printf "%s\t%s\n", $0, hash[FNR] }' \
+              "$_md5_raw" "$parse_input" > "$_md5_map" 2>/dev/null || : > "$_md5_map"
+          else
+            awk 'NR==FNR { split($0,a," "); hash[NR]=a[1]; next } { printf "%s\t%s\n", $0, hash[FNR] }' \
+              "$_md5_raw" "$parse_input" > "$_md5_map" 2>/dev/null || : > "$_md5_map"
+          fi
+        fi
+      fi
+    fi
+    rm -rf "$_md5_dir"
+
+    # If md5 batch failed, skip cache for this run (read all stories).
+    if [ ! -s "$_md5_map" ] && [ "$_pi" -gt 0 ]; then
+      cp "$parse_input" "$uncached_input"
+    else
+      # Batch cksum (before-read): all story files, NUL-separated.
+      local _cksum_before="$tmpdir/cksum_before.tsv"
+      : > "$_cksum_before"
+      if [ -s "$_md5_map" ]; then
+        local _ck_out
+        _ck_out="$(awk -F'\t' '{ print $3 }' "$_md5_map" | tr '\n' '\0' | xargs -0 cksum 2>/dev/null)" || _ck_out=""
+        if [ -n "$_ck_out" ]; then
+          printf '%s\n' "$_ck_out" | awk '{ fn=$0; sub(/^[0-9]+ [0-9]+ /, "", fn); ck=$1 " " $2; print fn "\t" ck }' > "$_cksum_before" 2>/dev/null || : > "$_cksum_before"
+        fi
+      fi
+
+      # Read all existing cache entries in one awk: validate format.
+      if [ -s "$_md5_map" ]; then
+        # Remove symlinks in place of entries for this run (shell [ -L ]).
+        while IFS=$'\t' read -r _ck _cs _cf _ch; do
+          [ -n "$_ch" ] || continue
+          local _ce="${_ic_cache_dir}/${_ch}"
+          if [ -L "$_ce" ]; then rm -f "$_ce" 2>/dev/null || true; fi
+        done < "$_md5_map"
+
+        local _cr_rc=0
+        local _body_dir="$tmpdir/cache_body" _body_ck="$tmpdir/cache_body_ck.txt"
+        local _cache_cand="$tmpdir/cache_cand.tsv"
+        mkdir -p "$_body_dir"
+        : > "$_cache_cand"
+        : > "$_body_ck"
+        # Step 1: entries of the right form and for the present story file.
+        # Lines 2..N of each go to a numbered file for the checksum.
+        awk -F'\t' -v cdir="$_ic_cache_dir" -v ckbf="$_cksum_before" -v bdir="$_body_dir" -v cand="$_cache_cand" -v uout="$uncached_input" '
+          BEGIN {
+            while ((getline line < ckbf) > 0) {
+              p = line; sub(/\t.*/, "", p); ck = line; sub(/[^\t]*\t/, "", ck)
+              ckmap[p] = ck
+            }
+            close(ckbf)
+          }
+          {
+            key = $1; path = $3; cf = cdir "/" $4
+            nlines = 0; split("", lines)
+            while ((getline cline < cf) > 0) lines[++nlines] = cline
+            close(cf)
+            ok = (nlines >= 3 && lines[1] ~ /^V2 [0-9]+ [0-9]+ [0-9]+$/)
+            if (ok) { split(lines[1], head, " "); ok = (nlines == 2 + head[2]) }
+            if (ok) ok = ((path in ckmap) && (ckmap[path] "") == (lines[2] ""))
+            for (i = 3; ok && i <= nlines; i++) {
+              split(lines[i], col, "\t")
+              if ((col[1] "") != (key "") || (col[2] == "META") != (i == nlines)) ok = 0
+            }
+            if (!ok) { print $1 "\t" $2 "\t" $3 >> uout; next }
+            name = sprintf("%06d", NR); bf = bdir "/" name
+            for (i = 2; i <= nlines; i++) print lines[i] > bf
+            close(bf)
+            print name "\t" head[3] " " head[4] "\t" $1 "\t" $2 "\t" $3 >> cand
+          }
+        ' "$_md5_map" 2>/dev/null || _cr_rc=$?
+        # Step 2: one checksum call; keep the entries whose lines match.
+        if [ "$_cr_rc" -eq 0 ] && [ -s "$_cache_cand" ]; then
+          (cd "$_body_dir" && cksum ./*) > "$_body_ck" 2>/dev/null || : > "$_body_ck"
+          awk -F'\t' -v bck="$_body_ck" -v bdir="$_body_dir" -v cout="$cached_parsed" -v uout="$uncached_input" '
+            BEGIN {
+              while ((getline line < bck) > 0) { split(line, c, " "); sub(/^\.\//, "", c[3]); sum[c[3]] = c[1] " " c[2] }
+              close(bck)
+            }
+            {
+              if ((sum[$1] "") != ($2 "")) { print $3 "\t" $4 "\t" $5 >> uout; next }
+              bf = bdir "/" $1; n = 0
+              while ((getline line < bf) > 0) if (++n > 1) print line >> cout
+              close(bf)
+            }
+          ' "$_cache_cand" 2>/dev/null || _cr_rc=$?
+        fi
+        rm -rf "$_body_dir"
+        if [ "$_cr_rc" -ne 0 ]; then
+          # Cache reader crashed: discard partial results, read all stories.
+          : > "$cached_parsed"
+          cp "$parse_input" "$uncached_input"
+        fi
+      fi
+    fi
     parse_needed="$uncached_input"
   fi
 
@@ -983,21 +1092,13 @@ _ic_run_rules_cd() {
   if [ -s "$parse_needed" ]; then
   awk -F'\t' -v parse_input_f="$parse_needed" '
     BEGIN {
-      # Read the parse_input file to get key -> story_file mapping.
       while ((getline line < parse_input_f) > 0) {
         n = split(line, parts, "\t")
-        if (n >= 3) {
-          nfiles++
-          file_key[nfiles] = parts[1]
-          file_path[nfiles] = parts[3]
-        }
+        if (n >= 3) { nfiles++; file_key[nfiles] = parts[1]; file_path[nfiles] = parts[3] }
       }
       close(parse_input_f)
-
-      # Process each story file.
       for (fi = 1; fi <= nfiles; fi++) {
-        cur_key = file_key[fi]
-        fp = file_path[fi]
+        cur_key = file_key[fi]; fp = file_path[fi]
         in_fm = 0; started = 0; f = 0; has_ts = 0; has_cs = 0
         while ((getline fline < fp) > 0) {
           if (fline ~ /^---[[:space:]]*$/) {
@@ -1043,31 +1144,113 @@ _ic_run_rules_cd() {
         printf "%s\tMETA\t%d\t%d\n", cur_key, has_ts, has_cs
       }
     }
-  ' /dev/null > "$fresh_parsed"
+  ' /dev/null > "$fresh_parsed" || {
+    printf 'FAIL indeterminate: touch-set parse failed\n'
+    printf 'FAIL indeterminate: touch-set parse failed\n' >&2
+    return 1
+  }
 
-  # Write cache entries for freshly parsed files (stat + content hash + data).
+  # Write cache entries to a staging directory, then move into place.
   if [ -n "$_ic_cache_dir" ] && [ -d "$_ic_cache_dir" ] && [ -s "$fresh_parsed" ]; then
-    while IFS=$'\t' read -r _ck _cs _cf; do
-      [ -n "$_ck" ] || continue
-      local _stat_key="" _content_key=""
-      _stat_key="$(stat -c '%Y %s' "$_cf" 2>/dev/null || stat -f '%m %z' "$_cf" 2>/dev/null || echo "0 0")"
-      _content_key="$(cksum < "$_cf" 2>/dev/null || echo "0 0")"
-      local _cache_id=""
-      _cache_id="$(printf '%s' "$_cf" | md5 2>/dev/null || printf '%s' "$_cf" | md5sum 2>/dev/null | cut -d' ' -f1)"
-      local _cache_file="${_ic_cache_dir}/${_cache_id}"
-      {
-        printf '%s\n' "$_stat_key"
-        printf '%s\n' "$_content_key"
-        awk -F'\t' -v k="$_ck" '$1==k' "$fresh_parsed" || true
-      } > "$_cache_file"
-    done < "$parse_needed"
+    # Batch cksum (after-read): freshly-parsed story files, NUL-separated.
+    local _cksum_after="$tmpdir/cksum_after.tsv"
+    : > "$_cksum_after"
+    if [ -s "$parse_needed" ]; then
+      local _ck_out_w
+      _ck_out_w="$(awk -F'\t' '{ print $3 }' "$parse_needed" | tr '\n' '\0' | xargs -0 cksum 2>/dev/null)" || _ck_out_w=""
+      if [ -n "$_ck_out_w" ]; then
+        printf '%s\n' "$_ck_out_w" | awk '{ fn=$0; sub(/^[0-9]+ [0-9]+ /, "", fn); ck=$1 " " $2; print fn "\t" ck }' > "$_cksum_after" 2>/dev/null || : > "$_cksum_after"
+      fi
+    fi
+
+    local _cksum_before_file="$tmpdir/cksum_before.tsv"
+
+    # Create staging directory inside the cache dir.
+    local _stage=""
+    _stage="$(mktemp -d "$_ic_cache_dir/.ic.XXXXXX" 2>/dev/null)" || _stage=""
+    if [ -n "$_stage" ]; then
+      _IC_CACHE_STAGE="$_stage"
+
+      # Re-use the md5 map (no second build needed; without it, no entries).
+      local _fresh_md5="$tmpdir/fresh_md5.tsv"
+      : > "$_fresh_md5"
+      if [ -s "$_md5_map" ]; then
+        awk -F'\t' 'NR==FNR { want[$1]=1; next } $1 in want' "$uncached_input" "$_md5_map" > "$_fresh_md5" 2>/dev/null || : > "$_fresh_md5"
+      fi
+
+      # Write entries: only when before-cksum == after-cksum.
+      # META must be the last data line. An entry whose path is a
+      # directory is never written (the mv would fail).
+      if [ -s "$_fresh_md5" ]; then
+        # Step 1: lines 2..N of each entry; the folder is outside the cache.
+        local _wbody_dir="$tmpdir/stage_body" _wbody_ck="$tmpdir/stage_body_ck.txt"
+        mkdir -p "$_wbody_dir"
+        awk -F'\t' -v fresh="$fresh_parsed" -v ckbf="$_cksum_before_file" -v ckaf="$_cksum_after" -v bdir="$_wbody_dir" '
+          BEGIN {
+            while ((getline line < ckbf) > 0) { p=line; sub(/\t.*/,"",p); ck=line; sub(/[^\t]*\t/,"",ck); before[p]=ck }
+            close(ckbf)
+            while ((getline line < ckaf) > 0) { p=line; sub(/\t.*/,"",p); ck=line; sub(/[^\t]*\t/,"",ck); after[p]=ck }
+            close(ckaf)
+            while ((getline line < fresh) > 0) {
+              split(line, col, "\t"); k = col[1]
+              if (col[2] == "META") { meta[k] = line }
+              else { data[k] = data[k] line "\n" }
+            }
+            close(fresh)
+          }
+          {
+            key=$1; path=$3; bf = bdir "/" $4
+            if (!(path in before) || !(path in after)) next
+            if (before[path] != after[path]) next
+            if (!(key in meta)) next
+            printf "%s\n%s%s\n", before[path], data[key], meta[key] > bf
+            close(bf)
+          }
+        ' "$_fresh_md5" 2>/dev/null || true
+        # Step 2: one checksum call, then the entries with their first line.
+        (cd "$_wbody_dir" && cksum ./*) > "$_wbody_ck" 2>/dev/null || : > "$_wbody_ck"
+        awk -v bdir="$_wbody_dir" -v stage="$_stage" '
+          {
+            name = $3; sub(/^\.\//, "", name); bf = bdir "/" name; cf = stage "/" name
+            n = 0; body = ""
+            while ((getline line < bf) > 0) { n++; body = body line "\n" }
+            close(bf)
+            if (n < 2) next
+            printf "V2 %d %s %s\n%s", n - 1, $1, $2, body > cf
+            close(cf)
+          }
+        ' "$_wbody_ck" 2>/dev/null || true
+        rm -rf "$_wbody_dir"
+      fi
+
+      # Move staged entries into place with one mv call.
+      # Remove staged files whose target is a directory first.
+      local _se
+      for _se in "$_stage"/*; do
+        [ -f "$_se" ] || continue
+        local _sn="${_se##*/}"
+        if [ -d "$_ic_cache_dir/$_sn" ]; then rm -f "$_se" 2>/dev/null || true; fi
+      done
+      # One mv for all remaining files.
+      # shellcheck disable=SC2086
+      if ls "$_stage"/* >/dev/null 2>&1; then
+        mv -f "$_stage"/* "$_ic_cache_dir"/ 2>/dev/null || true
+      fi
+      rm -rf "$_stage" 2>/dev/null || true
+      _IC_CACHE_STAGE=""
+    fi
   fi
 
   fi  # end if [ -s "$parse_needed" ]
 
-  # Merge cached + fresh parsed data.
+  # Merge cached + fresh parsed data in parse_input order (one awk).
   if [ -n "$_ic_cache_dir" ] && [ -d "$_ic_cache_dir" ]; then
-    cat "$cached_parsed" "$fresh_parsed" > "$all_parsed"
+    local _all_data="$tmpdir/_all_data.tsv"
+    cat "$cached_parsed" "$fresh_parsed" > "$_all_data"
+    awk -F'\t' '
+      NR==FNR { data[$1] = data[$1] $0 "\n"; next }
+      { if ($1 in data) { printf "%s", data[$1]; delete data[$1] } }
+    ' "$_all_data" "$parse_input" > "$all_parsed" 2>/dev/null || cp "$_all_data" "$all_parsed"
   else
     cp "$fresh_parsed" "$all_parsed"
   fi
@@ -1078,12 +1261,17 @@ _ic_run_rules_cd() {
   local _ts_deny_fail=""
   while IFS=$'\t' read -r _dk _dt _dv; do
     [ "$_dt" = "TS" ] || continue
-    if ! touch_set_denylist_check "$_dv" 2>/dev/null; then
-      local _dk_sf=""
-      _dk_sf="$(awk -F'\t' -v k="$_dk" '$1==k { print $3; exit }' "$parse_input" 2>/dev/null || true)"
-      _ts_deny_fail="FAIL indeterminate: denylist rejected: ${_dv} in ${_dk_sf:-$_dk}"
-      break
-    fi
+    # Call the canonical check only when the entry holds one of its signs.
+    # shellcheck disable=SC1003
+    case "$_dv" in
+      *'\'*|*'`'*|*'$'*|*'('*|*')'*|*';'*|*'|'*|*'&'*|*'>'*|*'<'*|*'#'*)
+        if ! touch_set_denylist_check "$_dv" 2>/dev/null; then
+          local _dk_sf=""
+          _dk_sf="$(awk -F'\t' -v k="$_dk" '$1==k { print $3; exit }' "$parse_input" 2>/dev/null || true)"
+          _ts_deny_fail="FAIL indeterminate: denylist rejected: ${_dv} in ${_dk_sf:-$_dk}"
+          break
+        fi ;;
+    esac
   done < "$all_parsed"
   if [ -n "$_ts_deny_fail" ]; then
     printf '%s\n' "$_ts_deny_fail"
@@ -1148,12 +1336,14 @@ _ic_run_rules_cd() {
             entry = entries[ei]
             if (entry == "") continue
 
-            # Denylist check (inline — mirrors the canonical sanitizer).
+            # Denylist check (inline — the signs of the canonical sanitizer,
+            # and the double quote: inside an entry it is mostly the rest of
+            # a comment behind the value, which would match no file).
             if (index(entry, "`") > 0 || index(entry, "$") > 0 || \
                 index(entry, "(") > 0 || index(entry, ")") > 0 || \
                 index(entry, ";") > 0 || index(entry, "|") > 0 || \
                 index(entry, "&") > 0 || index(entry, ">") > 0 || \
-                index(entry, "<") > 0) {
+                index(entry, "<") > 0 || index(entry, "\"") > 0) {
               printf "FAIL indeterminate: denylist rejected: %s in %s", entry, sf
               exit 0
             }
@@ -1306,42 +1496,36 @@ _ic_run_rules_cd() {
   done < "$tmpdir/all_fps.tsv" > "$existing_files"
 
   if [ -s "$existing_files" ]; then
-    # Resolve all paths. Uses a per-file realpath cache when
-    # GAIA_IC_CACHE_DIR is set to avoid redundant subprocess forks on
-    # the warm-start hot path (AC9 2-second budget).
+    # Resolve all paths in one realpath call (NUL-separated).
     : > "$tmpdir/realpath_paired.tsv"
-    local _rp_cache_dir=""
-    if [ -n "$_ic_cache_dir" ] && [ -d "$_ic_cache_dir" ]; then
-      _rp_cache_dir="${_ic_cache_dir}/rp"
-      mkdir -p "$_rp_cache_dir"
-    fi
-    while IFS=$'\t' read -r fp norm; do
-      [ -n "$fp" ] || continue
-      local rp="" _rp_hit=0
-      if [ -n "$_rp_cache_dir" ]; then
-        local _rp_fstat _rp_cid _rp_cf
-        _rp_fstat="$(stat -c '%Y %s' "$fp" 2>/dev/null || stat -f '%m %z' "$fp" 2>/dev/null || echo "0 0")"
-        _rp_cid="$(printf '%s' "$fp" | md5 2>/dev/null || printf '%s' "$fp" | md5sum 2>/dev/null | cut -d' ' -f1)"
-        _rp_cf="${_rp_cache_dir}/${_rp_cid}"
-        if [ -f "$_rp_cf" ]; then
-          local _rp_cs
-          _rp_cs="$(head -1 "$_rp_cf")"
-          if [ "$_rp_cs" = "$_rp_fstat" ]; then
-            rp="$(tail -1 "$_rp_cf")"
-            _rp_hit=1
-          fi
-        fi
+    local _rp_count _rp_out_lines
+    _rp_count="$(wc -l < "$existing_files" | tr -d ' ')"
+    local _rp_out=""
+    _rp_out="$(awk -F'\t' '{ print $1 }' "$existing_files" | tr '\n' '\0' | xargs -0 realpath -- 2>/dev/null)" || _rp_out=""
+    _rp_out_lines="$(printf '%s\n' "$_rp_out" | wc -l | tr -d ' ')"
+    if [ -n "$_rp_out" ] && [ "$_rp_out_lines" -eq "$_rp_count" ]; then
+      # Join by line number in one awk: existing_files and realpath output.
+      local _rp_raw="$tmpdir/rp_raw.txt"
+      printf '%s\n' "$_rp_out" > "$_rp_raw"
+      local _rp_awk_rc=0
+      awk -F'\t' 'NR==FNR { rp[NR]=$0; next } { print $2 "\t" rp[FNR] }' \
+        "$_rp_raw" "$existing_files" > "$tmpdir/realpath_paired.tsv" || _rp_awk_rc=$?
+      if [ "$_rp_awk_rc" -ne 0 ]; then
+        printf 'FAIL indeterminate: realpath join failed (awk exit %d)\n' "$_rp_awk_rc"
+        printf 'FAIL indeterminate: realpath join failed (awk exit %d)\n' "$_rp_awk_rc" >&2
+        return 1
       fi
-      if [ "$_rp_hit" -eq 0 ]; then
+    else
+      # Fallback: per-path loop with its message.
+      while IFS=$'\t' read -r fp norm; do
+        [ -n "$fp" ] || continue
+        local rp=""
         rp="$(realpath "$fp" 2>&1)" || {
           _ic_die "realpath failed for ${fp}: ${rp}"
         }
-        if [ -n "$_rp_cache_dir" ]; then
-          { printf '%s\n%s\n' "$_rp_fstat" "$rp"; } > "$_rp_cf"
-        fi
-      fi
-      printf '%s\t%s\n' "$norm" "$rp"
-    done < "$existing_files" > "$tmpdir/realpath_paired.tsv"
+        printf '%s\t%s\n' "$norm" "$rp"
+      done < "$existing_files" > "$tmpdir/realpath_paired.tsv"
+    fi
   else
     : > "$tmpdir/realpath_paired.tsv"
   fi
@@ -1510,25 +1694,38 @@ _ic_run_rules_cd() {
   fi
 
   # Write glob_match=0 for stories without globs.
-  while IFS=$'\t' read -r skey sprint_id has_lit has_glb; do
-    [ -n "$skey" ] || continue
-    if [ "$has_glb" -eq 0 ]; then
-      printf '%s\t0\n' "$skey" >> "$tmpdir/glob_match.tsv"
-    fi
-    # Check for all-zero-match-glob stories.
-    if [ "$has_lit" -eq 0 ] && [ "$has_glb" -ne 0 ]; then
-      local gm
-      gm="$(awk -F'\t' -v k="$skey" '$1 == k { print $2; exit }' "$tmpdir/glob_match.tsv" 2>/dev/null)" || gm="0"
-      if [ "${gm:-0}" -eq 0 ]; then
-        local sf
-        sf="$(awk -F'\t' -v k="$skey" '$1 == k { print $2; exit }' "$resolved_f")"
-        local diag="FAIL indeterminate: all entries zero-match globs: ${sprint_id} ${sf}"
-        printf '%s\n' "$diag"
-        printf '%s\n' "$diag" >&2
-        return 1
-      fi
-    fi
-  done < "$tmpdir/ts_meta.tsv"
+  local _zm_rc=0
+  awk -F'\t' '$4 == 0 { printf "%s\t0\n", $1 }' "$tmpdir/ts_meta.tsv" >> "$tmpdir/glob_match.tsv" || _zm_rc=$?
+  if [ "$_zm_rc" -ne 0 ]; then
+    printf 'FAIL indeterminate: glob-match classification failed\n'
+    printf 'FAIL indeterminate: glob-match classification failed\n' >&2
+    return 1
+  fi
+  # Check for all-zero-match stories in one awk.
+  # FILENAME==ARGV[1] is used because glob_match.tsv can be empty.
+  # First occurrence of a key in glob_match decides (not last).
+  local _zero_diag=""
+  _zero_diag="$(awk -F'\t' '
+    FILENAME==ARGV[1] { if (!($1 in gm)) gm[$1]=$2; next }
+    FILENAME==ARGV[2] { rf[$1]=$2; next }
+    { key=$1; sid=$2; has_lit=$3; has_glb=$4
+      if (has_lit==0 && has_glb!=0 && (!(key in gm) || gm[key]==0)) {
+        printf "FAIL indeterminate: all entries zero-match globs: %s %s", sid, rf[key]
+        exit 0
+      }
+    }
+  ' "$tmpdir/glob_match.tsv" "$resolved_f" "$tmpdir/ts_meta.tsv")"
+  local _zm2_rc=$?
+  if [ "$_zm2_rc" -ne 0 ]; then
+    printf 'FAIL indeterminate: zero-match check failed\n'
+    printf 'FAIL indeterminate: zero-match check failed\n' >&2
+    return 1
+  fi
+  if [ -n "$_zero_diag" ]; then
+    printf '%s\n' "$_zero_diag"
+    printf '%s\n' "$_zero_diag" >&2
+    return 1
+  fi
 
   # Emit collected warnings (stdout only).
   if [ -n "$cd_warnings" ]; then
@@ -1601,8 +1798,8 @@ _ic_run_rules_cd() {
     if [ -n "$overlap_path" ]; then
       # Find which stories own this path.
       local ck_owner ak_owner
-      ck_owner="$(for k in $(cat "$cand_keys_f"); do /usr/bin/grep -Fxq -- "$overlap_path" "$resolved_dir/${k}.txt" 2>/dev/null && printf '%s' "$k" && break; done)"
-      ak_owner="$(for k in $(cat "$act_keys_f"); do /usr/bin/grep -Fxq -- "$overlap_path" "$resolved_dir/${k}.txt" 2>/dev/null && printf '%s' "$k" && break; done)"
+      ck_owner="$(_ic_path_owner "$cand_keys_f" "$resolved_dir" "$overlap_path")"
+      ak_owner="$(_ic_path_owner "$act_keys_f" "$resolved_dir" "$overlap_path")"
       rule_c_fail=1
       rule_c_diag="FAIL rule (c): paths overlap ${ck_owner:-?} and ${ak_owner:-?}: ${overlap_path} (${candidate} -> ${active_id})"
     fi
@@ -1634,36 +1831,22 @@ _ic_run_rules_cd() {
 
     # 3. Directory-literal prefix containment and literal-vs-glob overlap.
     if [ "$rule_c_fail" -eq 0 ]; then
-      # Collect all directory literals and all entries per sprint.
-      local cdir_lits act_lits
-      cdir_lits="$(awk -F'\t' '$2=="L" && $1 ~ /\/$/ { print $1 }' "$cand_all_types" 2>/dev/null)"
-      act_lits="$(awk -F'\t' '$2=="L" && $1 ~ /\/$/ { print $1 }' "$act_all_types" 2>/dev/null)"
-
-      # Dir literal from candidate contains active entry?
-      if [ -n "$cdir_lits" ]; then
-        while IFS= read -r dlit; do
-          [ -n "$dlit" ] || continue
-          local contained
-          contained="$(awk -F'\t' -v p="$dlit" 'index($1, p) == 1 { print $1; exit }' "$act_all_types" 2>/dev/null)"
-          if [ -n "$contained" ]; then
-            rule_c_fail=1
-            rule_c_diag="FAIL rule (c): paths overlap ? and ?: ${dlit} contains ${contained} (${candidate} -> ${active_id})"
-            break
-          fi
-        done <<< "$cdir_lits"
-      fi
-      # Dir literal from active contains candidate entry?
-      if [ "$rule_c_fail" -eq 0 ] && [ -n "$act_lits" ]; then
-        while IFS= read -r dlit; do
-          [ -n "$dlit" ] || continue
-          local contained
-          contained="$(awk -F'\t' -v p="$dlit" 'index($1, p) == 1 { print $1; exit }' "$cand_all_types" 2>/dev/null)"
-          if [ -n "$contained" ]; then
-            rule_c_fail=1
-            rule_c_diag="FAIL rule (c): paths overlap ? and ?: ${dlit} contains ${contained} (${candidate} -> ${active_id})"
-            break
-          fi
-        done <<< "$act_lits"
+      # Folders of the candidate against all active entries first, then the
+      # folders of the active sprint against all candidate entries.
+      local _dir_hit
+      _dir_hit="$(awk -F'\t' '
+        FILENAME == ARGV[1] { c[++nc] = $1; ct[nc] = $2; next }
+        { a[++na] = $1; at[na] = $2 }
+        END {
+          for (i = 1; i <= nc; i++) if (ct[i] == "L" && c[i] ~ /\/$/)
+            for (j = 1; j <= na; j++) if (index(a[j], c[i]) == 1) { print c[i] "\t" a[j]; exit }
+          for (i = 1; i <= na; i++) if (at[i] == "L" && a[i] ~ /\/$/)
+            for (j = 1; j <= nc; j++) if (index(c[j], a[i]) == 1) { print a[i] "\t" c[j]; exit }
+        }
+      ' "$cand_all_types" "$act_all_types")" || _ic_die "folder comparison failed"
+      if [ -n "$_dir_hit" ]; then
+        rule_c_fail=1
+        rule_c_diag="FAIL rule (c): paths overlap ? and ?: ${_dir_hit%%	*} contains ${_dir_hit#*	} (${candidate} -> ${active_id})"
       fi
     fi
 
@@ -1735,138 +1918,21 @@ _ic_run_rules_cd() {
     fi
 
     # ---- Rule (d): Planning-artifact family exclusivity ----
-    # Collect families touched by candidate and active stories.
-    local cand_families_f="$tmpdir/cand_fam_${active_id}.txt"
-    local act_families_f="$tmpdir/act_fam_${active_id}.txt"
-    : > "$cand_families_f"
-    : > "$act_families_f"
-
-    # Candidate families.
-    while IFS= read -r ck; do
-      [ -n "$ck" ] || continue
-      local type_f="$ts_dir/${ck}_type.txt"
-      [ -f "$type_f" ] || continue
-      while IFS=$'\t' read -r entry etype; do
-        [ -n "$entry" ] || continue
-        local fams
-        fams="$(_ic_classify_family "$entry" "$pdir" "$tdir")"
-        if [ -n "$fams" ]; then
-          while IFS= read -r fam; do
-            [ -n "$fam" ] || continue
-            printf '%s\t%s\t%s\n' "$fam" "$ck" "$entry" >> "$cand_families_f"
-          done <<< "$fams"
-        fi
-      done < "$type_f"
-      # Also classify resolved/expanded paths for globs.
-      local rpf="$resolved_dir/${ck}.txt"
-      if [ -f "$rpf" ]; then
-        while IFS= read -r rpath; do
-          [ -n "$rpath" ] || continue
-          local rfams
-          rfams="$(_ic_classify_family "$rpath" "$pdir" "$tdir")"
-          if [ -n "$rfams" ]; then
-            while IFS= read -r rfam; do
-              [ -n "$rfam" ] || continue
-              printf '%s\t%s\t%s\n' "$rfam" "$ck" "$rpath" >> "$cand_families_f"
-            done <<< "$rfams"
-          fi
-        done < "$rpf"
-      fi
-    done < "$cand_keys_f"
-
-    # Active families.
-    while IFS= read -r ak; do
-      [ -n "$ak" ] || continue
-      local type_f="$ts_dir/${ak}_type.txt"
-      [ -f "$type_f" ] || continue
-      while IFS=$'\t' read -r entry etype; do
-        [ -n "$entry" ] || continue
-        local fams
-        fams="$(_ic_classify_family "$entry" "$pdir" "$tdir")"
-        if [ -n "$fams" ]; then
-          while IFS= read -r fam; do
-            [ -n "$fam" ] || continue
-            printf '%s\t%s\t%s\n' "$fam" "$ak" "$entry" >> "$act_families_f"
-          done <<< "$fams"
-        fi
-      done < "$type_f"
-      local rpf="$resolved_dir/${ak}.txt"
-      if [ -f "$rpf" ]; then
-        while IFS= read -r rpath; do
-          [ -n "$rpath" ] || continue
-          local rfams
-          rfams="$(_ic_classify_family "$rpath" "$pdir" "$tdir")"
-          if [ -n "$rfams" ]; then
-            while IFS= read -r rfam; do
-              [ -n "$rfam" ] || continue
-              printf '%s\t%s\t%s\n' "$rfam" "$ak" "$rpath" >> "$act_families_f"
-            done <<< "$rfams"
-          fi
-        done < "$rpf"
-      fi
-    done < "$act_keys_f"
-
-    # Check for family intersection (excluding config with section granularity).
-    if [ -s "$cand_families_f" ] && [ -s "$act_families_f" ]; then
-      local cand_fam_names act_fam_names
-      cand_fam_names="$(awk -F'\t' '{ print $1 }' "$cand_families_f" | sort -u)"
-      act_fam_names="$(awk -F'\t' '{ print $1 }' "$act_families_f" | sort -u)"
-
-      local cfam
-      while IFS= read -r cfam; do
-        [ -n "$cfam" ] || continue
-        [ "$rule_d_fail" -eq 0 ] || break
-        # Check if this family appears in both.
-        if printf '%s\n' "$act_fam_names" | /usr/bin/grep -qxF -- "$cfam" 2>/dev/null; then
-          # Config family: check section granularity.
-          if [ "$cfam" = "config" ]; then
-            # Get candidate and active story keys that touch config.
-            local cand_cfg_keys act_cfg_keys
-            cand_cfg_keys="$(awk -F'\t' '$1 == "config" { print $2 }' "$cand_families_f" | sort -u)"
-            act_cfg_keys="$(awk -F'\t' '$1 == "config" { print $2 }' "$act_families_f" | sort -u)"
-
-            # Check section granularity for each pair.
-            local cck ack
-            local config_overlap=0
-            while IFS= read -r cck; do
-              [ -n "$cck" ] || continue
-              while IFS= read -r ack; do
-                [ -n "$ack" ] || continue
-                # Do both stories have predicted_config_sections?
-                local cck_has_cs=0 ack_has_cs=0
-                if [ -f "$cs_dir/_has_field.txt" ]; then
-                  /usr/bin/grep -qxF -- "$cck" "$cs_dir/_has_field.txt" 2>/dev/null && cck_has_cs=1
-                  /usr/bin/grep -qxF -- "$ack" "$cs_dir/_has_field.txt" 2>/dev/null && ack_has_cs=1
-                fi
-
-                if [ "$cck_has_cs" -eq 1 ] && [ "$ack_has_cs" -eq 1 ]; then
-                  # Per-key comparison.
-                  local section_overlap
-                  section_overlap="$(sort "$cs_dir/${cck}.txt" "$cs_dir/${ack}.txt" 2>/dev/null | uniq -d | head -1)"
-                  if [ -n "$section_overlap" ]; then
-                    config_overlap=1
-                    rule_d_fail=1
-                    rule_d_diag="FAIL rule (d): config section \"${section_overlap}\" (${candidate} -> ${active_id})"
-                    break
-                  fi
-                else
-                  # Conservative: either lacks the field.
-                  config_overlap=1
-                  rule_d_fail=1
-                  rule_d_diag="FAIL rule (d): config file \"${_IC_CONFIG_REL}\" (${candidate} -> ${active_id})"
-                  break
-                fi
-              done <<< "$act_cfg_keys"
-              [ "$rule_d_fail" -eq 0 ] || break
-            done <<< "$cand_cfg_keys"
-          else
-            # Non-config family overlap.
-            rule_d_fail=1
-            rule_d_diag="FAIL rule (d): planning-artifact conflict on ${cfam} (${candidate} -> ${active_id})"
-          fi
-        fi
-      done <<< "$cand_fam_names"
-    fi
+    local _family_hit
+    _family_hit="$(_ic_shared_family "$cand_keys_f" "$act_keys_f" "$ts_dir" "$resolved_dir" "$cs_dir" "$pdir" "$tdir")" \
+      || _ic_die "planning-artifact comparison failed"
+    case "$_family_hit" in
+      "") ;;
+      "section	"*)
+        rule_d_fail=1
+        rule_d_diag="FAIL rule (d): config section \"${_family_hit#*	}\" (${candidate} -> ${active_id})" ;;
+      "config	"*)
+        rule_d_fail=1
+        rule_d_diag="FAIL rule (d): config file \"${_IC_CONFIG_REL}\" (${candidate} -> ${active_id})" ;;
+      *)
+        rule_d_fail=1
+        rule_d_diag="FAIL rule (d): planning-artifact conflict on ${_family_hit#*	} (${candidate} -> ${active_id})" ;;
+    esac
 
     # ---- Emit results ----
     if [ "$rule_c_fail" -ne 0 ]; then
@@ -1893,6 +1959,17 @@ _ic_run_rules_cd() {
 # ---------------------------------------------------------------------------
 main() {
   _ic_parse_args "$@"
+
+  # Read config once; both readers use the stored text and exit code.
+  local _resolve_config="${_IC_SCRIPT_DIR}/resolve-config.sh"
+  if [ -x "$_resolve_config" ]; then
+    _IC_CONFIG_RC=0
+    _IC_CONFIG_TEXT="$(PROJECT_ROOT="$_IC_PROJECT_ROOT" \
+      CLAUDE_PROJECT_ROOT="$_IC_PROJECT_ROOT" \
+      "$_resolve_config" --all 2>/dev/null)" || _IC_CONFIG_RC=$?
+  else
+    _ic_die "config resolver not found or not executable"
+  fi
 
   # Resolve planning paths.
   local planning_paths epics_file shards_dir
@@ -2102,72 +2179,195 @@ main() {
 
   # -------------------------------------------------------------------
   # Parse all story files and build consolidated data.
+  # One awk reads all story files and writes epics, adj, directed.
+  # The shell then walks all_keys_file for the first bad key across
+  # all three kinds (missing file, unparseable, missing epic).
   # -------------------------------------------------------------------
-  local skey
-  while IFS= read -r skey; do
-    [ -n "$skey" ] || continue
-    local story_file
-    story_file="$(awk -F'\t' -v k="$skey" '$1 == k { print $2; exit }' "$resolved_f")"
-    if [ -z "$story_file" ] || [ ! -f "$story_file" ]; then
-      _ic_die "missing file: $skey"
-    fi
+  # Build ordered key → path list (one awk).
+  local _ordered_kp="$tmpdir/ordered_kp.tsv"
+  awk -F'\t' '
+    NR==FNR { order[++n]=$1; next }
+    { path[$1]=$2 }
+    END { for (i=1;i<=n;i++) printf "%s\t%s\n", order[i], (order[i] in path ? path[order[i]] : "") }
+  ' "$all_keys_file" "$resolved_f" > "$_ordered_kp"
 
-    local fm_data
-    fm_data="$(_ic_parse_story_frontmatter "$story_file")" || {
-      _ic_die "unparseable file: $story_file"
+  # Check file existence (builtins only); collect parseable stories and
+  # record missing keys for first-bad-key ordering.
+  local _parseable="$tmpdir/parseable.tsv"
+  local _missing_keys="$tmpdir/missing_keys.txt"
+  : > "$_parseable"
+  : > "$_missing_keys"
+  local _ok_skey _ok_spath
+  while IFS=$'\t' read -r _ok_skey _ok_spath; do
+    [ -n "$_ok_skey" ] || continue
+    if [ -z "$_ok_spath" ] || [ ! -f "$_ok_spath" ]; then
+      printf '%s\n' "$_ok_skey" >> "$_missing_keys"
+      continue
+    fi
+    printf '%s\t%s\n' "$_ok_skey" "$_ok_spath" >> "$_parseable"
+  done < "$_ordered_kp"
+
+  # Single awk parses all parseable stories into records:
+  #   DEP<TAB>key<TAB>value, BLK<TAB>key<TAB>value, STATUS<TAB>key<TAB>closed<TAB>path<TAB>epic
+  # A value is everything behind its tab; it can hold further tabs.
+  # Zero bytes are dropped, as the shell does.
+  # First epic line decides, also when it is empty (then "missing epic").
+  local _story_data="$tmpdir/story_data.tsv"
+  local _story_status="$tmpdir/story_status.tsv"
+  local _story_awk_rc=0
+  awk -v pf="$_parseable" '
+    BEGIN {
+      while ((getline line < pf) > 0) {
+        n = split(line, parts, "\t")
+        if (n >= 2) { nf++; fkey[nf] = parts[1]; fpath[nf] = parts[2] }
+      }
+      close(pf)
+      for (fi = 1; fi <= nf; fi++) {
+        cur_key = fkey[fi]; fp = fpath[fi]
+        in_fm = 0; started = 0; field = ""; closed = 0; epic = ""; got_epic = 0
+        while ((getline fline < fp) > 0) {
+          if (fline ~ /^---[[:space:]]*$/) {
+            if (!started) { started = 1; in_fm = 1; continue }
+            else { closed = 1; break }
+          }
+          if (!in_fm) continue
+          if (fline ~ /^depends_on:[[:space:]]*\[/) {
+            sub(/^depends_on:[[:space:]]*\[/, "", fline); sub(/\][[:space:]]*$/, "", fline)
+            nn = split(fline, items, /[[:space:]]*,[[:space:]]*/)
+            for (ii = 1; ii <= nn; ii++) { v = items[ii]; gsub(/^["'"'"'"'"'"'[:space:]]+|["'"'"'"'"'"'[:space:]]+$/, "", v); if (v != "") printf "DEP\t%s\t%s\n", cur_key, v }
+            field = ""; continue
+          }
+          if (fline ~ /^depends_on:[[:space:]]*$/) { field = "depends_on"; continue }
+          if (fline ~ /^blocks:[[:space:]]*\[/) {
+            sub(/^blocks:[[:space:]]*\[/, "", fline); sub(/\][[:space:]]*$/, "", fline)
+            nn = split(fline, items, /[[:space:]]*,[[:space:]]*/)
+            for (ii = 1; ii <= nn; ii++) { v = items[ii]; gsub(/^["'"'"'"'"'"'[:space:]]+|["'"'"'"'"'"'[:space:]]+$/, "", v); if (v != "") printf "BLK\t%s\t%s\n", cur_key, v }
+            field = ""; continue
+          }
+          if (fline ~ /^blocks:[[:space:]]*$/) { field = "blocks"; continue }
+          if (fline ~ /^epic:[[:space:]]*/) {
+            if (!got_epic) {
+              v = fline; sub(/^epic:[[:space:]]*/, "", v); gsub(/^["'"'"'"'"'"'[:space:]]+|["'"'"'"'"'"'[:space:]]+$/, "", v)
+              epic = v; got_epic = 1
+            }
+            field = ""; continue
+          }
+          if (field != "" && fline ~ /^[[:space:]]*-[[:space:]]/) {
+            v = fline; sub(/^[[:space:]]*-[[:space:]]*/, "", v); gsub(/^["'"'"'"'"'"'[:space:]]+|["'"'"'"'"'"'[:space:]]+$/, "", v)
+            if (v != "") { if (field == "depends_on") printf "DEP\t%s\t%s\n", cur_key, v; else if (field == "blocks") printf "BLK\t%s\t%s\n", cur_key, v }
+            continue
+          }
+          if (field != "" && fline ~ /^[^[:space:]]/) field = ""
+          if (field != "" && fline ~ /^[[:space:]]/ && fline !~ /^[[:space:]]*-/) field = ""
+        }
+        close(fp)
+        printf "STATUS\t%s\t%s\t%s\t%s\n", cur_key, (closed ? "yes" : "no"), fp, epic
+      }
     }
+  ' /dev/null | tr -d '\000' > "$_story_data" || _story_awk_rc=$?
+  if [ "$_story_awk_rc" -ne 0 ]; then
+    _ic_die "story parsing failed (awk exit $_story_awk_rc)"
+  fi
 
-    # Check frontmatter is closed.
-    local fm_closed
-    fm_closed="$(printf '%s\n' "$fm_data" | awk -F'\t' '$1 == "fm_closed" { print $2; exit }')"
-    if [ "$fm_closed" != "yes" ]; then
-      _ic_die "unparseable file: $story_file"
+  # Split the records: graph edges, epics, status, and references to keys
+  # in no sprint (a reference with a regex sign goes to a file of its own).
+  local _ext_raw="$tmpdir/ext_refs_raw.txt" _ext_pattern="$tmpdir/ext_refs_pattern.txt"
+  : > "$_story_status"
+  : > "$_ext_raw"
+  : > "$_ext_pattern"
+  awk -F'\t' -v epics_out="$epics_f" -v adj_out="$adj_f" -v directed_out="$directed_f" \
+    -v status_out="$_story_status" -v ext_out="$_ext_raw" -v pattern_out="$_ext_pattern" '
+    FILENAME == ARGV[1] { mem[$1] = 1; next }
+    $1 == "STATUS" {
+      print $2 "\t" $3 "\t" $4 "\t" $5 >> status_out
+      if ($3 == "yes" && $5 != "") print $2 "\t" $5 >> epics_out
+      next
+    }
+    {
+      v = substr($0, length($1) + length($2) + 3)
+      gsub(/^\t+|\t+$/, "", v)
+      if (v == "") next
+      print $2 "\t" v "\n" v "\t" $2 >> adj_out
+      if ($1 == "DEP") print $2 "\t" v >> directed_out
+      else print v "\t" $2 >> directed_out
+      if (v in mem) next
+      if (v ~ /[.*^$+?{}|\\()\[\]]/) print v >> pattern_out
+      else print v >> ext_out
+    }
+  ' "$membership" "$_story_data" || _ic_die "story parsing failed (awk exit $?)"
+
+  # Find the first bad key in key order across all three kinds.
+  # Read status once into awk alongside missing keys and ordered keys.
+  local _first_bad_msg=""
+  _first_bad_msg="$(awk -F'\t' '
+    FILENAME==ARGV[1] { missing[$1]=1; next }
+    FILENAME==ARGV[2] { closed[$1]=$2; spath[$1]=$3; epic[$1]=$4; next }
+    {
+      key=$1; path=$2
+      if (key in missing) { printf "missing file: %s", key; exit }
+      if (!(key in closed)) { printf "unparseable file: %s", path; exit }
+      if (closed[key] != "yes") { printf "unparseable file: %s", spath[key]; exit }
+      if (epic[key] == "") { printf "missing epic: %s", spath[key]; exit }
+    }
+  ' "$_missing_keys" "$_story_status" "$_ordered_kp")"
+  if [ -n "$_first_bad_msg" ]; then
+    # For unparseable files, run the old parser once to match its stderr.
+    case "$_first_bad_msg" in
+      "unparseable file: "*)
+        local _bad_path="${_first_bad_msg#unparseable file: }"
+        _ic_parse_story_frontmatter "$_bad_path" >/dev/null || true
+        ;;
+    esac
+    _ic_die "$_first_bad_msg"
+  fi
+
+  # External references: a reference with a regex-special character is
+  # used as a pattern on the membership first.
+  sort -u "$_ext_raw" > "$tmpdir/ext_refs.txt"
+  sort -u "$_ext_pattern" | while IFS= read -r _sr; do
+    [ -n "$_sr" ] || continue
+    if /usr/bin/grep -q "^${_sr}	" "$membership" 2>/dev/null; then
+      continue
     fi
+    printf '%s\n' "$_sr" >> "$tmpdir/ext_refs.txt"
+  done
 
-    # Extract epic.
-    local epic_val
-    epic_val="$(printf '%s\n' "$fm_data" | awk -F'\t' '$1 == "epic" { print $2; exit }')"
-    if [ -z "$epic_val" ]; then
-      _ic_die "missing epic: $story_file"
-    fi
-    printf '%s\t%s\n' "$skey" "$epic_val" >> "$epics_f"
-
-    # Build adjacency and directed graphs from depends_on and blocks.
-    local dep_field dep_target
-    while IFS=$'\t' read -r dep_field dep_target; do
-      [ -n "$dep_target" ] || continue
-      case "$dep_field" in
-        depends_on)
-          printf '%s\t%s\n' "$skey" "$dep_target" >> "$adj_f"
-          printf '%s\t%s\n' "$dep_target" "$skey" >> "$adj_f"
-          printf '%s\t%s\n' "$skey" "$dep_target" >> "$directed_f"
-          ;;
-        blocks)
-          printf '%s\t%s\n' "$skey" "$dep_target" >> "$adj_f"
-          printf '%s\t%s\n' "$dep_target" "$skey" >> "$adj_f"
-          printf '%s\t%s\n' "$dep_target" "$skey" >> "$directed_f"
-          ;;
-      esac
-    done <<< "$fm_data"
-
-    # Collect referenced keys outside any sprint for batch checking later.
-    while IFS=$'\t' read -r dep_field dep_target; do
-      [ -n "$dep_target" ] || continue
-      case "$dep_field" in depends_on|blocks) ;; *) continue ;; esac
-      if ! /usr/bin/grep -q "^${dep_target}	" "$membership" 2>/dev/null; then
-        printf '%s\n' "$dep_target" >> "$tmpdir/ext_refs.txt"
-      fi
-    done <<< "$fm_data"
-  done < "$all_keys_file"
-
-  # Batch-check unknown external references.
+  # A reference is known when the epics file, a shard or a story file has
+  # it. Plain keys are looked up together, each source read once; any other
+  # text is looked up one by one, below.
   if [ -s "$tmpdir/ext_refs.txt" ]; then
+    local _open="$tmpdir/open_keys.txt" _open_next="$tmpdir/open_keys_next.txt"
+    local _other_refs="$tmpdir/other_refs.txt" _ref_rc=0
+    : > "$_open"
+    : > "$_other_refs"
+    awk -v plain="$_open" -v other="$_other_refs" '
+      /^E[0-9]+-S[0-9]+$/ { print > plain; next }
+      { print > other }
+    ' "$tmpdir/ext_refs.txt" || _ref_rc=$?
+    if [ -s "$_open" ] && [ -f "$epics_file" ]; then
+      printf '%s\n' "$epics_file" | _ic_keys_not_in_files "$_open" > "$_open_next" || _ref_rc=$?
+      mv -f "$_open_next" "$_open"
+    fi
+    if [ -s "$_open" ] && [ -d "$shards_dir" ]; then
+      { find "$shards_dir/" -type f 2>/dev/null || true; } \
+        | _ic_keys_not_in_files "$_open" > "$_open_next" || _ref_rc=$?
+      mv -f "$_open_next" "$_open"
+    fi
+    if [ -s "$_open" ]; then
+      _ic_keys_without_story_file "$_open" > "$_open_next" || _ref_rc=$?
+      mv -f "$_open_next" "$_open"
+    fi
+    [ "$_ref_rc" -eq 0 ] || _ic_die "reference lookup failed (exit $_ref_rc)"
+
+    # Report the first unknown one in key order.
+    local ext_key
     while IFS= read -r ext_key; do
       [ -n "$ext_key" ] || continue
-      if ! _ic_is_known_key "$ext_key" "$epics_file" "$shards_dir"; then
+      if [[ "$ext_key" =~ ^E[0-9]+-S[0-9]+$ ]] \
+         || ! _ic_is_known_key "$ext_key" "$epics_file" "$shards_dir"; then
         _ic_die "unknown key: $ext_key"
       fi
-    done < <(sort -u "$tmpdir/ext_refs.txt")
+    done < <(sort -u "$_open" "$_other_refs")
   fi
 
   # -------------------------------------------------------------------

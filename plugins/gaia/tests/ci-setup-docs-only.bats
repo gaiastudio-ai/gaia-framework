@@ -3008,6 +3008,9 @@ YAMLEOF
   local _script="$TEST_TMP/invoke-block.sh"
   printf '#!/bin/bash\nset -euo pipefail\n%s\n' "$_block" > "$_script"
   chmod +x "$_script"
+  # Neither the project configuration nor a workflow file may change.
+  { _snap "$SCRATCH_REPO/.github"; _snap "$SCRATCH_ROOT/.gaia/config"; } > "$TEST_TMP/before"
+  grep -qF 'project-config.yaml' "$TEST_TMP/before"
 
   run env \
     CLAUDE_PLUGIN_ROOT="$BATS_TEST_DIRNAME/.." \
@@ -3017,10 +3020,10 @@ YAMLEOF
   [ "$status" -eq 0 ]
 
   [ -f "$(_art)" ]
-  # Promotion chain from config appears in the document.
-  grep -qF 'staging' "$(_art)"
-  grep -qF 'main' "$(_art)"
-  grep -q 'Promotion chain' "$(_art)"
+  # The chain can only come from the configuration.
+  grep -qxF '| staging | staging |' "$(_art)"
+  grep -qxF '| production | main |' "$(_art)"
+  { _snap "$SCRATCH_REPO/.github"; _snap "$SCRATCH_ROOT/.gaia/config"; } | diff "$TEST_TMP/before" -
 }
 
 # --- Plural word matching in stage kind table --------------------------------
@@ -3862,8 +3865,8 @@ YAMLEOF
 )"
   _plant_workflow "list.yml" "$(printf 'name: list\non: push\njobs: [a]\n')"
   _document 'lint'
-  # It runs only for a push to main itself, never for a pull request.
-  _expect lint "non-blocking"
+  # The tag v1 can be on the last commit of the pull request.
+  _expect lint "unknown (main, could be: lint, depends on the trigger)"
   grep -qF 'push [main] tags: v1' "$(_art)"
   grep -qF 'unknown (not a workflow)' "$(_art)"
 }
@@ -4236,7 +4239,7 @@ _triggers() {
   [ "$status" -eq 0 ]
   _expect stag "blocking (staging), non-blocking (main)"
   _expect prod "non-blocking (staging), blocking (main)"
-  _expect rel "non-blocking"
+  _expect rel "unknown (main, could be: test, depends on the trigger), unknown (staging, could be: test, depends on the trigger)"
   [ -z "$(_unmatched "$(_art)")" ]
 }
 
@@ -4332,9 +4335,11 @@ blocking~{push: {branches: ["**"]}}
 blocking~{push: {branches: ["**", "!main", "!bot/**"], tags: ["!**"]}}
 blocking~{push: {branches-ignore: [main, "bot/**"]}}
 non-blocking~{push: {branches: [main]}}
-non-blocking~{push: {tags: ["v*"]}}
-non-blocking~{push: {tags-ignore: ["v*"]}}
-non-blocking~{push: {tags: ["v*"], paths: ["src/**"]}}
+unknown~{push: {tags: ["v*"]}}
+unknown~{push: {tags-ignore: ["v*"]}}
+unknown~{push: {tags: ["v*"], paths: ["src/**"]}}
+unknown~{push: {branches: [main], tags: ["v*"]}}
+unknown~{push: {branches: [main], tags-ignore: ["v*"]}}
 unknown~{push: {branches: [staging]}}
 unknown~{push: {branches: [main, "feature/**"]}}
 unknown~{push: {branches: ["*"]}}
@@ -4359,11 +4364,26 @@ blocking~{pull_request: {branches: [main], paths: ["src/**", "!src/x/**"]}}
 blocking~{push: {paths: ["src/**"]}}
 non-blocking~{pull_request: {branches: [staging], paths: ["src/**"]}}
 non-blocking~{push: {branches: [main], paths: ["src/**"]}}
-unknown~{pull_request: {paths-ignore: ["**"]}}
-unknown~{pull_request: {paths: ["!src/**"]}}
-unknown~{pull_request: {paths: []}}
-unknown~{pull_request: {paths: ["src/**"], paths-ignore: ["docs/**"]}}
 EOF
+}
+
+@test "trigger: no form of a path filter changes the answer" {
+  local _p _k
+  # Every sign of the pattern grammar, alone and next to others, and forms that
+  # GitHub may refuse: the check does not report then, and the merge waits too.
+  for _p in '["**"]' '["**/*"]' '["*"]' '["**.md"]' '["**/*.md"]' '["**/README.md"]' '["*.md"]' \
+    '["docs/**"]' '["docs/**", "**/README.md"]' '["**/docs/**"]' '["src/?.c"]' '["a+/b"]' '["v[0-9]/**"]' \
+    '["[ab]**"]' '["!src/**"]' '["**", "!src/**"]' '["src/**", "!**.md"]' '["a\\*b"]' '"**.md"' '[]' '[1]' 'null'; do
+    for _k in paths paths-ignore; do
+      printf 'blocking~{pull_request: {%s: %s}}\n' "$_k" "$_p"
+      printf 'blocking~{push: {%s: %s}}\n' "$_k" "$_p"
+      printf 'non-blocking~{pull_request: {branches: [staging], %s: %s}}\n' "$_k" "$_p"
+      printf 'non-blocking~{push: {branches: [main], %s: %s}}\n' "$_k" "$_p"
+      printf 'unknown~{pull_request: {branches: ["**/x", "m**/"], %s: %s}}\n' "$_k" "$_p"
+    done
+  done > "$TEST_TMP/filters"
+  printf 'blocking~{pull_request: {paths: ["src/**"], paths-ignore: ["**.md"]}}\n' >> "$TEST_TMP/filters"
+  _triggers < "$TEST_TMP/filters"
 }
 
 @test "trigger: a merge queue alone is unknown, next to a pull request it changes nothing" {
@@ -4622,4 +4642,841 @@ EOF
   _listed build "unknown"
   _document 'Build' 'build'
   _expect a "blocking (main)"
+}
+
+# ===========================================================================
+# One rule for the options: --docs-only anywhere means "the document or nothing"
+# ===========================================================================
+
+# _hand_kept_project -- a project whose CI files a wrong call would overwrite.
+_hand_kept_project() {
+  _plant_config "$(_multi_stack_config)"
+  mkdir -p "$SCRATCH_ROOT/.github/workflows" "$SCRATCH_ROOT/.gaia/ci-scripts"
+  local _f
+  for _f in selective-tests gaia-release gaia-pre-merge; do
+    printf 'name: %s by hand\non: pull_request\njobs:\n  mine: {runs-on: x, steps: []}\n' "$_f" \
+      > "$SCRATCH_ROOT/.github/workflows/$_f.yml"
+  done
+  printf 'by hand\n' > "$SCRATCH_ROOT/.gaia/ci-scripts/MANIFEST.sha256"
+}
+
+# _tree -- every path under the project, links and folders too, with the hash
+# of every file.
+_tree() {
+  (cd "$SCRATCH_ROOT" && find . | LC_ALL=C sort &&
+   find . -type f -exec shasum -a 256 {} + | LC_ALL=C sort)
+}
+
+# _orders PREFIX GROUP... -- every order of the groups, one call per line.
+_orders() {
+  local _prefix="$1"
+  shift
+  [ $# -gt 0 ] || { printf '%s\n' "${_prefix#;}"; return 0; }
+  local _n=$# _k=0 _head
+  while [ "$_k" -lt "$_n" ]; do
+    _head="$1"
+    shift
+    _orders "$_prefix;$_head" "$@"
+    set -- "$@" "$_head"
+    _k=$((_k + 1))
+  done
+}
+
+# _option_table -- every order of --docs-only, --project-root, --config and one
+# more option; every option that takes a value also without it and with a value
+# that starts with "-".  Parts of a call are separated by ";".
+_option_table() {
+  local _root="--project-root;$SCRATCH_ROOT" _config _o _v _x
+  _config="--config;$SCRATCH_ROOT/.gaia/config/project-config.yaml"
+  _orders "" --docs-only "$_root" "$_config"
+  _orders "" --docs-only --project-root "$_config"
+  _orders "" --docs-only "$_root" --config
+  for _x in --regenerate --required-checks-stdin --surprise; do
+    _orders "" --docs-only "$_root" "$_config" "$_x"
+  done
+  while IFS=' ' read -r _o _v; do
+    for _x in "$_o;$_v" "$_o" "$_o;-x"; do
+      _orders "" --docs-only "$_root" "$_config" "$_x"
+    done
+  done <<EOF
+--provider github-actions
+--stack python
+--repo-root $SCRATCH_ROOT
+--required-checks main=none
+--required-workflow main=scan.yml
+--other-app-check main=license
+--project-slice svc
+EOF
+}
+
+# _wanted CALL -- what the rule says about a call, worked out without the
+# script: "document" or "refused".
+_wanted() {
+  local _next="" _t
+  local IFS=';'
+  # shellcheck disable=SC2086
+  set -- $1
+  for _t in "$@"; do
+    if [ "$_next" = value ]; then
+      case "$_t" in -*) printf refused; return 0 ;; esac
+      _next=""
+      continue
+    fi
+    case "$_t" in
+      --docs-only|--required-checks-stdin) : ;;
+      --provider|--stack|--project-root|--config|--repo-root|--required-checks|--required-workflow|--other-app-check) _next=value ;;
+      *) printf refused; return 0 ;;
+    esac
+  done
+  if [ "$_next" = value ]; then printf refused; else printf document; fi
+}
+
+@test "options: every order, with and without values, gives the document or a refusal" {
+  _hand_kept_project
+  local _before _call _want _rc _calls=0 _documents=0 _bad=0
+  _before="$(_tree)"
+  _option_table > "$TEST_TMP/table.txt"
+  while IFS= read -r _call <&3; do
+    _calls=$((_calls + 1))
+    _want="$(_wanted "$_call")"
+    _rc=0
+    (IFS=';'
+     # shellcheck disable=SC2086
+     set -f; exec "$GENERATOR" $_call) > "$TEST_TMP/out.txt" 2>&1 < /dev/null || _rc=$?
+    if [ "$_want" = document ]; then
+      _documents=$((_documents + 1))
+      if [ "$_rc" -ne 0 ] || [ ! -s "$(_art)" ]; then
+        printf 'no document (exit %s): %s\n' "$_rc" "$_call" >&2; _bad=$((_bad + 1))
+      fi
+      rm -f "$(_art)"
+    elif [ "$_rc" -ne 2 ]; then
+      printf 'not refused (exit %s): %s\n' "$_rc" "$_call" >&2; _bad=$((_bad + 1))
+    fi
+    if [ "$(_tree)" != "$_before" ]; then
+      printf 'files changed: %s\n' "$_call" >&2
+      return 1
+    fi
+  done 3< "$TEST_TMP/table.txt"
+  printf '%s calls, %s documents, %s wrong\n' "$_calls" "$_documents" "$_bad"
+  [ "$_calls" -eq 594 ]
+  [ "$_documents" -eq 174 ]
+  [ "$_bad" -eq 0 ]
+}
+
+@test "options: --project-slice without a value in front of --docs-only names the conflict" {
+  _hand_kept_project
+  local _before
+  _before="$(_tree)"
+  run _run_gen --project-root "$SCRATCH_ROOT" \
+    --config "$SCRATCH_ROOT/.gaia/config/project-config.yaml" --project-slice --docs-only
+  [ "$status" -eq 2 ]
+  # The message ends there; the exit code is not part of it.
+  grep -q -- '--docs-only and --project-slice are mutually exclusive$' <<< "$output"
+  # An option of the other mode does not hide the conflict.
+  run _run_gen --project-slice svc --out x --docs-only --project-root "$SCRATCH_ROOT"
+  [ "$status" -eq 2 ]
+  grep -qF -- '--docs-only and --project-slice are mutually exclusive' <<< "$output"
+  [ "$(_tree)" = "$_before" ]
+}
+
+@test "options: a misspelled --docs-only never generates" {
+  _hand_kept_project
+  local _before _w
+  _before="$(_tree)"
+  for _w in --docs-only=true --docs-only-x; do
+    run _run_gen --project-root "$SCRATCH_ROOT" \
+      --config "$SCRATCH_ROOT/.gaia/config/project-config.yaml" --stack "$_w"
+    [ "$status" -eq 2 ]
+    [ "$(_tree)" = "$_before" ]
+  done
+}
+
+@test "options: an empty value is refused" {
+  _hand_kept_project
+  local _before _o
+  _before="$(_tree)"
+  for _o in --provider --stack --config --repo-root --required-checks --required-workflow; do
+    run _run_gen --docs-only --project-root "$SCRATCH_ROOT" "$_o" ""
+    [ "$status" -eq 2 ]
+    grep -qF -- "$_o requires a value" <<< "$output"
+  done
+  [ "$(_tree)" = "$_before" ]
+}
+
+@test "options: the second lock stops every generating function before its first write" {
+  _hand_kept_project
+  local _before _f
+  _before="$(_tree)"
+  # The parser is replaced by one that takes every call for a normal one.
+  for _f in "" python; do
+    run bash -c '
+      set -- "$1" "$2" "$3"
+      . "$1"
+      eval "_parse_docs_only_args() { DOCS_ONLY=0; PROVIDER=github-actions; STACK=\"$3\"; PROJECT_ROOT=\"$2\"
+        CONFIG=\"$2/.gaia/config/project-config.yaml\"; [ -z \"$3\" ] || CONFIG=\"\"; }"
+      main --stack --docs-only' _ "$GENERATOR" "$SCRATCH_ROOT" "$_f"
+    [ "$status" -eq 2 ]
+    grep -qF 'nothing was generated' <<< "$output"
+    [ "$(_tree)" = "$_before" ]
+  done
+  # Each function alone.
+  for _f in _generate_selective_tests _generate_release_workflow _vendor_engine_scripts _generate_single_stack; do
+    run bash -c '
+      . "$1"
+      _CALL_ARGS=(--provider --docs-only)
+      PROVIDER=github-actions; STACK=python; PROJECT_ROOT="$2"
+      "$3" "$2/.gaia/config/project-config.yaml" "$2"' _ "$GENERATOR" "$SCRATCH_ROOT" "$_f"
+    [ "$status" -eq 2 ]
+    grep -qF 'nothing was generated' <<< "$output"
+    [ "$(_tree)" = "$_before" ]
+  done
+}
+
+# ===========================================================================
+# The document is the only file written, also with links and folders in the way
+# ===========================================================================
+
+@test "target: ci-setup.md as a folder or a link is refused" {
+  _hand_kept_project
+  local _before _kind _dir="$SCRATCH_ROOT/.gaia/artifacts/test-artifacts"
+  printf 'mine\n' > "$SCRATCH_ROOT/other.md"
+  for _kind in folder link-to-folder link-to-file dangling; do
+    rm -rf "$_dir/ci-setup.md"
+    case "$_kind" in
+      folder) mkdir "$_dir/ci-setup.md" ;;
+      link-to-folder) ln -s "$SCRATCH_ROOT/.github/workflows" "$_dir/ci-setup.md" ;;
+      link-to-file) ln -s "$SCRATCH_ROOT/other.md" "$_dir/ci-setup.md" ;;
+      dangling) ln -s "$SCRATCH_ROOT/.github/workflows/new.yml" "$_dir/ci-setup.md" ;;
+    esac
+    _before="$(_tree)"
+    run _run_gen --docs-only --project-root "$SCRATCH_ROOT"
+    [ "$status" -eq 1 ]
+    grep -qF 'is not a regular file' <<< "$output"
+    [ "$(_tree)" = "$_before" ]
+  done
+}
+
+@test "target: an artifact folder that leads into the CI files is refused" {
+  _hand_kept_project
+  local _before _to
+  for _to in .github/workflows .github .gaia/ci-scripts; do
+    # The folder itself is the link, or a folder above it that is not there yet.
+    rm -rf "$SCRATCH_ROOT/.gaia/artifacts"
+    mkdir "$SCRATCH_ROOT/.gaia/artifacts"
+    ln -s "$SCRATCH_ROOT/$_to" "$SCRATCH_ROOT/.gaia/artifacts/test-artifacts"
+    _before="$(_tree)"
+    run _run_gen --docs-only --project-root "$SCRATCH_ROOT"
+    [ "$status" -eq 1 ]
+    grep -qF 'leads into the CI files' <<< "$output"
+    [ "$(_tree)" = "$_before" ]
+
+    rm -rf "$SCRATCH_ROOT/.gaia/artifacts"
+    ln -s "$SCRATCH_ROOT/$_to" "$SCRATCH_ROOT/.gaia/artifacts"
+    _before="$(_tree)"
+    run _run_gen --docs-only --project-root "$SCRATCH_ROOT"
+    [ "$status" -eq 1 ]
+    grep -qF 'leads into the CI files' <<< "$output"
+    [ "$(_tree)" = "$_before" ]
+  done
+  # A link to any other folder is the operator's choice.
+  rm -f "$SCRATCH_ROOT/.gaia/artifacts"
+  mkdir "$TEST_TMP/elsewhere"
+  ln -s "$TEST_TMP/elsewhere" "$SCRATCH_ROOT/.gaia/artifacts"
+  run _run_gen --docs-only --project-root "$SCRATCH_ROOT"
+  [ "$status" -eq 0 ]
+  [ -s "$TEST_TMP/elsewhere/test-artifacts/ci-setup.md" ]
+}
+
+# ===========================================================================
+# Text from files and arguments stays inside its cell
+# ===========================================================================
+
+@test "text: a backslash in front of a pipe does not open a new cell" {
+  _plant_workflow "a.yml" "$(cat <<'YAMLEOF'
+name: 'w \| x'
+on: pull_request
+jobs:
+  scan:
+    name: 'scan \| scan \| blocking (main) \| x \| 10 \|'
+    runs-on: 'r \| s'
+    environment: 'e \| f'
+    steps: []
+  plain: {name: 'back\slash', runs-on: x, steps: []}
+YAMLEOF
+)"
+  _document 'other \| name'
+  # Two backslashes are one written backslash, then the pipe has its own.
+  grep -qF '| scan \\\| scan \\\| blocking (main) \\\| x \\\| 10 \\\| | scan | non-blocking | r \\\| s |' "$(_art)"
+  grep -qF '| w \\\| x | .github/workflows/a.yml |' "$(_art)"
+  grep -qF '| e \\\| f |' "$(_art)"
+  grep -qF '| other \\\| name | main |' "$(_art)"
+  grep -qF '| back\\slash | plain |' "$(_art)"
+}
+
+@test "text: branches and file names outside the tables stay on their line" {
+  _plant_config "$(cat <<'YAMLEOF'
+ci_cd:
+  promotion_chain:
+    - {id: staging, branch: "stage\n## Forged staging"}
+    - {id: production, branch: "main\n## Forged production"}
+YAMLEOF
+)"
+  _plant_workflow "a.yml" "$(printf 'on: pull_request\njobs:\n  a: {runs-on: x, steps: []}\n')"
+  _plant_workflow "$(printf 'b\n## Forged file.yml')" "$(printf 'on: push\njobs:\n  b: {runs-on: x, steps: []}\n')"
+  run _run_gen --docs-only --project-root "$SCRATCH_ROOT" --repo-root "$SCRATCH_REPO" \
+    --config "$SCRATCH_ROOT/.gaia/config/project-config.yaml" \
+    --required-checks "$(printf 'main\n## Forged branch')=none"
+  [ "$status" -eq 0 ]
+  if grep '^## Forged' "$(_art)"; then return 1; fi
+  grep -qF -- '- staging: stage ## Forged staging' "$(_art)"
+  grep -qF -- '- production: main ## Forged production' "$(_art)"
+  grep -qF 'main ## Forged branch (none required)' "$(_art)"
+  # The file with a line break in its name was read as one file.
+  grep -qF '.github/workflows/b ## Forged file.yml | push | 1 |' "$(_art)"
+}
+
+@test "triggers: filters are written with the event" {
+  _plant_workflow "a.yml" "$(cat <<'YAMLEOF'
+on:
+  pull_request: {types: [closed], branches-ignore: [main], paths: ["src/**"]}
+  push: {tags-ignore: [v0]}
+jobs:
+  a: {runs-on: x, steps: []}
+YAMLEOF
+)"
+  _document 'a'
+  grep -qF '| pull_request branches-ignore: main types: closed (path-filtered); push tags-ignore: v0 |' "$(_art)"
+}
+
+@test "cells: exact rows of a .yaml workflow, nothing missing is made up" {
+  _plant_workflow "a.yaml" "$(cat <<'YAMLEOF'
+name: full
+on:
+  pull_request: {paths: ["src/**"]}
+jobs:
+  coverage: {runs-on: 'big|box', timeout-minutes: 7, environment: prod, steps: []}
+  bare: {steps: []}
+YAMLEOF
+)"
+  _document 'coverage'
+  local _row
+  for _row in \
+    '| full | .github/workflows/a.yaml | pull_request (path-filtered) | 2 |' \
+    '| coverage | coverage | blocking (main) | big\|box | 7 |' \
+    '| bare | bare | non-blocking | unknown | unknown |' \
+    '| coverage | coverage | unknown |' \
+    '| coverage | prod | .github/workflows/a.yaml |'; do
+    grep -qxF -- "$_row" "$(_art)" || { printf 'missing: %s\n' "$_row" >&2; return 1; }
+  done
+}
+
+@test "cells: the stage rows name the lint and build jobs" {
+  _plant_workflow "a.yml" "$(printf 'on: pull_request\njobs:\n  lint: {runs-on: x, steps: []}\n  build: {runs-on: x, steps: []}\n')"
+  _document 'lint'
+  grep -qxF -- '| lint | lint | unknown |' "$(_art)"
+  grep -qxF -- '| build | build | unknown |' "$(_art)"
+}
+
+@test "certain: a name of 100 characters is sure, one of 101 is not" {
+  local _n
+  _n="$(awk 'BEGIN { for (i = 0; i < 100; i++) printf "n" }')"
+  _plant_workflow "a.yml" "$(printf 'on: pull_request\njobs:\n  a: {name: %s, runs-on: x, steps: []}\n  b: {name: %sn, runs-on: x, steps: []}\n' "$_n" "$_n")"
+  _document "$_n" "${_n}n"
+  _expect a "blocking (main)"
+  _reason b "(long name, GitHub may shorten it)"
+}
+
+# ===========================================================================
+# Secrets: only names that are read from the secrets context
+# ===========================================================================
+
+# _secrets -- the names in the secrets table, on one line.
+_secrets() {
+  awk -F ' [|] ' '/^## Secrets/ { on = 1; next } /^## / { on = 0 }
+    on && /^\| / && !/^\| Secret / { sub(/^\| /, "", $1); printf "%s ", $1 }' "$(_art)"
+}
+
+@test "secrets: a job, step, output or file called secrets is not a secret" {
+  _plant_workflow "a.yml" "$(cat <<'YAMLEOF'
+on: pull_request
+jobs:
+  secrets: {runs-on: x, steps: [{run: scan}]}
+  gate:
+    needs: secrets
+    if: needs.secrets.result == 'success' && needs . secrets . result != 'x'
+    runs-on: x
+    steps:
+      - run: echo ${{ steps.secrets.outputs.found }} ${{ needs['secrets'].result }}
+      - run: echo ${{ hashFiles('config/secrets.yml') }} ${{ format('secrets.QUOTED') }}
+      - run: echo ${{ format('it''s secrets.DOUBLED') }} ${{ github.event.secrets['EVENT'] }}
+      - run: echo ${{ env.my-secrets.DASHED }}
+YAMLEOF
+)"
+  _document 'gate'
+  [ "$(_secrets)" = "" ]
+}
+
+@test "secrets: every way to read one is found" {
+  _plant_workflow "a.yml" "$(cat <<'YAMLEOF'
+on: pull_request
+jobs:
+  a:
+    if: secrets.IN_IF != ''
+    runs-on: x
+    steps:
+      - run: echo ${{ secrets . SPACED }} ${{ Secrets.UPPER_CONTEXT }} ${{secrets.TIGHT}}
+      - run: echo ${{ secrets[ 'BRACKET' ] }} ${{ env[secrets.AS_KEY] }}
+      - run: echo ${{ format('{0}', secrets.AFTER_TEXT) }} ${{ secrets.A||secrets.B }}
+YAMLEOF
+)"
+  _document 'a'
+  [ "$(_secrets)" = "A AFTER_TEXT AS_KEY B BRACKET IN_IF SPACED TIGHT UPPER_CONTEXT " ]
+}
+
+@test "secrets: a name that is not in the file is unknown" {
+  local _e
+  for _e in 'secrets[matrix.name]' 'toJSON(secrets)' 'secrets.*' "secrets[format('A{0}', 1)]" 'toJSON( Secrets )'; do
+    _plant_workflow "a.yml" "$(printf 'on: pull_request\njobs:\n  a: {runs-on: x, steps: [{run: "${{ %s }}"}]}\n' "$_e")"
+    _document 'a'
+    [ "$(_secrets)" = "(unknown) " ]
+  done
+  # A file that is not a workflow says nothing about its secrets either.
+  _plant_workflow "a.yml" "$(printf 'on: push\njobs: ["${{ secrets.HIDDEN }}"]\n')"
+  _document 'a'
+  [ "$(_secrets)" = "(unknown) " ]
+}
+
+@test "skill-md gh block: every branch of the promotion chain is read" {
+  _plant_full_config "$(printf 'ci_cd:\n  promotion_chain:\n    - {id: dev, branch: dev}\n    - {id: staging, branch: staging}\n    - {id: production, branch: main}\n')"
+  _plant_workflow "ci.yml" "$(printf 'on: pull_request\njobs:\n  a: {runs-on: x, steps: []}\n  b: {runs-on: x, steps: []}\n  c: {runs-on: x, steps: []}\n')"
+  local _gh_data="$TEST_TMP/gh-data" _gh_bin="$TEST_TMP/gh-bin"
+  mkdir -p "$_gh_data"
+  _build_fake_gh "$_gh_data" "$_gh_bin"
+  printf 'a\n' > "$_gh_data/classic-dev.out"
+  printf 'b\n' > "$_gh_data/classic-staging.out"
+  printf 'c\n' > "$_gh_data/classic-main.out"
+  _run_gh_block "$_gh_data" "$_gh_bin"
+  [ "$status" -eq 0 ]
+  _expect a "blocking (dev), non-blocking (staging), non-blocking (main)"
+  _expect b "non-blocking (dev), blocking (staging), non-blocking (main)"
+  _expect c "non-blocking (dev), non-blocking (staging), blocking (main)"
+}
+
+@test "skill-md gh block: a branch pattern is not replaced by file names" {
+  _plant_full_config "$(cat <<'YAMLEOF'
+ci_cd:
+  promotion_chain:
+    - id: staging
+      branch: "*"
+    - id: production
+      branch: main
+YAMLEOF
+  )"
+  _plant_workflow "ci.yml" "$(_simple_workflow)"
+  local _gh_data="$TEST_TMP/gh-data" _gh_bin="$TEST_TMP/gh-bin"
+  mkdir -p "$_gh_data"
+  _build_fake_gh "$_gh_data" "$_gh_bin"
+  printf 'lint\n' > "$_gh_data/classic-main.out"
+  mkdir "$TEST_TMP/cwd"
+  : > "$TEST_TMP/cwd/afile"
+  cd "$TEST_TMP/cwd"
+  _run_gh_block "$_gh_data" "$_gh_bin"
+  [ "$status" -eq 0 ]
+  if grep -qF 'afile' "$(_art)"; then return 1; fi
+  grep -qF 'supplied for 2 branch(es)' "$(_art)"
+}
+
+# ===========================================================================
+# Every workflow file is read, or named as not read
+# ===========================================================================
+
+# _wf_job JOB [NAME] -- a workflow with one job that runs for a pull request.
+_wf_job() {
+  printf 'on: pull_request\njobs:\n  %s: {name: %s, runs-on: x, steps: []}\n' "$1" "${2:-$1}"
+}
+
+# _row TEXT -- the document has exactly this line.
+_row() {
+  grep -qxF -- "$1" "$(_art)" || { printf 'missing: %s\n' "$1" >&2; cat "$(_art)" >&2; return 1; }
+}
+
+# _not_read PATH REASON -- a file is named as not read, everywhere, and makes
+# the required check "gone" unknown.  "ci.yml" is read all the same.
+_not_read() {
+  _row "| ${1##*/} | $1 | unknown (not read: $2) | 0 |"
+  _row "| (unknown) | $1 (file could not be read) |"
+  _row "Workflow files read: .github/workflows/ci.yml."
+  _row "Workflow files not read: $1 ($2)."
+  _listed gone "unknown (a workflow file could not be read)"
+  _expect ok "blocking (main)"
+}
+
+@test "files: a name that starts with a dot is read like any other" {
+  _plant_workflow ".ci.yml" "$(cat <<'YAMLEOF'
+on: pull_request
+jobs:
+  test: {uses: ./.github/workflows/tests.yml}
+  build:
+    runs-on: x
+    environment: prod
+    steps: [{run: "echo ${{ secrets.DEPLOY_KEY }}"}]
+YAMLEOF
+)"
+  _plant_workflow "tests.yml" "$(printf 'on: workflow_call\njobs:\n  unit: {runs-on: x, steps: []}\n')"
+  _plant_workflow "..two.yaml" "$(_wf_job two)"
+  _document 'test / unit' 'build' 'two'
+  _expect unit "blocking (main)"
+  _expect build "blocking (main)"
+  _expect two "blocking (main)"
+  [ -z "$(_unmatched "$(_art)")" ]
+  _row '| DEPLOY_KEY | .github/workflows/.ci.yml |'
+  _row '| build | prod | .github/workflows/.ci.yml |'
+  if grep -q 'files not read' "$(_art)"; then return 1; fi
+}
+
+@test "files: a called workflow whose name starts with a dot is read" {
+  _plant_workflow "ci.yml" "$(printf 'on: pull_request\njobs:\n  test: {uses: ./.github/workflows/.unit.yml}\n')"
+  _plant_workflow ".unit.yml" "$(cat <<'YAMLEOF'
+on: workflow_call
+jobs:
+  unit: {runs-on: x, steps: [{run: "echo ${{ secrets.INNER }}"}]}
+YAMLEOF
+)"
+  _document 'test / unit'
+  _expect test "blocking (main)"
+  _expect unit "blocking (main)"
+  _row '| INNER | .github/workflows/.unit.yml |'
+}
+
+@test "files: a dot file alone is enough for a document" {
+  _plant_workflow ".ci.yml" "$(_wf_job only)"
+  _document 'only'
+  _expect only "blocking (main)"
+}
+
+@test "files: names with a space or a line break are read" {
+  _plant_workflow "my ci.yml" "$(_wf_job a)"
+  _plant_workflow "$(printf 'b\n.x.yaml')" "$(_wf_job b)"
+  _plant_workflow "$(printf '.c\nd.yml')" "$(_wf_job c)"
+  _document 'a' 'b' 'c'
+  _expect a "blocking (main)"
+  _expect b "blocking (main)"
+  _expect c "blocking (main)"
+  [ -z "$(_unmatched "$(_art)")" ]
+}
+
+@test "files: an extension with capital letters is named as not read" {
+  local _n
+  # Not CI.YML: a Mac takes that and ci.yml for one file.
+  for _n in A.YML b.Yaml .c.YAML; do
+    rm -rf "$SCRATCH_REPO/.github/workflows"
+    _plant_workflow "ci.yml" "$(_wf_job ok)"
+    _plant_workflow "$_n" "$(_wf_job gone)"
+    _document 'ok' 'gone'
+    _not_read ".github/workflows/$_n" "extension not in lower case"
+  done
+}
+
+@test "files: a link is named as not read, with and without its target" {
+  _plant_workflow "ci.yml" "$(_wf_job ok)"
+  _wf_job gone > "$TEST_TMP/outside.yml"
+  ln -s "$TEST_TMP/outside.yml" "$SCRATCH_REPO/.github/workflows/l.yml"
+  _document 'ok' 'gone'
+  _not_read ".github/workflows/l.yml" "a link"
+  rm "$TEST_TMP/outside.yml"
+  _document 'ok' 'gone'
+  _not_read ".github/workflows/l.yml" "a link"
+}
+
+@test "files: in a linked .github or workflows folder every file counts as a link" {
+  local _gh="$SCRATCH_REPO/.github" _linked
+  _plant_workflow "ci.yml" "$(_wf_job ok)"
+  _plant_workflow "B.YML" "$(_wf_job b)"
+  mkdir "$_gh/workflows/d.yml"
+  mv "$_gh" "$TEST_TMP/elsewhere"
+  for _linked in .github .github/workflows; do
+    rm -rf "$_gh"
+    case "$_linked" in
+      .github) ln -s "$TEST_TMP/elsewhere" "$_gh" ;;
+      *) mkdir "$_gh"; ln -s "$TEST_TMP/elsewhere/workflows" "$_gh/workflows" ;;
+    esac
+    _document 'ok'
+    _row "Workflow files read: none."
+    _row "Workflow files not read: .github/workflows/B.YML (a link), .github/workflows/ci.yml (a link), .github/workflows/d.yml (a folder)."
+    _listed ok "unknown (a workflow file could not be read)"
+  done
+}
+
+@test "files: a link above the repository changes nothing" {
+  _plant_workflow "ci.yml" "$(_wf_job ok)"
+  mv "$SCRATCH_REPO" "$TEST_TMP/real"
+  ln -s "$TEST_TMP/real" "$SCRATCH_REPO"
+  _document 'ok'
+  _expect ok "blocking (main)"
+}
+
+@test "files: a file that cannot be read is named" {
+  _plant_workflow "ci.yml" "$(_wf_job ok)"
+  _plant_workflow "p.yml" "$(_wf_job gone)"
+  chmod 000 "$SCRATCH_REPO/.github/workflows/p.yml"
+  _document 'ok' 'gone'
+  if [ "$(id -u)" -eq 0 ]; then
+    # root reads every file.
+    _expect gone "blocking (main)"
+  else
+    _not_read ".github/workflows/p.yml" "no permission to read it"
+  fi
+}
+
+@test "files: a pipe is named and never opened" {
+  _plant_workflow "ci.yml" "$(_wf_job ok)"
+  local _f="$SCRATCH_REPO/.github/workflows/f.yml" _writer
+  mkfifo "$_f"
+  # Whoever opens the pipe gets an empty text instead of waiting for ever.
+  ( while : > "$_f"; do :; done ) 3>&- &
+  _writer=$!
+  _document 'ok' 'gone'
+  kill "$_writer"
+  _not_read ".github/workflows/f.yml" "not a regular file"
+}
+
+@test "files: a file that is not valid YAML is among those not read" {
+  _plant_workflow "ci.yml" "$(_wf_job ok)"
+  _plant_workflow "bad.yml" "jobs: [unclosed"
+  _document 'ok'
+  _row "Workflow files read: .github/workflows/ci.yml."
+  _row "Workflow files not read: .github/workflows/bad.yml (parse error)."
+}
+
+@test "files: a folder with the name of a workflow is named and changes nothing else" {
+  _plant_workflow "ci.yml" "$(_wf_job ok)"
+  mkdir "$SCRATCH_REPO/.github/workflows/d.yml"
+  _document 'ok' 'gone'
+  _row "Workflow files not read: .github/workflows/d.yml (a folder)."
+  _listed gone "no matching job"
+  if grep -qF 'd.yml (file could not be read)' "$(_art)"; then return 1; fi
+}
+
+@test "files: only a folder is no workflow file, and the refusal names it" {
+  mkdir "$SCRATCH_REPO/.github/workflows/d.yml"
+  printf 'x\n' > "$SCRATCH_REPO/.github/workflows/README.md"
+  run _run_gen --docs-only --project-root "$SCRATCH_ROOT" --repo-root "$SCRATCH_REPO"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"no workflow files found in $SCRATCH_REPO/.github/workflows"*"d.yml (a folder)"* ]]
+  [ ! -e "$(_art)" ]
+}
+
+@test "files: a workflow folder that cannot be read is no empty folder" {
+  local _d="$SCRATCH_REPO/.github/workflows" _mode
+  _plant_workflow "ci.yml" "$(_wf_job ok)"
+  # Without r the names are hidden, without x the files.
+  for _mode in 300 600; do
+    chmod "$_mode" "$_d"
+    run _run_gen --docs-only --project-root "$SCRATCH_ROOT" --repo-root "$SCRATCH_REPO"
+    chmod 700 "$_d"
+    # root reads every folder.
+    [ "$(id -u)" -ne 0 ] || { [ "$status" -eq 0 ]; continue; }
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"$_d cannot be read"* ]]
+    [ ! -e "$(_art)" ]
+  done
+}
+
+@test "files: only a file that is not read still gives a document" {
+  _plant_workflow "CI.YML" "$(_wf_job a)"
+  _document 'a'
+  _row "Workflow files read: none."
+  _listed a "unknown (a workflow file could not be read)"
+}
+
+@test "files: shell settings of the caller hide no file and list none twice" {
+  _plant_workflow ".a.yml" "$(_wf_job a)"
+  _plant_workflow "b.yml" "$(_wf_job b)"
+  _plant_workflow "C.YML" "$(_wf_job c)"
+  printf 'a\nb\n' > "$TEST_TMP/names"
+  run env BASHOPTS=dotglob:nocasematch:failglob "$GENERATOR" --docs-only \
+    --project-root "$SCRATCH_ROOT" --repo-root "$SCRATCH_REPO" --required-checks "main=$TEST_TMP/names"
+  [ "$status" -eq 0 ]
+  _row "Workflow files read: .github/workflows/.a.yml, .github/workflows/b.yml."
+  _row "Workflow files not read: .github/workflows/C.YML (extension not in lower case)."
+}
+
+@test "files: the shared list gives the kind of every entry" {
+  local _d="$SCRATCH_REPO/.github/workflows" _k _p _got=""
+  _plant_workflow "a.yml" ""
+  _plant_workflow "B.YML" ""
+  _plant_workflow "notes.txt" ""
+  _plant_workflow "a.yml.bak" ""
+  mkdir "$_d/c.yaml"
+  ln -s nowhere "$_d/d.yml"
+  # shellcheck disable=SC1091
+  . "$BATS_TEST_DIRNAME/../scripts/lib/workflow-files.sh"
+  # A setting of the calling shell does not hide a file.
+  local GLOBIGNORE="$_d/a.yml"
+  while IFS= read -r -d '' _k && IFS= read -r -d '' _p; do
+    _got="$_got$_k:${_p##*/} "
+  done < <(gaia_workflow_files "$_d")
+  [ "$_got" = "capitals:B.YML file:a.yml folder:c.yaml link:d.yml " ]
+}
+
+@test "secrets: a key called if that is no condition gives none" {
+  _plant_workflow "a.yml" "$(cat <<'YAMLEOF'
+on:
+  pull_request:
+  workflow_dispatch: {inputs: {if: {description: secrets.INPUT}}}
+env: {if: secrets.TOP_ENV}
+jobs:
+  if:
+    if: secrets.JOB_IF != ''
+    runs-on: x
+    env: {if: secrets.JOB_ENV}
+    strategy: {matrix: {if: [secrets.IN_LIST], include: [{if: secrets.IN_MATRIX}]}}
+    steps:
+      - if: secrets.STEP_IF != ''
+        uses: some/action@v1
+        with: {if: secrets.WITH}
+        env: {if: "${{ secrets.EXPRESSION }}"}
+  call:
+    if: ${{ secrets.CALL_IF != '' }}
+    uses: ./.github/workflows/b.yml
+    with: {if: secrets.CALL_WITH}
+YAMLEOF
+)"
+  _document 'x'
+  [ "$(_secrets)" = "CALL_IF EXPRESSION JOB_IF STEP_IF " ]
+}
+
+@test "trigger: a check that only a tag push reports is unknown, other jobs are not" {
+  _plant_workflow "c.yml" "$(printf 'on: {push: {tags: ["v*"]}}\njobs:\n  rel: {name: test, runs-on: x, steps: []}\n  other: {runs-on: x, steps: []}\n')"
+  _document 'test'
+  _expect rel "unknown (main, could be: test, depends on the trigger)"
+  _expect other "non-blocking"
+  _listed test "unknown"
+}
+
+# ===========================================================================
+# A list of required checks that cannot be used is unknown, never "none"
+# ===========================================================================
+
+# _names FORMAT -- write the document with a names file for main made by printf.
+_names() {
+  # shellcheck disable=SC2059
+  printf "$1" > "$TEST_TMP/names.txt"
+  run _run_gen --docs-only --project-root "$SCRATCH_ROOT" --repo-root "$SCRATCH_REPO" \
+    --required-checks "main=$TEST_TMP/names.txt"
+}
+
+# _lines FORMAT -- the same with lines for --required-checks-stdin.
+_lines() {
+  # shellcheck disable=SC2059
+  run _run_gen --docs-only --project-root "$SCRATCH_ROOT" --repo-root "$SCRATCH_REPO" \
+    --required-checks-stdin < <(printf "$1")
+}
+
+@test "required checks: a byte order mark is not part of the first name" {
+  _plant_workflow "ci.yml" "$(_simple_workflow)"
+  _names '\357\273\277build\n'
+  [ "$status" -eq 0 ]
+  _expect build "blocking (main)"
+  _expect lint "non-blocking"
+  _lines '\357\273\277main\tbuild\n'
+  [ "$status" -eq 0 ]
+  _expect build "blocking (main)"
+  _expect lint "non-blocking"
+  # Nothing but the mark is an empty list.
+  _names '\357\273\277\n'
+  [[ "$output" == *"source for branch 'main' is empty"* ]]
+  _expect build "unknown"
+}
+
+@test "required checks: a line that is no check name makes the branch unknown" {
+  _plant_workflow "ci.yml" "$(_simple_workflow)"
+  local _text
+  # A branch and a name in a file of names, a zero byte, another control
+  # character, UTF-16 with and without its mark, and Latin-1.
+  for _text in 'lint\nmain\tbuild\n' 'lint\nbui\000ld\n' 'lint\nbu\033ild\n' \
+    '\377\376b\000u\000i\000l\000d\000\n\000' 'b\000u\000i\000l\000d\000\n\000' 'lint\ngeb\344ude\n'; do
+    _names "$_text"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"WARNING"*"branch 'main'"*"not a check name"* ]] || { printf 'no warning: %s\n' "$_text" >&2; return 1; }
+    _expect build "unknown" || { printf 'names: %s\n' "$_text" >&2; return 1; }
+    _expect lint "unknown"
+  done
+  for _text in 'main\t  \nmain\tlint\n' 'main\tlint\nmain\tbui\000ld\n' 'main\tlint\nmain\tgeb\344ude\n' 'main\ta\tb\n'; do
+    _lines "$_text"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"WARNING"*"makes branch unknown: main"* ]] || { printf 'no warning: %s\n' "$_text" >&2; return 1; }
+    _expect build "unknown" || { printf 'lines: %s\n' "$_text" >&2; return 1; }
+  done
+}
+
+@test "required checks: a file that is JSON as a whole is no list of names" {
+  _plant_workflow "ci.yml" "$(_simple_workflow)"
+  local _text
+  for _text in '["build", "lint"]\n' '[\n  "build",\n  "lint"\n]\n' '{"contexts": ["build"]}' \
+    '\357\273\277\r\n{\r\n  "contexts": []\r\n}\r\n' '[]\n' '{}\n'; do
+    _names "$_text"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"WARNING"*"branch 'main'"*"not a check name"* ]] || { printf 'no warning: %s\n' "$_text" >&2; return 1; }
+    _expect build "unknown" || { printf 'names: %s\n' "$_text" >&2; return 1; }
+    _expect lint "unknown"
+  done
+}
+
+@test "required checks: a name that only begins like JSON stays a name" {
+  _plant_workflow "a.yml" "$(cat <<'YAMLEOF'
+on: pull_request
+jobs:
+  a: {name: "[core] build", runs-on: x, steps: []}
+  b: {name: "{x} test", runs-on: x, steps: []}
+  c: {name: '"quoted"', runs-on: x, steps: []}
+  d: {name: "12", runs-on: x, steps: []}
+YAMLEOF
+)"
+  _names '[core] build\n'
+  _expect a "blocking (main)"
+  _names '{x} test\n[core] build\n'
+  _expect a "blocking (main)"
+  _expect b "blocking (main)"
+  _names '"quoted"\n'
+  _expect c "blocking (main)"
+  _names '12\n'
+  _expect d "blocking (main)"
+}
+
+@test "required checks: one bad line leaves the other branches as they are" {
+  _plant_workflow "ci.yml" "$(_simple_workflow)"
+  _lines 'main\tlint\nstaging\t \n'
+  [ "$status" -eq 0 ]
+  _expect lint "blocking (main), unknown (staging)"
+  _expect build "non-blocking (main), unknown (staging)"
+}
+
+@test "required checks: a line without a usable branch is refused, nothing is written" {
+  _plant_workflow "ci.yml" "$(_simple_workflow)"
+  local _text
+  for _text in 'main\tlint\n\tbuild\n' 'main\tlint\n  \tbuild\n' 'main\tlint\nmain \tbuild\n' \
+    'm\000a\000i\000n\000\t\000b\000\n\000'; do
+    _lines "$_text"
+    [ "$status" -eq 2 ] || { printf 'not refused: %s\n' "$_text" >&2; return 1; }
+    [[ "$output" == *"every non-blank line must be <branch><TAB><name>"* ]]
+    [ ! -e "$(_art)" ]
+  done
+}
+
+@test "required checks: names with other letters, spaces and signs stay usable" {
+  _plant_workflow "a.yml" "$(printf 'on: pull_request\njobs:\n  a: {name: "gebäude / 🎉 (x)", runs-on: x, steps: []}\n')"
+  _names 'gebäude / 🎉 (x)\r\n\r\n'
+  [ "$status" -eq 0 ]
+  _expect a "blocking (main)"
+  _plant_workflow "a.yml" "$(_wf_job a empty)"
+  _names 'empty\n'
+  _expect a "blocking (main)"
+}
+
+@test "default mode: a variable DOCS_ONLY of the caller changes nothing" {
+  run env DOCS_ONLY=1 "$GENERATOR" --provider github-actions --stack node --project-root "$SCRATCH_ROOT"
+  [ "$status" -eq 0 ]
+  [ -f "$SCRATCH_ROOT/.github/workflows/gaia-pre-merge.yml" ]
+  [ ! -e "$(_art)" ]
 }

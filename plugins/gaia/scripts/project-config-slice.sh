@@ -168,6 +168,11 @@ HEADER="# Generated per-service config slice — DO NOT EDIT BY HAND.
 
 if [ -n "$OUT" ]; then
   mkdir -p -- "$(dirname -- "$OUT")"
+  _lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  # shellcheck disable=SC1091
+  . "$_lib/lib/keep-user-files.sh"
+  # Only an earlier slice is replaced, never another file.
+  { printf '%s\n' "$HEADER"; printf '%s\n' "$SLICE"; } | _gaia_keep_slice "$OUT" "$_lib/ci-regen-backup.sh" || exit 1
   { printf '%s\n' "$HEADER"; printf '%s\n' "$SLICE"; } > "$OUT"
   printf 'project-config-slice.sh: wrote slice for %s -> %s\n' "$SERVICE" "$OUT" >&2
 else
