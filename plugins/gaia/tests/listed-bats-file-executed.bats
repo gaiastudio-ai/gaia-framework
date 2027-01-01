@@ -365,7 +365,7 @@ _phase2_run() {
   local first=1 f
   for f in "$@"; do
     [ "$first" -eq 1 ] && first=0 || tests_json="$tests_json,"
-    tests_json="$tests_json{\"test_file\":\"$TREE/$f\"}"
+    tests_json="$tests_json$(jq -nc --arg p "$TREE/$f" '{test_file: $p}')"
   done
   tests_json="$tests_json]"
   local plan_id="plan-$KEY" plan="$STORY_DIR/plan.md"

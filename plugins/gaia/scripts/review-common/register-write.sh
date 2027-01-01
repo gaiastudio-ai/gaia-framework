@@ -9,7 +9,8 @@
 #   add            Append a finding (or merge into existing via dedup key)
 #   merge          Explicitly merge two entries
 #   resolve-severity  Record a severity resolution with rationale
-#   set-disposition   Set entry disposition (open / resolved / triage)
+#   set-disposition   Set entry disposition (open / resolved / triage); resolved
+#                  needs a reason
 #   triage-nonblocking  Auto-triage non-blocking open entries for a run
 #   findings-rows  Write triage entries as Findings rows in the story file
 #   record-run     Record a gate-run entry (with monotonic seq)
@@ -17,7 +18,8 @@
 #   record-round   Record a new review round with gates, commit SHA and req version
 #   record-round-report  Record a gate's report path, hash and verdict for a round
 #   round-info     Read-only: print round status, SHA, versions, per-gate evidence
-#                  and round_ordinal, the round number a report written now gets;
+#                  the resolved findings with date, gates and reason, and
+#                  round_ordinal, the round number a report written now gets;
 #                  --field prints one checked value. Exit 1 only when no round is
 #                  recorded, 2 on every error
 #   complete-round Complete a round after all gates pass
@@ -176,6 +178,35 @@ _rw_validate_disposition() {
     open|resolved|triage) return 0 ;;
     *) _rw_die 1 "unknown disposition: $1" ;;
   esac
+}
+
+# Validate the reason for resolving a finding or for its new severity: at
+# least one letter or digit, one line of UTF-8 without control and hidden
+# characters, at most 500 characters. Two arguments follow the text: the option
+# and what requires it.
+_rw_validate_reason() {
+  local reason="$1" option="$2" what="$3" hex length
+  case "$reason" in
+    *[[:cntrl:]]*) _rw_die 1 "$option must be a single line without control characters" ;;
+  esac
+  # Look at the bytes, one " xx" each: that is the same in every bash and locale.
+  hex="$(printf '%s' "$reason" | od -An -v -tx1 | tr -s ' \n' ' ' | sed 's/ $//')"
+  if [ -n "$hex" ] && ! grep -qE '^( [0-7][0-9a-f]| [cd][0-9a-f] [89ab][0-9a-f]| e[0-9a-f]( [89ab][0-9a-f]){2}| f[0-7]( [89ab][0-9a-f]){3})+$' <<< "$hex"; then
+    _rw_die 1 "$option must be UTF-8 text"
+  fi
+  # C1 controls, soft hyphen, zero width space, direction marks, line and
+  # paragraph separators, word joiner and its neighbours, byte order mark, tags.
+  # The two joiners e2 80 8c and e2 80 8d are part of real words and signs.
+  if grep -qE ' c2 [89][0-9a-f]| c2 ad| d8 9c| e2 80 (8[bef]|a[89a-e])| e2 81 (a[0-9a-f])| ef bb bf| f3 a0 8[01]' <<< "$hex"; then
+    _rw_die 1 "$option must be a single line without hidden characters"
+  fi
+  # At least one letter or digit, in any script. The four filler letters are
+  # letters for Unicode, but nobody sees them.
+  printf '%s' "$reason" | jq -Rse \
+    'test("(?![\\x{115F}\\x{1160}\\x{3164}\\x{FFA0}])[\\p{L}\\p{N}]")' >/dev/null 2>&1 || _rw_die 1 "$what"
+  # Count characters, not bytes: leave out the second and later bytes.
+  length="$(printf '%s' "$reason" | tr -d '\200-\277' | wc -c | tr -d ' ')"
+  [ "$length" -le 500 ] || _rw_die 1 "$option has $length characters, at most 500 characters are allowed"
 }
 
 # Validate gate for record-run.
@@ -713,6 +744,37 @@ _rw_resolve_story_file() {
 # Subcommand: add
 # ---------------------------------------------------------------------------
 
+# _rw_keep_unrated_blocks <file> <entry index> <number of new ratings> [reopened]
+# Some blocks stand in no rating: a severity resolution raised the finding, or
+# only the flag of the entry says so. Such a block counts for every gate of the
+# entry, and it would be lost for them when the resolution goes away or another
+# gate rates the entry. So it is written into the latest rating of each gate.
+# The new ratings at the end of the list are left alone. An entry that is
+# lowered with a reason has no such block, nor one that is resolved, unless
+# the caller reopens it.
+_rw_keep_unrated_blocks() {
+  local kept
+  kept="$(yq -o=json ".entries[$2]" "$1" | jq -c --argjson new "$3" --arg how "${4:-}" '
+    . as $e | (.gate_ratings | length - $new) as $n | .gate_ratings[:$n] as $r
+    | (.severity_resolution.resolved_blocking? == true) as $raised
+    | (.blocking == true and (has("severity_resolution") | not)
+       and ($r | any(.blocking == true or .material == true) | not)) as $flag
+    | (.material == true and ($r | any(.material == true) | not)) as $material
+    | ("kept: " + (if $raised then $e.severity_resolution.rationale else $e.blocking_rationale end // "")) as $note
+    | if (.disposition == "resolved" and $how != "reopened") or (($raised or $flag or $material) | not) then empty
+      else reduce (((.originating_gates // []) + [$r[].gate]) | unique[]) as $g ($r;
+          ({gate: $g, severity: $e.severity, material: false}
+            + (map(select(.gate == $g)) | last // {})) as $last
+          | (map(.gate == $g) | rindex(true) // length) as $at
+          | if $material then .[$at] = $last + {blocking: true, material: true, note: $note}
+            elif any(.[]; .gate == $g and .blocking == true) then .
+            else .[$at] = $last + {blocking: true, note: $note} end)
+        | . + $e.gate_ratings[$n:]
+      end')" || return 1
+  [ -n "$kept" ] || return 0
+  _RW_KEPT="$kept" yq -i ".entries[$2].gate_ratings = (strenv(_RW_KEPT) | from_json)" "$1"
+}
+
 _rw_cmd_add() {
   local key="" defect="" ftype="" severity="" gate="" evidence="" impact=""
   local reproduction="" material=false blocking="" blocking_rationale=""
@@ -1021,6 +1083,10 @@ _rw_dedup_merge() {
     unset _RW_CHK_GATE
   fi
 
+  if [ "$has_sr" != "true" ] || [ "$_archive_sr" = "true" ]; then
+    _rw_keep_unrated_blocks "$tmp" "$idx" 1 reopened || _rw_die 1 "add: cannot keep the block of the entry"
+  fi
+
   if [ "$_archive_sr" = "true" ]; then
     export _RW_HIST_TIMESTAMP="$_RW_TIMESTAMP"
     export _RW_HIST_GATE="$gate"
@@ -1058,7 +1124,7 @@ _rw_dedup_merge() {
   local cur_disp
   cur_disp="$(yq ".entries[$idx].disposition" "$tmp" 2>/dev/null)" || cur_disp=""
   if [ "$cur_disp" = "resolved" ]; then
-    yq -i ".entries[$idx].disposition = \"open\"" "$tmp"
+    yq -i ".entries[$idx].disposition = \"open\" | del(.entries[$idx].resolution)" "$tmp"
     # Record reopen in history.
     export _RW_REOPEN_TIMESTAMP="$_RW_TIMESTAMP"
     export _RW_REOPEN_GATE="$gate"
@@ -1137,6 +1203,29 @@ _rw_cmd_merge() {
     survivor_id="$source_id"
   fi
 
+  # A resolved target is reopened below, unless the source is resolved as well.
+  local reopened=""
+  [ "$(yq ".entries[$src_idx].disposition" "$tmp")" = "resolved" ] || reopened="reopened"
+  _rw_keep_unrated_blocks "$tmp" "$src_idx" 0 && _rw_keep_unrated_blocks "$tmp" "$tgt_idx" 0 "$reopened" \
+    || _rw_die 1 "merge: cannot keep the block of the entries"
+  # A blocking source makes the target block, and the reason names the source.
+  # The severity is the higher one of the two.
+  local merged
+  merged="$(yq -o=json '.entries' "$tmp" | jq -c --argjson s "$src_idx" --argjson t "$tgt_idx" --arg id "$source_id" '
+    def rank: {critical: 4, high: 3, medium: 2, low: 1}[. // ""] // 0;
+    .[$s] as $src | .[$t] as $tgt
+    | ($src.disposition != "resolved" and ($src.material == true or
+        (if $src | has("severity_resolution") then $src.severity_resolution.resolved_blocking == true
+         else any($src.gate_ratings[]; .blocking == true) end))) as $blocks
+    | {severity: (if ($src.severity | rank) > ($tgt.severity | rank) then $src.severity else $tgt.severity end),
+       blocking: ($blocks or $tgt.blocking == true),
+       blocking_rationale: (if $blocks then
+           [(if $tgt.blocking == true then $tgt.blocking_rationale else null end),
+            "merged from \($id): " + (if $src.severity_resolution.resolved_blocking? == true
+              then $src.severity_resolution.rationale else $src.blocking_rationale end // "")]
+           | map(select(. != null and . != "")) | join("; ")
+         else $tgt.blocking_rationale // "" end)}')" || _rw_die 1 "merge: cannot read the entries"
+
   # Union originating_gates from source into target.
   local src_gates
   src_gates="$(yq ".entries[$src_idx].originating_gates[]" "$tmp" 2>/dev/null)" || src_gates=""
@@ -1155,21 +1244,28 @@ _rw_cmd_merge() {
   fi
 
   # Union gate_ratings from source into target.
-  local src_gr_len
-  src_gr_len="$(yq ".entries[$src_idx].gate_ratings | length" "$tmp" 2>/dev/null)" || src_gr_len="0"
-  _rw_require_integer "$src_gr_len" "source gate_ratings length"
-  local i=0
-  while [ "$i" -lt "$src_gr_len" ]; do
-    local gr_yaml
-    gr_yaml="$(yq -o=json ".entries[$src_idx].gate_ratings[$i]" "$tmp" 2>/dev/null)" || gr_yaml=""
-    if [ -n "$gr_yaml" ]; then
-      export _RW_GR_JSON="$gr_yaml"
-      yq -i ".entries[$tgt_idx].gate_ratings += [env(_RW_GR_JSON) | from_json]" "$tmp" 2>/dev/null || \
-        yq -i ".entries[$tgt_idx].gate_ratings += [strenv(_RW_GR_JSON) | from_json]" "$tmp" 2>/dev/null || true
-      unset _RW_GR_JSON
-    fi
-    i=$(( i + 1 ))
-  done
+  _RW_MERGED="$merged" yq -i ".entries[$tgt_idx].gate_ratings += .entries[$src_idx].gate_ratings
+    | .entries[$tgt_idx] *= (strenv(_RW_MERGED) | from_json)" "$tmp" \
+    || _rw_die 1 "merge: cannot join the ratings"
+
+  # Keep the reasons and the history of the source, which is removed below.
+  export _RW_MERGE_FROM="$source_id" _RW_MERGE_AT
+  _RW_MERGE_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  yq -i "
+    .entries[$tgt_idx].history = ((.entries[$tgt_idx].history // [])
+      + ((.entries[$src_idx].history // []) | map({\"merged_from\": strenv(_RW_MERGE_FROM)} + .)))" "$tmp"
+  if [ "$(yq ".entries[$src_idx] | has(\"severity_resolution\")" "$tmp")" = "true" ]; then
+    yq -i "
+      .entries[$tgt_idx].history += [{
+        \"merged_from\": strenv(_RW_MERGE_FROM),
+        \"at\": strenv(_RW_MERGE_AT),
+        \"gate\": \"merge\",
+        \"action\": \"severity_resolution_archived\",
+        \"note\": \"severity_resolution of the merged entry\",
+        \"archived_resolution\": .entries[$src_idx].severity_resolution
+      }]" "$tmp"
+  fi
+  unset _RW_MERGE_FROM _RW_MERGE_AT
 
   # Set survivor ID.
   export _RW_SURVIVOR_ID="$survivor_id"
@@ -1185,7 +1281,18 @@ _rw_cmd_merge() {
   src_disp="$(yq ".entries[$src_idx].disposition" "$tmp" 2>/dev/null)" || src_disp=""
   tgt_disp="$(yq ".entries[$tgt_idx].disposition" "$tmp" 2>/dev/null)" || tgt_disp=""
   if [ "$tgt_disp" = "resolved" ] && [ "$src_disp" != "resolved" ]; then
-    yq -i ".entries[$tgt_idx].disposition = \"open\"" "$tmp"
+    yq -i ".entries[$tgt_idx].disposition = \"open\" | del(.entries[$tgt_idx].resolution)" "$tmp"
+  elif [ "$tgt_disp" = "resolved" ]; then
+    # Both are resolved. The reason of the target stays; an entry of an older
+    # version has none and takes that of the source. The gates of both count.
+    if [ -z "$(yq ".entries[$tgt_idx].resolution.reason // \"\"" "$tmp")" ] \
+       && [ -n "$(yq ".entries[$src_idx].resolution.reason // \"\"" "$tmp")" ]; then
+      yq -i ".entries[$tgt_idx].resolution = .entries[$src_idx].resolution" "$tmp"
+    fi
+    if [ "$(yq ".entries[$tgt_idx] | has(\"resolution\")" "$tmp")" = "true" ]; then
+      yq -i ".entries[$tgt_idx].resolution.gates = ([(.entries[$tgt_idx].resolution.gates // [])[],
+        (.entries[$src_idx].resolution.gates // [])[], (.entries[$tgt_idx].originating_gates // [])[]] | unique | sort)" "$tmp"
+    fi
   fi
 
   # Archive severity_resolution when present, so the verdict-resolver uses the
@@ -1261,14 +1368,8 @@ _rw_cmd_resolve_severity() {
   [ -n "$entry_id" ] || _rw_die 1 "resolve-severity: --id is required"
   [ -n "$severity" ] || _rw_die 1 "resolve-severity: --severity is required"
   [ -n "$blocking" ] || _rw_die 1 "resolve-severity: --blocking is required"
-  [ -n "$rationale" ] || _rw_die 1 "resolve-severity: --rationale is required (non-empty)"
-
-  # Trim whitespace from rationale.
-  local trimmed
-  trimmed="$(printf '%s' "$rationale" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-  if [ -z "$trimmed" ]; then
-    _rw_die 1 "resolve-severity: rationale must be non-empty (got only whitespace)"
-  fi
+  _rw_validate_reason "$rationale" "resolve-severity: --rationale" \
+    "resolve-severity: requires --rationale: say why the severity changes"
 
   _rw_validate_key "$key"
   severity="$(_rw_normalise_severity "$severity")"
@@ -1352,7 +1453,7 @@ _rw_cmd_resolve_severity() {
 # ---------------------------------------------------------------------------
 
 _rw_cmd_set_disposition() {
-  local key="" entry_id="" disposition="" owner="" priority=""
+  local key="" entry_id="" disposition="" owner="" priority="" reason="" have_reason=0
 
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -1361,6 +1462,7 @@ _rw_cmd_set_disposition() {
       --disposition) [ "$#" -ge 2 ] || _rw_die 1 "--disposition requires a value"; disposition="$2"; shift 2 ;;
       --owner) [ "$#" -ge 2 ] || _rw_die 1 "--owner requires a value"; owner="$2"; shift 2 ;;
       --priority) [ "$#" -ge 2 ] || _rw_die 1 "--priority requires a value"; priority="$2"; shift 2 ;;
+      --reason) [ "$#" -ge 2 ] || _rw_die 1 "--reason requires a value"; reason="$2"; have_reason=1; shift 2 ;;
       *) _rw_die 1 "set-disposition: unknown argument: $1" ;;
     esac
   done
@@ -1375,6 +1477,14 @@ _rw_cmd_set_disposition() {
   if [ "$disposition" = "triage" ]; then
     [ -n "$owner" ] || _rw_die 1 "set-disposition: triage requires --owner"
     [ -n "$priority" ] || _rw_die 1 "set-disposition: triage requires --priority"
+  fi
+
+  # A resolved finding no longer blocks, so the register must say why.
+  if [ "$disposition" = "resolved" ]; then
+    _rw_validate_reason "$reason" "set-disposition: --reason" \
+      "set-disposition: resolved requires --reason: say why the finding no longer counts"
+  elif [ "$have_reason" -eq 1 ]; then
+    _rw_die 1 "set-disposition: --reason goes with --disposition resolved only"
   fi
 
   local reg_path
@@ -1412,6 +1522,27 @@ _rw_cmd_set_disposition() {
   fi
 
   yq -i ".entries[$idx].disposition = \"${disposition}\"" "$tmp"
+  if [ "$disposition" = "resolved" ]; then
+    # The gates are those that raised or rated the finding. The history keeps
+    # the reason when the finding is reopened.
+    export _RW_RES_REASON="$reason" _RW_RES_AT
+    _RW_RES_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    yq -i "
+      .entries[$idx].resolution = {
+        \"reason\": strenv(_RW_RES_REASON),
+        \"at\": strenv(_RW_RES_AT),
+        \"gates\": ([(.entries[$idx].originating_gates // [])[], (.entries[$idx].gate_ratings[].gate)] | unique)
+      } |
+      .entries[$idx].history += [{
+        \"at\": strenv(_RW_RES_AT),
+        \"gate\": (.entries[$idx].resolution.gates | join(\",\")),
+        \"action\": \"resolved\",
+        \"note\": strenv(_RW_RES_REASON)
+      }]" "$tmp"
+    unset _RW_RES_REASON _RW_RES_AT
+  else
+    yq -i "del(.entries[$idx].resolution)" "$tmp"
+  fi
   if [ -n "$owner" ]; then
     export _RW_OWNER="$owner"
     yq -i ".entries[$idx].owner = strenv(_RW_OWNER)" "$tmp"
@@ -2126,6 +2257,22 @@ _rw_cmd_round_info() {
   exit 0
 }
 
+# One line per resolved finding of the register, whatever round resolved it:
+#   resolved_finding <id> <date> <gate,gate> <reason>
+# A register of an older version has no date and no reason.
+_rw_resolved_finding_lines() {
+  local json lines
+  json="$(yq -o=json '[.entries[] | select(.disposition == "resolved")]' "$1" 2>/dev/null)" \
+    || _rw_die 2 "round-info: failed to read the resolved findings"
+  lines="$(printf '%s' "$json" | jq -r '
+    def oneline: tostring | gsub("[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u206f\ufeff]+"; " ");
+    .[] | "resolved_finding \(.id) \(.resolution.at // "none") "
+      + ((.resolution.gates // .originating_gates // []) | if length == 0 then "none" else join(",") end)
+      + " \(.resolution.reason // "no reason recorded")" | oneline')" \
+    || _rw_die 2 "round-info: failed to read the resolved findings"
+  [ -z "$lines" ] || printf '%s\n' "$lines"
+}
+
 # The lines of round-info. Exit 3: no round is recorded; 1 or 2: an error.
 _rw_round_info_lines() {
   local key="" run_id="" field="" report_type=""
@@ -2175,6 +2322,7 @@ _rw_round_info_lines() {
     for _g in $_RW_CANONICAL_GATES; do
       printf 'last_completed_run %s none\n' "$_g"
     done
+    _rw_resolved_finding_lines "$reg_path"
     exit 3
   fi
 
@@ -2213,6 +2361,7 @@ _rw_round_info_lines() {
       for _g in $_RW_CANONICAL_GATES; do
         printf 'last_completed_run %s none\n' "$_g"
       done
+      _rw_resolved_finding_lines "$reg_path"
       exit 3
     fi
     _rw_require_integer "$_latest_idx" "latest round index"
@@ -2282,6 +2431,7 @@ _rw_round_info_lines() {
       printf 'last_completed_run %s none\n' "$_g"
     fi
   done
+  _rw_resolved_finding_lines "$reg_path"
 
   exit 0
 }
@@ -4111,6 +4261,7 @@ Usage:
       --severity <sev> --blocking <true|false> --rationale <text>
   register-write.sh set-disposition --story <key> --id <RF-n>
       --disposition <open|resolved|triage> [--owner <name>] [--priority <p>]
+      [--reason <text>]   (required for resolved, one line, at most 500 characters)
   register-write.sh triage-nonblocking --story <key> --run-id <id>
   register-write.sh findings-rows --story <key> --run-id <id>
   register-write.sh record-run --story <key> --run-id <id> --gate <gate>

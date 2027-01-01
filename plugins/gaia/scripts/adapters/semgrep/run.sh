@@ -50,7 +50,9 @@ _check_lib="$(cd "$(dirname "$0")" && pwd)/../../lib/scanner-report-check.sh"
 
 # Read targets from the file-list line by line (bash 3.2-compat).
 TARGETS=()
-while IFS= read -r _line; do [ -n "$_line" ] && TARGETS+=("$_line"); done < "$INPUT"
+while IFS= read -r _line || [ -n "$_line" ]; do
+  [ -z "$_line" ] || TARGETS+=("$_line")
+done < "$INPUT"
 
 _run_native() {
   if ! command -v semgrep >/dev/null 2>&1; then
@@ -139,6 +141,11 @@ fi
 detail=""
 exit_rc=0
 if [ -n "$problem" ]; then
+  # With --quiet semgrep leaves its reasons in the report only.
+  if [ -z "$(scanner_error_tail "$ERR_TMP")" ]; then
+    jq -r '.errors[]? | .message? // .long_msg? // .type? // empty | tostring' \
+      "$REPORT_TMP" > "$ERR_TMP" 2>/dev/null || true
+  fi
   detail="$(scanner_detail "$problem" "$ERR_TMP")"
   exit_rc="$rc"
   [ "$exit_rc" -ne 0 ] || exit_rc=1
@@ -146,7 +153,7 @@ if [ -n "$problem" ]; then
 fi
 scanner_record "$rc" "$detail"
 
-fragment="$(jq -nc \
+fragment="$(scanner_jq -nc \
   --arg name "semgrep" \
   --argjson findings "$findings" \
   --arg raw "$raw" \

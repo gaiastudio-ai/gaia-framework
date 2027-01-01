@@ -168,7 +168,7 @@ _write_legacy_story() {
   [ "$status" -eq 0 ]
 
   run "$SCRIPT" set-disposition --story $_FK --id RF-1 \
-    --disposition resolved
+    --disposition resolved --reason "fixed"
   [ "$status" -eq 0 ]
 
   # Re-add with same dedup key from a new gate
@@ -342,6 +342,249 @@ _write_legacy_story() {
   local owner
   owner="$(yq '.entries[0].owner' "$reg")"
   [ "$owner" = "code-review" ]
+}
+
+# ---------------------------------------------------------------------------
+# A finding is resolved only with a reason
+# ---------------------------------------------------------------------------
+
+_one_finding() {
+  # One blocking finding of two gates; sets REG and SUM (its checksum).
+  local g
+  for g in code-review qa-tests; do
+    "$SCRIPT" add --story "$_FK" --defect "blocker" --type bug --severity high \
+      --gate "$g" --dedup-key "a.sh:1:blocker"
+  done
+  REG="$("$REPORT_PATH" --key "$_FK" --type findings-register)"
+  SUM="$(cksum < "$REG")"
+}
+
+_resolve() { run "$SCRIPT" set-disposition --story "$_FK" --id RF-1 --disposition resolved "$@"; }
+
+_refused() {
+  # _refused <what> <part of the message>: exit 1, register unchanged.
+  [ "$status" -eq 1 ] || { echo "$1: exit $status: $output" >&2; return 1; }
+  grep -qF -- "$2" <<<"$output" || { echo "$1: message: $output" >&2; return 1; }
+  [ "$(cksum < "$REG")" = "$SUM" ] || { echo "$1: the register changed" >&2; return 1; }
+  [ -z "$(find "$(dirname "$REG")" -name '*.tmp.*')" ] || { echo "$1: temporary file left" >&2; return 1; }
+}
+
+@test "resolving a finding is refused without a usable reason and leaves the register unchanged" {
+  _one_finding
+  _resolve;                              _refused "no reason" "requires --reason"
+  _resolve --reason;                     _refused "option without a value" "--reason requires a value"
+  _resolve --reason "";                  _refused "empty" "requires --reason"
+  _resolve --reason "   ";               _refused "blank" "requires --reason"
+  _resolve --reason "$(printf '\302\240')"; _refused "only a no-break space" "requires --reason"
+  _resolve --reason $'one\ntwo';         _refused "two lines" "single line"
+  _resolve --reason $'one\rtwo';         _refused "carriage return" "single line"
+  _resolve --reason $'\033[31mred';      _refused "escape code" "single line"
+  _resolve --reason "$(printf '%0501d' 0)"; _refused "too long" "at most 500 characters"
+}
+
+# Characters that nobody sees, as bytes: not allowed in a reason.
+HIDDEN='\302\233 \302\200 \302\237 \302\205 \342\200\213 \342\200\216 \342\200\217 \342\200\250 \342\200\251 \342\200\252 \342\200\253 \342\200\254 \342\200\255 \342\200\256 \342\201\240 \342\201\246 \342\201\251 \357\273\277 \363\240\201\201 \302\255'
+
+@test "a reason with a hidden or control character is refused, also for a new severity" {
+  local c text
+  _one_finding
+  for c in $HIDDEN '\233' '\303' '\377'; do
+    text="$(printf "fixed ${c}now")"
+    _resolve --reason "$text"; _refused "reason with $c" "--reason must be"
+    run "$SCRIPT" resolve-severity --story "$_FK" --id RF-1 --severity low --blocking false --rationale "$text"
+    _refused "rationale with $c" "--rationale must be"
+  done
+}
+
+@test "a reason without a letter or digit is refused, also for a new severity" {
+  local c text
+  _one_finding
+  for c in ' ' '\302\240' '\343\200\200' '\342\200\200' '\342\200\212' '\342\200\257' '\342\201\237' '\341\232\200' '\342\200\214' '\342\200\215' '\343\205\244' \
+           '\341\205\237' '\341\205\240' '\357\276\240' '\342\240\200' '\357\270\217' '\341\240\216' '.' '-' '???' '\314\201' '\360\237\221\215'; do
+    text="$(printf -- "$c $c")"
+    _resolve --reason "$text"; _refused "reason of only $c" "requires --reason"
+    run "$SCRIPT" resolve-severity --story "$_FK" --id RF-1 --severity low --blocking false --rationale "$text"
+    _refused "rationale of only $c" "requires --rationale"
+  done
+  run "$SCRIPT" resolve-severity --story "$_FK" --id RF-1 --severity low --blocking false --rationale $'one\ntwo'
+  _refused "rationale of two lines" "single line"
+}
+
+@test "a reason in any script and with joined signs is kept word for word" {
+  local r
+  # A joined emoji, Persian with a joiner, wide blanks between words.
+  for r in "$(printf 'ok \360\237\221\251\342\200\215\360\237\222\273')" "$(printf '\331\205\333\214\342\200\214\330\256')" \
+           "$(printf '\344\277\256\343\200\200\346\255\243')" "7" "$(printf '\331\243')" "$(printf '\340\244\225')" "Käse – “fixed” ½"; do
+    rm -f "${REG:-$TEST_TMP/none}"
+    _one_finding
+    run "$SCRIPT" resolve-severity --story "$_FK" --id RF-1 --severity low --blocking false --rationale "$r"
+    [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+    [ "$(yq '.entries[0].severity_resolution.rationale' "$REG")" = "$r" ]
+    _resolve --reason "$r"
+    [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+    [ "$(yq '.entries[0].resolution.reason' "$REG")" = "$r" ]
+  done
+}
+
+@test "a merge keeps the reason and the history of the entry that goes away" {
+  local both
+  for both in no yes; do
+    rm -f "${REG:-$TEST_TMP/none}"
+    _one_finding
+    "$SCRIPT" add --story "$_FK" --defect other --type bug --severity critical --gate security-review --dedup-key "b.sh:1:x"
+    "$SCRIPT" resolve-severity --story "$_FK" --id RF-2 --severity high --blocking true --rationale "RATING of two"
+    "$SCRIPT" set-disposition --story "$_FK" --id RF-2 --disposition resolved --reason "REASON two"
+    [ "$both" = no ] || "$SCRIPT" set-disposition --story "$_FK" --id RF-1 --disposition resolved --reason "REASON one"
+    run "$SCRIPT" merge --story "$_FK" --source-id RF-2 --target-id RF-1
+    [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+    [ "$(yq '.entries | length' "$REG")" -eq 1 ]
+    [ "$(yq '[.entries[0].history[] | select(.action == "resolved" and .merged_from == "RF-2") | .note] | join(",")' "$REG")" = "REASON two" ] \
+      || { echo "$both: reason of the source lost" >&2; cat "$REG" >&2; return 1; }
+    [ "$(yq '[.entries[0].history[] | select(.merged_from == "RF-2") | .archived_resolution.rationale | select(. != null)] | join(",")' "$REG")" = "RATING of two" ] \
+      || { echo "$both: rationale of the source lost" >&2; return 1; }
+    [ "$(yq '.entries[0].history[-1].action' "$REG")" = merge ]
+    if [ "$both" = no ]; then
+      [ "$(yq '.entries[0].disposition' "$REG")" = open ]
+    else
+      [ "$(yq '.entries[0].disposition' "$REG")" = resolved ]
+      [ "$(yq '.entries[0].resolution.reason' "$REG")" = "REASON one" ]
+      [ "$(yq '.entries[0].resolution.gates | join(",")' "$REG")" = "code-review,qa-tests,security-review" ]
+    fi
+  done
+}
+
+@test "a merge into an entry resolved without a reason takes over the reason of the other one" {
+  _one_finding
+  _resolve --reason "old"
+  yq -i 'del(.entries[0].resolution)' "$REG"
+  "$SCRIPT" add --story "$_FK" --defect other --type bug --severity critical --gate security-review --dedup-key "b.sh:1:x"
+  "$SCRIPT" set-disposition --story "$_FK" --id RF-2 --disposition resolved --reason "REASON two"
+  run "$SCRIPT" merge --story "$_FK" --source-id RF-2 --target-id RF-1
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ "$(yq '.entries[0].resolution.reason' "$REG")" = "REASON two" ]
+  [ "$(yq '.entries[0].resolution.gates | join(",")' "$REG")" = "code-review,qa-tests,security-review" ]
+}
+
+@test "round-info prints no hidden character of a reason that an older version accepted" {
+  _one_finding
+  _resolve --reason "old"
+  _RW_T="$(printf 'a\302\233b\342\200\256c')" yq -i '.entries[0].resolution.reason = strenv(_RW_T)' "$REG"
+  run env LC_ALL=C bash -c "$(sed -n '/^_rw_resolved_finding_lines()/,/^}/p' "$SCRIPT"); _rw_resolved_finding_lines \"\$1\"" _ "$REG"
+  [ "$status" -eq 0 ]
+  grep -qF 'a b c' <<<"$output" || { printf '%s' "$output" | od -c >&2; return 1; }
+}
+
+@test "a reason of 500 characters is accepted, also when the letters need two bytes" {
+  local long
+  long="$(printf '%0500d' 0 | sed 's/0/é/g')"
+  _one_finding
+  _resolve --reason "$long"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ "$(yq '.entries[0].resolution.reason' "$REG")" = "$long" ]
+}
+
+@test "a resolved finding keeps its reason, date and gates, word for word" {
+  local reason='fixed: "a" & '"'b'"' # \n $(date) `id` {x: [1]} *y é | 100%'
+  _one_finding
+  _resolve --reason "$reason"
+  [ "$status" -eq 0 ]
+  [ "$(yq '.entries[0].disposition' "$REG")" = resolved ]
+  [ "$(yq '.entries[0].resolution.reason' "$REG")" = "$reason" ]
+  [ "$(yq '.entries[0].resolution.gates | join(",")' "$REG")" = "code-review,qa-tests" ]
+  grep -qE '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$' <<<"$(yq '.entries[0].resolution.at' "$REG")"
+  [ "$(yq '.entries[0].history[-1].action' "$REG")" = resolved ]
+  [ "$(yq '.entries[0].history[-1].note' "$REG")" = "$reason" ]
+}
+
+@test "a reason that looks like a number or a boolean stays text" {
+  local r
+  _one_finding
+  for r in 42 true null; do
+    _resolve --reason "$r"
+    [ "$status" -eq 0 ]
+    [ "$(yq '.entries[0].resolution.reason | type' "$REG")" = '!!str' ] || { echo "$r" >&2; return 1; }
+  done
+}
+
+@test "a reason is refused for the other dispositions, which work as before" {
+  _one_finding
+  run "$SCRIPT" set-disposition --story "$_FK" --id RF-1 --disposition open --reason "x"
+  _refused "open" "--reason goes with"
+  run "$SCRIPT" set-disposition --story "$_FK" --id RF-1 --disposition open
+  [ "$status" -eq 0 ]
+  "$SCRIPT" resolve-severity --story "$_FK" --id RF-1 --severity low --blocking false --rationale "minor"
+  run "$SCRIPT" set-disposition --story "$_FK" --id RF-1 --disposition triage --owner qa --priority P2
+  [ "$status" -eq 0 ]
+  [ "$(yq '.entries[0].disposition' "$REG")" = triage ]
+  [ "$(yq '.entries[0] | has("resolution")' "$REG")" = false ]
+}
+
+@test "a reopened finding has no current reason, the old one stays in its history" {
+  local how
+  for how in open add merge; do
+    rm -f "${REG:-$TEST_TMP/none}"
+    _one_finding
+    _resolve --reason "first fix"
+    [ "$status" -eq 0 ]
+    case "$how" in
+      open) "$SCRIPT" set-disposition --story "$_FK" --id RF-1 --disposition open ;;
+      add) "$SCRIPT" add --story "$_FK" --defect again --type bug --severity high --gate qa-tests --dedup-key "a.sh:1:blocker" ;;
+      merge)
+        "$SCRIPT" add --story "$_FK" --defect other --type bug --severity high --gate test-review --dedup-key "b.sh:1:x"
+        "$SCRIPT" merge --story "$_FK" --source-id RF-2 --target-id RF-1 ;;
+    esac
+    [ "$(yq '.entries[0].disposition' "$REG")" = open ] || { echo "$how: not open" >&2; return 1; }
+    [ "$(yq '.entries[0] | has("resolution")' "$REG")" = false ] || { echo "$how: reason still current" >&2; return 1; }
+    [ "$(yq '[.entries[0].history[] | select(.action == "resolved") | .note] | join(",")' "$REG")" = "first fix" ] \
+      || { echo "$how: reason lost" >&2; return 1; }
+  done
+}
+
+@test "round-info lists each resolved finding with date, gates and reason" {
+  export IMPLEMENTATION_ARTIFACTS="$TEST_TMP/.gaia/artifacts/implementation-artifacts"
+  _write_story_file "$IMPLEMENTATION_ARTIFACTS/epic-test/$_FK-test-story/story.md" "$_FK"
+  printf '\n## Acceptance Criteria\n\n- [ ] **AC1:** Given a, when b, then c.\n' \
+    >> "$IMPLEMENTATION_ARTIFACTS/epic-test/$_FK-test-story/story.md"
+  local repo="$TEST_TMP/repo" at n
+  git init -q "$repo"
+  git -C "$repo" -c user.email=a@b -c user.name=a commit -q --allow-empty -m init
+  _one_finding
+  "$SCRIPT" add --story "$_FK" --defect "still open" --type bug --severity high --gate code-review --dedup-key "c:1:c"
+  _resolve --reason "round_ordinal 9 is only text"
+  [ "$status" -eq 0 ]
+  at="$(yq '.entries[0].resolution.at' "$REG")"
+  # Before the first round, in a round, and when the only round was abandoned.
+  for n in none open abandoned; do
+    case "$n" in
+      open) "$SCRIPT" record-round --story "$_FK" --run-id round-20270101T000000Z-1 --repo "$repo" --gate code-review=first ;;
+      abandoned) "$SCRIPT" abandon-round --story "$_FK" --run-id round-20270101T000000Z-1 --reason stopped ;;
+    esac
+    run "$SCRIPT" round-info --story "$_FK"
+    if [ "$n" = open ]; then [ "$status" -eq 0 ]; else [ "$status" -eq 1 ]; fi
+    [ "$(grep '^resolved_finding ' <<<"$output")" = "resolved_finding RF-1 $at code-review,qa-tests round_ordinal 9 is only text" ] \
+      || { echo "$output" >&2; return 1; }
+  done
+  run "$SCRIPT" round-info --story "$_FK" --field round_ordinal
+  [ "$output" = 2 ]
+}
+
+@test "a register of an older version without a reason stays readable" {
+  _one_finding
+  yq -i '.entries[0].disposition = "resolved"' "$REG"
+  SUM="$(cksum < "$REG")"
+  run --separate-stderr "$RESOLVER" --register "$REG" --gate code-review
+  [ "$output" = APPROVE ]
+  run "$SCRIPT" round-info --story "$_FK"
+  [ "$status" -eq 1 ]
+  grep -qx 'resolved_finding RF-1 none code-review,qa-tests no reason recorded' <<<"$output" || { echo "$output" >&2; return 1; }
+  [ "$(cksum < "$REG")" = "$SUM" ]
+  # A reason written by hand cannot add lines of its own.
+  yq -i '.entries[0].resolution.reason = "a\nround_ordinal 9"' "$REG"
+  run "$SCRIPT" round-info --story "$_FK"
+  [ -z "$(grep '^round_ordinal 9' <<<"$output")" ]
+  grep -qx 'resolved_finding RF-1 none code-review,qa-tests a round_ordinal 9' <<<"$output" || { echo "$output" >&2; return 1; }
+  # It can still be written to.
+  "$SCRIPT" add --story "$_FK" --defect new --type bug --severity low --gate qa-tests --dedup-key "n:1:n"
 }
 
 @test "writer rejects story key containing slash or dot-dot" {
@@ -1622,7 +1865,7 @@ EOF
     --severity low --blocking false --rationale "downgraded"
   [ "$status" -eq 0 ]
   run "$SCRIPT" set-disposition --story $_FK --id RF-2 \
-    --disposition resolved
+    --disposition resolved --reason "fixed"
   [ "$status" -eq 0 ]
 
   # Merge unresolved critical source (RF-1) into resolved target (RF-2)
@@ -2100,6 +2343,107 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# A block ends only with a reason
+# ---------------------------------------------------------------------------
+
+# _entry <gate> <state>: add a finding rated medium in one of the states plain,
+# raised, block (its own rating blocks), flag (only the entry says so, as older
+# versions wrote it), lowered or resolved.
+_entry() {
+  local n x=()
+  [ "$2" != block ] && [ "$2" != lowered ] || x=(--blocking --blocking-rationale "why block")
+  "$SCRIPT" add --story "$_FK" --defect "d $1 $2" --type security --severity medium --gate "$1" \
+    --dedup-key "$1:$2" ${x[@]+"${x[@]}"}
+  REG="$("$REPORT_PATH" --key "$_FK" --type findings-register)"
+  n="$(yq '.entries[-1].id' "$REG")"
+  case "$2" in
+    raised|resolved) "$SCRIPT" resolve-severity --story "$_FK" --id "$n" --severity high --blocking true --rationale "why raised" ;;
+    lowered) "$SCRIPT" resolve-severity --story "$_FK" --id "$n" --severity low --blocking false --rationale "why lowered" ;;
+    flag) yq -i '.entries[-1].blocking = true' "$REG" ;;
+  esac
+  [ "$2" != resolved ] || "$SCRIPT" set-disposition --story "$_FK" --id "$n" --disposition resolved --reason "done"
+}
+
+# _blocked <gate...>: exactly these of the two gates are blocked.
+_blocked() {
+  local g want
+  for g in security-review code-review; do
+    want=APPROVE
+    case " $* " in *" $g "*) want=REQUEST_CHANGES ;; esac
+    run --separate-stderr "$RESOLVER" --register "$REG" --gate "$g"
+    [ "$output" = "$want" ] || { echo "$WHAT: $g is $output, want $want" >&2; cat "$REG" >&2; return 1; }
+  done
+}
+
+@test "a merge never ends a block, and names the source in the reason" {
+  local s t src tgt sev
+  for s in raised block flag; do
+    for t in plain raised block flag; do
+      for src in RF-1 RF-2; do
+        rm -f "${REG:-$TEST_TMP/none}"
+        tgt=RF-2; [ "$src" = RF-1 ] || tgt=RF-1
+        if [ "$src" = RF-1 ]; then _entry security-review "$s"; _entry code-review "$t"
+        else _entry code-review "$t"; _entry security-review "$s"; fi
+        WHAT="$s $src into $t"
+        run "$SCRIPT" merge --story "$_FK" --source-id "$src" --target-id "$tgt"
+        [ "$status" -eq 0 ] || { echo "$WHAT: $output" >&2; return 1; }
+        if [ "$t" = plain ]; then
+          # A flag without a rating counts for the gates of its own entry only.
+          _blocked security-review
+        else
+          _blocked security-review code-review
+        fi
+        sev=medium; [ "$s" != raised ] && [ "$t" != raised ] || sev=high
+        [ "$(yq '.entries[0].severity' "$REG")" = "$sev" ] || { echo "$WHAT: severity" >&2; return 1; }
+        [ "$(yq '.entries[0].blocking' "$REG")" = true ]
+        grep -qF "merged from $src" <<<"$(yq '.entries[0].blocking_rationale' "$REG")" \
+          || { echo "$WHAT: reason" >&2; cat "$REG" >&2; return 1; }
+      done
+    done
+  done
+}
+
+@test "a block that a merge kept ends with a reason only, also after a second merge" {
+  WHAT="two merges"
+  _entry security-review raised; _entry code-review plain; _entry code-review block
+  "$SCRIPT" merge --story "$_FK" --source-id RF-1 --target-id RF-2
+  "$SCRIPT" merge --story "$_FK" --source-id RF-3 --target-id RF-1
+  [ "$(yq '.entries | length' "$REG")" -eq 1 ]
+  _blocked security-review code-review
+  WHAT="lowered with a reason"
+  "$SCRIPT" resolve-severity --story "$_FK" --id RF-1 --severity low --blocking false --rationale "why lowered"
+  _blocked
+}
+
+@test "a merge with a finding that is resolved or lowered does not name it as a blocker" {
+  local s
+  for s in resolved plain; do
+    rm -f "${REG:-$TEST_TMP/none}"; WHAT="$s"
+    _entry security-review "$s"; _entry code-review plain
+    "$SCRIPT" merge --story "$_FK" --source-id RF-1 --target-id RF-2
+    _blocked
+    [ "$(yq '.entries[0].blocking' "$REG")" = false ]
+  done
+}
+
+@test "a rating of another gate does not end a block that a severity resolution set" {
+  local s
+  for s in raised flag resolved; do
+    rm -f "${REG:-$TEST_TMP/none}"; WHAT="$s"
+    _entry security-review "$s"
+    "$SCRIPT" add --story "$_FK" --defect again --type security --severity high --gate code-review \
+      --dedup-key "security-review:$s"
+    _blocked security-review code-review
+  done
+  # A block that was lowered with a reason does not come back as a raised one.
+  rm -f "$REG"; WHAT=lowered
+  _entry security-review lowered
+  "$SCRIPT" add --story "$_FK" --defect again --type security --severity medium --gate security-review \
+    --dedup-key "security-review:lowered" --blocking --blocking-rationale "why block"
+  _blocked
+}
+
+# ---------------------------------------------------------------------------
 # merge archives severity_resolution on open and triage targets
 # ---------------------------------------------------------------------------
 
@@ -2146,6 +2490,22 @@ EOF
   [ "$has_sr" = "false" ] || {
     echo "severity_resolution was not archived on merge" >&2; false
   }
+}
+
+@test "merge of a triaged blocker into a resolved finding reopens it and still blocks" {
+  _one_finding
+  _resolve --reason "fixed in the parser"
+  [ "$status" -eq 0 ]
+  "$SCRIPT" add --story $_FK --defect "merge-triaged-blocker" --type security \
+    --severity high --gate security-review \
+    --blocking --blocking-rationale "High" --dedup-key "merge:triaged:b"
+  "$SCRIPT" set-disposition --story $_FK --id RF-2 --disposition triage --owner dev --priority high
+  [ "$(yq '.entries[1].disposition' "$REG")" = "triage" ]
+  "$SCRIPT" merge --story $_FK --source-id RF-2 --target-id RF-1
+  run yq '[(.entries | length), .entries[0].disposition, .entries[0].blocking] | join(" ")' "$REG"
+  [ "$output" = "1 open true" ] || { echo "$output" >&2; return 1; }
+  run --separate-stderr "$RESOLVER" --register "$REG"
+  [ "$output" = "REQUEST_CHANGES" ] || { echo "$output" >&2; return 1; }
 }
 
 @test "merge blocking entry into triage target reopens it to open" {

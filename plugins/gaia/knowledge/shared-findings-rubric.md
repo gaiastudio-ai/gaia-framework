@@ -116,6 +116,7 @@ entries:
     owner: <gate or assignee>
     priority: <required when disposition is triage>
     disposition: open | resolved | triage
+    resolution: {reason: <one line>, at: <iso-8601>, gates: [<gate-id>, ...]}  # present while resolved
     history: [{at: <iso-8601>, gate: <gate-id>, action: <string>, note: <string>}]
 ```
 
@@ -134,16 +135,42 @@ No new ID is allocated. Cross-gate matches with differing descriptions use the
 explicit `merge` subcommand, which is recorded in the entry history. Fully
 automatic semantic dedup is not promised.
 
+A merge never ends a block. When one of the two entries blocks and is not
+resolved, the merged entry blocks for the same gates, and its
+`blocking_rationale` names the entry that was merged in. The severity is the
+higher one of the two. A block ends only when the finding is resolved with a
+reason or lowered with a rationale. When a block came from a severity resolution
+that a merge or a new rating removes, it is kept in the gate's rating, with a `note`.
+
 ### Severity-Disagreement Resolution
 
 When an entry's `gate_ratings` differ in severity or blocking and no
 `severity_resolution` exists, the entry is an **unresolved disagreement**. The
-`resolve-severity` subcommand records a resolution with a mandatory non-empty
-rationale, writing the resolved severity and blocking values to both the
+`resolve-severity` subcommand records a resolution with a mandatory rationale
+(the same rules as for the reason of a resolved finding), writing the resolved severity and blocking values to both the
 `severity_resolution` block and the entry's top level.
 
 An unresolved disagreement is treated as blocking if any gate rated it blocking
 (fail-closed).
+
+### Resolving a Finding
+
+A resolved finding no longer blocks, so the register must say why:
+
+```bash
+register-write.sh set-disposition --story <key> --id <RF-n> \
+  --disposition resolved --reason "<why the finding no longer counts>"
+```
+
+The reason is one line of at most 500 characters with at least one letter or
+digit, without hidden or control characters. Without it the command is refused
+and the register stays as it is.
+The entry keeps the reason, the date and the gates that raised it in
+`resolution`, and `round-info` prints them as
+`resolved_finding <id> <date> <gates> <reason>`. When the finding is opened
+again, `resolution` is removed and the reason stays in the history. A register
+written by an older version may hold resolved entries without a reason; they
+stay valid and are shown as `no reason recorded`.
 
 ---
 
