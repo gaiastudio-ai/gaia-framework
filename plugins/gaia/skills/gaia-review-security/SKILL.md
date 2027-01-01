@@ -250,7 +250,7 @@ fi
 # One check for each scanner, whatever its exit code is. An errored check is
 # kept; anything but one valid check of that scanner becomes an errored one.
 privacy_check() {
-  local _name="$1" _out _rc=0
+  local _name="${1:-}" _out _rc=0
   _out="$("$_scanners/$_name.sh" {target})" || _rc=$?
   printf '%s' "$_out" | jq -ces --arg name "$_name" --argjson rc "$_rc" '
     if length == 1 and (.[0] | type) == "object" and .[0].name == $name
