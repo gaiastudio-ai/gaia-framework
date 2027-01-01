@@ -602,12 +602,9 @@ YAML
 _perf_now() {
   python3 -c 'import time; print(time.time())' 2>/dev/null || date +%s
 }
+# Exact comparison, no rounding: 2.18 is over a limit of 2.
 _perf_check() {
-  local elapsed="$1" budget="$2"
-  python3 -c "import sys; sys.exit(0 if float('$elapsed') <= float('$budget') else 1)" 2>/dev/null || {
-    local e_int="${elapsed%%.*}"
-    [ "${e_int:-0}" -le "$budget" ]
-  }
+  awk -v e="$1" -v b="$2" 'BEGIN { exit !(e + 0 <= b + 0) }'
 }
 
 
@@ -853,6 +850,7 @@ _count_programs() {
   cp "$TEST_DIR/epics-orig.md" "$PLANNING_DIR/epics-and-stories.md"
 
   _setup_perf_fixture "$n"
+  [ -z "${_COUNT_FIXTURE:-}" ] || "$_COUNT_FIXTURE" "$n"
 
   : > "$log_dest"
   export STANDIN_LOG="$log_dest"
@@ -1137,7 +1135,7 @@ STORY
   cp "$entry" "$orig_entry"
 
   local damage_type out_dmg err_dmg rc_dmg all_match=1
-  for damage_type in cut no_meta wrong_key empty wrong_mark missing_line; do
+  for damage_type in cut no_meta wrong_key empty wrong_mark missing_line changed_path changed_type swapped_count old_form; do
     # Restore original entry before each damage.
     cp "$orig_entry" "$entry"
 
@@ -1168,6 +1166,26 @@ STORY
       missing_line)
         # Remove the overlapping path's data line; keep the unique one.
         grep -v 'shared/file.sh' "$entry" > "${entry}.tmp"
+        mv "${entry}.tmp" "$entry"
+        ;;
+      changed_path)
+        # Same number of lines and the right story checksum, other path.
+        sed 's/shared/sharex/' "$entry" > "${entry}.tmp"
+        mv "${entry}.tmp" "$entry"
+        ;;
+      changed_type)
+        # The overlapping path is no touch-set line any more.
+        awk -F'\t' -v OFS='\t' '/shared/ { $2 = "CS" } { print }' "$entry" > "${entry}.tmp"
+        mv "${entry}.tmp" "$entry"
+        ;;
+      swapped_count)
+        # A line is gone and the line count says so.
+        grep -v 'shared/file.sh' "$entry" | awk 'NR == 1 { $2 = $2 - 1 } { print }' > "${entry}.tmp"
+        mv "${entry}.tmp" "$entry"
+        ;;
+      old_form)
+        # The earlier form, without a checksum of the data lines.
+        grep -v 'shared/file.sh' "$entry" | awk 'NR == 1 { print "V1 " $2 - 1; next } { print }' > "${entry}.tmp"
         mv "${entry}.tmp" "$entry"
         ;;
     esac
@@ -1421,6 +1439,16 @@ SH
   rm -f "$fd3_out"
 }
 
+@test "time limit is compared exactly" {
+  _perf_check 1.99 2
+  _perf_check 2 2
+  _perf_check 2.0 2
+  ! _perf_check 2.01 2 || false
+  ! _perf_check 2.18 2 || false
+  ! _perf_check 5.5 5 || false
+  ! _perf_check 10.1 9 || false
+}
+
 # ---- missing config resolver stops the check ----
 
 @test "missing config resolver stops the check" {
@@ -1519,4 +1547,388 @@ SH
   [ -f "$cache_dir/$cid/child.txt" ]
 
   rm -rf "$cache_dir"
+}
+
+# ---- story fields: the whole value counts ----
+
+# Write E900-S1 with the given lines as its fields (printf escapes work).
+_write_fields() {
+  local sf="$IMPL_DIR/epic-e900/E900-S1-test-story/story.md"
+  printf '%b' "---\nkey: \"E900-S1\"\n$1---\n# Story\n" > "$sf"
+}
+
+@test "text behind a dependency is part of the value, whatever separates it" {
+  _setup_cache_pair
+  printf -- '- E990-S1: known\n' >> "$PLANNING_DIR/epics-and-stories.md"
+  local ts='predicted_touch_set: ["gaia-public/plugins/gaia/perf/dir-900-1/file.sh"]\n'
+  local ep='epic: "E900"\n'
+  local field sep form rc ok=1
+
+  # The clean spellings pass.
+  _write_fields "${ep}${ts}depends_on:\n  - E990-S1\nblocks: [\"E990-S1\"]\n"
+  bash "$IC_SCRIPT" --candidate sprint-900 >/dev/null
+
+  _write_fields "${ep}${ts}depends_on: [E990-S1\t\000]\n"
+  bash "$IC_SCRIPT" --candidate sprint-900 >/dev/null 2>&1
+
+  # A comment behind the key makes the reference unknown.
+  for field in depends_on blocks; do
+    for sep in '\t' ' ' '\t\t' ' \t' '\000' '\t\000'; do
+      for form in "${field}:\n  - E990-S1${sep}# note\n" \
+                  "${field}: [E990-S1${sep}# note]\n" \
+                  "${field}: [\"E990-S1${sep}# note\", \"E990-S1\"]\n" \
+                  "${field}:\n  - E990-S1${sep}# note\r\n"; do
+        _write_fields "${ep}${ts}${form}"
+        rc=0
+        bash "$IC_SCRIPT" --candidate sprint-900 >"$TEST_DIR/fo" 2>/dev/null || rc=$?
+        if [ "$rc" -ne 1 ] || ! grep -q 'unknown key: E990-S1.*# note' "$TEST_DIR/fo"; then
+          printf '# accepted (rc=%d): %s\n' "$rc" "$form" >&3; ok=0
+        fi
+      done
+    done
+  done
+  [ "$ok" -eq 1 ]
+}
+
+@test "zero byte hides neither a dependency nor a shared epic" {
+  _setup_cache_pair
+  local ts='predicted_touch_set: ["gaia-public/plugins/gaia/perf/dir-900-1/file.sh"]\n'
+  local rc form
+  for form in 'depends_on: ["E901-S1\000"]\n' 'blocks:\n  - E901-S1\000\n' 'depends_on: [E90\00001-S1]\n'; do
+    _write_fields "epic: \"E900\"\n${ts}${form}"
+    rc=0
+    bash "$IC_SCRIPT" --candidate sprint-900 >"$TEST_DIR/zo" 2>/dev/null || rc=$?
+    [ "$rc" -eq 1 ]
+    grep -q 'FAIL rule (a): E900-S1 -> E901-S1' "$TEST_DIR/zo"
+  done
+  for form in '"E901\000"' 'E9\000001' '\000E901' 'E901\t# note'; do
+    _write_fields "epic: ${form}\n${ts}"
+    rc=0
+    bash "$IC_SCRIPT" --candidate sprint-900 >"$TEST_DIR/zo" 2>/dev/null || rc=$?
+    [ "$rc" -eq 1 ]
+    grep -q 'FAIL rule (b): shared epic E901' "$TEST_DIR/zo"
+  done
+  # An epic of nothing but a zero byte is a missing epic.
+  _write_fields "epic: \000\n${ts}"
+  rc=0
+  bash "$IC_SCRIPT" --candidate sprint-900 >"$TEST_DIR/zo" 2>/dev/null || rc=$?
+  [ "$rc" -eq 1 ]
+  grep -q 'missing epic: .*/E900-S1-test-story/story.md$' "$TEST_DIR/zo"
+}
+
+@test "no readable story at all is a refusal, not a crash" {
+  _setup_cache_pair
+  local a="$IMPL_DIR/epic-e900/E900-S1-test-story/story.md"
+  local b="$IMPL_DIR/epic-e901/E901-S1-test-story/story.md"
+  local rc=0
+  : > "$a"; : > "$b"
+  bash "$IC_SCRIPT" --candidate sprint-900 >"$TEST_DIR/no" 2>"$TEST_DIR/ne" || rc=$?
+  [ "$rc" -eq 1 ]
+  [ "$(cat "$TEST_DIR/no")" = "FAIL indeterminate: unparseable file: $a" ]
+  [ "$(cat "$TEST_DIR/ne")" = "FAIL indeterminate: unparseable file: $a" ]
+  rm -f "$a" "$b"
+  rc=0
+  bash "$IC_SCRIPT" --candidate sprint-900 >"$TEST_DIR/no" 2>"$TEST_DIR/ne" || rc=$?
+  [ "$rc" -eq 1 ]
+  [ "$(cat "$TEST_DIR/no")" = "FAIL indeterminate: missing file: E900-S1" ]
+  [ "$(cat "$TEST_DIR/ne")" = "FAIL indeterminate: missing file: E900-S1" ]
+
+  # Two sprints without stories: nothing to compare, nothing to refuse.
+  local s
+  for s in 900 901; do
+    printf 'sprint_id: "sprint-%s"\nstatus: active\nstories: []\n' "$s" > "$STATE_DIR/sprint-status-sprint-$s.yaml"
+  done
+  bash "$IC_SCRIPT" --candidate sprint-900 >"$TEST_DIR/no" 2>"$TEST_DIR/ne"
+  grep -q 'PASS rules (a),(b): sprint-900 vs sprint-901' "$TEST_DIR/no"
+  [ ! -s "$TEST_DIR/ne" ]
+}
+
+@test "entry with the word of the closing cache line stays in the cache" {
+  _setup_cache_pair
+  local sf="$IMPL_DIR/epic-e900/E900-S1-test-story/story.md"
+  # The part before the first tab is the path of the other sprint.
+  _write_fields 'epic: "E900"\npredicted_touch_set: ["gaia-public/plugins/gaia/perf/dir-901-1/file.sh\tMETA\t1", "gaia-public/new.sh"]\n'
+  grep -q "$(printf 'file.sh\tMETA\t1')" "$sf"
+
+  local cache_dir; cache_dir="$(mktemp -d)"
+  export GAIA_IC_CACHE_DIR="$cache_dir"
+  local run
+  for run in fill cached again; do
+    _run_and_compare_cache --candidate sprint-900
+    [ "$_CC_RC" -eq 1 ]
+    grep -q 'FAIL rule (c): paths overlap E900-S1 and E901-S1' "$_CC_OUT"
+  done
+  # And the entry is used: a complete entry with all three data lines.
+  local cid
+  cid="$(printf '%s' "$sf" | md5sum 2>/dev/null | cut -d' ' -f1)"
+  [ -n "$cid" ] || cid="$(printf '%s' "$sf" | md5)"
+  [ "$(wc -l < "$cache_dir/$cid" | tr -d ' ')" -eq 5 ]
+  touch -t 202001010000.00 "$cache_dir"/*
+  : > "$TEST_DIR/now"
+  touch -t 202101010000.00 "$TEST_DIR/now"
+  bash "$IC_SCRIPT" --candidate sprint-900 >/dev/null 2>&1 || true
+  [ -z "$(find "$cache_dir" -type f -newer "$TEST_DIR/now")" ]
+  rm -rf "$cache_dir"
+}
+
+# ---- wildcard entries are handled as plain text ----
+
+@test "wildcard entries reach the search as one argument each" {
+  local d="gaia-public/plugins/gaia/perf"
+  _setup_cache_pair
+  mkdir -p "$TEST_DIR/$d/it's # a {b} ~ %s !x" "$TEST_DIR/$d/dir-901-1"
+  touch "$TEST_DIR/$d/it's # a {b} ~ %s !x/new 1.sh"
+  _write_fields "epic: \"E900\"\npredicted_touch_set:\n  - \"$d/it's # a {b} ~ %s !x/new*.sh\"\n  - \"$d/dir-900-?/f*\"\n"
+
+  # Stand-in that notes every argument of the search on its own line.
+  local si="$TEST_DIR/find-si" real; real="$(command -v find)"
+  mkdir -p "$si"
+  cat > "$si/find" <<SH
+#!/bin/sh
+for a in "\$@"; do printf '[%s]\n' "\$a"; done >> "$TEST_DIR/find-args"
+exec "$real" "\$@"
+SH
+  chmod +x "$si/find"
+  PATH="$si:$PATH" bash "$IC_SCRIPT" --candidate sprint-900 >"$TEST_DIR/wo"
+  grep -q 'PASS rules (c),(d)' "$TEST_DIR/wo"
+  grep -Fqx "[$TEST_DIR/$d/it's # a {b} ~ %s !x/new*.sh]" "$TEST_DIR/find-args"
+  grep -Fqx "[$TEST_DIR/$d/dir-900-?/f*]" "$TEST_DIR/find-args"
+
+  # The second pattern counts too, and worktrees stay out of the search.
+  mkdir -p "$TEST_DIR/.gaia-worktrees/w/perf"
+  touch "$TEST_DIR/.gaia-worktrees/w/perf/only-here.sh"
+  _write_fields "epic: \"E900\"\npredicted_touch_set: [\"*/perf/only-here*\"]\n"
+  local rc=0
+  bash "$IC_SCRIPT" --candidate sprint-900 >"$TEST_DIR/wo" 2>/dev/null || rc=$?
+  [ "$rc" -eq 1 ]
+  grep -q 'all entries zero-match globs' "$TEST_DIR/wo"
+
+  _write_fields "epic: \"E900\"\npredicted_touch_set: [\"$d/none*\", \"$d/dir-901-1/f*\"]\n"
+  rc=0
+  bash "$IC_SCRIPT" --candidate sprint-900 >"$TEST_DIR/wo" 2>/dev/null || rc=$?
+  [ "$rc" -eq 1 ]
+  grep -q 'FAIL rule (c)' "$TEST_DIR/wo"
+}
+
+@test "entry with a double quote inside is refused" {
+  _setup_cache_pair
+  local d="gaia-public/plugins/gaia/perf" e rc
+  for e in "$d/a\"b*.sh" "$d/a\"b.sh" "$d/dir-900-1/file.sh\" # note"; do
+    _write_fields "epic: \"E900\"\npredicted_touch_set:\n  - \"$e\n"
+    rc=0
+    bash "$IC_SCRIPT" --candidate sprint-900 >"$TEST_DIR/qo" 2>"$TEST_DIR/qe" || rc=$?
+    [ "$rc" -eq 1 ]
+    grep -Fq "FAIL indeterminate: denylist rejected: $e in " "$TEST_DIR/qo"
+    grep -Fq "FAIL indeterminate: denylist rejected: $e in " "$TEST_DIR/qe"
+  done
+}
+
+# ---- references outside the sprints ----
+
+@test "references are looked up in epics file, shards and story files" {
+  _setup_cache_pair
+  printf 'x E990-S1, y\nE990-S22 and aE990-S3 and E990-S4b and _E990-S5\n(E990-S6)E990-S7-x E990-S31E990-S32 E990-S8' \
+    >> "$PLANNING_DIR/epics-and-stories.md"
+  mkdir -p "$SHARDS_DIR/deep"
+  printf 'E991-S' > "$SHARDS_DIR/a.md"
+  printf '2 | E991-S1' > "$SHARDS_DIR/b.md"
+  printf '%s' '| E991-S3 |' > "$SHARDS_DIR/deep/c d.txt"
+  # Story files in the three layouts: one is known, two are not.
+  mkdir -p "$IMPL_DIR/epic-e992/E992-S1-one" "$IMPL_DIR/epic-e992/E992-S2-a" "$IMPL_DIR/epic-e993/E992-S2-b" \
+           "$IMPL_DIR/epic-e992/stories/E992-S9-evidence" "$IMPL_DIR/epic-e993/stories" "$IMPL_DIR/epic-e992/E992-S61-long"
+  touch "$IMPL_DIR/epic-e992/E992-S1-one/story.md" "$IMPL_DIR/epic-e992/E992-S2-a/story.md" \
+        "$IMPL_DIR/epic-e993/E992-S2-b/story.md" "$IMPL_DIR/epic-e992/stories/E992-S3-n.md" \
+        "$IMPL_DIR/epic-e992/stories/E992-S4-n.md" "$IMPL_DIR/epic-e993/stories/E992-S4-m.md" \
+        "$IMPL_DIR/E992-S5-flat.md" "$IMPL_DIR/E992-S7-f.md" "$IMPL_DIR/E992-S7-g.md" \
+        "$IMPL_DIR/epic-e992/stories/E992-S9-evidence/story.md" "$IMPL_DIR/epic-e992/E992-S61-long/story.md" \
+        "$IMPL_DIR/E992-S2-flat.md" "$IMPL_DIR/E992-S4-flat.md" "$IMPL_DIR/E992-S1-flat.md"
+
+  local key want got ok=1
+  while read -r key want; do
+    _write_fields "epic: \"E900\"\npredicted_touch_set: [\"gaia-public/new.sh\"]\ndepends_on: [$key]\n"
+    got=known
+    bash "$IC_SCRIPT" --candidate sprint-900 >"$TEST_DIR/ro" 2>/dev/null || got=unknown
+    if [ "$got" = unknown ] && ! grep -Fqx "FAIL indeterminate: unknown key: $key" "$TEST_DIR/ro"; then got=other; fi
+    if [ "$got" != "$want" ]; then printf '# %s: %s, expected %s\n' "$key" "$got" "$want" >&3; ok=0; fi
+  done <<'REFS'
+E990-S1 known
+E990-S2 unknown
+E990-S22 known
+E990-S3 unknown
+E990-S4 unknown
+E990-S5 unknown
+E990-S6 known
+E990-S7 known
+E990-S8 known
+E990-S31 unknown
+E990-S32 unknown
+E991-S1 known
+E991-S2 unknown
+E991-S3 known
+E992-S1 known
+E992-S2 unknown
+E992-S3 known
+E992-S4 unknown
+E992-S5 known
+E992-S6 unknown
+E992-S7 unknown
+E992-S9 unknown
+REFS
+  [ "$ok" -eq 1 ]
+
+  # Several unknown ones: the first in key order is named; known ones of
+  # every source beside it do not hide it.
+  _write_fields "epic: \"E900\"\npredicted_touch_set: [\"gaia-public/new.sh\"]\ndepends_on: [E992-S9, E990-S1, E991-S2, E992-S1, 'E991-S1 x', E991-S3]\n"
+  bash "$IC_SCRIPT" --candidate sprint-900 >"$TEST_DIR/ro" 2>/dev/null || true
+  [ "$(cat "$TEST_DIR/ro")" = "FAIL indeterminate: unknown key: E991-S1 x" ]
+}
+
+@test "reference with a pattern sign is used as a pattern on the sprints only" {
+  _setup_cache_pair
+  printf -- '- E990-S1: known\n' >> "$PLANNING_DIR/epics-and-stories.md"
+  local head='epic: "E900"\npredicted_touch_set: ["gaia-public/new.sh"]\n' rc=0
+  _write_fields "${head}depends_on: [\"E90.-S1\"]\n"
+  bash "$IC_SCRIPT" --candidate sprint-900 >/dev/null
+  _write_fields "${head}depends_on: [\"E99.-S1\"]\n"
+  bash "$IC_SCRIPT" --candidate sprint-900 >"$TEST_DIR/po" 2>/dev/null || rc=$?
+  [ "$rc" -eq 1 ]
+  grep -Fqx 'FAIL indeterminate: unknown key: E99.-S1' "$TEST_DIR/po"
+}
+
+@test "depends_on and blocks point in opposite directions" {
+  _setup_cache_pair
+  _create_sprint "sprint-900" "active" "E900-S1:E900:gaia-public/a.sh" "E900-S2:E900:gaia-public/b.sh"
+  local head='epic: "E900"\npredicted_touch_set: ["gaia-public/a.sh"]\n' rc=0
+  _write_fields "${head}depends_on: [E900-S2]\nblocks: [E900-S2]\n"
+  bash "$IC_SCRIPT" --candidate sprint-900 >"$TEST_DIR/co" 2>/dev/null || rc=$?
+  [ "$rc" -eq 1 ]
+  grep -q 'FAIL indeterminate: cycle detected' "$TEST_DIR/co"
+  # The same relation written down on both stories is no cycle.
+  _write_fields "${head}depends_on: [E900-S2]\n"
+  sed 's/^blocks: .*/blocks: ["E900-S1"]/' "$IMPL_DIR/epic-e900/E900-S2-test-story/story.md" > "$TEST_DIR/s2"
+  cp "$TEST_DIR/s2" "$IMPL_DIR/epic-e900/E900-S2-test-story/story.md"
+  bash "$IC_SCRIPT" --candidate sprint-900 >/dev/null
+}
+
+# ---- folders and planning files of several stories ----
+
+# Give a story of sprint 900 or 901 this touch set and these config sections.
+_set_touch() {
+  local key="$1" ts="$2" cs="$3" e
+  e="$(printf '%s' "${key%%-*}" | tr '[:upper:]' '[:lower:]')"
+  printf -- '---\nkey: "%s"\nepic: "%s"\npredicted_touch_set: [%s]\npredicted_config_sections: [%s]\n---\n' \
+    "$key" "${key%%-*}" "$ts" "$cs" > "$IMPL_DIR/epic-$e/$key-test-story/story.md"
+}
+
+_expect_fail() {
+  local rc=0
+  bash "$IC_SCRIPT" --candidate sprint-900 >"$TEST_DIR/xo" 2>/dev/null || rc=$?
+  if [ "$rc" -ne 1 ] || ! grep -Fq "$1" "$TEST_DIR/xo"; then
+    printf '# rc=%d, expected: %s\n' "$rc" "$1" >&3; sed 's/^/# /' "$TEST_DIR/xo" >&3; return 1
+  fi
+}
+
+@test "folder of either sprint covers the other sprint's file" {
+  _setup_cache_pair
+  _set_touch E900-S1 '"gaia-public/docs/"' ''
+  _set_touch E901-S1 '"gaia-public/new.sh", "gaia-public/docs/deep/new.md"' ''
+  _expect_fail 'FAIL rule (c): paths overlap ? and ?: gaia-public/docs/ contains gaia-public/docs/deep/new.md (sprint-900 -> sprint-901)'
+  _set_touch E901-S1 '"gaia-public/other/"' ''
+  _set_touch E900-S1 '"gaia-public/new.sh", "gaia-public/other/x.md"' ''
+  _expect_fail 'FAIL rule (c): paths overlap ? and ?: gaia-public/other/ contains gaia-public/other/x.md (sprint-900 -> sprint-901)'
+  _set_touch E900-S1 '"gaia-public/others/"' ''
+  bash "$IC_SCRIPT" --candidate sprint-900 >/dev/null
+}
+
+@test "config sections and planning files are compared for every pair of stories" {
+  # The second story stands first in both state files.
+  _create_sprint "sprint-900" "active" "E900-S2:E900:x/a.sh" "E900-S1:E900:x/b.sh"
+  _create_sprint "sprint-901" "active" "E901-S2:E901:x/c.sh" "E901-S1:E901:x/d.sh"
+  local cfg='".gaia/config/project-config.yaml"' prd='.gaia/artifacts/planning-artifacts/prd'
+  # Lowest pair of keys first: S1 with S2 share "zeta".
+  _set_touch E900-S1 "$cfg" '"zeta"'
+  _set_touch E900-S2 "$cfg" '"beta", "alpha"'
+  _set_touch E901-S1 "$cfg" '"gamma"'
+  _set_touch E901-S2 "$cfg" '"zeta", "beta", "alpha"'
+  _expect_fail 'FAIL rule (d): config section "zeta" (sprint-900 -> sprint-901)'
+  # Only the last pair shares; the first name in order is shown.
+  _set_touch E900-S1 "$cfg" '"delta"'
+  _expect_fail 'FAIL rule (d): config section "alpha" (sprint-900 -> sprint-901)'
+  # Different sections do not hide a planning file that both touch.
+  _set_touch E901-S2 "$cfg, \"$prd/one.md\"" '"eta"'
+  _set_touch E900-S2 "$cfg, \"$prd/two.md\"" '"beta"'
+  _expect_fail 'FAIL rule (d): planning-artifact conflict on prd (sprint-900 -> sprint-901)'
+  # A link into the planning folder counts as the file behind it.
+  mkdir -p "$PLANNING_DIR/prd"
+  touch "$PLANNING_DIR/prd/two.md"
+  ln -s "$PLANNING_DIR/prd" "$TEST_DIR/link"
+  _set_touch E900-S2 "$cfg, \"link/two.md\"" '"beta"'
+  _expect_fail 'FAIL rule (d): planning-artifact conflict on prd (sprint-900 -> sprint-901)'
+  # Nothing shared.
+  _set_touch E900-S2 "$cfg" '"beta"'
+  bash "$IC_SCRIPT" --candidate sprint-900 >/dev/null
+}
+
+# ---- program count with shard and story-file references, folders, sections ----
+
+# Turns the performance fixture into the costly one: every story refers to
+# a key that only a shard has and to one that only has a story file, and
+# names a folder, a planning file's folder entry and the config file with
+# sections of its own sprint.
+_costly_fixture() {
+  local n="$1" s i key sf
+  rm -rf "$IMPL_DIR"/epic-e99*
+  : > "$SHARDS_DIR/E991.md"
+  for s in 900 901 902; do
+    for i in $(seq 1 "$n"); do
+      key="E${s}-S${i}"; sf="$IMPL_DIR/epic-e${s}/${key}-perf/story.md"
+      printf -- '- E991-S%s%s: shard only\n' "$s" "$i" >> "$SHARDS_DIR/E991.md"
+      mkdir -p "$IMPL_DIR/epic-e992/E992-S${s}${i}-x"
+      touch "$IMPL_DIR/epic-e992/E992-S${s}${i}-x/story.md"
+      cat > "$sf" <<STORY
+---
+key: "${key}"
+epic: "E${s}"
+predicted_touch_set: ["gaia-public/plugins/gaia/perf/dir-${s}-${i}/", ".gaia/config/project-config.yaml", ".gaia/artifacts/planning-artifacts/notes-${s}/"]
+predicted_config_sections: ["part_${s}", "extra_${s}_${i}"]
+depends_on: ["E991-S${s}${i}"]
+blocks: ["E992-S${s}${i}"]
+---
+STORY
+    done
+  done
+}
+
+_compare_costly_counts() {
+  local mode="$1"
+  local scripts_copy="$TEST_DIR/scripts-copy"
+  cp -R "$BATS_TEST_SCRIPT_DIR/scripts" "$scripts_copy"
+  local f
+  for f in "$scripts_copy/independence-check.sh"; do
+    sed 's|/usr/bin/grep|grep|g' "$f" > "$f.tmp"; mv "$f.tmp" "$f"
+  done
+  local standin_dir; standin_dir="$(mktemp -d)"
+  _setup_standins "$standin_dir"
+  cp "$PLANNING_DIR/epics-and-stories.md" "$TEST_DIR/epics-orig.md"
+  _COUNT_FIXTURE=_costly_fixture
+  local log_a="$TEST_DIR/log_a" log_b="$TEST_DIR/log_b"
+  _count_programs 2 "$mode" "$scripts_copy/independence-check.sh" "$standin_dir" "$log_a"
+  _count_programs 6 "$mode" "$scripts_copy/independence-check.sh" "$standin_dir" "$log_b"
+  rm -rf "$standin_dir"
+  local count_a count_b
+  count_a="$(wc -l < "$log_a" | tr -d ' ')"; count_b="$(wc -l < "$log_b" | tr -d ' ')"
+  [ "$count_a" -gt 0 ]
+  if [ "$count_a" -ne "$count_b" ]; then
+    printf '# 6 stories: %d programs, 18 stories: %d\n' "$count_a" "$count_b" >&3
+    sort "$log_b" | uniq -c | sort -rn | head -8 | sed 's/^/#   /' >&3
+    false
+  fi
+}
+
+@test "program count constant with costly stories and filled cache" {
+  _compare_costly_counts cache
+}
+
+@test "program count constant with costly stories without cache" {
+  _compare_costly_counts nocache
 }
