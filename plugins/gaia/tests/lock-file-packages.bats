@@ -67,7 +67,7 @@ teardown() { common_teardown; }
 #   bad                  names of packages with a vulnerability
 #   ignored              names that a filter file takes out, when it lies beside
 #   crash                with --no-call-analysis=all missing: crash
-#   rest                 what a scan of other files does: crash, empty or slow
+#   rest                 what a scan of other files does: crash, empty, slow or late
 #   git                  the report names the repository too, as a source of its own
 #   local                a scan of one project file finds only own packages: exit 0
 #   calls, rest-calls    the arguments of each scan
@@ -126,6 +126,7 @@ if [ "${rest:-false}" = true ]; then
     crash) echo 'boom' >&2; exit 2 ;;
     empty) printf '{"results":[]}\n'; exit 0 ;;
     slow) sleep 20 3>&-; exit 0 ;;
+    late) sleep 7 3>&-; printf '{"results":[]}\n'; exit 0 ;;
   esac
 else
   printf '%s\n' "$*" >> "$S/calls"
@@ -541,7 +542,7 @@ X
 }
 
 @test "lock file packages: without a timeout command the clock ends a second scan" {
-  _pnpm_9; echo slow > "$ST/rest"
+  _pnpm_9; echo late > "$ST/rest"
   # All commands but this one.
   local dir IFS=:
   mkdir "$W/all"

@@ -15,7 +15,7 @@ E79-S4-csp-readers.bats	1
 E93-S6-sprint-review-rubric-sgr-velocity-003-calibration.bats	1
 E93-S6-sprint-state-set-shape.bats	1
 a11y-three-phase-reorganization.bats	3
-ac-coverage-evidence.bats	14
+ac-coverage-evidence.bats	18
 action-items-canonical-path.bats	1
 action-items-write-lock.bats	146
 action-items-write-retro-interop.bats	16
@@ -117,7 +117,7 @@ atdd-anti-stub-emit.bats	1
 atdd-gate.bats	3
 audit-silent-val-bypass.bats	1
 audit-v2-migration.bats	1
-auto-rename-migration.bats	2
+auto-rename-migration.bats	11
 backlog-select-lint-detail-block-deps.bats	1
 backup-integrity.bats	1
 bash-dev-wiring.bats	1
@@ -167,6 +167,7 @@ check-story-layout-sync.bats	1
 check-tests-need-script.bats	4
 checkpoint.bats	2
 ci-config-slice.bats	1
+ci-existing-files-kept.bats	35
 ci-fast-feedback-cap.bats	3
 ci-junit-ingestion.bats	16
 ci-prefix-detection.bats	1
@@ -537,7 +538,7 @@ lock-helper.bats	197
 lock-review-gate-ledger.bats	3
 lock-sprint-state.bats	44
 lock-story-status.bats	50
-macos-bash32-job.bats	27
+macos-bash32-job.bats	43
 manual-test-docs.bats	1
 manual-test-flakiness-tracking.bats	1
 manual-verification-scan.bats	1

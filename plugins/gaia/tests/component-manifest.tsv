@@ -100,6 +100,7 @@ core	build-manifest-cards.bats
 core	changelog-retirement.bats
 core	check-status-discipline.bats
 core	checkpoint.bats
+core	ci-existing-files-kept.bats
 core	ci-fast-feedback-cap.bats
 core	ci-junit-ingestion.bats
 core	ci-regen-helpers-coverage.bats
@@ -304,7 +305,6 @@ core	lock-helper.bats
 core	lock-review-gate-ledger.bats
 core	lock-sprint-state.bats
 core	lock-story-status.bats
-core	macos-bash32-job.bats
 core	manual-test-docs.bats
 core	meeting-dispatch-provenance-integration.bats
 core	meeting-val-bridge-anti-pattern.bats
@@ -648,6 +648,7 @@ scripts-core	knowledge-paths-guard.bats
 scripts-core	lifecycle-event.bats
 scripts-core	load-stack-persona-units.bats
 scripts-core	load-stack-persona.bats
+scripts-core	macos-bash32-job.bats
 scripts-core	manual-test-flakiness-tracking.bats
 scripts-core	manual-verification-scan.bats
 scripts-core	measure-val-auto-fix-token-budget.bats
