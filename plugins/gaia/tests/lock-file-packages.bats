@@ -84,6 +84,7 @@ if [ "${0##*/}" = docker ]; then
     esac
   done
 fi
+[ "$*" != --version ] || { echo 'osv-scanner version: 1.7.4'; exit 0; }
 # _real <path as the scanner sees it>
 _real() {
   case "$1" in
@@ -346,7 +347,45 @@ _renv() {
 X
 }
 
-_forms="_pnpm_9 _pnpm_6 _pipfile _yarn _mix _renv"
+# As pnpm writes it with the format v13: its own packages in front.
+_pnpm_13() {
+  _file pnpm-lock.yaml 'tool 12.0.0' <<'X'
+---
+lockfileVersion: '9.0'
+
+packages:
+
+  tool@12.0.0:
+    resolution: {integrity: sha512-a}
+
+---
+{
+	"lockfileVersion": "13.0",
+
+	"projects": {
+		".": {
+			"dependencies": {
+				"weak": "^4.17.15",
+			},
+		},
+	},
+
+	"packages": {
+		"@scope/one@1.0.0-rc.1": {
+			"integrity": "sha512-b",
+		},
+		"weak@4.17.15": {
+			"integrity": "sha512-c",
+			"engines": {
+				"node": ">=10",
+			},
+		},
+	},
+}
+X
+}
+
+_forms="_pnpm_9 _pnpm_13 _pnpm_6 _pipfile _yarn _mix _renv"
 
 # --- The adapter ---
 
@@ -579,6 +618,7 @@ X
   printf 'a==1.0\n-r more.txt\n' | _file requirements.txt 'a 1.0'
   printf '<project/>\n' | _file java/pom.xml 'g:b 2.0'
   printf '{"_meta":{},"default":{"c":{"version":"==1"},"own":{"git":"https://example.com/own.git"},"near":{"path":"."}}}' | _file py/Pipfile.lock 'c 1'
+  printf '{"lockfileVersion":3,"packages":{"node_modules/d":{"version":"1.0.0"},"node_modules/peer":{"peer":true}}}' | _file web/package-lock.json 'd 1.0.0'
   _collect r1
   same "$ERC" 0 "exit code: $EERR"
   same "$(_rest_calls)" 0 "no second scan"
@@ -587,7 +627,8 @@ X
   local text
   for text in "$PTEXT" "$SOUT"; do
     has "$text" "packages not counted: java/pom.xml, requirements.txt" "not counted"
-    has "$text" "packages from a folder, an address or a code repository, not checked for certain: py/Pipfile.lock: own, near" "no registry"
+    has "$text" "packages from a folder, an address or a code repository, or without a version, not checked for certain: py/Pipfile.lock: own, near" "no registry"
+    has "$text" "web/package-lock.json: peer (no version in the file)" "the reason"
   done
   same "$(printf '%s' "$SOUT" | cut -f2)" scanned "status"
 }
@@ -886,6 +927,109 @@ SH
   lacks "$AERR" "d 1.0, ..." "no more than three"
 }
 
+@test "lock file packages: a message shows three missing packages of four, and the rest as dots" {
+  printf '[[package]]\nname = "%s"\nversion = "1.0"\n\n' a b c d e | _file poetry.lock 'a 1.0'
+  echo crash > "$ST/rest"; _adapter
+  has "$AERR" "4 of 5 packages are not in the report: b 1.0, c 1.0, d 1.0, ..." "three names"
+  lacks "$AERR" "e 1.0" "a fourth name"
+}
+
+@test "lock file packages: a register entry names ten lock files of twelve, and the number of the rest" {
+  local i
+  for i in 01 02 03 04 05 06 07 08 09 10 11 12; do
+    printf '{"_meta":{},"default":{"weak":{"version":"==1"}}}' | _file "d$i/Pipfile.lock" 'weak 1'
+  done
+  echo weak > "$ST/bad"
+  _collect r1
+  same "$ERC" 0 "exit code: $EERR"
+  has "$(cat "$STORY"/*/*.yaml)" "d10/Pipfile.lock, and 2 more" "ten files and the rest"
+  lacks "$(cat "$STORY"/*/*.yaml)" "d11/Pipfile.lock" "the eleventh file"
+}
+
+@test "lock file packages: findings that a filter file took out of both scans are added up" {
+  printf 'GEM\n  specs:\n    sick (1.0)\n' | _file Gemfile.lock 'sick 1.0'
+  _mix
+  printf 'weak\nsick\n' > "$ST/bad"; cp "$ST/bad" "$ST/ignored"; printf 'x\n' > "$REPO/osv-scanner.toml"
+  _adapter
+  same "$ARC" 0 "exit code: $AERR"
+  same "$(printf '%s' "$SCAN" | jq -c .filtered)" '{"count":2,"by":"osv-scanner.toml"}' "number of both scans"
+}
+
+@test "lock file packages: a reader that fails is an error, whatever its exit code" {
+  local code tool
+  printf '{"_meta":{},"default":{"a":{"version":"==1"}}}' > "$W/Pipfile.lock"
+  printf 'g:a:1=x\n' > "$W/gradle.lockfile"
+  for code in 1 2 5 9; do
+    for tool in jq awk; do
+      mkdir -p "$W/broken"; rm -f "$W/broken"/*
+      printf '#!/bin/sh\nexit %s\n' "$code" > "$W/broken/$tool"; chmod +x "$W/broken/$tool"
+      if [ "$tool" = jq ]; then
+        PATH="$W/broken:$PATH" run -1 bash -c '. "$1"; lock_file_packages Pipfile.lock "$2"' _ "$LIB" "$W/Pipfile.lock"
+      else
+        PATH="$W/broken:$PATH" run -1 bash -c '. "$1"; lock_file_packages gradle.lockfile "$2"' _ "$LIB" "$W/gradle.lockfile"
+      fi
+    done
+  done
+}
+
+@test "lock file packages: a lock file further down of which nothing is shown is counted too" {
+  printf '{"_meta":{},"default":{"a":{"version":"==1"}}}' | _file Pipfile.lock 'a 1'
+  mkdir -p "$REPO/deep/er" "$REPO/quiet" "$REPO/out" "$REPO/odd"
+  printf '[[package]]\nname = "weak"\nversion = "1.0"\n' > "$REPO/deep/er/poetry.lock"
+  printf 'g:a:1=x\n' > "$REPO/odd/gradle.lockfile"
+  printf '# nothing\nempty=\n' > "$REPO/quiet/gradle.lockfile"
+  printf 'g:a:1=x\n' > "$REPO/out/gradle.lockfile"; echo out/ > "$REPO/.gitignore"
+  echo weak > "$ST/bad"
+  _adapter
+  same "$ARC" 0 "exit code: $AERR"
+  same "$(_scan lockfiles_scanned_twice)" "deep/er/poetry.lock (1)" "looked up"
+  same "$(_found)" weak "finding"
+  same "$(_scan lockfiles_incomplete)" "odd/gradle.lockfile: 1 of 1 packages are not in the report: g:a 1" "named"
+  # The same without git.
+  rm -rf "$REPO/.git" "$REPO/out"
+  _adapter
+  same "$(_scan lockfiles_scanned_twice)" "deep/er/poetry.lock (1)" "without git"
+}
+
+@test "lock file packages: a file that the scanner leaves out with exit 0 is looked up again or named" {
+  printf '{"_meta":{},"default":{"a":{"version":"==1"}}}' | _file py/Pipfile.lock 'a 1'
+  _file pnpm-lock.yaml <<'X'
+lockfileVersion: '9.0'
+packages:
+  weak@1.0.0:
+    resolution: {integrity: x}
+X
+  : > "$ST/local"; echo weak > "$ST/bad"
+  _adapter
+  same "$ARC" 0 "exit code: $AERR"
+  same "$(_scan lockfiles_scanned_twice)" "pnpm-lock.yaml (1)" "looked up again"
+  same "$(_found)" weak "finding"
+  _again; printf 'g:a:1=x\ng:b:2=x\n' | _file gradle.lockfile
+  printf '{"_meta":{},"default":{"a":{"version":"==1"}}}' | _file py/Pipfile.lock 'a 1'
+  : > "$ST/local"
+  _adapter
+  [ "$ARC" -ne 0 ] || oops "packages were lost"
+  has "$AERR" "gradle.lockfile: 2 of 2 packages are not in the report: g:a 1, g:b 2" "named"
+}
+
+@test "lock file packages: a comma in the name of a folder does not stop a file without packages" {
+  local mode
+  mkdir "$W/real"; mv "$W/bin/docker" "$W/real/docker"
+  printf '#!/usr/bin/env bash\nfor a in "$@"; do case "$a" in *:/gaia-more:ro) ls "${a%%%%:/gaia-more:ro}/one" >> "%s/mounted" ;; esac; done\nexec "%s/real/docker" "$@"\n' \
+    "$ST" "$W" > "$W/bin/docker"
+  chmod 755 "$W/bin/docker"
+  for mode in native container; do
+    _again
+    printf '{"_meta":{},"default":{"a":{"version":"==1"}}}' | _file Pipfile.lock 'a 1'
+    printf '# nothing\nempty=\n' | _file 'x, y/gradle.lockfile'
+    _adapter "$mode"
+    same "$ARC" 0 "$mode: exit code: $AERR"
+    same "$(_scan lockfiles_without_packages)" "x, y/gradle.lockfile" "$mode: named"
+    lacks "$(cat "$ST/calls" "$ST/rest-calls")" "gradle.lockfile:x, y" "$mode: the path as an argument"
+  done
+  same "$(cat "$ST/mounted" 2>/dev/null)" file "the copy is in the container"
+}
+
 # --- The library ---
 
 # _holds <format> <expected lines>: content from stdin.
@@ -1093,6 +1237,134 @@ _unclear() {
   has "$(_packages "$1" "$W/lock")" "U " "$1: $2"
 }
 
+@test "lock file packages: what package tools write is read, also the less common forms" {
+  # An alias without a range in yarn 1; with a range; one that two keys share.
+  _holds yarn.lock "$(printf 'P lodash 4.17.15\nP @s/real 1.0.0\nP 7zip 2.0.0\nP plain 3.0.0')" <<'X'
+# yarn lockfile v1
+
+
+"old@npm:lodash":
+  version "4.17.15"
+
+"other@npm:@s/real", "@s/real@^1.0.0":
+  version "1.0.0"
+
+"zip@npm:7zip":
+  version "2.0.0"
+
+"alias@npm:plain@^3.0.0":
+  version "3.0.0"
+X
+  # In later versions of yarn the same text can be a tag; the resolution counts.
+  _holds yarn.lock "P a 3.0.0-rc.1" <<'X'
+__metadata:
+  version: 8
+  cacheKey: 10
+
+"a@npm:next":
+  version: 3.0.0-rc.1
+  resolution: "a@npm:3.0.0-rc.1"
+  checksum: 10/0123
+  languageName: node
+  linkType: hard
+X
+  # Poetry without dependencies, as versions 1 and 2 write it.
+  _holds poetry.lock "" <<'X'
+# This file is automatically @generated by Poetry 1.8.3 and should not be changed by hand.
+package = []
+
+[metadata]
+lock-version = "2.0"
+python-versions = "^3.10"
+content-hash = "0123"
+X
+  _holds poetry.lock "" <<< 'package = [ ] # nothing'
+  printf 'package = [{name = "a", version = "1"}]\n' | _unclear poetry.lock "a list with a package"
+  printf 'package = [\n  {name = "a", version = "1"},\n]\n' | _unclear poetry.lock "a list over several lines"
+  # pnpm: another registry in the key, also with a scope.
+  _holds pnpm-lock.yaml "$(printf 'P @s/a 1.0.0\nP b 1.0.1\nP @s/c 1.0.2\nL u/r/tar.gz/0123')" <<'X'
+lockfileVersion: '6.0'
+packages:
+  registry.example.com/@s/a@1.0.0:
+    resolution: {integrity: x}
+  registry.example.com/b@1.0.1(@s/peer@2.0.0):
+    resolution: {integrity: x}
+  localhost+4873/@s/c@1.0.2:
+    resolution: {integrity: x}
+  codeload.github.com/u/r/tar.gz/0123:
+    resolution: {tarball: x}
+X
+  # npm: the registry of GitLab is no repository; an entry without a version.
+  _holds package-lock.json "$(printf 'P @g/a 1.0.0\nL git\nP git 1.0.1\nL peer no version in the file')" <<< \
+    '{"packages":{"node_modules/@g/a":{"version":"1.0.0","resolved":"https://gitlab.com/api/v4/projects/12/packages/npm/@g/a/-/@g/a-1.0.0.tgz"},"node_modules/git":{"version":"1.0.1","resolved":"https://gitlab.com/u/git/-/archive/v1/git.tar.gz"},"node_modules/peer":{"optional":true,"peer":true}}}'
+}
+
+@test "lock file packages: pnpm-lock.yaml with a document in JSON" {
+  local form
+  form='{
+	"lockfileVersion": "13.0",
+
+	"settings": {
+		"overrides": { "packages": "workspace:*", },
+	},
+
+	"projects": {
+		".": { "dependencies": { "a": { "specifier": "^1", "version": "1.0.0", }, }, },
+	},
+
+	"packages": {
+		"@s/a@1.0.0": {
+			"integrity": "sha512-a",
+			"engines": { "node": ">=10" },
+			"dependencies": { "name": "9.9.9", "version": "9.9.9", },
+			"os": [ "linux", "darwin", ],
+		},
+		"b@1.0.1": {},
+		"far@https://example.com/far.tgz": {
+			"resolution": { "tarball": "https://example.com/far.tgz" },
+			"version": "2.0.0",
+		},
+		"near@file:../near": { "resolution": { "type": "directory", "directory": "../near" } },
+		"git@1.0.2": { "resolution": { "type": "git", "repo": "x", "commit": "0123" } },
+	},
+}'
+  _holds pnpm-lock.yaml "$(printf 'P tool 11.0.0\nP @s/a 1.0.0\nP b 1.0.1\nL far\nP far 2.0.0\nL near\nL git\nP git 1.0.2')" <<X
+---
+lockfileVersion: '9.0'
+
+packages:
+
+  tool@11.0.0:
+    resolution: {integrity: x}
+
+---
+$form
+X
+  _holds pnpm-lock.yaml "$(printf 'P @s/a 1.0.0\nP b 1.0.1\nL far\nP far 2.0.0\nL near\nL git\nP git 1.0.2')" <<< "$form"
+  # The same on one line.
+  _holds pnpm-lock.yaml "$(printf 'P a 1.0.0')" <<< '{"lockfileVersion":"13.0","packages":{"a@1.0.0":{"integrity":"x"}}}'
+  _holds pnpm-lock.yaml "" <<< '{"lockfileVersion":"13.1","packages":{}}'
+  # What does not fit is unclear.
+  local text
+  while IFS= read -r text; do
+    printf '%s\n' "$text" | _unclear pnpm-lock.yaml "$text"
+  done <<'X'
+{"lockfileVersion":"13.0","packages":{"a@1.0.0":{}}
+{"lockfileVersion":"13.0","packages":{"a@1.0.0":{}}} more
+{"lockfileVersion":"13.0","packages":["a@1.0.0"]}
+{"lockfileVersion":"13.0","packages":"a@1.0.0"}
+{"lockfileVersion":"13.0",packages:{"a@1.0.0":{}}}
+{"lockfileVersion":"13.0","packages":{"a@1.0.0":"x"}}
+{"lockfileVersion":"13.0","packages":{"\u0061@1.0.0":{}}}
+{"lockfileVersion":"13.0","packages":{"a@1.0.0":{"version":1}}}
+{"lockfileVersion":"13.0","packages":{"a@1.0.0":{]}}
+{"lockfileVersion":"13.0","packages":{a@1.0.0:{}}}
+{"lockfileVersion":"14.0","packages":{"a@1.0.0":{}}}
+{"packages":{"a@1.0.0":{}}}
+X
+  printf -- '---\n{"lockfileVersion":"13.0","packages":{\n---\nlockfileVersion: "9.0"\n' | _unclear pnpm-lock.yaml "a document that does not end"
+}
+
 @test "lock file packages: what the count does not know is unclear, for each kind of file" {
   local format text n=0
   while IFS='|' read -r format text; do
@@ -1273,6 +1545,7 @@ X
   for text in "$skill" "$page"; do
     has "$text" "packages of each lock file are counted and compared with" "the comparison"
     has "$text" "packages of the lock files not counted" "older reviews"
+    has "$(printf '%s' "$text" | tr '\n' ' ' | tr -s ' ')" "The comparison is made for lock files as a package tool wrote them. It does not find a file that somebody changed to hide a package. Look at changes of lock files in the review." "the limit"
   done
   has "$page" "The packages of a requirements.txt and a pom.xml are not counted" "page: files that are not counted"
   has "$page" "the review stops and names the file" "page: packages that stay missing"

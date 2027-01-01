@@ -227,7 +227,7 @@ scanner_scan_notes() {
          "packages missing in the report: " + (.lockfiles_incomplete | join("; "))
        else empty end),
       (if ((.packages_without_version // []) | length) > 0 then
-         "packages from a folder, an address or a code repository, not checked for certain: " + (.packages_without_version | join("; "))
+         "packages from a folder, an address or a code repository, or without a version, not checked for certain: " + (.packages_without_version | join("; "))
        else empty end)
     end' 2>/dev/null || true
 }

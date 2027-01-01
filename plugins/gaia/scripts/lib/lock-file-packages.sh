@@ -16,7 +16,8 @@
 #   P <name> <version>   has a version, so the report must hold it
 #   L <name>             comes from a folder, an address or a code repository,
 #                        so nobody can look it up for certain. With a version it
-#                        has a P line as well.
+#                        has a P line as well. A third field is another reason in
+#                        our own words.
 #   U <text> [<reason>]  an entry that cannot be read. <text> is from the file.
 # The project itself and its own workspaces are no packages.
 # For renv.lock a P line has a fourth field, the repository of the package.
@@ -24,6 +25,12 @@
 # are not counted (requirements.txt, pom.xml and formats not known here).
 lock_file_packages() {
   [ -f "$2" ] && [ -r "$2" ] || return 1
+  # Code 2 has a meaning of its own, and jq and awk end with it on an error.
+  _lock_read "$1" "$2" || { [ "$?" -eq 9 ] && return 2; return 1; }
+}
+
+# _lock_read <format> <file>: 9 when the format is not counted.
+_lock_read() {
   case "$1" in
     package-lock.json|composer.lock|Pipfile.lock|packages.lock.json|renv.lock|conan.lock)
       _lock_json_packages "$1" < "$2" ;;
@@ -34,8 +41,8 @@ lock_file_packages() {
     gradle.lockfile) _lock_lines _lock_gradle_packages < "$2" ;;
     mix.lock) _lock_lines _lock_mix_packages < "$2" ;;
     go.mod) _lock_lines _lock_go_packages < "$2" ;;
-    *) return 2 ;;
-  esac
+    *) return 9 ;;
+  esac || return 1
 }
 
 # _lock_lines <reader> [<argument>]: give stdin to the reader. Every kind of
@@ -68,6 +75,8 @@ _lock_json_packages() {
     # The address of a folder or a code repository.
     def away: type == "string"
       and (ascii_downcase | (startswith("http") | not) or contains("github.com") or contains("gitlab.com") or contains("bitbucket.org"))
+      # A registry for packages, not a repository.
+      and (test("^https?://([^/]*@)?gitlab[.]com/api/v4/(projects|groups)/[^/]+/(-/)?packages/npm/"; "i") | not)
       and test("^(git[+:@]|(github|gitlab|bitbucket|gist|ssh|file|link):|[.]{1,2}/|https?://([^/]*@)?(codeload[.])?(github[.]com|gitlab[.]com|bitbucket[.]org)/)"; "i");
     def entry($n; $v; $away):
       if ($n | text | not) then u(""; "an entry without a name")
@@ -101,7 +110,7 @@ _lock_json_packages() {
               if (.resolved | type == "string" and test("^[A-Za-z+]+:")) then u($k)
               elif $near[$n] or ((.resolved // "") | startswith("../")) then l($n) else empty end
             elif has("version") or has("resolved") then entry($n; .version; .resolved | away)
-            else l($n) end
+            else l($n) + "\tno version in the file" end
         end;
     def conan_ref($kind): (if type == "array" then .[0] else . end) as $r
       | (if $r | type == "string" then $r | capture("^(?<n>[^/@#%: ]+)/(?<v>[^/@#%: ]+)([/@#%:]|$)") // null else null end) as $c
@@ -156,7 +165,9 @@ _lock_json_packages() {
 }
 
 # pnpm-lock.yaml, versions 5 to 9, and pubspec.lock: a map "packages" with one
-# entry for each package and its fields below it, in one or more documents.
+# entry for each package and its fields below it, in one or more documents. In
+# version 13 of pnpm-lock.yaml a document is JSON, with a comma behind the last
+# entry too.
 _lock_yaml_packages() {
   LC_ALL=C awk -v format="$1" "$_lock_awk"'
     # The text of a value without quotes and comment. Sets odd when it is not
@@ -205,12 +216,13 @@ _lock_yaml_packages() {
         if (!is_version(v)) { away = count > 2 || away; v = "" }
       } else {
         sub(/^\//, "", key); sub(/\(.*/, "", key)
+        # <host>/<name>: the address of another registry.
+        if (key ~ /^[^\/@]*[.+][^\/@]*\/(@[^\/@]+\/)?[^\/@]+@/) sub(/^[^\/]*\//, "", key)
         # A name may begin with @, so look behind its first character.
         i = index(substr(key, 2), "@")
         n = i ? substr(key, 1, i) : key
         v = i ? substr(key, i + 2) : ""
-        # <host>/<name>: the address of another registry.
-        if (n !~ /^@/) sub(/^[^\/@]*\.[^\/@]*\//, "", n)
+        if (!i) sub(/^[^\/@]*\.[^\/@]*\//, "", n)
         if (!is_version(v)) { away = away || v ~ /[:\/]/ || (!i && key ~ /\//); v = "" }
       }
       if (name != "") n = name
@@ -230,13 +242,59 @@ _lock_yaml_packages() {
       }
       if (k == "resolution" && rest ~ /[{,][ \t]*type:[ \t]*["\047]?(git|directory)/) origin = 1
     }
+    # The next word of a JSON document. open[] holds the brackets around it and
+    # at[] the key it stands under, for each depth.
+    function json_word(t,   c, s) {
+      c = substr(t, 1, 1)
+      if (!depth) { unclear(t); return }
+      if (c == "}" || c == "]") {
+        if (open[depth] != (c == "}" ? "{" : "[")) unclear(t)
+        depth--
+        if (!depth) json = 2
+        return
+      }
+      if (c == ",") { value = 0; return }
+      if (c == ":") { if (value || open[depth] != "{") unclear(t); value = 1; return }
+      s = (c == "\"" ? substr(t, 2, length(t) - 2) : t)
+      if (open[depth] == "{" && !value) { if (c != "\"") unclear(t); at[depth] = s; return }
+      if (depth == 1 && at[1] == "lockfileVersion") { layout = int(s + 0); if (layout != 13) unclear(t, "lockfileVersion is not known") }
+      if (at[1] == "packages") {
+        if (depth == 1 && c != "{") unclear(t)
+        if (depth == 2) {
+          finish(); key = at[2]; name = version = source = ""; origin = 0
+          if (c != "{" || key == "" || key ~ /\\/) unclear(key); else have = 1
+        }
+        if (depth == 3 && (at[3] == "name" || at[3] == "version")) {
+          if (c != "\"" || t ~ /\\/) unclear(key ": " t)
+          if (at[3] == "name") name = s; else version = s
+        }
+        if (depth == 4 && at[3] == "resolution" && at[4] == "type" && s ~ /^(git|directory)$/) origin = 1
+      }
+      if (c == "{" || c == "[") { open[++depth] = c; at[depth] = ""; value = 0 }
+    }
+    function json_line(line) {
+      while (1) {
+        sub(/^[ \t]+/, "", line)
+        if (line == "") return
+        if (!match(line, /^"([^"\\]|\\.)*"/) && !match(line, /^[][{}:,]/) && !match(line, /^[A-Za-z0-9.+-]+/)) { unclear(line); return }
+        word = substr(line, 1, RLENGTH); line = substr(line, RLENGTH + 1)
+        json_word(word)
+      }
+    }
     /^---([ \t]|$)/ || /^\.\.\.([ \t]|$)/ {
+      if (json == 1) unclear("", "the file ends inside a value")
+      json = 0
       finish(); inside = layout = top = 0
       # Content behind the mark.
       if ($0 !~ /^(---|\.\.\.)[ \t]*(#.*)?$/) unclear($0)
       next
     }
     /^[ \t]*(#|$)/ { next }
+    !top && !json && format == "pnpm-lock.yaml" && /^[{][ \t]*("|$)/ {
+      json = depth = 1; open[1] = "{"; value = layout = 0; at[1] = ""
+      json_line(substr($0, 2)); next
+    }
+    json { json_line($0); next }
     /^[^ \t]/ {
       finish(); inside = indent = 0
       if ($0 ~ /^[{][ \t]*[}][ \t]*$/) next
@@ -276,7 +334,7 @@ _lock_yaml_packages() {
       if (depth < inner || line ~ /^\t/) { unclear(line); next }
       if (depth == inner) field(line)
     }
-    END { finish() }'
+    END { if (json == 1) unclear("", "the file ends inside a value"); finish() }'
 }
 
 # yarn.lock of yarn 1 and of the later versions.
@@ -297,6 +355,9 @@ _lock_yarn_packages() {
         s = substr(range, 5); i = index(substr(s, 2), "@")
         name = substr(s, 1, i); range = "npm:" substr(s, i + 2)
       }
+      # Without a range yarn 1 keeps "<alias>@npm:<name>". Later versions have a
+      # resolution, and there the text behind npm: is a version.
+      else if (source == "" && range ~ /^npm:(@[^@\/]+\/)?[A-Za-z0-9._-]*[A-Za-z_-][A-Za-z0-9._-]*$/) { name = substr(range, 5); range = "" }
       return i
     }
     function finish(   parts, count, i, seen, away) {
@@ -406,7 +467,8 @@ _lock_toml_packages() {
       if (table != "package" && table != "top" && table != "source") next
       if (!match($0, /^[ \t]*[A-Za-z0-9_-]+[ \t]*=/)) { unclear($0); next }
       key = trim(substr($0, 1, RLENGTH - 1))
-      if (table == "top") { if (key == "package") unclear($0) }
+      # A project without dependencies has an empty list.
+      if (table == "top") { if (key == "package" && $0 !~ /^[ \t]*package[ \t]*=[ \t]*\[[ \t]*\][ \t]*(#.*)?$/) unclear($0) }
       else if (table == "source") { if (key == "type" && $0 ~ /=[ \t]*["\047](git|directory|file|url)["\047]/) away = 1 }
       else if (key == "name") name = value($0)
       else if (key == "version") version = value($0)

@@ -158,15 +158,18 @@ with the commit under review. The states are `scanned`, `scanned without call an
 - When the detail says `scanned, 0 packages: <files>`, name those files too: the
   scanner read them and found nothing in them to check.
 - The packages of each lock file are counted and compared with the report of
-  osv-scanner. Pass on what the detail says about it:
+  osv-scanner. The comparison is made for lock files as a package tool wrote
+  them. It does not find a file that somebody changed to hide a package. Look at
+  changes of lock files in the review. Pass on what the detail says about it:
   - `packages looked up from a list of their own: <file> (<n>)`: these packages
     came from a second scan. Their findings count like all others.
   - `packages not counted: <files>`: nobody compared the packages of these files
     (`requirements.txt`, `pom.xml`). Do not write that all of them were checked.
-  - `packages from a folder, an address or a code repository, not checked for certain: <file>: <names>`:
-    these do not come from a package registry. One with a version is looked up
-    by its name and version, which may belong to another package; one without
-    is not looked up at all. Do not write that they were checked.
+  - `packages from a folder, an address or a code repository, or without a version, not checked for certain: <file>: <names>`:
+    these do not come from a package registry, or the file gives no version for
+    them (`no version in the file` stands behind the name). One with a version
+    is looked up by its name and version, which may belong to another package;
+    one without is not looked up at all. Do not write that they were checked.
   - `packages missing in the report: <file>: ...`: this file was not scanned
     completely. For a lock file of the story the run is incomplete.
   - `packages of the lock files not counted (evidence of an older version)`: run

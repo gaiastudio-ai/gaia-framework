@@ -326,25 +326,33 @@ _relative() {
 
 # _scan_single: scan each file of the list "missing" alone. Those with exit 128
 # hold no package; their names go to the list "empty". So do those with exit 0
-# in which the count finds none either: osv-scanner leaves out the packages that
-# the project itself holds, and then the file is not in its report. All these scans share the
-# time limit of the adapter, less a part for writing the result.
+# whose packages are counted: osv-scanner leaves out the packages that the
+# project itself holds, and then the file is not in its report. When the count
+# finds other packages in one, they are missing like those of any other file. All
+# these scans share the time limit of the adapter, less a part for writing the
+# result.
 _scan_single() {
-  local line path left before one_rc
+  local line path left before one_rc target
   while IFS= read -r line; do
     path="${line#* }"
     grep -qxF -- "$path" "$SCAN_TMP/missing" || continue
     _time_left || return 0
     one_rc=0
+    target="$_root$path"
+    case "$path" in
+      *,*)
+        # osv-scanner takes a comma for the end of a path: scan a copy.
+        mkdir -p "$_more/one" && cp -- "$path" "$_more/one/file" && chmod -R a+rX "$_more" || continue
+        target="$_more_seen/one/file"
+        [ -z "$_root" ] || _mounts=(-v "$_more:$_more_seen:ro") ;;
+    esac
     before="$SECONDS"
-    _osv --lockfile "${line%% *}:$_root$path" > /dev/null 2>&1 < /dev/null || one_rc=$?
+    _osv --lockfile "${line%% *}:$target" > /dev/null 2>&1 < /dev/null || one_rc=$?
     # Without a timeout command the clock tells it.
     [ "$SECONDS" -le "$((left + before))" ] || one_rc=124
     case "$one_rc" in
       128) printf '%s\n' "$path" >> "$SCAN_TMP/empty" ;;
-      0) if lock_file_packages "${line%% *}" "$path" > "$SCAN_TMP/one" && ! grep -q '^[PU]' "$SCAN_TMP/one"; then
-           printf '%s\n' "$path" >> "$SCAN_TMP/empty"
-         fi ;;
+      0) ! lock_file_packages "${line%% *}" "$path" > /dev/null || printf '%s\n' "$path" >> "$SCAN_TMP/empty" ;;
       124) _out_of_time=true ;;
     esac
   done < "$_formats"
@@ -376,7 +384,8 @@ _lock_sources() {
 #   short        <number> <format> <path> of every file with packages that are
 #                not in it
 #   not_counted  files whose packages are not counted
-#   no_version   <path>: <packages from a folder, an address or a repository>
+#   no_version   <path>: <packages from a folder, an address or a repository, or
+#                without a version>
 # and for each number N the lists count/N (packages) and count/N.missing.
 _count_packages() {
   local n=0 path format crc
@@ -385,7 +394,7 @@ _count_packages() {
   : > "$SCAN_TMP/short"; : > "$SCAN_TMP/no_version"
   # A path with a line break would read as two.
   _lock_sources 'select($path | contains("\n")) | $path | clean' | sort -u > "$SCAN_TMP/not_counted"
-  _lock_sources 'select($path | contains("\n") | not) | $path' | sort -u - "$SCAN_TMP/empty" > "$SCAN_TMP/counted"
+  _lock_sources 'select($path | contains("\n") | not) | $path' | sort -u - "$SCAN_TMP/empty" "$SCAN_TMP/deeper" > "$SCAN_TMP/counted"
   # What the report shows, for each file apart: another file with the same
   # package says nothing.
   jq -Rn '[inputs] | to_entries | map({key: .value, value: (.key + 1)}) | from_entries' < "$SCAN_TMP/counted" > "$SCAN_TMP/numbers"
@@ -414,11 +423,37 @@ _count_packages() {
     _path="$path" awk -F '\t' '
       $1 == "L" && !seen[$2]++ {
         name = $2; gsub(/[^A-Za-z0-9@\/._:+~-]/, "?", name)
-        if (++n <= 10) text = text (n > 1 ? ", " : "") substr(name, 1, 80)
+        if (++n <= 10) text = text (n > 1 ? ", " : "") substr(name, 1, 80) ($3 == "" ? "" : " (" $3 ")")
       }
       END { if (n) print ENVIRON["_path"] ": " text (n > 10 ? ", ... (" n " in all)" : "") }' \
       < "$SCAN_TMP/count/$n" >> "$SCAN_TMP/no_version"
   done < "$SCAN_TMP/counted"
+}
+
+# _deeper: lock files below the scanned folders that osv-scanner finds by name.
+# When it shows no package of one, the file is not in the report; the count
+# tells whether it holds any. Files that a .gitignore rule covers are left out,
+# as osv-scanner does. _find_deeper gives them each with a 0 byte behind it.
+_find_deeper() {
+  if git rev-parse --is-inside-work-tree > /dev/null 2>&1; then
+    git ls-files -z -c -o --exclude-standard -- "${SCAN_DIRS[@]}"
+  else
+    find "${SCAN_DIRS[@]}" -name .git -prune -o -type f -print0
+  fi
+}
+_deeper() {
+  local names="$_nl" name how f
+  while read -r name _ how _; do
+    [ "$how" != "read" ] || names="$names$name$_nl"
+  done <<< "$_lock_table"
+  while IFS= read -r -d '' f; do
+    case "$names" in *"$_nl${f##*/}$_nl"*) ;; *) continue ;; esac
+    f="${f#./}"
+    case "$f" in *"$_nl"*) continue ;; esac
+    # A link is not followed in a scan of a folder.
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    grep -qxF -- "$f" "$_expected" || printf '%s\n' "$f"
+  done < <(_find_deeper 2>/dev/null)
 }
 
 # _split <line of the list "short">: sets n, format and path. Blanks at the ends
@@ -523,6 +558,8 @@ fi
 : > "$SCAN_TMP/completed"
 more_problem=""
 : > "$SCAN_TMP/more.err"
+: > "$SCAN_TMP/deeper"
+[ "$SCANNER_NO_REPORT" = "true" ] && [ "$rc" -ne 128 ] || _deeper > "$SCAN_TMP/deeper"
 _count_packages
 cp "$SCAN_TMP/short" "$SCAN_TMP/first_short"
 if [ -s "$SCAN_TMP/short" ] && { [ -z "$problem" ] || [ "$rc" -eq 128 ]; }; then
