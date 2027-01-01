@@ -603,8 +603,8 @@ phase-parallel-orchestrator-admission-cleanup.bats	4
 phase-parallel-orchestrator-next-fix.bats	21
 phase-parallel-orchestrator.bats	152
 phase-persistence.bats	7
-phase3a-test-review-integration.bats	2
-pii-detector.bats	1
+phase3a-test-review-integration.bats	20
+pii-detector.bats	4
 pixel-diff-ac1-capture-and-diff.bats	1
 pixel-diff-ac2-thresholds-and-masking.bats	1
 pixel-diff-ac3-baseline-approval.bats	1
@@ -644,7 +644,7 @@ qa-tests-test-ac-map.bats	13
 quality-gates.bats	8
 reconcile-cross-stack.bats	2
 reconcile-stale-graph.bats	2
-regime-loading.bats	1
+regime-loading.bats	3
 register-carry-gate.bats	91
 regression-rule-gate.bats	13
 release-commit-range.bats	1
@@ -701,7 +701,7 @@ scanner-evidence.bats	21
 scanner-pins.bats	9
 scanner-report-check.bats	96
 schema-awareness-check.bats	1
-security-privacy-integration.bats	1
+security-privacy-integration.bats	4
 selective-test-driver.bats	2
 selective-tests-workflow-wiring.bats	1
 setup-root-resolution.bats	2
