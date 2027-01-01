@@ -1,100 +1,108 @@
 #!/usr/bin/env bash
-# rebalance-shards.sh — Regenerate .github/bats-shard-assignments.tsv from
-# profiling data or test counts.  Uses greedy bin-packing (largest-first,
-# assign to lightest shard) to minimise the maximum shard weight.
+# rebalance-shards.sh — Write .github/bats-shard-assignments.tsv: spread the
+# top-level .bats files over the shards by their measured times. Uses greedy
+# bin-packing (longest first, assign to the lightest shard). The same times
+# always give the same table.
 #
 # Usage:
 #   rebalance-shards.sh [--shards N] [--timing FILE] [--dry-run]
 #
-# --timing FILE   Use wall-clock seconds from a profiling TSV as weights
-#                 (produced by profile-bats-timing.sh).  Without it, uses
-#                 the per-file @test count as the weight.
-# --shards N      Number of shards (default: 6).
-# --dry-run       Print the assignment without writing it.
+# --timing FILE   The times to use (default: .github/bats-file-timing.tsv).
+#                 Two columns, file<TAB>wall_seconds, as written by
+#                 refresh-bats-file-timing.sh. A line in another form, a file
+#                 without a time and a time without a file stop the script.
+# --shards N      Number of shards. The default is the number of shards in
+#                 plugin-ci.yml; change both together.
+# --dry-run       Print the summary without writing the table.
 
 set -euo pipefail
+LC_ALL=C
+export LC_ALL
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-N_SHARDS=6
-TIMING_FILE=""
+N_SHARDS=7
+TIMING_FILE="$REPO_ROOT/.github/bats-file-timing.tsv"
 DRY_RUN=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --shards)   N_SHARDS="$2"; shift 2 ;;
-    --timing)   TIMING_FILE="$2"; shift 2 ;;
+    --shards|--timing)
+      [ $# -ge 2 ] || { echo "$1 needs a value" >&2; exit 1; }
+      if [ "$1" = "--shards" ]; then N_SHARDS="$2"; else TIMING_FILE="$2"; fi
+      shift 2 ;;
     --dry-run)  DRY_RUN=1; shift ;;
     *)          echo "Unknown arg: $1" >&2; exit 1 ;;
   esac
 done
 
+case "$N_SHARDS" in
+  [1-9]|[1-9][0-9]) ;;
+  *) echo "ERROR: --shards needs a number from 1 to 99, not: $N_SHARDS" >&2; exit 1 ;;
+esac
+
 TESTS_DIR="$REPO_ROOT/plugins/gaia/tests"
 OUT="$REPO_ROOT/.github/bats-shard-assignments.tsv"
 
-python3 -I - "$TESTS_DIR" "$N_SHARDS" "$TIMING_FILE" "$OUT" "$DRY_RUN" << 'PYEOF'
+TIMES="$(mktemp)"
+trap 'rm -f "$TIMES"' EXIT
+"$BASH" "$REPO_ROOT/.github/scripts/validate-shard-assignments.sh" --read times "$TIMING_FILE" > "$TIMES"
+
+python3 -I - "$TESTS_DIR" "$N_SHARDS" "$TIMES" "$OUT" "$DRY_RUN" << 'PYEOF'
 import os, sys
 
-tests_dir = sys.argv[1]
-n_shards  = int(sys.argv[2])
-timing_f  = sys.argv[3]
-out_path  = sys.argv[4]
-dry_run   = sys.argv[5] == "1"
+tests_dir, n_shards, times_f, out_path = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+dry_run = sys.argv[5] == "1"
 
-# Collect weights.
-weights = {}
-if timing_f:
-    with open(timing_f) as fh:
-        for line in fh:
-            if line.startswith("file") or line.startswith("#"):
-                continue
-            parts = line.strip().split("\t")
-            if len(parts) >= 3:
-                weights[parts[0]] = max(int(parts[2]), 1)
+with open(times_f) as fh:
+    times = {f: int(t) for f, t in (line.rstrip("\n").split("\t") for line in fh)}
+files = {f for f in os.listdir(tests_dir)
+         if f.endswith(".bats") and os.path.isfile(os.path.join(tests_dir, f))}
 
-# Fall back to test counts for files not in timing data.
-for f in sorted(os.listdir(tests_dir)):
-    if f.endswith(".bats") and os.path.isfile(os.path.join(tests_dir, f)):
-        if f not in weights:
-            count = 0
-            with open(os.path.join(tests_dir, f)) as fh:
-                for line in fh:
-                    if line.startswith("@test "):
-                        count += 1
-            weights[f] = max(count, 1)
+script = ".github/scripts/refresh-bats-file-timing.sh"
+missing, gone = sorted(files - set(times)), sorted(set(times) - files)
+if missing:
+    print("ERROR: no time for: " + " ".join(missing), file=sys.stderr)
+    print(f"Measure them with:\n  {script} --measure " + " ".join(missing), file=sys.stderr)
+if gone:
+    print("ERROR: a time, but no such file: " + " ".join(gone), file=sys.stderr)
+    print(f"Remove them with:\n  {script} --prune", file=sys.stderr)
+if missing or gone:
+    sys.exit(1)
+if len(files) < n_shards:
+    sys.exit(f"ERROR: {len(files)} files cannot fill {n_shards} shards")
 
-# Greedy bin-packing.
+# Greedy bin-packing. Equal times are taken by name, equal shards by number.
 shards = {i: [] for i in range(1, n_shards + 1)}
-shard_w = {i: 0 for i in range(1, n_shards + 1)}
-
-for f, w in sorted(weights.items(), key=lambda x: -x[1]):
-    lightest = min(shard_w, key=shard_w.get)
-    shards[lightest].append((f, w))
-    shard_w[lightest] += w
+weight = {i: 0 for i in shards}
+for f, t in sorted(times.items(), key=lambda x: (-x[1], x[0])):
+    lightest = min(shards, key=lambda i: (weight[i], i))
+    shards[lightest].append((f, t))
+    weight[lightest] += t
 
 # Summary.
-total = sum(shard_w.values())
-avg = total / n_shards
-max_w = max(shard_w.values())
-for s in range(1, n_shards + 1):
-    print(f"Shard {s}: {len(shards[s])} files, weight {shard_w[s]}")
-print(f"Total: {sum(len(v) for v in shards.values())} files, weight {total}")
-print(f"Average: {avg:.0f}, Max: {max_w}, Ratio: {max_w/avg:.2f}")
+total = sum(weight.values())
+max_w = max(weight.values())
+for s in shards:
+    print(f"Shard {s}: {len(shards[s])} files, {weight[s]} s")
+print(f"Total: {len(files)} files, {total} s")
+print(f"Average: {total / n_shards:.0f} s, Max: {max_w} s, Ratio: {max_w * n_shards / total:.2f}")
 
 if dry_run:
     print("\n(dry run — not writing)")
     sys.exit(0)
 
-# Write TSV.
+lines = [
+    "# Shard assignment for top-level bats files under plugins/gaia/tests/.",
+    "# Generated by rebalance-shards.sh from the times in bats-file-timing.tsv.",
+    "# Each file is assigned to exactly one shard. To write it again:",
+    "#   .github/scripts/rebalance-shards.sh",
+    "#",
+    "# shard\tfile\twall_seconds",
+]
+for s in shards:
+    lines += [f"{s}\t{f}\t{t}" for f, t in sorted(shards[s])]
 with open(out_path, "w") as out:
-    out.write("# Shard assignment for top-level bats files under plugins/gaia/tests/.\n")
-    out.write("# Generated by rebalance-shards.sh using greedy bin-packing.\n")
-    out.write("# Each file is assigned to exactly one shard. Rebalance with:\n")
-    out.write("#   .github/scripts/rebalance-shards.sh [--timing profiling/bats-timing.tsv]\n")
-    out.write("#\n")
-    out.write("# shard\tfile\ttests\n")
-    for s in range(1, n_shards + 1):
-        for f, w in sorted(shards[s]):
-            out.write(f"{s}\t{f}\t{w}\n")
+    out.write("\n".join(lines) + "\n")
 
 print(f"\nWrote {out_path}")
 PYEOF

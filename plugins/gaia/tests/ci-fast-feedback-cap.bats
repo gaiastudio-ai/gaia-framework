@@ -520,78 +520,142 @@ teardown() { common_teardown; }
   ! grep -qi 'unbound variable' <<< "$output"
 }
 
+# The script works on the repository it lies in, so the tests give it a small one.
+_refresh_repo() {
+  # Args: "file<TAB>time" lines of the old table.
+  FAKE="$TEST_TMP/repo"
+  mkdir -p "$FAKE/.github/scripts" "$FAKE/plugins/gaia/tests" "$FAKE/run"
+  cp "$REPO_ROOT"/.github/scripts/*.sh "$FAKE/.github/scripts/"
+  REFRESH="$FAKE/.github/scripts/refresh-bats-file-timing.sh"
+  TABLE="$FAKE/.github/bats-file-timing.tsv"
+  printf '#file\twall_seconds\n' > "$TABLE"
+  local row
+  for row in "$@"; do printf '%s\n' "$row" >> "$TABLE"; done
+}
+
+_test_files() {
+  local f
+  for f in "$@"; do : > "$FAKE/plugins/gaia/tests/$f"; done
+}
+
+_shard_result() {
+  # Args: run folder, shard, "file<TAB>tests<TAB>time" lines.
+  local dir="$FAKE/$1/shard-$2-timing" out
+  out="$dir/shard-$2-per-file-timing.tsv"
+  mkdir -p "$dir"
+  shift 2
+  printf 'file\ttests\twall_seconds\n' > "$out"
+  local row
+  for row in "$@"; do printf '%b\n' "$row" >> "$out"; done
+}
+
 @test "refresh-bats-file-timing.sh merges shards keeping max wall_seconds (column 3)" {
-  # Two shard TSVs where a.bats appears in both with different wall_seconds.
-  # The merge must keep max(5, 12) = 12, reading column 3 (wall_seconds),
-  # not column 2 (tests).
-  local fixture_dir output_file
-  fixture_dir="$(mktemp -d)"
-  output_file="$(mktemp)"
+  # a.bats and b.bats are in both results with different times. The merge must
+  # keep the longer one, whichever comes first, reading column 3 (wall_seconds)
+  # and not column 2 (tests).
+  _refresh_repo
+  _test_files a.bats b.bats c.bats
+  _shard_result run 1 'a.bats\t10\t5' 'b.bats\t20\t8'
+  _shard_result run 2 'a.bats\t8\t12' 'b.bats\t20\t6' 'c.bats\t15\t3'
+  bash "$REFRESH" --local-dir "$FAKE/run" --output "$TEST_TMP/out"
+  [ "$(cat "$TEST_TMP/out")" = "#file	wall_seconds
+a.bats	12
+b.bats	8
+c.bats	3" ]
+}
 
-  mkdir -p "$fixture_dir/shard-1-timing"
-  printf 'file\ttests\twall_seconds\n' > "$fixture_dir/shard-1-timing/shard-1-per-file-timing.tsv"
-  printf 'a.bats\t10\t5\n' >> "$fixture_dir/shard-1-timing/shard-1-per-file-timing.tsv"
-  printf 'b.bats\t20\t8\n' >> "$fixture_dir/shard-1-timing/shard-1-per-file-timing.tsv"
+@test "refresh-bats-file-timing.sh keeps and names the files a run did not measure" {
+  # Shard 2 of the run was cancelled and left no result.
+  _refresh_repo "a.bats	10" "kept.bats	77" "also-kept.bats	8"
+  _test_files a.bats kept.bats also-kept.bats
+  _shard_result run 1 'a.bats\t4\t15'
+  run bash "$REFRESH" --local-dir "$FAKE/run"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$TABLE")" = "#file	wall_seconds
+a.bats	15
+also-kept.bats	8
+kept.bats	77" ]
+  grep -F 'kept.bats' <<< "$output"
+  grep -F 'also-kept.bats' <<< "$output"
+  grep -E '(^|[^0-9])2 file' <<< "$output"
+}
 
-  mkdir -p "$fixture_dir/shard-2-timing"
-  printf 'file\ttests\twall_seconds\n' > "$fixture_dir/shard-2-timing/shard-2-per-file-timing.tsv"
-  printf 'a.bats\t8\t12\n' >> "$fixture_dir/shard-2-timing/shard-2-per-file-timing.tsv"
-  printf 'c.bats\t15\t3\n' >> "$fixture_dir/shard-2-timing/shard-2-per-file-timing.tsv"
+@test "refresh-bats-file-timing.sh removes and names a file that no longer exists" {
+  _refresh_repo "a.bats	10" "deleted.bats	77"
+  _test_files a.bats
+  _shard_result run 1 'a.bats\t4\t15' 'other-branch.bats\t4\t9'
+  run bash "$REFRESH" --local-dir "$FAKE/run"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$TABLE")" = "#file	wall_seconds
+a.bats	15" ]
+  grep -F 'deleted.bats' <<< "$output"
+  grep -F 'other-branch.bats' <<< "$output"
+}
 
-  bash "$REFRESH_SCRIPT" --local-dir "$fixture_dir" --output "$output_file" 2>/dev/null
+@test "refresh-bats-file-timing.sh names a file that has no time after the run" {
+  _refresh_repo "a.bats	10"
+  _test_files a.bats nowhere.bats
+  _shard_result run 1 'a.bats\t4\t15'
+  run bash "$REFRESH" --local-dir "$FAKE/run"
+  [ "$status" -eq 0 ]
+  grep -F -- '--measure nowhere.bats' <<< "$output"
+}
 
-  # Header row must be present.
-  local header
-  header=$(head -1 "$output_file")
-  [[ "$header" == '#file'* ]]
-  [[ "$header" == *"wall_seconds"* ]]
+@test "refresh-bats-file-timing.sh refuses a result in another form and writes nothing" {
+  _refresh_repo "a.bats	10" "b.bats	20"
+  _test_files a.bats b.bats
+  local line before
+  before="$(cat "$TABLE")"
+  for line in 'b.bats\t4\t9\r' 'b.bats 4 9' 'b.bats\t9' 'b.bats\t4\t9\t0' 'b.bats\t4\t0' \
+              'b.bats\t4\t1.5' 'b.bats\tx\t9' 'b.bats\t4\t99999999999999999999' ''; do
+    _shard_result run 1 'a.bats\t4\t15' "$line"
+    run bash "$REFRESH" --local-dir "$FAKE/run"
+    if [ "$status" -eq 0 ]; then
+      printf 'accepted the line "%s"\n' "$line" >&2
+      return 1
+    fi
+    grep -F 'line 3' <<< "$output"
+    [ "$(cat "$TABLE")" = "$before" ]
+  done
+}
 
-  # a.bats must have wall_seconds=12 (max of 5 and 12), not 10 or 8 (tests column).
-  local a_secs
-  a_secs=$(awk -F'\t' '$1 == "a.bats" { print $2 }' "$output_file")
-  [ "$a_secs" = "12" ]
+@test "refresh-bats-file-timing.sh refuses a broken old line that would stay" {
+  _refresh_repo "a.bats	10" "b.bats 20"
+  _test_files a.bats b.bats
+  _shard_result run 1 'a.bats\t4\t15'
+  local before
+  before="$(cat "$TABLE")"
+  run bash "$REFRESH" --local-dir "$FAKE/run"
+  [ "$status" -ne 0 ]
+  grep -F 'b.bats 20' <<< "$output"
+  [ "$(cat "$TABLE")" = "$before" ]
+  # The same line does no harm when the run brings a new time for its file.
+  _shard_result run 2 'b.bats\t4\t9'
+  bash "$REFRESH" --local-dir "$FAKE/run"
+  grep -qx 'b.bats	9' "$TABLE"
+}
 
-  # b.bats = 8, c.bats = 3
-  local b_secs c_secs
-  b_secs=$(awk -F'\t' '$1 == "b.bats" { print $2 }' "$output_file")
-  c_secs=$(awk -F'\t' '$1 == "c.bats" { print $2 }' "$output_file")
-  [ "$b_secs" = "8" ]
-  [ "$c_secs" = "3" ]
-
-  # Exactly 3 data rows + 1 header.
-  local total_lines
-  total_lines=$(wc -l < "$output_file" | tr -d ' ')
-  [ "$total_lines" -eq 4 ]
-
-  rm -rf "$fixture_dir" "$output_file"
+@test "refresh-bats-file-timing.sh takes the middle time of several runs" {
+  _refresh_repo "a.bats	10"
+  _test_files a.bats b.bats
+  _shard_result run1 1 'a.bats\t4\t15' 'b.bats\t4\t5'
+  _shard_result run2 1 'a.bats\t4\t90' 'b.bats\t4\t7'
+  _shard_result run3 1 'a.bats\t4\t20'
+  bash "$REFRESH" --local-dir "$FAKE/run1" --local-dir "$FAKE/run2" --local-dir "$FAKE/run3"
+  # Of two times the longer one counts.
+  [ "$(cat "$TABLE")" = "#file	wall_seconds
+a.bats	20
+b.bats	7" ]
 }
 
 @test "refresh-bats-file-timing.sh skips header rows from input TSVs" {
-  # Two shard TSVs each with a header — the output must have exactly one
-  # header row and no "file" or "tests" data rows.
-  local fixture_dir output_file
-  fixture_dir="$(mktemp -d)"
-  output_file="$(mktemp)"
-
-  mkdir -p "$fixture_dir/shard-1-timing"
-  printf 'file\ttests\twall_seconds\n' > "$fixture_dir/shard-1-timing/shard-1-per-file-timing.tsv"
-  printf 'x.bats\t5\t2\n' >> "$fixture_dir/shard-1-timing/shard-1-per-file-timing.tsv"
-
-  mkdir -p "$fixture_dir/shard-2-timing"
-  printf 'file\ttests\twall_seconds\n' > "$fixture_dir/shard-2-timing/shard-2-per-file-timing.tsv"
-  printf 'y.bats\t3\t7\n' >> "$fixture_dir/shard-2-timing/shard-2-per-file-timing.tsv"
-
-  bash "$REFRESH_SCRIPT" --local-dir "$fixture_dir" --output "$output_file" 2>/dev/null
-
-  # Exactly one header row.
-  local header_count
-  header_count=$(grep -c '^#file' "$output_file")
-  [ "$header_count" -eq 1 ]
-
-  # Two data rows (x.bats and y.bats).
-  local data_count
-  data_count=$(tail -n +2 "$output_file" | wc -l | tr -d ' ')
-  [ "$data_count" -eq 2 ]
-
-  rm -rf "$fixture_dir" "$output_file"
+  # Two results, each with a header: the table must have exactly one header
+  # row and no "file" or "tests" data rows.
+  _refresh_repo
+  _test_files x.bats y.bats
+  _shard_result run 1 'x.bats\t5\t2'
+  _shard_result run 2 'y.bats\t3\t7'
+  bash "$REFRESH" --local-dir "$FAKE/run" --output "$TEST_TMP/out"
+  [ "$(grep -c '^#file' "$TEST_TMP/out")" -eq 1 ]
+  [ "$(tail -n +2 "$TEST_TMP/out" | wc -l | tr -d ' ')" -eq 2 ]
 }

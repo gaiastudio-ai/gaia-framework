@@ -64,6 +64,7 @@ plugins/gaia/tests/e55-s6-security-invariants.bats
 plugins/gaia/tests/e76-s23-clarify-mode.bats
 plugins/gaia/tests/escape-boundary-markers.bats
 plugins/gaia/tests/execution-mode-b.bats
+plugins/gaia/tests/findings-register.bats
 plugins/gaia/tests/flakiness-analyzer.bats
 plugins/gaia/tests/forbidden-sentinel-scan.bats
 plugins/gaia/tests/gaia-paths.bats
@@ -96,6 +97,7 @@ plugins/gaia/tests/path-migration-completion.bats
 plugins/gaia/tests/path-migration-guard.bats
 plugins/gaia/tests/phase-exit-gate.bats
 plugins/gaia/tests/phase-persistence.bats
+plugins/gaia/tests/phase3a-test-review-integration.bats
 plugins/gaia/tests/pii-detector.bats
 plugins/gaia/tests/planning-mode-b.bats
 plugins/gaia/tests/publish-adapters.bats
