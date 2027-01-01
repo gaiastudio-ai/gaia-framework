@@ -554,7 +554,7 @@ _count_packages() {
   mkdir "$SCAN_TMP/count"
   : > "$SCAN_TMP/short"; : > "$SCAN_TMP/no_version"; : > "$SCAN_TMP/taken"
   # A path with a line break would read as two.
-  _lock_sources 'select($path | contains("\n")) | $path | clean' | sort -u > "$SCAN_TMP/not_counted"
+  _lock_sources 'select($path | contains("\n")) | $path | clean' | sort -u - "$SCAN_TMP/breaks" > "$SCAN_TMP/not_counted"
   _lock_sources 'select($path | contains("\n") | not) | $path' | sort -u - "$SCAN_TMP/empty" "$SCAN_TMP/deeper" > "$SCAN_TMP/counted"
   # What the report shows, for each file apart: another file with the same
   # package says nothing.
@@ -606,20 +606,30 @@ _count_packages() {
 # _deeper: lock files below the scanned folders that osv-scanner finds by name.
 # When it shows no package of one, the file is not in the report; the count
 # tells whether it holds any. Files that a .gitignore rule covers are left out,
-# as osv-scanner does. _find_deeper gives them each with a 0 byte behind it.
+# as osv-scanner does. _find_deeper gives them each with a 0 byte behind it, for
+# the scanned folders or for a repository inside them; of such a one git itself
+# lists only the folder.
 # osv-scanner does not follow a link in a scan of a folder. One to a file of the
 # project is counted, so that its packages are looked up; any other goes to the
-# list "links" and is not read.
-_find_deeper() {
+# list "links" and is not read. A path with a line break would read as two; it
+# goes to the list "breaks".
+_find_deeper() (
+  dirs=(.)
+  if [ -n "$1" ]; then cd "$1" || exit 1; else dirs=("${SCAN_DIRS[@]}"); fi
   if git rev-parse --is-inside-work-tree > /dev/null 2>&1; then
-    git ls-files -z -c -o --exclude-standard -- "${SCAN_DIRS[@]}"
+    git --literal-pathspecs ls-files -z -c -o --exclude-standard -- "${dirs[@]}"
   else
-    find "${SCAN_DIRS[@]}" -name .git -prune -o -type f -print0
+    # A name such as -v or ! is no option of find.
+    for i in "${!dirs[@]}"; do
+      case "${dirs[$i]}" in .|/*) ;; *) dirs[i]="./${dirs[$i]}" ;; esac
+    done
+    find "${dirs[@]}" -name .git -prune -o \( -type f -o -type l \) -print0
   fi
-}
+)
 # _real_path <file>: where a link ends, or nothing.
 _real_path() {
   local p="$1" to i=0
+  case "$p" in /*) ;; *) p="./$p" ;; esac
   while [ -L "$p" ]; do
     i=$((i + 1)); [ "$i" -le 20 ] || return 0
     to="$(readlink "$p")" || return 0
@@ -629,14 +639,18 @@ _real_path() {
   printf '%s/%s\n' "${to%/}" "${p##*/}"
 }
 _deeper() {
-  local names="$_nl" name how f
+  local names="$_nl" name how f at="${1:-}"
   while read -r name _ how _; do
     [ "$how" != "read" ] || names="$names$name$_nl"
   done <<< "$_lock_table"
   while IFS= read -r -d '' f; do
+    f="$at${f#./}"
+    if [ -d "$f" ] && [ ! -L "$f" ]; then
+      [ ! -e "$f/.git" ] || _deeper "${f%/}/"
+      continue
+    fi
     case "$names" in *"$_nl${f##*/}$_nl"*) ;; *) continue ;; esac
-    f="${f#./}"
-    case "$f" in *"$_nl"*) continue ;; esac
+    case "$f" in *"$_nl"*) printf '%s' "$f" | tr '\001-\037' '?' >> "$SCAN_TMP/breaks"; echo >> "$SCAN_TMP/breaks"; continue ;; esac
     if [ -L "$f" ]; then
       case "$(_real_path "$f")" in
         "$(pwd -P)"/*) [ -f "$f" ] || { printf '%s\n' "$f" >> "$SCAN_TMP/links"; continue; } ;;
@@ -645,7 +659,7 @@ _deeper() {
     fi
     [ -f "$f" ] || continue
     grep -qxF -- "$f" "$_expected" || printf '%s\n' "$f"
-  done < <(_find_deeper 2>/dev/null)
+  done < <(_find_deeper "$at" 2>/dev/null)
 }
 
 # _split <line of the list "short">: sets n, format and path. Blanks at the ends
@@ -774,7 +788,7 @@ fi
 : > "$SCAN_TMP/completed"
 more_problem=""
 : > "$SCAN_TMP/more.err"
-: > "$SCAN_TMP/deeper"; : > "$SCAN_TMP/links"
+: > "$SCAN_TMP/deeper"; : > "$SCAN_TMP/links"; : > "$SCAN_TMP/breaks"
 [ "$SCANNER_NO_REPORT" = "true" ] && [ "$rc" -ne 128 ] || _deeper > "$SCAN_TMP/deeper"
 _count_packages
 cp "$SCAN_TMP/short" "$SCAN_TMP/first_short"

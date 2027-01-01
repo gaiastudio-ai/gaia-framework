@@ -709,6 +709,50 @@ acme/other 2.0.0'
   lacks "$(_scan lockfiles_incomplete)" "out/package-lock.json: $text" "a file of the list"
 }
 
+@test "lock file packages: what lies further down is found in the same way with git and without" {
+  local way text="a link to a file that is missing or outside the project, not read" list='{"lockfileVersion":3,"packages":{"node_modules/inner":{"version":"1.0.0"}}}'
+  for way in git none; do
+    _again
+    # The names of the folders mean something to git or to find.
+    printf '{"lockfileVersion":3,"packages":{"node_modules/x":{"version":"1.0.0"}}}' | tee "$W/one" | _file "-v/package-lock.json" 'x 1.0.0'
+    _file ":(y)/package-lock.json" 'x 1.0.0' < "$W/one"
+    _file "!/package-lock.json" 'x 1.0.0' < "$W/one"
+    mkdir -p "$REPO/-v/a b" "$REPO/!/gone" "$REPO/:(y)/$(printf 'x\ny')" "$REPO/:(y)/plain"
+    printf '%s' "$list" | tee "$REPO/list" > "$REPO/:(y)/plain/package-lock.json"
+    ln -s ../../list "$REPO/-v/a b/package-lock.json"
+    ln -s nowhere "$REPO/!/gone/package-lock.json"
+    ln -s ../../list "$REPO/:(y)/$(printf 'x\ny')/package-lock.json"
+    echo inner > "$ST/bad"
+    [ "$way" = git ] || rm -rf "${REPO:?}/.git"
+    _adapter
+    same "$ARC" 0 "$way: exit code: $AERR"
+    same "$(_scan lockfiles_scanned_twice)" "-v/a b/package-lock.json (1)|:(y)/plain/package-lock.json (1)" "$way: looked up"
+    same "$(_scan lockfiles_incomplete)" "!/gone/package-lock.json: $text" "$way: named"
+    same "$(_scan lockfiles_not_counted)" ":(y)/x?y/package-lock.json" "$way: a name with a line break"
+  done
+}
+
+@test "lock file packages: a lock file in a repository inside the repository is looked up" {
+  local kind
+  _pnpm_9
+  for kind in new submodule broken; do
+    rm -rf "${REPO:?}/in"; mkdir -p "$REPO/in/a" "$REPO/in/skip"
+    git -C "$REPO/in" init -q
+    printf '{"lockfileVersion":3,"packages":{"node_modules/inner":{"version":"1.0.0"}}}' | tee "$REPO/in/skip/package-lock.json" > "$REPO/in/a/package-lock.json"
+    printf 'skip/\n' > "$REPO/in/.gitignore"
+    if [ "$kind" != new ]; then
+      git -C "$REPO/in" add -A
+      git -C "$REPO/in" -c user.email=a@b -c user.name=a commit -qm x
+      git -C "$REPO" add in 2> /dev/null
+    fi
+    if [ "$kind" = broken ]; then rm -rf "$REPO/in/.git" "$REPO/in/skip"; echo 'gitdir: /nowhere' > "$REPO/in/.git"; fi
+    _adapter
+    same "$ARC" 0 "$kind: exit code: $AERR"
+    has "|$(_scan lockfiles_scanned_twice)|" "|in/a/package-lock.json (1)|" "$kind: looked up"
+    lacks "$(_scan lockfiles_scanned_twice)" "in/skip" "$kind: a file that .gitignore names"
+  done
+}
+
 @test "lock file packages: a linked lock file of the story is looked up, also with findings" {
   local kind version
   mkdir -p "$REPO/real" "$REPO/sub" "$W/else"
