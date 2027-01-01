@@ -1952,21 +1952,21 @@ _compare_costly_counts() {
 }
 
 @test "old items block of another sprint is rewritten and its stories are compared" {
-  _create_sprint "sprint-900" "active" "E900-S1:E900:a/same.sh"
-  _create_sprint "sprint-901" "active" "E901-S1:E901:a/same.sh"
+  _create_sprint "sprint-900" "active" "E900-S1:E900:a/same.sh" # lint-pack:allow leaked-identifiers — made-up example key
+  _create_sprint "sprint-901" "active" "E901-S1:E901:a/same.sh" # lint-pack:allow leaked-identifiers — made-up example key
   mkdir -p "$TEST_DIR/a"; : > "$TEST_DIR/a/same.sh"
   local f="$STATE_DIR/sprint-status-sprint-901.yaml"
   sed 's/^stories:/items:/' "$f" > "$f.new"; mv "$f.new" "$f"
   run bash "$IC_SCRIPT" --candidate sprint-900
   [ "$status" -eq 1 ]
-  [[ "$output" == *"FAIL rule (c): paths overlap E900-S1 and E901-S1: a/same.sh"* ]]
+  [[ "$output" == *"FAIL rule (c): paths overlap E900-S1 and E901-S1: a/same.sh"* ]] # lint-pack:allow leaked-identifiers — made-up example key
   grep -q '^stories:' "$f"
   ! grep -q '^items' "$f" || false
 }
 
 @test "sprint id that the state tool refuses is refused beside a good file too" {
-  _create_sprint "sprint-900" "active" "E900-S1:E900:a/one.sh"
-  _create_sprint "sprint-901" "active" "E901-S1:E901:a/two.sh"
+  _create_sprint "sprint-900" "active" "E900-S1:E900:a/one.sh" # lint-pack:allow leaked-identifiers — made-up example key
+  _create_sprint "sprint-901" "active" "E901-S1:E901:a/two.sh" # lint-pack:allow leaked-identifiers — made-up example key
   local id
   for id in "sprint 901" "_901"; do
     cp "$STATE_DIR/sprint-status-sprint-901.yaml" "$STATE_DIR/sprint-status-$id.yaml"
@@ -1980,8 +1980,8 @@ _compare_costly_counts() {
 }
 
 @test "path limit of the state tool holds for the other sprints too" {
-  _create_sprint "sprint-900" "active" "E900-S1:E900:a/one.sh"
-  _create_sprint "sprint-901-with-a-long-name" "active" "E901-S1:E901:a/two.sh"
+  _create_sprint "sprint-900" "active" "E900-S1:E900:a/one.sh" # lint-pack:allow leaked-identifiers — made-up example key
+  _create_sprint "sprint-901-with-a-long-name" "active" "E901-S1:E901:a/two.sh" # lint-pack:allow leaked-identifiers — made-up example key
   local first="$STATE_DIR/sprint-status-sprint-900.yaml"
   GAIA_PATH_MAX="$((${#first} + 5))" run bash "$IC_SCRIPT" --candidate sprint-900
   [ "$status" -eq 1 ]
@@ -1992,7 +1992,7 @@ _compare_costly_counts() {
 
 @test "single state file is never taken for the file of another sprint" {
   # A limit above 1 and only the single file: the answer names no sprint.
-  _create_sprint "sprint-900" "active" "E900-S1:E900:a/one.sh"
+  _create_sprint "sprint-900" "active" "E900-S1:E900:a/one.sh" # lint-pack:allow leaked-identifiers — made-up example key
   mv "$STATE_DIR/sprint-status-sprint-900.yaml" "$STATE_DIR/sprint-status.yaml"
   run bash "$IC_SCRIPT" --candidate sprint-900 --active sprint-901
   [ "$status" -eq 1 ]
@@ -2042,15 +2042,15 @@ _answer() {
   done
 }
 
-# _plan <touch of E900-S1> <touch of E901-S1>: each like  a/x.sh", "a/y.sh
+# _plan <touch of E900-S1> <touch of E901-S1>: each like  a/x.sh", "a/y.sh # lint-pack:allow leaked-identifiers — made-up example key
 _plan() {
   rm -rf "$IMPL_DIR" "$STATE_DIR"/sprint-status-*.yaml
   mkdir -p "$IMPL_DIR"
-  _create_sprint "sprint-900" "active" "E900-S1:E900:$1"
-  _create_sprint "sprint-901" "active" "E901-S1:E901:$2"
+  _create_sprint "sprint-900" "active" "E900-S1:E900:$1" # lint-pack:allow leaked-identifiers — made-up example key
+  _create_sprint "sprint-901" "active" "E901-S1:E901:$2" # lint-pack:allow leaked-identifiers — made-up example key
 }
 _PASS_CD='PASS rules (c),(d): sprint-900 vs sprint-901'
-_hit() { printf 'FAIL rule (c): paths overlap E900-S1 and E901-S1: %s (sprint-900 -> sprint-901)' "$1"; }
+_hit() { printf 'FAIL rule (c): paths overlap E900-S1 and E901-S1: %s (sprint-900 -> sprint-901)' "$1"; } # lint-pack:allow leaked-identifiers — made-up example key
 
 _only_new_files() {
   _plan 'n/same.sh' 'n/same.sh'
@@ -2107,8 +2107,8 @@ _empty_lists() {
   _answer 0 "$_PASS_CD"
   # Empty list of one story, a shared new file in the next one.
   _plan '' 'n/same.sh'
-  _create_sprint "sprint-900" "active" "E900-S1:E900:" "E900-S2:E900:n/same.sh"
-  _answer 1 'paths overlap E900-S2 and E901-S1: n/same.sh'
+  _create_sprint "sprint-900" "active" "E900-S1:E900:" "E900-S2:E900:n/same.sh" # lint-pack:allow leaked-identifiers — made-up example key
+  _answer 1 'paths overlap E900-S2 and E901-S1: n/same.sh' # lint-pack:allow leaked-identifiers — made-up example key
   # A sprint without stories.
   _create_sprint "sprint-900" "active"
   _answer 0 "$_PASS_CD"
@@ -2167,6 +2167,7 @@ SH
 }
 
 @test "two files of one awk pass are told apart by name" {
+  [ -s "$IC_SCRIPT" ]
   # NR == FNR also holds for the second file when the first one is empty.
   ! sed 's/^[[:space:]]*#.*//' "$IC_SCRIPT" | grep -nE 'F?NR[[:space:]]*[!=]=[[:space:]]*F?NR' || false
 }

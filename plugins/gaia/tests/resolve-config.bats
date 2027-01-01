@@ -660,7 +660,7 @@ YAML
 }
 
 @test "config file that cannot be read keeps its message and exit code" {
-  [ "$(id -u)" -ne 0 ] || skip "root can read every file"
+  [ "$(id -u)" -ne 0 ] || skip "root can read every file" # lint-pack:allow skip-in-red-test — root reads every file, so the case cannot be made
   mk_skill_dir "$TEST_TMP/skill"
   printf 'sprint:\n  max_concurrent_active: 3\n' > "$TEST_TMP/skill/config/global.yaml"
   chmod 000 "$TEST_TMP/skill/config/global.yaml"
