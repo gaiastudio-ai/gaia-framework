@@ -132,7 +132,8 @@ ${CLAUDE_PLUGIN_ROOT}/scripts/review-common/security/scanner-evidence-status.sh 
 and write it into the report as `Scanner evidence: <state>`, with the detail
 when there is one. The detail ends with the commit that was scanned; compare it
 with the commit under review. The states are `scanned`, `scanned without call analysis`,
-`skipped: <reason>`, `turned off`, `failed scan` and `no evidence`.
+`skipped: <reason>`, `turned off`, `failed scan` and `no evidence`. The first two
+can end with `, <N> packages not looked up`; see below.
 
 - **`no evidence` or `failed scan` is never clean.** Do not write that the
   dependencies or the code were scanned, and do not describe the scan as
@@ -167,17 +168,52 @@ with the commit under review. The states are `scanned`, `scanned without call an
     (`requirements.txt`, `pom.xml`). Do not write that all of them were checked.
   - `packages from a folder, an address or a code repository, or without a version, not checked for certain: <file>: <names>`:
     these do not come from a package registry, or the file gives no version for
-    them (`no version in the file` stands behind the name). One with a version
-    is looked up by its name and version, which may belong to another package;
-    one without is not looked up at all. Do not write that they were checked.
+    them (`no version in the file` stands behind the name). osv-scanner
+    looks some of them up by name and version, for example in a `pubspec.lock`,
+    and that may be another package. Others it does not look up at all: one
+    without a version, an R package from GitHub, a `config_requires` of conan. Do
+    not write that they were checked.
   - `packages missing in the report: <file>: ...`: this file was not scanned
-    completely. For a lock file of the story the run is incomplete.
+    completely. For a lock file of the story the run is incomplete. A file
+    further down can also be `a link to a file that is missing or outside the
+    project, not read`.
   - `packages of the lock files not counted (evidence of an older version)`: run
     the security review again when the commit holds lock files.
 - When the detail says `N findings filtered by <file>`, a filter file of the
   project (`osv-scanner.toml`) took findings out. They are not in the evidence.
   Say so in the report, and check the file and its reasons when the story
   changed it.
+- When the detail says `filter file in use: <file>`, osv-scanner 2.x read a
+  filter file of the project. With `PackageOverrides` it can leave out whole
+  packages or their findings. Read the file and say in the report what it leaves
+  out. Packages of a lock file that it took out are named:
+  `packages taken out by a filter file, not looked up: <names>`. The run stops
+  only when no other package of that lock file is in the report.
+- osv-scanner 1.7.4 and 2.x both work; another major version stops the run and
+  is named. With both, packages are looked up at osv.dev only. Packages
+  that a `pom.xml` brings in through its dependencies are not looked up: 2.x
+  could do it, but would send the names to deps.dev, so the review turns it off.
+  Versions 1.8 and 1.9 do it and ask deps.dev; the review does not change that.
+  2.x does not report findings in the Go version that a `go.mod` names.
+- osv-scanner 2.x does not look up a package without a fixed version, such as a
+  plain `flask` in a `requirements.txt`. The run goes on, but the scan is **not
+  complete** for these packages: the state ends with `, <N> packages not looked
+  up`, and the detail begins with `<N> packages not looked up: <names>` (the
+  first 10; all of them are in `packages_not_looked_up` of the manifest). Write
+  both into the report, never write that all dependencies were scanned, and
+  advise to give each one a version (in a `requirements.txt` with `==`).
+- 2.x passes over other things too and only writes a message. Then the run stops
+  and names it: `packages not looked up: <package> in <file>` for a package with
+  a commit of less than 40 characters or without a name, and `left something out or could not read it: <message>` for
+  the rest, such as a file that a `requirements.txt` includes and that does not
+  exist. A message that is not known here stops the run too. Before 2.5.0 osv-scanner
+  gives only the number of these packages, no name and no reason, so the run
+  stops for a package without a fixed version as well. 1.7.4 looks up a
+  package without a version as if it had one, so there such a run does not stop.
+- When the detail says `packages of the project itself, not looked up: <names>`,
+  these are folders that a `go.mod` puts in place of a module, or linked npm
+  packages. Say so in the report, and check whether one of them is a changed
+  copy of a public package: nobody looked that one up.
 
 ### Step 2 — OWASP Top 10 Scan
 

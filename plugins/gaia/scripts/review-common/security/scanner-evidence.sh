@@ -30,7 +30,13 @@
 #             lockfiles_not_supported are those that another file stands in
 #             for. "off" means that
 #             the first try failed and the report comes from a second one
-#             without call analysis.
+#             without call analysis. With osv-scanner 2.x there is also
+#             filter_files: the filter files of the project that were read;
+#             packages_not_looked_up: packages that it passed over. One without
+#             a fixed version is only named, any other makes the run
+#             incomplete; packages_taken_out: packages of a lock file that a
+#             filter file took out; packages_of_the_project: its own packages, for which
+#             there is nothing to look up. Each only when there are any.
 #             error also stands beside adapters when the run stopped before
 #             any scanner was started: no diff base, or a listed file that
 #             does not exist.
@@ -645,6 +651,13 @@ for _adapter_name in "${_scanner_set[@]}"; do
       fi
       ;;
   esac
+
+  # The run goes on, but it must not look like a full scan.
+  if [ "$_state" = "available" ]; then
+    _passed_over="$(jq -c --arg n "$_adapter_name" '{name: $n, state: "available", scan: .scan?}' "$_record" \
+      | scanner_scan_notes | grep '^[0-9]* packages\{0,1\} not looked up: ' || true)"
+    [ -z "$_passed_over" ] || printf '%s: adapter %s: %s\n' "$SCRIPT_NAME" "$_adapter_name" "$_passed_over" >&2
+  fi
 
   # Append to adapters array.
   adapters_json="$(printf '%s' "$adapters_json" | scanner_jq -c \
