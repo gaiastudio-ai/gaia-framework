@@ -114,11 +114,9 @@ _litter_check_after() {
   git -C "$repo_root" status --porcelain --untracked-files=all -- plugins/gaia/ \
     | LC_ALL=C sort > "$after" 2>/dev/null || return 0
   # Filter out transient CI artefacts that are not real litter:
-  #   .last-validate-err.<PID> — validate-rubric.sh on SIGTERM
   #   zz-probe-dir/           — no-stray-gaia-dir.bats probe fixture
   local litter
   litter="$(comm -13 "$_LITTER_SNAPSHOT" "$after" \
-    | grep -v '\.last-validate-err\.' \
     | grep -v 'zz-probe-dir/' \
     || true)"
   if [ -n "$litter" ]; then

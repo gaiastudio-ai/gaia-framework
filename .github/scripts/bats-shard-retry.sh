@@ -9,6 +9,10 @@
 # failed files once. A file that fails again still fails the shard. Every retry
 # is logged by test name to the summary file (default: $GITHUB_STEP_SUMMARY).
 #
+# A file that fails in the first run and passes in the second keeps the shard
+# green, and each such file is shown as a warning of the run (::warning::) with
+# its first failed test and the error: the fault is still there.
+#
 # Failed files are identified from the JUnit XML in --junit-dir (or the -o dir
 # from the bats args). When no JUnit output is available, nothing is retried.
 #
@@ -153,6 +157,40 @@ if [ ${#FAILED_FILES[@]} -eq 0 ]; then
   exit "$first_exit"
 fi
 
+# _warn_repeated — one warning for each failed file of the first report: the
+# file, the first failed test and the beginning of its error.
+_warn_repeated() {
+  local text
+  text="$(python3 -I -c '
+import sys, xml.etree.ElementTree as ET
+def escape(text, more=""):
+    for sign in "%\r\n" + more:
+        text = text.replace(sign, "%%%02X" % ord(sign))
+    return text
+def own(text):
+    return [line.rstrip() for line in (text or "").splitlines() if line.strip()]
+report, wanted = sys.argv[1], sys.argv[2:]
+suites = {}
+for suite in ET.parse(report).iter("testsuite"):
+    suites.setdefault(suite.get("name", ""), suite)
+for name in wanted:
+    test, lines = "", []
+    for case in suites[name].iter("testcase"):
+        bad = [part for part in case if part.tag in ("failure", "error")]
+        if bad:
+            test, lines = case.get("name", ""), own(bad[0].text) or own(bad[0].get("message"))
+            break
+    head = "%s failed in the first run and passed in the second." % name
+    head += " First failed test: %s" % test if test else " The report names no failed test."
+    body = "\n".join([head] + [line[:300] for line in lines[:12]])
+    print("::warning title=%s::%s" % (escape("Repeated test file " + name, ":,"), escape(body)))
+' "$1" "${@:2}" 2>/dev/null)" || text=""
+  if [ -z "$text" ]; then
+    text="$(printf '::warning title=Repeated test file::%s failed in the first run and passed in the second; the first report could not be read\n' "${@:2}")"
+  fi
+  printf '%s\n' "$text"
+}
+
 # Log the retry
 _log_summary ""
 _log_summary "### Shard retry"
@@ -185,6 +223,9 @@ set -e
 if [ "$retry_exit" -eq 0 ]; then
   _log_summary ""
   _log_summary "All retried files passed on second attempt."
+  FAILED_NAMES=()
+  for f in "${FAILED_FILES[@]}"; do FAILED_NAMES+=("$(basename "$f")"); done
+  _warn_repeated "$JUNIT/report.xml" "${FAILED_NAMES[@]}"
 else
   _log_summary ""
   _log_summary "Retry failed — shard reports failure."

@@ -264,15 +264,17 @@ _classify_tree() {
 
 @test "an unclassified bats file added below the top level fails classification" {
   # The regression this sentinel exists to catch: a suite lands on disk at a
-  # nested path, no CI job names it, and nothing goes red. Plant one, prove the
-  # classification flags it by exact path, then remove it.
-  local probe="$REPO_ROOT/tests/skills/gaia-meeting/zz-unclassified-probe.bats"
+  # nested path, no CI job names it, and nothing goes red. Plant one in a copy
+  # of the folder and prove that the classification flags it by exact path.
+  local tree="$BATS_TEST_TMPDIR/tree"
+  mkdir -p "$tree/tests"
+  cp -R "$REPO_ROOT/tests/skills" "$tree/tests/skills"
+  local probe="$tree/tests/skills/gaia-meeting/zz-unclassified-probe.bats"
   printf '#!/usr/bin/env bats\n' > "$probe"
   printf '@test "probe" {\n  true\n}\n' >> "$probe"
 
   local unclassified
-  unclassified="$(_classify_tree "$REPO_ROOT")"
-  rm -f "$probe"
+  unclassified="$(_classify_tree "$tree")"
 
   # The planted file must be named, and nothing else may be unclassified.
   [ "$unclassified" = "tests/skills/gaia-meeting/zz-unclassified-probe.bats" ]

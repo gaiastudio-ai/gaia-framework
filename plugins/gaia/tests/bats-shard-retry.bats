@@ -445,7 +445,8 @@ _shard_repo() {
   # Args: "file<TAB>time" lines of both tables, all files in shard 1.
   FAKE="$TEST_TMP/repo"
   mkdir -p "$FAKE/.github/scripts" "$FAKE/plugins/gaia/tests"
-  cp "$REPO_ROOT"/.github/scripts/*.sh "$FAKE/.github/scripts/"
+  cp "$REPO_ROOT"/.github/scripts/*.sh "$REPO_ROOT/.github/scripts/checkout-watch.py" "$FAKE/.github/scripts/"
+  cp "$REPO_ROOT/.github/checkout-watch-allow.tsv" "$FAKE/.github/"
   local row
   printf '#file\twall_seconds\n' > "$FAKE/.github/bats-file-timing.tsv"
   printf '# shard\tfile\twall_seconds\n' > "$FAKE/.github/bats-shard-assignments.tsv"
