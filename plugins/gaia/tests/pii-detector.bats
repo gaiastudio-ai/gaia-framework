@@ -262,7 +262,7 @@ scan() { run bash -c '"$@" 2>/dev/null' _ "$SCRIPT" "$@"; echo "exit=$status $ou
 }
 
 @test "awk: everything is found with busybox awk too" {
-  command -v busybox >/dev/null || skip "busybox is not installed; mawk and the system awk are tested above"
+  command -v busybox >/dev/null || skip "busybox is not installed; mawk and the system awk are tested above"  # lint-pack:allow skip-in-red-test — optional third awk; runs in the Linux CI
   install_awk 'exec busybox awk "$@"'
   mkfile src/a.ts 'h 192.168.1.42' '2001:0db8:85a3:0000:0000:8a2e:0370:7334' '4111111111111111' 'aa:bb:cc:dd:ee:ff' \
     'DE89370400440532013000'
@@ -417,7 +417,7 @@ if grep -q STOPHERE \"\$t\"; then echo oops; else '$real' \"\$@\" < \"\$t\"; fi;
 }
 
 @test "paths: an unreadable file and an unreadable folder are named" {
-  [ "$(id -u)" -ne 0 ] || skip "root can read every file"
+  [ "$(id -u)" -ne 0 ] || skip "root can read every file"  # lint-pack:allow skip-in-red-test — file modes do not stop root
   mkfile src/a.ts 'a alice@example.com'
   mkfile src/shut.ts 'b bob@example.com'
   mkfile src/closed/c.ts 'c carol@example.com'

@@ -230,7 +230,7 @@ setup_write() {
 }
 
 @test "fail closed: a test file that cannot be read gives an errored check" {
-  [ "$(id -u)" -ne 0 ] || skip "root can read every file"
+  [ "$(id -u)" -ne 0 ] || skip "root can read every file"  # lint-pack:allow skip-in-red-test — file modes do not stop root
   setup_write
   chmod 000 s.test.ts
   scan s.test.ts

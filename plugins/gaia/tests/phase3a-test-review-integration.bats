@@ -151,7 +151,7 @@ with_scanner() {
 
 drive() {
   printf 'it("works", () => {});\n' > a.test.ts
-  run bash -c '"$@" 2>/dev/null' _ "$DRIVER" --story-key E1-S1 --stack ts-dev a.test.ts
+  run bash -c '"$@" 2>/dev/null' _ "$DRIVER" --story-key E1-S1 --stack ts-dev a.test.ts  # lint-pack:allow leaked-identifiers — made-up example key
   echo "exit=$status $output"
   printf '%s\n' "$output" > doc.json
 }
@@ -204,7 +204,7 @@ expect_blocked_by() {
 }
 
 @test "driver: a check that breaks the schema becomes an errored check" {
-  python3 -c 'import jsonschema' 2>/dev/null || command -v ajv >/dev/null || skip "no JSON schema validator is installed"
+  python3 -c 'import jsonschema' 2>/dev/null || command -v ajv >/dev/null || skip "no JSON schema validator is installed"  # lint-pack:allow skip-in-red-test — needs a validator; runs in the Linux CI
   with_scanner fixture-analyzer "echo '{\"name\":\"fixture-analyzer\",\"status\":\"passed\",\"findings\":[{\"line\":\"x\"}]}'"
   drive
   expect_blocked_by fixture-analyzer
@@ -235,7 +235,7 @@ expect_blocked_by() {
   CLAUDE_PLUGIN_ROOT="$(cd "$BATS_TEST_DIRNAME/.." && pwd)" run bash run.sh
   echo "$output"
   [ "$status" -eq 0 ]
-  local doc=".gaia/state/review/test-review/E1-S1/analysis-results.json"
+  local doc=".gaia/state/review/test-review/E1-S1/analysis-results.json"  # lint-pack:allow leaked-identifiers — made-up example key
   [ "$(jq -r '[.checks[] | select(.status == "errored")] | length' "$doc")" -eq 0 ]
   [ "$(jq -r '.checks | length' "$doc")" -eq 4 ]
 }

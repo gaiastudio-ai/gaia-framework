@@ -131,7 +131,7 @@ valid_document() {
 @test "page: an errored privacy check blocks the review with and without a story" {
   mkfile src/a.ts 'const e = "a@example.com";'
   local key
-  for key in E1-S1 ''; do
+  for key in E1-S1 ''; do  # lint-pack:allow leaked-identifiers — made-up example key
     review "$key" '"src/a.ts" "src/gone.ts"'
     [ "$VERDICT" = BLOCKED ]
     valid_document "$DOC"
@@ -143,7 +143,7 @@ valid_document() {
 @test "page: a clean target is approved with and without a story" {
   mkfile src/a.ts 'const x = 1;'
   local key
-  for key in E1-S1 ''; do
+  for key in E1-S1 ''; do  # lint-pack:allow leaked-identifiers — made-up example key
     review "$key" '"src/a.ts"'
     [ "$VERDICT" = APPROVE ]
     valid_document "$DOC"
@@ -155,7 +155,7 @@ valid_document() {
   mkfile src/a.ts 'const x = 1;'
   mkfile .gaia/config/project-config.yaml 'compliance:' '  regimes:' '    - gdpr'
   local key
-  for key in E1-S1 ''; do
+  for key in E1-S1 ''; do  # lint-pack:allow leaked-identifiers — made-up example key
     review "$key" '"src/a.ts"'
     [ "$VERDICT" = APPROVE ]
     [ "$(jq -r '.checks[0].findings[0].rule' "$DOC")" = regime-not-used ]
