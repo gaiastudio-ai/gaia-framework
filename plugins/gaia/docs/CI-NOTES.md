@@ -141,11 +141,11 @@ merge the shard table by hand.
 The number of shards stands in the workflow (`matrix.shard`) and in
 `rebalance-shards.sh` (`N_SHARDS`).  Change both; a test compares them.
 
-**Measured 2026-12-31** (five runs with six shards): all files together take
-7320 s one after the other, and a shard job took 489 to 872 s.  With seven
-shards each one holds about 1046 s of test files.  Two files run at a time, so a
-job is expected to take about 570 s, and about 740 s on a runner that is 30 %
-slower.
+**Measured 2027-01-01** (four runs with six shards, one with seven): all files
+together take about 7470 s one after the other.  A shard job took 527 to 852 s
+with six shards and 527 to 701 s with seven.  With seven shards each one holds
+about 1067 s of test files.  Two files run at a time, so a job is expected to
+take about 580 s, and about 755 s on a runner that is 30 % slower.
 
 ### macOS bash 3.2 coverage
 

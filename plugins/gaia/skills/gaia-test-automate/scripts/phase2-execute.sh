@@ -31,7 +31,8 @@
 #   plan_id_mismatch      — ledger plan_id differs from on-disk plan_id
 #   plan_tamper_detected  — frontmatter internal divergence or parse failure
 #   plan_unreadable       — analyzed_sources[] or proposed_tests[] cannot be
-#                           read completely, or the frontmatter is not plain YAML
+#                           read completely, the frontmatter is not plain YAML,
+#                           or its lines end in a way that readers take differently
 #   plan_drift            — SHA-256 mismatch on analyzed_sources[] entry
 #   target_path_out_of_scope — proposed test file outside allowlist
 #
@@ -114,6 +115,8 @@ ALLOWLIST_SCRIPT="$PLUGIN_ROOT/scripts/test-env-allowlist.sh"
 # ---------- Portable SHA-256 ----------
 
 sha256_of() {
+  # A name that begins with a dash would be an option, and "-" the input.
+  case "$1" in -*) set -- "./$1" ;; esac
   if command -v shasum &>/dev/null; then
     shasum -a 256 "$1" | awk '{print $1}'
   else
@@ -198,6 +201,71 @@ fm_nested_value() {
 
 # ---------- The two lists of the plan (yq and jq) ----------
 
+# _p2_line_problem — print the first place in the plan text on the input where the
+# readers of the plan would not agree on its lines or characters, or nothing. awk,
+# the shell and jq end a line only at a line feed. YAML readers also do it at a
+# carriage return alone, some at U+0085, U+2028 and U+2029, and yq drops comments
+# at the start up to the line feed, so text behind another line end could vanish.
+# yq also takes characters that YAML does not allow, and a list or an entry behind
+# one gets another name that nobody reads. So only the characters that YAML allows
+# pass, in valid UTF-8, without the three line breaks and the byte order mark.
+# Checked are all lines up to the end of the frontmatter, which begins on line 1.
+# A Windows line end is fine. od gives the bytes as numbers, so the result does
+# not depend on the awk version or the locale. The input is read to its end.
+_p2_line_problem() {
+  LC_ALL=C od -An -v -tu1 | awk '
+    function bad(what) { if (problem == "") problem = what }
+    function check(code) {
+      if (code == 133 || code == 8232 || code == 8233)
+        bad("holds the line break U+" (code == 133 ? "0085" : code == 8232 ? "2028" : "2029"))
+      else if (code == 65279) { bad("holds a byte order mark"); if (line == 1) fence = 0 }
+      else if (code < 32 || (code > 126 && code < 160)) bad("holds a control character")
+      else if (code == 65534 || code == 65535) bad("holds a character that YAML does not allow")
+    }
+    function end_line() {
+      if (more) bad("is not valid UTF-8")
+      if (size < 3) fence = 0
+      if (line == 1 && !fence && (problem == "" || problem ~ /byte order/))
+        problem = "is not ---, so its frontmatter does not begin there"
+      if (problem != "") { print "line " line " of the plan " problem; done = 1 }
+      if (line > 1 && fence) done = 1
+      line++; size = 0; fence = 1; more = 0; back = 0
+    }
+    function byte(c) {
+      if (back && c != 10) {
+        bad("holds a carriage return that is not part of a line end"); back = 0
+      }
+      if (more) {
+        if (c >= low && c <= high) {
+          code = code * 64 + c - 128; more--; low = 128; high = 191
+          if (!more) check(code)
+          return
+        }
+        bad("is not valid UTF-8"); more = 0
+      }
+      if (c == 10) { end_line(); return }
+      if (c == 13) { back = 1; return }
+      size++
+      if (size < 4 ? c != 45 : c != 32 && c != 9) fence = 0
+      low = 128; high = 191
+      if (c < 128) { if (c != 9) check(c) }
+      else if (c >= 194 && c <= 223) { more = 1; code = c - 192 }
+      else if (c >= 224 && c <= 239) {
+        more = 2; code = c - 224
+        if (c == 224) low = 160
+        if (c == 237) high = 159
+      } else if (c >= 240 && c <= 244) {
+        more = 3; code = c - 240
+        if (c == 240) low = 144
+        if (c == 244) high = 143
+      } else bad("is not valid UTF-8")
+    }
+    BEGIN { line = 1; fence = 1 }
+    !done { for (i = 1; i <= NF && !done; i++) byte($i + 0) }
+    END { if (!done && (size || more || back)) end_line() }
+  '
+}
+
 # _p2_yaml_problem TEXT — print the first reason why the frontmatter TEXT is not
 # plain YAML, or nothing. Plain means: one document that is a map, and in all of
 # it no alias, no merge key, no written tag and no key that is empty, a list or
@@ -206,28 +274,40 @@ fm_nested_value() {
 # key replace a list, reads "!!null [...]" as nothing and keeps one of two equal
 # keys, without a message. So this is checked before any value is read. Only the
 # known styles pass: yq shows a node with a written tag with another style. The
-# query prints no values, so nested aliases are not expanded.
+# query prints no values, so nested aliases are not expanded. A tab in a key name or
+# right beside it is refused too: nobody sees it, and it can hide a list. yq says
+# where each key begins; the text of the plan shows what stands beside it. A tab in
+# a value and after the colon is fine.
 _p2_yaml_problem() {
   local fm="$1" raw problem
   local query='{"nodes": [... | {"path": path, "tag": tag, "style": style}],
     "maps": [.. | select(tag == "!!map" and (style == "" or style == "flow"))
-      | {"path": path, "keys": keys}]}'
+      | {"path": path, "keys": keys}],
+    "names": [... | select(is_key) | {"line": line, "column": column, "name": .}]}'
   if ! raw="$(printf '%s\n' "$fm" | yq -o=json -I=0 "$query" - 2>/dev/null)"; then
     problem="$(printf '%s\n' "$fm" | yq -o=json -I=0 "$query" - 2>&1 >/dev/null \
       | tr -d '\000-\010\013-\037' | tail -n 1)" || true
     printf '%s\n' "the frontmatter with analyzed_sources and proposed_tests cannot be read as YAML: ${problem:0:300}"
     return 0
   fi
-  printf '%s\n' "$raw" | jq -r -s '
+  { printf '%s\n' "$raw"; printf '%s\n' "$fm" | jq -R -s .; } | jq -r -s '
     def place:
       reduce .[] as $p (""; if ($p | type) == "number" then . + "[\($p)]"
                             elif . == "" then "\($p)" else . + ".\($p)" end)
       | explode | map(if . < 32 or (. > 126 and . < 160) then 63 else . end) | implode
       | if . == "" then "the frontmatter" else .[0:200] end;
-    if length != 1 then "the frontmatter holds more than one YAML document"
+    # The key begins at .column of the text line on the input.
+    def tab_beside($key):
+      (.[0:$key.column - 1] | test("\\t[ \\t]*$"))
+      or (.[$key.column - 1:]
+        | if test("^[\"\u0027]")
+          then sub("^(\"([^\"\\\\]|\\\\.)*\"|\u0027([^\u0027]|\u0027\u0027)*\u0027)"; "")
+            | test("^ *\\t")
+          else sub("(:([ \\t,\\]\\x7D]| *$)| #).*$"; "") | contains("\t") end);
+    (.[-1] | split("\n") | map(sub("\r$"; ""))) as $lines
+    | .[:-1]
+    | if length != 1 then "the frontmatter holds more than one YAML document"
     else .[0] | first(
-      (.nodes[0] | select(.tag != "!!map" and .tag != "" and .style != "tagged")
-        | "the frontmatter is not a map with analyzed_sources and proposed_tests"),
       (.nodes[] | (.path | place) as $at
         | if .tag == "" then "\($at) uses a YAML alias"
           elif .tag == "!!merge" then "\($at) is a YAML merge key"
@@ -235,13 +315,17 @@ _p2_yaml_problem() {
             and (.tag | IN("!!map", "!!seq", "!!str", "!!int", "!!float", "!!bool", "!!null",
                            "!!timestamp"))
           then empty
-          else "\($at) has a YAML tag (\(.tag))" end),
+          else "\($at) has a YAML tag (\([.tag] | place))" end),
       (.maps[] | .path as $path | .keys
         | (.[] | select(. == null or type == "object" or type == "array")
             | "\($path | place) holds a key that is empty, a list or a map"),
           (map(tostring) | (.[] | select(. == "<<") | "\($path + [.] | place) is a YAML merge key"),
             (group_by(.)[] | select(length > 1) | $path + [.[0]]
               | select(.[0] | IN("analyzed_sources", "proposed_tests")) | "\(place) is there twice"))),
+      (.names[] | . as $key
+        | select((.name | tostring | contains("\t")) or ($lines[.line - 1] | tab_beside($key)))
+        | "line \(.line) of the plan holds a tab in or beside the key "
+          + ([.name | tostring] | place)),
       empty)
     end' || printf '%s\n' "analyzed_sources and proposed_tests cannot be read"
 }
@@ -257,6 +341,11 @@ _p2_read_lists() {
     command -v "$tool" >/dev/null 2>&1 \
       || die "plan_unreadable — $tool is not installed; it is needed to read analyzed_sources and proposed_tests"
   done
+  # yq treats comments, "---" and the like at the start of its input in its own
+  # way. A plain key comes first, so all of the frontmatter reaches the parser.
+  # The value is in quotes, so an indented line cannot continue it.
+  fm="_p2_start: \"\"
+$fm"
   problem="$(_p2_yaml_problem "$fm")"
   [ -z "$problem" ] || die "plan_unreadable — $problem"
 
@@ -277,7 +366,7 @@ _p2_read_lists() {
               then error("\($key)[\($i)] has no \($f)")
               elif ($e[$f] | type) != "string"
               then error("\($key)[\($i)].\($f) is not a text; put it in quotes")
-              elif any($e[$f] | explode[]; . < 32 or . == 127)
+              elif any($e[$f] | explode[]; . < 32 or (. > 126 and . < 160))
               then error("\($key)[\($i)].\($f) holds a control character")
               elif any($e[] | .. | objects; has($f))
               then error("\($key)[\($i)] holds another \($f) deeper in the entry")
@@ -307,12 +396,19 @@ fi
 [ "$(tr -d '\000' < "$PLAN_PATH" | wc -c)" -eq "$(wc -c < "$PLAN_PATH")" ] \
   || die "plan_unreadable — the plan file holds a NUL byte"
 
-# 0.2 — Parse plan frontmatter. The file is read once: the lists come from the
-# same text as the approval.
-FRONTMATTER="$(extract_frontmatter "$PLAN_PATH" 2>/dev/null || true)"
+# 0.2 — Parse plan frontmatter. The file is read once: the check of the lines, the
+# approval and the lists use the same text.
+PLAN_TEXT="$(cat "$PLAN_PATH")" || die "plan_unreadable — cannot read $PLAN_PATH"
+FRONTMATTER="$(extract_frontmatter - <<< "$PLAN_TEXT" 2>/dev/null || true)"
 if [ -z "$FRONTMATTER" ]; then
   die "plan_tamper_detected — cannot parse frontmatter from $PLAN_PATH"
 fi
+
+# Before any value is taken from it: every reader must see the same lines.
+# A pipe, because bash 3.2 can lose characters in a here-string.
+LINE_PROBLEM="$(printf '%s\n' "$PLAN_TEXT" | _p2_line_problem)" \
+  || die "plan_unreadable — the lines of the plan cannot be checked"
+[ -z "$LINE_PROBLEM" ] || die "plan_unreadable — $LINE_PROBLEM"
 
 # Extract required fields
 PLAN_ID="$(fm_value "$FRONTMATTER" "plan_id")"

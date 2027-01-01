@@ -152,7 +152,9 @@ fi
 # package is kept.
 _raw_findings="${GAIA_DEP_AUDIT_FINDINGS:-[]}"
 if [ "$_raw_findings" != "[]" ] && [ -n "$_osv_pairs" ]; then
-  _deduped="$(printf '%s' "$_raw_findings" | jq -c --arg pairs "$_osv_pairs" '
+  # The pairs can be longer than one argument may be.
+  _deduped="$(printf '%s' "$_raw_findings" \
+    | jq -c --rawfile pairs <(printf '%s' "$_osv_pairs") '
     ($pairs | split("\n") | map(select(. != ""))) as $osv
     | [ .[] | select(((.package // "") + ":" + .id) as $key | $osv | index($key) | not) ]
   ' 2>/dev/null)" || _deduped="$_raw_findings"

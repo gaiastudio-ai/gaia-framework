@@ -314,11 +314,12 @@ jobs:
   # temp dirs, fixtures, and state files are inherently isolated.  No shared
   # /tmp/gaia-* paths between shards.
   #
-  # Timing (measured 2026-12-31, five runs with 6 shards): the files take 7320 s
-  # one after the other, and a shard job took 489 to 872 s with its setup of
-  # about 26 s. Spread over 7 shards each one holds about 1046 s, two files at a
-  # time, so a job is expected to take about 570 s, and about 740 s on a runner
-  # that is 30 % slower. The 15-minute limit covers setup, tests and one repeat.
+  # Timing (measured 2027-01-01, four runs with 6 shards and one with 7): the
+  # files take about 7470 s one after the other. A shard job took 527 to 852 s
+  # with 6 shards and 527 to 701 s with 7, its setup of about 26 s included.
+  # With 7 shards each one holds about 1067 s, two files at a time, so a job is
+  # expected to take about 580 s, and about 755 s on a runner that is 30 %
+  # slower. The 15-minute limit covers setup, tests and one repeat.
   #
   # To bring the times up to date, take three complete runs and commit both
   # tables:
