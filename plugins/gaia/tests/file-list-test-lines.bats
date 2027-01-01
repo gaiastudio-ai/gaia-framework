@@ -114,12 +114,16 @@ _says_where() {
   [ "$count" -eq 1 ] \
     || { printf '"it stands in line" appears %s times on one line, expected 1:\n%s\n' "$count" "$found_line" >&2; return 1; }
   # The line text must be on the same output line.
-  printf '%s\n' "$found_line" | grep -qF "$text" \
-    || { printf 'missing line text "%s" on the line:\n%s\n' "$text" "$found_line" >&2; return 1; }
+  case "$found_line" in
+    *"$text"*) ;;
+    *) printf 'missing line text "%s" on the line:\n%s\n' "$text" "$found_line" >&2; return 1 ;;
+  esac
   # Form in full on the same line.
   local form_full='write one test per line, its path in backquotes and a note behind it: - `tests/add.bats` (run, not changed)'
-  printf '%s\n' "$found_line" | grep -qF "$form_full" \
-    || { printf 'missing form text on the line:\n%s\n' "$found_line" >&2; return 1; }
+  case "$found_line" in
+    *"$form_full"*) ;;
+    *) printf 'missing form text on the line:\n%s\n' "$found_line" >&2; return 1 ;;
+  esac
   # Way out on the same line, depends on the kind.
   case "$kind" in
     elsewhere)
@@ -131,13 +135,17 @@ _says_where() {
     gone)
       # Gone from disk: the way out is to restore or commit the deletion.
       local way_out='restore the file in the checkout, or commit its deletion'
-      printf '%s\n' "$found_line" | grep -qF "$way_out" \
-        || { printf 'missing way-out text on the line:\n%s\n' "$found_line" >&2; return 1; }
+      case "$found_line" in
+        *"$way_out"*) ;;
+        *) printf 'missing way-out text on the line:\n%s\n' "$found_line" >&2; return 1 ;;
+      esac
       ;;
     *)
       local way_out='correct the path in the File List (written from the top of the repository) and give the test its own line, or remove the mention when it is no test of this story'
-      printf '%s\n' "$found_line" | grep -qF "$way_out" \
-        || { printf 'missing way-out text on the line:\n%s\n' "$found_line" >&2; return 1; }
+      case "$found_line" in
+        *"$way_out"*) ;;
+        *) printf 'missing way-out text on the line:\n%s\n' "$found_line" >&2; return 1 ;;
+      esac
       ;;
   esac
 }
