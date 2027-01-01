@@ -129,6 +129,14 @@ copy_plugin() {
   local n
   n="$(jq '[.metadata.privacy.patterns[] | select((.example // "") == "")] | length' "$GDPR_RUBRIC")"
   [ "$n" -eq 0 ]
+  # Each example, read from a file, gives a finding of its own pattern.
+  local rule example
+  while IFS=$'\t' read -r rule example; do
+    printf '%s\n' "$example" > example.ts
+    GAIA_COMPLIANCE_REGIMES=gdpr scan example.ts
+    [ "$status" -eq 0 ]
+    printf '%s\n' "$output" | jq -e --arg rule "$rule" '[.findings[].rule] | index($rule) != null' >/dev/null || { echo "no finding for $rule"; return 1; }
+  done < <(jq -r '.metadata.privacy.patterns[] | [.rule, .example] | @tsv' "$GDPR_RUBRIC")
 }
 
 @test "regime: a loader that fails or finds nothing gives an errored check" {

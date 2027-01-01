@@ -131,6 +131,7 @@ assert_severity() {
 }
 
 @test ".11: script does not invoke jq" {
+  [ -s "$SCRIPT" ]
   ! grep -vE '^[[:space:]]*#' "$SCRIPT" | grep -E '(^|[[:space:]\|;])jq([[:space:]]|$)' >/dev/null
 }
 
@@ -148,11 +149,16 @@ assert_severity() {
   # Without regime: no IBAN finding
   run "$SCRIPT" "$f"
   [ "$status" -eq 0 ]
-  ! printf '%s\n' "$output" | grep -F '"rule":"iban"' >/dev/null
+  [ "$(printf '%s\n' "$output" | jq '[.findings[] | select(.rule == "iban")] | length')" -eq 0 ]
   # With regime declared: IBAN finding present
   GAIA_COMPLIANCE_REGIMES="gdpr" run "$SCRIPT" "$f"
   [ "$status" -eq 0 ]
   assert_rule "$output" "iban"
+  # In a source file it is critical, in a test file medium.
+  [ "$(printf '%s\n' "$output" | jq -r '.findings[] | select(.rule == "iban") | .severity')" = critical ]
+  mkfile "$TEST_TMP/src/iban.test.ts" 'const iban = "DE89370400440532013000";'
+  GAIA_COMPLIANCE_REGIMES="gdpr" run "$SCRIPT" "$TEST_TMP/src/iban.test.ts"
+  [ "$(printf '%s\n' "$output" | jq -r '.findings[] | select(.rule == "iban") | .severity')" = medium ]
 }
 
 @test ".14: graceful degradation when resolve-config.sh unavailable" {

@@ -112,8 +112,7 @@ describe.each([[1],[2]])("clean %i", (x) => {
 EOF
   run "$DRIVER" --story-key E67-S1 --stack ts-dev "$TEST_TMP"
   [ "$status" -eq 0 ]
-  # No "failed" status across the four checks — every check is "passed".
-  ! printf '%s\n' "$output" | grep -F '"status":"failed"' >/dev/null
+  [ "$(printf '%s\n' "$output" | jq -r '[.checks[].status] | join(" ")')" = "passed passed passed passed" ]
 }
 
 @test ".7: --story-key validation rejects non-canonical keys" {
@@ -127,6 +126,7 @@ EOF
 }
 
 @test ".9: phase3a driver does not invoke jq as a runtime command" {
+  [ -s "$DRIVER" ]
   ! grep -vE '^[[:space:]]*#' "$DRIVER" | grep -E '(^|[[:space:]\|;])jq([[:space:]]|$)' >/dev/null
 }
 
@@ -194,6 +194,7 @@ expect_blocked_by() {
   PATH="$TEST_TMP/bin:$PATH"
   drive
   expect_blocked_by flakiness-analyzer
+  [[ "$(jq -r '.checks[1].error_reason' doc.json)" == *"rule shared-state-mutation"* ]]
 }
 
 @test "driver: no output, broken output or a wrong exit code of any scanner becomes an errored check" {
@@ -239,7 +240,7 @@ expect_blocked_by() {
 
 @test "page: the command of the skill page runs as it is written" {
   local page="$BATS_TEST_DIRNAME/../skills/gaia-test-review/SKILL.md"
-  printf 'it("works", body);\n' > a.test.ts
+  printf 'it("works", { retries: 3 }, body);\n' > a.test.ts
   awk '/^```bash$/ { block = ""; inside = 1; next } /^```$/ { if (inside && block ~ /phase3a-test-review\.sh/) { printf "%s", block; exit } inside = 0 } inside { block = block $0 "\n" }' "$page" \
     | sed -e 's/{story_key}/E1-S1/g' -e 's/<canonical-stack>/ts-dev/g' > block.sh
   grep -q 'phase3a-test-review.sh' block.sh
@@ -250,9 +251,10 @@ expect_blocked_by() {
   local doc=".gaia/state/review/test-review/E1-S1/analysis-results.json"  # lint-pack:allow leaked-identifiers — made-up example key
   [ "$(jq -r '[.checks[] | select(.status == "errored")] | length' "$doc")" -eq 0 ]
   [ "$(jq -r '.checks | length' "$doc")" -eq 4 ]
-  # The deleted file is named, so the check does not look complete.
-  [ "$(jq -r '.checks[] | select(.name == "flakiness-analyzer") | .status + " " + .findings[0].file + " " + .findings[0].rule' "$doc")" \
-    = "failed gone.test.ts not-scanned" ]
+  # Both files of the list reach the scanner. The deleted one is named, so the
+  # check does not look complete.
+  [ "$(jq -r '.checks[] | select(.name == "flakiness-analyzer") | [.status] + [.findings[] | .file + " " + .rule] | sort | join(",")' "$doc")" \
+    = "a.test.ts retry-heuristic,failed,gone.test.ts not-scanned" ]
 }
 
 @test "driver: a story key or a model that breaks the document is refused, the checks are not blamed" {

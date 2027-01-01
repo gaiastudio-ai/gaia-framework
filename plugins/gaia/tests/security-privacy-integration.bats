@@ -15,6 +15,9 @@ setup() {
   # A project folder of its own, so that no configuration of the host is read.
   export PROJECT_ROOT="$TEST_TMP" CLAUDE_PROJECT_ROOT="$TEST_TMP" GAIA_NO_PROJECT_WALKUP=1
   unset GAIA_COMPLIANCE_REGIMES GAIA_RESOLVE_CONFIG GAIA_SHARED_CONFIG GAIA_LOCAL_CONFIG CLAUDE_SKILL_DIR
+  # The page makes a folder in TMPDIR for a review without a story.
+  mkdir "$TEST_TMP/temp"
+  export TMPDIR="$TEST_TMP/temp"
   cd "$TEST_TMP"
 }
 teardown() { cd "$BATS_TEST_DIRNAME"; common_teardown; }
@@ -114,8 +117,8 @@ review() {
   DOC="$(printf '%s\n' "$output" | sed -n 's/^analysis document: //p')"
   [ -f "$DOC" ]
   if [ -n "$1" ]; then
-    printf 'schema_version: 1\nstory_key: %s\nentries: []\ngate_runs: []\n' "$1" > register.yaml
-    run_block verdict-with-story register_path="$TEST_TMP/register.yaml" analysis_document="$DOC"
+    printf 'schema_version: 1\nstory_key: %s\nentries: []\ngate_runs: []\n' "$1" > 'the register.yaml'
+    run_block verdict-with-story register_path="$TEST_TMP/the register.yaml" analysis_document="$DOC"
   else
     run_block verdict-without-story llm_findings="${LLM:-}" analysis_document="$DOC"
   fi
@@ -185,7 +188,7 @@ valid_document() {
   mkfile src/a.ts 'const x = 1;'
   review '' '"src/a.ts"'
   [ ! -e .gaia ]
-  [[ "$DOC" != "$TEST_TMP/.gaia"* ]]
+  [[ "$DOC" == "$TMPDIR/gaia-security-review."* ]]
 }
 
 @test "page: a critical finding of the review counts without a story" {

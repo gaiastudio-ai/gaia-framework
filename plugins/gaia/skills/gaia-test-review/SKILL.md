@@ -315,7 +315,7 @@ ${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh add \
 ${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh record-run \
   --story {story_key} --run-id {run_id} --gate test-review --outcome completed
 ${CLAUDE_PLUGIN_ROOT}/scripts/verdict-resolver.sh \
-  --register {register_path} --gate test-review \
+  --register "{register_path}" --gate test-review \
   --analysis-results .gaia/state/review/test-review/{story_key}/analysis-results.json
 ```
 

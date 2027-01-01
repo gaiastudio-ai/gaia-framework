@@ -197,7 +197,7 @@
 2	e77-s16-bats-budget-watch-dual.bats	9
 2	e84-s7-orchestration-mode-cwd.bats	1
 2	fix-cycle-cap.bats	102
-2	flakiness-analyzer.bats	1
+2	flakiness-analyzer.bats	2
 2	gaia-config-sprint-review.bats	3
 2	gaia-help-state-detection.bats	1
 2	gaia-migrate.bats	7
@@ -474,7 +474,7 @@
 4	mode-b-docs.bats	1
 4	observability-hardening.bats	1
 4	phase-4b-reconciliation.bats	2
-4	phase3a-test-review-integration.bats	20
+4	phase3a-test-review-integration.bats	22
 4	pixel-diff-ac2-thresholds-and-masking.bats	1
 4	plugin-ci-path-filter-parity.bats	1
 4	probe-state-to-check-status.bats	1
@@ -487,7 +487,7 @@
 4	round-wiring.bats	1
 4	scan-stranded-ready.bats	3
 4	schema-awareness-check.bats	1
-4	security-privacy-integration.bats	4
+4	security-privacy-integration.bats	5
 4	skill-plugin-root-paths-guard.bats	1
 4	sprint-close-sentinel-unconditional.bats	2
 4	sprint-progress-snapshot.bats	27
@@ -851,12 +851,12 @@
 7	orchestration-warning.bats	2
 7	path-migration-guard.bats	1
 7	phase-persistence.bats	7
-7	pii-detector.bats	4
+7	pii-detector.bats	10
 7	pixel-diff-unit.bats	1
 7	plugin-version-resolution.bats	1
 7	project-config-slice.bats	1
 7	qa-ci-evidence.bats	2
-7	regime-loading.bats	3
+7	regime-loading.bats	4
 7	resolve-publish-adapter.bats	1
 7	retirement-sweep-clean.bats	1
 7	review-packet-builder.bats	19

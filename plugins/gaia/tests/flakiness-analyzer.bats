@@ -35,6 +35,7 @@ assert_json_finding_category() {
   assert_json_check_status "$output" "failed"
   assert_json_finding_rule "$output" "retry-heuristic"
   assert_json_finding_category "$output" "flakiness"
+  [ "$(printf '%s\n' "$output" | jq -r '[.findings[].severity] | unique | join(" ")')" = warning ]
 }
 
 @test ".2: time-dependent assertion detected" {
@@ -120,6 +121,7 @@ EOF
 }
 
 @test ".9: script does not invoke jq as a runtime command" {
+  [ -s "$SCRIPT" ]
   ! grep -vE '^[[:space:]]*#' "$SCRIPT" | grep -E '(^|[[:space:]\|;])jq([[:space:]]|$)' >/dev/null
 }
 

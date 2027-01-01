@@ -559,7 +559,7 @@ ${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh record-run \
 ```bash
 # verdict-with-story
 ${CLAUDE_PLUGIN_ROOT}/scripts/verdict-resolver.sh \
-  --register {register_path} --gate security-review \
+  --register "{register_path}" --gate security-review \
   --analysis-results "{analysis_document}"
 ```
 
