@@ -388,10 +388,11 @@ _assert_skill_gate() {
   # _assert_skill_gate <skill-dir> <gate>
   local f="$SKILLS/$1/SKILL.md"
   [ -f "$f" ]
-  grep -q -- "--register {register_path} --gate $2" "$f" || {
+  # The path may stand in double quotes.
+  grep -q -- "--register \"*{register_path}\"* --gate $2" "$f" || {
     echo "$1: register resolver call lacks --gate $2" >&2; return 1; }
   # No register resolver call may be left unscoped.
-  if grep -E -- 'verdict-resolver\.sh.*--register \{register_path\}( \\)?$' "$f" \
+  if grep -E -- 'verdict-resolver\.sh.*--register "?\{register_path\}"?( \\)?$' "$f" \
        | grep -v -- '--gate' >/dev/null; then
     echo "$1: unscoped register resolver call" >&2; return 1
   fi
@@ -437,5 +438,5 @@ _assert_skill_authority() {
   local f="$SKILLS/gaia-run-all-reviews/SKILL.md"
   grep -q -- 'verdict-resolver.sh --register {register_path} --gate {gate} \\' "$f"
   grep -q -- 'verdict-resolver.sh --register {register_path} --gate qa-tests \\' "$f"
-  ! grep -qE -- '^   verdict-resolver\.sh --register \{register_path\}( \\)?$' "$f"
+  ! grep -qE -- '^   verdict-resolver\.sh --register "?\{register_path\}"?( \\)?$' "$f"
 }

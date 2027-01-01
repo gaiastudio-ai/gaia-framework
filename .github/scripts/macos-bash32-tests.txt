@@ -66,6 +66,7 @@ plugins/gaia/tests/e76-s23-clarify-mode.bats
 plugins/gaia/tests/escape-boundary-markers.bats
 plugins/gaia/tests/execution-mode-b.bats
 plugins/gaia/tests/findings-register.bats
+plugins/gaia/tests/flakiness-analyzer.bats
 plugins/gaia/tests/forbidden-sentinel-scan.bats
 plugins/gaia/tests/gaia-paths.bats
 plugins/gaia/tests/gaia-sprint-close.bats
@@ -97,6 +98,8 @@ plugins/gaia/tests/path-migration-completion.bats
 plugins/gaia/tests/path-migration-guard.bats
 plugins/gaia/tests/phase-exit-gate.bats
 plugins/gaia/tests/phase-persistence.bats
+plugins/gaia/tests/phase3a-test-review-integration.bats
+plugins/gaia/tests/pii-detector.bats
 plugins/gaia/tests/planning-mode-b.bats
 plugins/gaia/tests/publish-adapters.bats
 plugins/gaia/tests/qa-runner-direct-parity.bats
@@ -146,6 +149,8 @@ plugins/gaia/tests/test-automate-check-merged.bats
 plugins/gaia/tests/test-automate-check-merged-go.bats
 plugins/gaia/tests/qa-run-other-runners.bats
 plugins/gaia/tests/qa-run-file-list-entries.bats
+plugins/gaia/tests/regime-loading.bats
+plugins/gaia/tests/security-privacy-integration.bats
 plugins/gaia/tests/test-automate-check-worktree.bats
 plugins/gaia/tests/test-automate-phase2.bats
 plugins/gaia/tests/test-environment-manifest-generator.bats
