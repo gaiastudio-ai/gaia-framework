@@ -10,7 +10,10 @@
 # is logged by test name to the summary file (default: $GITHUB_STEP_SUMMARY).
 #
 # Failed files are identified from the JUnit XML in --junit-dir (or the -o dir
-# from the bats args). When no JUnit output is available, all files are retried.
+# from the bats args). When no JUnit output is available, nothing is retried.
+#
+# The second run writes its report into the subfolder "retry" of that folder,
+# so report.xml keeps the results and times of every file of the first run.
 #
 # Retry is suppressed when the first run was killed by a signal (timeout or
 # cancellation) — exit codes >= 128 are never retried.
@@ -76,13 +79,6 @@ _find_junit_dir() {
       return
     fi
     prev="$arg"
-  done
-}
-
-# Extract non-file bats options (everything that isn't a .bats file)
-_extract_bats_options() {
-  for arg in "$@"; do
-    case "$arg" in *.bats) ;; *) printf '%s\n' "$arg" ;; esac
   done
 }
 
@@ -167,14 +163,22 @@ for f in "${FAILED_FILES[@]}"; do
   _log_summary "- \`$(basename "$f")\`"
 done
 
-# Build retry command: same bats options but only the failed files
+# Build retry command: same bats options but only the failed files, and a report
+# folder of its own. bats replaces report.xml, and the first one is still needed.
+RETRY_JUNIT="$JUNIT/retry"
+mkdir -p "$RETRY_JUNIT"
 BATS_OPTS=()
-while IFS= read -r opt; do
-  [ -n "$opt" ] && BATS_OPTS+=("$opt")
-done < <(_extract_bats_options "${BATS_ARGS[@]}")
+prev=""
+for arg in "${BATS_ARGS[@]}"; do
+  case "$prev" in
+    -o|--output) BATS_OPTS+=("$RETRY_JUNIT") ;;
+    *) case "$arg" in *.bats) ;; *) BATS_OPTS+=("$arg") ;; esac ;;
+  esac
+  prev="$arg"
+done
 
 set +e
-bats "${BATS_OPTS[@]}" "${FAILED_FILES[@]}"
+bats "${BATS_OPTS[@]+"${BATS_OPTS[@]}"}" "${FAILED_FILES[@]}"
 retry_exit=$?
 set -e
 
