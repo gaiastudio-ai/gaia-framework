@@ -98,7 +98,7 @@ _path_without_flock() {
 _admit_one() {
   local repo yaml
   repo="$(_mk_repo "$FX/repo")"
-  yaml="$(_mk_yaml "$FX/sprint.yaml" "E900-S1:1:Alpha feature")"
+  yaml="$(_mk_yaml "$FX/sprint.yaml" "E900-S1:1:Alpha feature")"  # lint-pack:allow leaked-identifiers — made-up key
   SESS="$(sed -n 's/^session=//p' <<<"$("$BASH" "$ORCH" plan --repo "$repo" --yaml "$yaml" --slots 2 2>/dev/null)")"
   [ -n "$SESS" ]
 }
@@ -178,15 +178,15 @@ _locked() { [[ "$(git -C "$1" worktree list --porcelain)" == *"worktree $2"$'\n'
 @test "a re-queue without a session variable shuts the teammate down and the story runs again" {
   local out rc=0
   _admit_one
-  _has "$(GAIA_SESSION_DIR="$SESS" "$BASH" "$ORCH" next 2>&1)" "dispatch story=E900-S1"
-  [ -f "$SESS/registry/tm-bash-dev-E900-S1" ]
+  _has "$(GAIA_SESSION_DIR="$SESS" "$BASH" "$ORCH" next 2>&1)" "dispatch story=E900-S1"  # lint-pack:allow leaked-identifiers — made-up key
+  [ -f "$SESS/registry/tm-bash-dev-E900-S1" ]  # lint-pack:allow leaked-identifiers — made-up key
 
-  out="$("$BASH" -c '. "$1"; _ppo_requeue E900-S1; echo finished' _ "$ORCH" 2>&1)" || rc=$?
+  out="$("$BASH" -c '. "$1"; _ppo_requeue E900-S1; echo finished' _ "$ORCH" 2>&1)" || rc=$?  # lint-pack:allow leaked-identifiers — made-up key
   [ "$rc" -eq 0 ] || { printf 're-queue rc=%s:\n%s\n' "$rc" "$out" >&2; return 1; }
   _has "$out" "finished"
-  [ ! -f "$SESS/registry/tm-bash-dev-E900-S1" ]
-  _hasnt "$("$BASH" "$ORCH" status 2>&1)" "running story=E900-S1"
-  _has "$("$BASH" "$ORCH" next 2>&1)" "dispatch story=E900-S1"
+  [ ! -f "$SESS/registry/tm-bash-dev-E900-S1" ]  # lint-pack:allow leaked-identifiers — made-up key
+  _hasnt "$("$BASH" "$ORCH" status 2>&1)" "running story=E900-S1"  # lint-pack:allow leaked-identifiers — made-up key
+  _has "$("$BASH" "$ORCH" next 2>&1)" "dispatch story=E900-S1"  # lint-pack:allow leaked-identifiers — made-up key
 }
 
 @test "the exit trap without a session variable shuts the live teammate down and finishes" {
@@ -197,14 +197,14 @@ _locked() { [[ "$(git -C "$1" worktree list --porcelain)" == *"worktree $2"$'\n'
     . "$1"
     GAIA_SESSION_DIR="$2"; ppo_next
     unset GAIA_SESSION_DIR
-    [ ! -f "$2/registry/tm-bash-dev-E900-S1" ] || echo registered
+    [ ! -f "$2/registry/tm-bash-dev-E900-S1" ] || echo registered  # lint-pack:allow leaked-identifiers — made-up key
     trap "ppo_shutdown_live_teammates; echo trap finished" EXIT
     exit 0
   ' _ "$ORCH" "$SESS" 2>&1)" || true
   _has "$out" "registered"
   _has "$out" "trap finished"
-  [ ! -f "$SESS/registry/tm-bash-dev-E900-S1" ] \
-    || { printf 'teammate still registered:\n%s\n' "$out" >&2; return 1; }
+  [ ! -f "$SESS/registry/tm-bash-dev-E900-S1" ] || {  # lint-pack:allow leaked-identifiers — made-up key
+    printf 'teammate still registered:\n%s\n' "$out" >&2; return 1; }
 }
 
 # ---------------------------------------------------------------------------
@@ -290,16 +290,16 @@ _locked() { [[ "$(git -C "$1" worktree list --porcelain)" == *"worktree $2"$'\n'
 @test "without flock the run is sequential and existing worktrees stay untouched" {
   local repo yaml out wt farm rc=0
   repo="$(_mk_repo "$FX/repo")"
-  yaml="$(_mk_yaml "$FX/sprint.yaml" "E900-S1:1:Alpha feature")"
-  wt="$FX/.gaia-worktrees/E900-S1"
-  git -C "$repo" worktree add -q "$wt" -b feat/E900-S1-alpha-feature
+  yaml="$(_mk_yaml "$FX/sprint.yaml" "E900-S1:1:Alpha feature")"  # lint-pack:allow leaked-identifiers — made-up key
+  wt="$FX/.gaia-worktrees/E900-S1"  # lint-pack:allow leaked-identifiers — made-up key
+  git -C "$repo" worktree add -q "$wt" -b feat/E900-S1-alpha-feature  # lint-pack:allow leaked-identifiers — made-up key
   git -C "$repo" worktree lock "$wt"
   farm="$(_path_without_flock)"
   [ -x "$farm/git" ] && [ ! -e "$farm/flock" ]
 
   out="$(PATH="$farm" GAIA_SESSION_DIR="$FX/sess" "$BASH" "$ORCH" plan --repo "$repo" --yaml "$yaml" --slots 2 2>&1)"
   _has "$out" "mode=sequential reason=flock-unavailable"
-  _has "$out" "event=sequential story=E900-S1"
+  _has "$out" "event=sequential story=E900-S1"  # lint-pack:allow leaked-identifiers — made-up key
   # next cannot take its lock either and refuses; it must not admit anything.
   out="$(PATH="$farm" GAIA_SESSION_DIR="$FX/sess" "$BASH" "$ORCH" next 2>&1)" || rc=$?
   [ "$rc" -ne 0 ] || { printf 'next did not refuse:\n%s\n' "$out" >&2; return 1; }
