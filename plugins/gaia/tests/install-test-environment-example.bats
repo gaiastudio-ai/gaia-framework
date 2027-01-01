@@ -25,6 +25,8 @@ setup() {
   # explicitly create config/ before invoking to exercise the legacy branch.
   TARGET_FILE="${TARGET_DIR}/.gaia/config/test-environment.yaml.example"
   LEGACY_TARGET_FILE="${TARGET_DIR}/config/test-environment.yaml.example"
+  # The helper writes a second copy below the current folder.
+  cd "$TARGET_DIR"
 }
 
 teardown() {

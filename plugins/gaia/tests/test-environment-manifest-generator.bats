@@ -14,6 +14,8 @@ setup() {
   TARGET_DIR="$(mktemp -d -t e17s33-bats-XXXXXX)"
   # AF-2026-05-21-8: canonical post-ADR-111 path.
   TARGET_YAML="${TARGET_DIR}/.gaia/config/test-environment.yaml"
+  # The helper writes a second copy below the current folder.
+  cd "$TARGET_DIR"
 }
 
 teardown() {

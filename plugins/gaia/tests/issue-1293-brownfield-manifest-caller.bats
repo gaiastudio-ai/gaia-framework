@@ -26,6 +26,8 @@ teardown() { common_teardown; }
   # End-to-end: the generated manifest header reflects the caller.
   local proj; proj="$(mktemp -d "$BATS_TEST_TMPDIR/bf.XXXXXX")"
   printf '[tool.pytest.ini_options]\n' > "$proj/pyproject.toml"
+  # The helper writes a second copy below the current folder.
+  cd "$proj"
   GAIA_TEST_ENV_CALLER=/gaia-brownfield \
     bash "$HELPER" --target "$proj" --write >/dev/null 2>&1 || true
   local manifest
