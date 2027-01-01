@@ -230,7 +230,7 @@ jobs:
           bats-version: 1.10.0
       - name: Install jq, python3, and the YAML/JSON-schema backends
         run: |
-          sudo apt-get update && sudo apt-get install -y jq python3 python3-pip
+          sudo apt-get update && sudo apt-get install -y jq mawk python3 python3-pip
           python3 -m pip install --break-system-packages PyYAML jsonschema
       - name: Select and run diff-focused tests
         env:
@@ -354,7 +354,7 @@ jobs:
           echo "$RUNNER_TEMP/claude-cli/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Install jq, GNU parallel, and the YAML/JSON-schema backends
         run: |
-          sudo apt-get update && sudo apt-get install -y jq parallel python3 python3-pip
+          sudo apt-get update && sudo apt-get install -y jq mawk parallel python3 python3-pip
           python3 -m pip install --break-system-packages PyYAML jsonschema
       - name: Validate shard assignments (every .bats file needs a shard and a time)
         run: .github/scripts/validate-shard-assignments.sh .
@@ -1325,6 +1325,7 @@ jobs:
           59  -       plugins/gaia/tests/qa-tests-phase3a-collect.bats
           53  -       plugins/gaia/tests/review-gate-proof-of-execution.bats
           53  -       plugins/gaia/tests/scanner-evidence.bats
+          16  -       plugins/gaia/tests/phase3a-test-review-integration.bats
           50  -       plugins/gaia/tests/review-packet-builder.bats
           47  -       plugins/gaia/tests/qa-tests-several-stacks.bats
           45  -       plugins/gaia/tests/test-automate-check-worktree.bats
@@ -1332,14 +1333,18 @@ jobs:
           30  -       plugins/gaia/tests/discovery-firewall.bats
           24  -       plugins/gaia/tests/ac-coverage-evidence.bats
           19  without plugins/gaia/tests/lock-helper.bats reaper rename-and-verify|two-reaper serialisation|reaper delayed-rm overlap regression
+          22  -       plugins/gaia/tests/pii-detector.bats
           18  -       plugins/gaia/tests/qa-tests-test-ac-map.bats
           14  -       plugins/gaia/tests/no-leaked-ids-in-changed-files.bats
           13  -       tests/skills/bash32-portability-lint.bats
+          13  -       plugins/gaia/tests/regime-loading.bats
           11  -       plugins/gaia/tests/cluster-1/resolve-config-batch-cache.bats
           11  -       plugins/gaia/tests/test-review-evidence-contract.bats
           9   -       plugins/gaia/tests/cluster-7/generate-frontmatter.bats
           9   -       plugins/gaia/tests/cluster-7/validate-frontmatter.bats
+          8   -       plugins/gaia/tests/security-privacy-integration.bats
           6   -       plugins/gaia/tests/sprint-progress-snapshot-bash32.bats
+          6   -       plugins/gaia/tests/flakiness-analyzer.bats
           5   -       plugins/gaia/tests/qa-runner-direct-parity.bats
           4   -       plugins/gaia/tests/cluster-7/scaffold-story.bats
           4   -       plugins/gaia/tests/skill-argument-placeholders.bats

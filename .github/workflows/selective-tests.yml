@@ -225,6 +225,9 @@ jobs:
       - uses: mig4/setup-bats@af9a00deb21b5d795cabfeaa8d9060410377686d  # v1.2.0
         with:
           bats-version: 1.10.0
+      # Some suites call mawk by name: it is the default awk of Debian and Ubuntu.
+      - name: Install mawk
+        run: sudo apt-get update && sudo apt-get install -y mawk
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
         with:
           node-version: '22.12'
