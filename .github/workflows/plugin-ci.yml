@@ -230,7 +230,7 @@ jobs:
           bats-version: 1.10.0
       - name: Install jq, python3, and the YAML/JSON-schema backends
         run: |
-          sudo apt-get update && sudo apt-get install -y jq python3 python3-pip
+          sudo apt-get update && sudo apt-get install -y jq mawk python3 python3-pip
           python3 -m pip install --break-system-packages PyYAML jsonschema
       - name: Select and run diff-focused tests
         env:
@@ -348,7 +348,7 @@ jobs:
           echo "$RUNNER_TEMP/claude-cli/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Install jq, GNU parallel, and the YAML/JSON-schema backends
         run: |
-          sudo apt-get update && sudo apt-get install -y jq parallel python3 python3-pip
+          sudo apt-get update && sudo apt-get install -y jq mawk parallel python3 python3-pip
           python3 -m pip install --break-system-packages PyYAML jsonschema
       - name: Validate shard assignments (every .bats file must be assigned)
         run: .github/scripts/validate-shard-assignments.sh .
@@ -1433,6 +1433,22 @@ jobs:
 
           echo "::group::plugins/gaia/tests/sprint-review-changed-suites.bats"
           bats plugins/gaia/tests/sprint-review-changed-suites.bats
+          echo "::endgroup::"
+
+          echo "::group::plugins/gaia/tests/pii-detector.bats"
+          bats plugins/gaia/tests/pii-detector.bats
+          echo "::endgroup::"
+
+          echo "::group::plugins/gaia/tests/regime-loading.bats"
+          bats plugins/gaia/tests/regime-loading.bats
+          echo "::endgroup::"
+
+          echo "::group::plugins/gaia/tests/flakiness-analyzer.bats"
+          bats plugins/gaia/tests/flakiness-analyzer.bats
+          echo "::endgroup::"
+
+          echo "::group::plugins/gaia/tests/security-privacy-integration.bats"
+          bats plugins/gaia/tests/security-privacy-integration.bats
           echo "::endgroup::"
 
           # --- Lock helper reaper overlap regression ---
