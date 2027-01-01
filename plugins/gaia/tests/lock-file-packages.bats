@@ -358,6 +358,24 @@ _forms="_pnpm_9 _pnpm_6 _pipfile _yarn _mix _renv"
   # The project itself is no package to look up.
   _again; _yarn; _adapter
   same "$(_scan lockfiles_scanned_twice)" "yarn.lock (1)" "own package"
+  _again
+  _file pnpm-lock.yaml 'plain 1.0.0' <<'X'
+lockfileVersion: '6.0'
+
+packages:
+
+  /plain@1.0.0:
+    dev: false
+
+  /weak@1.0.0(plain@1.0.0):
+    dev: false
+
+  /weak@2.0.0(plain@1.0.0):
+    dev: false
+X
+  _adapter
+  same "$(_scan lockfiles_scanned_twice)" "pnpm-lock.yaml (2)" "two versions of one package, npm"
+  same "$(_scan lockfiles_incomplete)" "" "both versions are in the report"
 }
 
 @test "lock file packages: a finding reaches manifest and register under the lock file" {
@@ -759,4 +777,28 @@ X
     same "$(grep -c good "$(cut -d' ' -f2- "$W/line")")" "$(grep -cE 'good|bad|worse' "$(cut -d' ' -f2- "$W/line")")" "$format"
     rm -rf "${W:?}/out"
   done
+}
+
+@test "lock file packages: page, skill text and changelog say what is compared and what is not" {
+  local root skill page text note n=0
+  root="$SCRIPTS_DIR/../../.."
+  skill="$(cat "$SCRIPTS_DIR/../skills/gaia-review-security/SKILL.md")"
+  page="$(sed 's/<[^>]*>//g' "$root/documentation/commands/gaia-review-security.html")"
+  # Each note that the scripts can print about packages is explained to the reviewer.
+  while IFS= read -r note; do
+    n=$((n + 1))
+    has "$skill" "\`$note" "skill text: note"
+  done < <(sed -n 's/^ *"\(packages [^"]*[a-z)]\)[: ]*".*/\1/p' "$SCRIPTS_DIR/lib/scanner-report-check.sh")
+  same "$n" 5 "number of notes"
+  for text in "$skill" "$page"; do
+    has "$text" "packages of each lock file are counted and compared with" "the comparison"
+    has "$text" "packages of the lock files not counted" "older reviews"
+  done
+  has "$page" "The packages of a requirements.txt and a pom.xml are not counted" "page: files that are not counted"
+  has "$page" "the review stops and names the file" "page: packages that stay missing"
+  has "$page" "scanner-evidence-status.sh" "page: how to find older reviews"
+  text="$(cat "$SCRIPTS_DIR/../CHANGELOG.md")"
+  has "$text" "counts the packages of every lock file" "changelog: the comparison"
+  has "$text" '`requirements.txt` and `pom.xml` are not counted' "changelog: files that are not counted"
+  has "$text" "which passed security reviews have such evidence" "changelog: older reviews"
 }
