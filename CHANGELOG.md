@@ -9,59 +9,6 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for t
 
 ## [Unreleased]
 
-### The local QA test run runs Go, vitest, jest and pytest tests
-
-#### Added
-- The local test run of `/gaia-review-qa` runs the story's Go, vitest, jest and
-  pytest tests by themselves, beside `.bats` files, with the runner that the
-  owning stack or a test tier names. A tier with a whole-project command such as
-  `pnpm test` no longer stops the review: the story's tests run in its place,
-  and the evidence says so.
-- pytest is a known runner, also for `/gaia-test-automate --check-merged`. Simple
-  forms of the command are followed (`pytest`, `python3 -m pytest`,
-  `.venv/bin/pytest`, with folders and `-c`); every other form is refused with a
-  way out. pytest is not installed for you. The project's own call runs, with only
-  the tests of the listed file, so pytest itself decides about settings and collected files.
-- pytest is asked about every other listed Python file, and what it collects runs.
-  A name that can be a test (`tests.py`, `test.py`, `_test` or `.test` in the
-  name, `_spec` or `.spec` at its end) needs its answer: without one the run stops
-  (exit 3), also for a script such as `run_tests.py` and in a story with only
-  `.bats` files. Name a pytest command that the check can use, or record
-  UNVERIFIED. A file such as `check_login.py` then stops nothing; the evidence
-  names it when its text defines tests.
-- `app/test_*.py` is refused, and so are `app/test_*` and `app/test_login` when
-  they stand for a test that did not run. Other patterns are refused beside Go, vitest, jest
-  or pytest tests (`--check-merged` only names `app/*.py`), and named beside
-  `.bats` files. A folder stops nothing. Some forms can stay silent although a test
-  did not run, such as `app/test_[ab]` or `app/test_a:3`; the QA skill page lists
-  them. List the test files themselves.
-  The first path of a line of the File List is an entry; a missing file that only
-  a remark behind it names is noted, not refused.
-- A note says when `PYTEST_ADDOPTS` is set and not passed on, and the
-  `--check-merged` report names tests that the settings of pytest leave out.
-
-#### Changed
-- **A listed file that is clearly a test now stops the local QA run before it
-  starts (exit 3) when it does not exist or no runner fits it.** Before, it was
-  passed over, and the review could pass without it. Correct the path in the File
-  List, or name a test command for the file in a stack.
-- A story that lists only sources also gets the Go, Python, TypeScript and
-  JavaScript tests named like them, when each name exists once. When it does not,
-  or no runner fits, the run stops (exit 3): list the tests in the File List.
-- Listed Go, Python, TypeScript and JavaScript tests below a `fixtures`, `fixture`
-  or `testdata` folder are not run, also by `--check-merged`; the run names them.
-- `review-gate.sh` refuses a PASSED for QA Tests when a listed Go, vitest, jest or
-  pytest file was not part of the run, had all its tests skipped, or skipped a
-  test in the run, and when no test ran at all. A Go, vitest, jest or pytest file,
-  or an entry such as `app/*.py` or `app/test_*`, that came into the File List
-  after the run is refused by name: run the tests again. The gate can miss a folder,
-  a test of another kind, or a file such as `check_login.py` that only imports its
-  tests, when it came later. Evidence taken over
-  from CI has only totals and is not asked per file.
-- A listed shell file (`.sh`, `.bash`) of a test folder counts as a helper, also
-  by `--check-merged`: a note names it. Before, `--check-merged` refused names
-  such as `test_common.sh`.
-
 ### Review reports of earlier rounds are kept
 
 #### Changed
