@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https:/keepachangelog.com/en/1.1.0).
 
 ### Added
 
-- (ci) A shard fails when a test changes the checkout, also when the test puts everything back. A test file that passes only in its second run is shown as a warning of the run with its first error.
+- (ci) A shard fails when a test changes the checkout, also when the test puts everything back. A test file that passes only in its second run is shown as a warning of the run with its first error. A shard also fails when a test file broke off before all its tests ended, even if another file was repeated and passed.
 
 ### Fixed
 

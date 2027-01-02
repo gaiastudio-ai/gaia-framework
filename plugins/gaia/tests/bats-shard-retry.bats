@@ -50,6 +50,7 @@ _mock_bats_fail_then_pass() {
   local marker="$TEST_TMP/bats-call-marker"
   cat > "$TEST_TMP/mockbin/bats" <<MOCK
 #!/usr/bin/env bash
+for _a in "\$@"; do [ "\$_a" != --count ] || { echo 1; exit 0; }; done
 # Find the output dir from -o / --output flag
 _odir=""
 _prev=""
@@ -86,6 +87,7 @@ JXML
   echo "not ok 1 flaky test"
   exit 1
 fi
+[ -z "\$_odir" ] || printf '<testsuites><testsuite name="flaky.bats" tests="1" failures="0" errors="0"></testsuite></testsuites>' > "\$_odir/report.xml"
 echo "1..1"
 echo "ok 1 flaky test"
 exit 0
@@ -98,6 +100,7 @@ MOCK
 _mock_bats_always_fail() {
   cat > "$TEST_TMP/mockbin/bats" <<'MOCK'
 #!/usr/bin/env bash
+for _a in "$@"; do [ "$_a" != --count ] || { echo 1; exit 0; }; done
 # Find the output dir from -o / --output flag
 _odir=""
 _prev=""
@@ -210,6 +213,7 @@ _mock_bats_junit_one_fail() {
   local marker="$TEST_TMP/bats-junit-marker"
   cat > "$TEST_TMP/mockbin/bats" <<MOCK
 #!/usr/bin/env bash
+for _a in "\$@"; do [ "\$_a" != --count ] || { echo 1; exit 0; }; done
 # Find the output dir from -o / --output flag
 junit_dir=""
 prev=""
@@ -241,6 +245,7 @@ JXML
   exit 1
 fi
 # Second call (retry): pass
+printf '<testsuites><testsuite name="flaky.bats" tests="1" failures="0" errors="0"></testsuite></testsuites>' > "\$junit_dir/report.xml"
 exit 0
 MOCK
   chmod +x "$TEST_TMP/mockbin/bats"
@@ -468,6 +473,7 @@ TMP="$TEST_TMP"
 MOCK
   cat >> "$TEST_TMP/mockbin/bats" <<'MOCK'
 dir="" prev="" rc=0 body=""
+[ "$1" != --count ] || { echo 3; exit 0; }
 for a in "$@"; do
   case "$prev" in -o|--output) dir="$a" ;; esac
   prev="$a"
@@ -513,9 +519,10 @@ ALWAYS="${1:-}"
 MOCK
   cat >> "$TEST_TMP/mockbin/bats" <<'MOCK'
 prev=""; for a in "$@"; do [ "$prev" != -o ] || dir="$a"; prev="$a"; done
+if [ "$1" = --count ]; then case "$prev" in *shaky.bats) echo 3 ;; *) echo 1 ;; esac; exit 0; fi
 echo run >> "$TMP/runs"
 if [ "$(wc -l < "$TMP/runs")" -eq 1 ]; then cp "$TMP/first.xml" "$dir/report.xml"; exit 1; fi
-echo '<testsuites></testsuites>' > "$dir/report.xml"
+echo '<testsuites><testsuite name="shaky.bats" tests="3" failures="0"/><testsuite name="second.bats" tests="1" failures="0"/></testsuites>' > "$dir/report.xml"
 [ -z "$ALWAYS" ] || exit 1
 MOCK
   chmod +x "$TEST_TMP/mockbin/bats"
@@ -567,6 +574,116 @@ _repeat_run() {
   _repeat_run
   [ "$status" -eq 0 ]
   [[ "$output" != *::warning* ]]
+}
+
+# --- A test file that broke off ---
+# The reports below have the form that bats 1.10 writes. A test whose process was
+# killed stands there like a passed one; only the number in tests="" is smaller.
+
+# _mock_broken <first report> [second report]: every file plans three tests, or
+# what $TEST_TMP/plan-<file> says; the first run is red, the second green.
+_mock_broken() {
+  mkdir -p "$TEST_TMP/junit"
+  printf '<testsuites>%s</testsuites>\n' "$1" > "$TEST_TMP/first.xml"
+  printf '<testsuites>%s</testsuites>\n' "${2:-$SHAKY_GREEN}" > "$TEST_TMP/second.xml"
+  cat > "$TEST_TMP/mockbin/bats" <<MOCK
+#!/usr/bin/env bash
+TMP="$TEST_TMP"
+MOCK
+  cat >> "$TEST_TMP/mockbin/bats" <<'MOCK'
+prev=""; for a in "$@"; do [ "$prev" != -o ] || dir="$a"; prev="$a"; done
+case " $* " in
+  *" --count "*)
+    printf '%s\n' "$*" >> "$TMP/counted"
+    if [ -f "$TMP/plan-${prev##*/}" ]; then cat "$TMP/plan-${prev##*/}"; else echo 3; fi
+    exit 0 ;;
+esac
+echo run >> "$TMP/runs"
+if [ "$(wc -l < "$TMP/runs")" -eq 1 ]; then cp "$TMP/first.xml" "$dir/report.xml"; exit 1; fi
+cp "$TMP/second.xml" "$dir/report.xml"
+MOCK
+  chmod +x "$TEST_TMP/mockbin/bats"
+}
+
+SHAKY_RED='<testsuite name="shaky.bats" tests="3" failures="1" errors="0"><testcase name="one"/><testcase name="two"><failure type="failure">no</failure></testcase><testcase name="three"/></testsuite>'
+SHAKY_GREEN='<testsuite name="shaky.bats" tests="3" failures="0" errors="0"></testsuite>'
+GOOD='<testsuite name="good.bats" tests="3" failures="0" errors="0"></testsuite>'
+# The second of three tests was killed together with its file.
+GOOD_BROKEN='<testsuite name="good.bats" tests="1" failures="0" errors="0"><testcase name="one"/><testcase name="two"/></testsuite>'
+
+_broken_run() {
+  run --separate-stderr env PATH="$TEST_TMP/mockbin:$PATH" "$RETRY_SCRIPT" --summary-file "$SUMMARY_FILE" -- \
+    --filter-tags '!slow' -o "$TEST_TMP/junit" a/good.bats a/shaky.bats
+}
+
+@test "a file that broke off fails the shard, although another file is green in the second run" {
+  _mock_broken "$GOOD_BROKEN$SHAKY_RED"
+  _broken_run
+  [ "$status" -eq 1 ] || { echo "exit $status"; echo "$output"; false; }
+  [ "$(grep -c '^::error ' <<< "$output")" -eq 1 ]
+  [[ "$output" == *"::error title=Test file broke off good.bats::good.bats broke off: 1 of 3 tests ended"* ]] || { echo "$output"; false; }
+  grep -qF 'good.bats broke off' "$SUMMARY_FILE"
+  # The other file is repeated and shown as before.
+  [ "$(wc -l < "$TEST_TMP/runs")" -eq 2 ]
+  grep -qF '::warning title=Repeated test file shaky.bats::' <<< "$output"
+}
+
+@test "a planned file without a result fails the shard, although another file is green in the second run" {
+  _mock_broken "$SHAKY_RED"
+  _broken_run
+  [ "$status" -eq 1 ] || { echo "exit $status"; echo "$output"; false; }
+  [[ "$output" == *"good.bats broke off: 0 of 3 tests ended"* ]] || { echo "$output"; false; }
+}
+
+@test "a file that broke off after a failed test fails the shard, although it is green in the second run" {
+  _mock_broken "$GOOD${SHAKY_RED/3/2}"
+  _broken_run
+  [ "$status" -eq 1 ] || { echo "exit $status"; echo "$output"; false; }
+  [[ "$output" == *"shaky.bats broke off: 2 of 3 tests ended"* ]] || { echo "$output"; false; }
+}
+
+@test "a failed teardown_file does not stand in for a test that never ended" {
+  # bats counts the failed teardown_file as one more result of the file.
+  local td='<testcase name="three"><failure type="failure">(from function `teardown_file&#39; in test file a/shaky.bats, line 1)</failure></testcase></testsuite>'
+  _mock_broken "$GOOD<testsuite name=\"shaky.bats\" tests=\"3\" failures=\"1\" errors=\"0\"><testcase name=\"one\"/>$td"
+  _broken_run
+  [ "$status" -eq 1 ] || { echo "exit $status"; echo "$output"; false; }
+  [[ "$output" == *"shaky.bats broke off: 2 of 3 tests ended"* ]] || { echo "$output"; false; }
+  # All three tests ended and teardown_file failed: repeated as before.
+  rm "$TEST_TMP/runs"
+  _mock_broken "$GOOD<testsuite name=\"shaky.bats\" tests=\"4\" failures=\"1\" errors=\"0\"><testcase name=\"one\"/>$td"
+  _broken_run
+  [ "$status" -eq 0 ] || { echo "exit $status"; echo "$output"; false; }
+}
+
+@test "a file whose setup_file failed is repeated as before and is not called broken off" {
+  _mock_broken "$GOOD<testsuite name=\"shaky.bats\" tests=\"1\" failures=\"1\" errors=\"0\"><testcase name=\"\"><failure type=\"failure\">no</failure></testcase></testsuite>"
+  _broken_run
+  [ "$status" -eq 0 ] || { echo "exit $status"; echo "$output"; false; }
+  [[ "$output" != *"broke off"* ]]
+}
+
+@test "a file that breaks off in the second run fails the shard and is not called passed" {
+  _mock_broken "$GOOD$SHAKY_RED" "${SHAKY_GREEN/3/2}"
+  _broken_run
+  [ "$status" -eq 1 ] || { echo "exit $status"; echo "$output"; false; }
+  [[ "$output" == *"shaky.bats broke off: 2 of 3 tests ended"*"second run"* ]] || { echo "$output"; false; }
+  [[ "$output" != *"passed in the second"* ]]
+}
+
+@test "a plan that cannot be read fails the shard, a file without a planned test does not" {
+  _mock_broken "$SHAKY_RED"
+  echo 0 > "$TEST_TMP/plan-good.bats"
+  _broken_run
+  [ "$status" -eq 0 ] || { echo "exit $status"; echo "$output"; false; }
+  # The plan is asked with the same filter as the run.
+  [ "$(sort -u "$TEST_TMP/counted")" = "--count --filter-tags !slow a/good.bats
+--count --filter-tags !slow a/shaky.bats" ] || { cat "$TEST_TMP/counted"; false; }
+  rm "$TEST_TMP/runs"
+  echo 'Error: no number' > "$TEST_TMP/plan-good.bats"
+  _broken_run
+  [ "$status" -eq 1 ] || { echo "exit $status"; echo "$output"; false; }
+  [[ "$output" == *"good.bats: the number of its tests could not be read"* ]] || { echo "$output"; false; }
 }
 
 @test "shard step: a test that changes the checkout fails the shard, although all tests pass" {

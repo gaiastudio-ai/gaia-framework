@@ -45,6 +45,12 @@ A file that passes only in the second run leaves the shard green, but the run
 shows a warning with the file, its first failed test and the error. Read it:
 the fault is still there, often two tests that get in each other's way.
 
+A file that broke off, because its process or one of its tests was killed,
+leaves no failed test in the report. So after a red first run the script compares
+the ended tests of every file with its plan (`bats --count`, about 10 seconds for
+a shard), and does the same for the second run. If tests are missing, the shard
+fails and an error names the file, also when all repeated files pass.
+
 ## Tests leave the checkout unchanged
 
 A shard runs two test files at the same time in one checkout. A test that moves
