@@ -2207,6 +2207,8 @@ ppo_run_sprint() {
   # return, including this exit call re-triggering it) runs the SAME cleanup
   # a second time, which is fine -- shutdown_teammate/release_reservations
   # are idempotent on an already-cleared entry.
+  # A stopped run ends with 0, whatever it was doing and whatever failed in
+  # the cleanup.
   trap '_ppo_run_cleanup; exit 0' INT TERM
   trap '_ppo_run_cleanup' EXIT
   : > "$(_ppo_engine_dir)/run-pids" 2>/dev/null || true

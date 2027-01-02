@@ -283,6 +283,35 @@ _run_with_failing() {
   _has "$OUT" "event=teammate_untracked handle=tm-bash-dev-K1"
 }
 
+@test "a run stopped by INT or TERM while a hook works ends with 0 and leaves no teammate" {
+  local repo yaml sig
+  repo="$(_mk_repo "$FX/repo")"
+  printf '#!/bin/sh\n: > "%s/working"\nexec sleep 60\n' "$FX" > "$FX/hook.sh"
+  chmod +x "$FX/hook.sh"
+  export GAIA_PPO_DISPATCH_CMD="$FX/hook.sh" GAIA_PPO_ALLOW_DISPATCH_CMD=1
+  for sig in INT TERM; do
+    yaml="$(_mk_yaml "$FX/sprint.yaml" "K1:1:Alpha feature")"
+    rm -f "$FX/working"
+    # Job control: without it a background process ignores INT from its start.
+    # The file descriptor of bats is closed, so nothing left over can hold it.
+    GAIA_SESSION_DIR="$FX/sess-$sig" "$BASH" -c '
+      set -m
+      "$BASH" "$1" run --repo "$2" --yaml "$3" --slots 2 > "$4/out" 2>&1 & pid=$!
+      n=0
+      until [ -f "$4/working" ] || [ "$n" -ge 200 ] || ! kill -0 "$pid" 2>/dev/null; do sleep 0.1; n=$((n + 1)); done
+      [ -f "$4/working" ] && ls "$6/registry" > "$4/before"
+      kill -"$5" "$pid"
+      rc=0; wait "$pid" || rc=$?
+      echo "$rc" > "$4/rc"
+    ' _ "$ORCH" "$repo" "$yaml" "$FX" "$sig" "$FX/sess-$sig" 3>&-
+    [ -s "$FX/before" ] || { printf '%s: the hook never worked\n%s\n' "$sig" "$(cat "$FX/out")" >&2; return 1; }
+    _has "$(cat "$FX/before")" "tm-bash-dev-K1"
+    [ "$(cat "$FX/rc")" = 0 ] || { printf '%s: rc=%s\n%s\n' "$sig" "$(cat "$FX/rc")" "$(cat "$FX/out")" >&2; return 1; }
+    [ ! -e "$FX/sess-$sig/registry/tm-bash-dev-K1" ] || { printf '%s: still registered\n%s\n' "$sig" "$(cat "$FX/out")" >&2; return 1; }
+    rm -f "$FX/before" "$FX/rc"
+  done
+}
+
 # ---------------------------------------------------------------------------
 # Admission-failure cleanup
 # ---------------------------------------------------------------------------
@@ -341,6 +370,28 @@ _run_with_failing() {
   _has "$out" "event=admission_failure story=E900-S1"
   [ -f "$wt/draft.txt" ] || { printf 'dirty worktree was removed:\n%s\n' "$out" >&2; return 1; }
   _has "$out" "event=worktree_preserved_dirty story=E900-S1 path=$wt"
+}
+
+@test "a worktree this admission created is kept when a tracked file is changed, staged or deleted" {
+  local repo yaml out wt kind body
+  repo="$(_mk_repo "$FX/repo")"
+  wt="$FX/.gaia-worktrees/K1"
+  for kind in changed staged deleted; do
+    case "$kind" in
+      changed) body="printf 'work\\n' > '$wt/seed.txt'" ;;
+      staged)  body="printf 'work\\n' > '$wt/seed.txt'; git -C '$wt' add seed.txt" ;;
+      deleted) body="rm '$wt/seed.txt'" ;;
+    esac
+    yaml="$(_mk_yaml "$FX/sprint.yaml" "K1:1:Alpha feature")"
+    [ ! -e "$wt" ]
+    out="$(_fail_admission "$FX/sess-$kind" "$repo" "$yaml" "$body")"
+    _has "$out" "event=admission_failure story=K1"
+    [ -d "$wt" ] || { printf '%s: worktree was removed:\n%s\n' "$kind" "$out" >&2; return 1; }
+    [ -n "$(git -C "$wt" status --porcelain)" ]
+    _has "$out" "event=worktree_preserved_dirty story=K1 path=$wt"
+    git -C "$repo" worktree unlock "$wt"
+    git -C "$repo" worktree remove --force "$wt"
+  done
 }
 
 @test "untracked work is kept also when the git settings hide untracked files" {
