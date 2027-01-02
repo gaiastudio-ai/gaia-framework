@@ -121,8 +121,9 @@ tools.runner=docker — Tier 2 adapters now dispatch through the bundled
 gaia-tools OCI image.
   Image:      ghcr.io/gaiastudio-ai/gaia-tools:<pinned>
   Pull once:  /gaia-doctor --install
-The image bundles grype + syft + osv-scanner + spotbugs + vulture +
-pip-audit + cyclonedx-bom + cdxgen + yamllint + yq, all pinned. Findings
+The image bundles grype + syft + osv-scanner + spotbugs + semgrep +
+checkov + cppcheck + gitleaks + vulture + pip-audit + cyclonedx-py +
+cdxgen + yamllint + yq + sarif, all pinned. Findings
 become reproducible: identical image tag → identical scanner versions +
 vuln-DB snapshot across machines and CI.
 ```
