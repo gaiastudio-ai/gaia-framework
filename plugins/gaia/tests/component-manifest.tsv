@@ -257,6 +257,7 @@ core	e85-s13-reconciler-writes-framework-version.bats
 core	embedded-dev-wiring.bats
 core	evidence-judgment-parity.bats
 core	expected-report-vocabulary.bats
+core	file-list-test-lines.bats
 core	findings-register.bats
 core	fix-cycle-cap.bats
 core	framework-version.bats
