@@ -233,7 +233,7 @@ c=\$(cat "$counter"); c=\$((c + 1)); printf '%s\n' "\$c" > "$counter"
 frag='{"name":"osv-scanner","status":"passed","findings":[]}'
 if [ -n "\$OUTPUT" ]; then printf '%s\n' "\$frag" > "\$OUTPUT"; else printf '%s\n' "\$frag"; fi
 # Like the real adapter, it says what was scanned.
-printf '{"error":null,"scan":{"lockfiles_scanned":["go.mod"]}}\n' > "\$GAIA_SCANNER_RECORD_OUT"
+printf '{"error":null,"scan":{"lockfiles_scanned":["go.mod"],"lockfiles_not_counted":[]}}\n' > "\$GAIA_SCANNER_RECORD_OUT"
 exit 0
 SH
   chmod +x "$STUB_ADAPTERS/osv-scanner/run.sh"

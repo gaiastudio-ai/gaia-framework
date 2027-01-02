@@ -1932,3 +1932,242 @@ _compare_costly_counts() {
 @test "program count constant with costly stories without cache" {
   _compare_costly_counts nocache
 }
+
+# ---------------------------------------------------------------------------
+# State files of the other sprints, found beside the first one
+# ---------------------------------------------------------------------------
+
+@test "state tool is called once however many sprints are active" {
+  _setup_perf_fixture 2
+  local copy="$TEST_DIR/scripts-copy" log="$TEST_DIR/state-calls"
+  cp -R "$BATS_TEST_SCRIPT_DIR/scripts" "$copy"
+  mv "$copy/sprint-state.sh" "$copy/sprint-state-real.sh"
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "%s"\nexec "%s" "$@"\n' "$log" "$copy/sprint-state-real.sh" > "$copy/sprint-state.sh"
+  chmod +x "$copy/sprint-state.sh"
+  run bash "$copy/independence-check.sh" --candidate sprint-900
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"PASS rules (c),(d): sprint-900 vs sprint-901"* ]]
+  [[ "$output" == *"PASS rules (c),(d): sprint-900 vs sprint-902"* ]]
+  [ "$(wc -l < "$log" | tr -d ' ')" -eq 1 ]
+}
+
+@test "old items block of another sprint is rewritten and its stories are compared" {
+  _create_sprint "sprint-900" "active" "E900-S1:E900:a/same.sh" # lint-pack:allow leaked-identifiers — made-up example key
+  _create_sprint "sprint-901" "active" "E901-S1:E901:a/same.sh" # lint-pack:allow leaked-identifiers — made-up example key
+  mkdir -p "$TEST_DIR/a"; : > "$TEST_DIR/a/same.sh"
+  local f="$STATE_DIR/sprint-status-sprint-901.yaml"
+  sed 's/^stories:/items:/' "$f" > "$f.new"; mv "$f.new" "$f"
+  run bash "$IC_SCRIPT" --candidate sprint-900
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"FAIL rule (c): paths overlap E900-S1 and E901-S1: a/same.sh"* ]] # lint-pack:allow leaked-identifiers — made-up example key
+  grep -q '^stories:' "$f"
+  ! grep -q '^items' "$f" || false
+}
+
+@test "sprint id that the state tool refuses is refused beside a good file too" {
+  _create_sprint "sprint-900" "active" "E900-S1:E900:a/one.sh" # lint-pack:allow leaked-identifiers — made-up example key
+  _create_sprint "sprint-901" "active" "E901-S1:E901:a/two.sh" # lint-pack:allow leaked-identifiers — made-up example key
+  local id
+  for id in "sprint 901" "_901"; do
+    cp "$STATE_DIR/sprint-status-sprint-901.yaml" "$STATE_DIR/sprint-status-$id.yaml"
+    run bash "$IC_SCRIPT" --candidate sprint-900 --active "$id"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"unable to read dependency structure"* ]]
+  done
+  run bash "$IC_SCRIPT" --candidate sprint-900 --active "sprint-999"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"unable to read dependency structure"* ]]
+}
+
+@test "path limit of the state tool holds for the other sprints too" {
+  _create_sprint "sprint-900" "active" "E900-S1:E900:a/one.sh" # lint-pack:allow leaked-identifiers — made-up example key
+  _create_sprint "sprint-901-with-a-long-name" "active" "E901-S1:E901:a/two.sh" # lint-pack:allow leaked-identifiers — made-up example key
+  local first="$STATE_DIR/sprint-status-sprint-900.yaml"
+  GAIA_PATH_MAX="$((${#first} + 5))" run bash "$IC_SCRIPT" --candidate sprint-900
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"unable to read dependency structure"* ]]
+  run bash "$IC_SCRIPT" --candidate sprint-900
+  [ "$status" -eq 0 ]
+}
+
+@test "single state file is never taken for the file of another sprint" {
+  # A limit above 1 and only the single file: the answer names no sprint.
+  _create_sprint "sprint-900" "active" "E900-S1:E900:a/one.sh" # lint-pack:allow leaked-identifiers — made-up example key
+  mv "$STATE_DIR/sprint-status-sprint-900.yaml" "$STATE_DIR/sprint-status.yaml"
+  run bash "$IC_SCRIPT" --candidate sprint-900 --active sprint-901
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"unable to read dependency structure"* ]]
+}
+
+# ---------------------------------------------------------------------------
+# Lists that are empty: planned files that do not exist yet
+# ---------------------------------------------------------------------------
+
+# Run a function once per awk of this machine, each as "awk" in PATH.
+_with_every_awk() {
+  local real name dir old_path="$PATH"
+  for name in awk mawk gawk busybox; do
+    real="$(command -v "$name")" || continue
+    dir="$TEST_DIR/awk-$name"
+    mkdir -p "$dir"
+    if [ "$name" = busybox ]; then
+      "$real" awk 'BEGIN { exit 0 }' 2>/dev/null || continue
+      printf '#!/bin/sh\nexec "%s" awk "$@"\n' "$real" > "$dir/awk"
+    else
+      printf '#!/bin/sh\nexec "%s" "$@"\n' "$real" > "$dir/awk"
+    fi
+    chmod +x "$dir/awk"
+    PATH="$dir:$old_path"
+    printf '# with %s\n' "$name"
+    "$@"
+    PATH="$old_path"
+  done
+}
+
+# _answer <exit code> <text>: the check says this, without a cache, with an
+# empty one and with a filled one.
+_answer() {
+  local cache="$TEST_DIR/answer-cache" mode
+  rm -rf "$cache"; mkdir "$cache"
+  for mode in none empty filled; do
+    if [ "$mode" = none ]; then
+      run bash "$IC_SCRIPT" --candidate sprint-900
+    else
+      GAIA_IC_CACHE_DIR="$cache" run bash "$IC_SCRIPT" --candidate sprint-900
+    fi
+    if [ "$status" -ne "$1" ] || [[ "$output" != *"$2"* ]]; then
+      printf 'cache %s, exit %s, wanted %s and: %s\n%s\n' "$mode" "$status" "$1" "$2" "$output"
+      return 1
+    fi
+  done
+}
+
+# _plan <touch of E900-S1> <touch of E901-S1>: each like  a/x.sh", "a/y.sh # lint-pack:allow leaked-identifiers — made-up example key
+_plan() {
+  rm -rf "$IMPL_DIR" "$STATE_DIR"/sprint-status-*.yaml
+  mkdir -p "$IMPL_DIR"
+  _create_sprint "sprint-900" "active" "E900-S1:E900:$1" # lint-pack:allow leaked-identifiers — made-up example key
+  _create_sprint "sprint-901" "active" "E901-S1:E901:$2" # lint-pack:allow leaked-identifiers — made-up example key
+}
+_PASS_CD='PASS rules (c),(d): sprint-900 vs sprint-901'
+_hit() { printf 'FAIL rule (c): paths overlap E900-S1 and E901-S1: %s (sprint-900 -> sprint-901)' "$1"; } # lint-pack:allow leaked-identifiers — made-up example key
+
+_only_new_files() {
+  _plan 'n/same.sh' 'n/same.sh'
+  _answer 1 "$(_hit n/same.sh)"
+  _plan 'n/one.sh", "n/same.sh' 'n/two.sh", "n/same.sh", "n/three.sh'
+  _answer 1 "$(_hit n/same.sh)"
+  # The same kind of plan without a shared file passes.
+  _plan 'n/one.sh' 'n/two.sh'
+  _answer 0 "$_PASS_CD"
+}
+@test "two sprints that plan only the same new file overlap" {
+  _with_every_awk _only_new_files
+}
+
+_new_and_present_files() {
+  mkdir -p "$TEST_DIR/o"
+  : > "$TEST_DIR/o/here.sh"
+  _plan 'n/same.sh' 'o/here.sh", "n/same.sh'
+  _answer 1 "$(_hit n/same.sh)"
+  _plan 'o/here.sh", "n/same.sh' 'n/same.sh'
+  _answer 1 "$(_hit n/same.sh)"
+  _plan 'o/here.sh", "n/one.sh' 'o/here.sh", "n/two.sh'
+  _answer 1 "$(_hit o/here.sh)"
+  _plan 'o/here.sh' 'n/two.sh'
+  _answer 0 "$_PASS_CD"
+}
+@test "new and present files are compared together" {
+  _with_every_awk _new_and_present_files
+}
+
+_renamed_file() {
+  # Both plan to rename the file: it is there under the old name.
+  mkdir -p "$TEST_DIR/r"
+  : > "$TEST_DIR/r/old.sh"
+  _plan 'r/old.sh", "r/new.sh' 'r/new.sh'
+  _answer 1 "$(_hit r/new.sh)"
+  # Renamed by other work since: both plans name a file that is gone.
+  mv "$TEST_DIR/r/old.sh" "$TEST_DIR/r/else.sh"
+  _plan 'r/old.sh' 'r/old.sh'
+  _answer 1 "$(_hit r/old.sh)"
+  _plan 'r/old.sh", "r/new.sh' 'r/new.sh'
+  _answer 1 "$(_hit r/new.sh)"
+}
+@test "renamed file is compared under the old and the new name" {
+  _with_every_awk _renamed_file
+}
+
+_empty_lists() {
+  _plan '' ''
+  _answer 0 "$_PASS_CD"
+  _plan '' 'n/two.sh'
+  _answer 0 "$_PASS_CD"
+  _plan 'n/one.sh' ''
+  _answer 0 "$_PASS_CD"
+  # Empty list of one story, a shared new file in the next one.
+  _plan '' 'n/same.sh'
+  _create_sprint "sprint-900" "active" "E900-S1:E900:" "E900-S2:E900:n/same.sh" # lint-pack:allow leaked-identifiers — made-up example key
+  _answer 1 'paths overlap E900-S2 and E901-S1: n/same.sh' # lint-pack:allow leaked-identifiers — made-up example key
+  # A sprint without stories.
+  _create_sprint "sprint-900" "active"
+  _answer 0 "$_PASS_CD"
+  # No story at all.
+  _create_sprint "sprint-901" "active"
+  _answer 0 "$_PASS_CD"
+}
+@test "empty lists pass and do not hide the list of another story" {
+  _with_every_awk _empty_lists
+}
+
+_new_files_and_wildcards() {
+  _plan 'n/same.sh' 'n/*.sh", "m/other.sh'
+  _answer 1 'n/same.sh matches n/*.sh'
+  _plan 'n/", "m/one.sh' 'n/deep/new.sh'
+  _answer 1 'n/ contains n/deep/new.sh'
+  # A wildcard that matches nothing beside the same new file.
+  _plan 'n/same.sh", "k/*.sh' 'n/same.sh", "j/*.sh'
+  _answer 1 "$(_hit n/same.sh)"
+  # Only wildcards, and none matches a file: no answer is possible.
+  _plan 'k/*.sh' 'n/same.sh'
+  _answer 1 'all entries zero-match globs'
+}
+@test "new files are compared with wildcards and folders" {
+  _with_every_awk _new_files_and_wildcards
+}
+
+@test "failed step that builds a list refuses instead of passing" {
+  local real dir="$TEST_DIR/bad-awk" mark
+  real="$(command -v awk)"
+  mkdir -p "$dir" "$TEST_DIR/w"
+  : > "$TEST_DIR/w/a.sh"
+  _plan 'n/same.sh", "w/*.sh' 'n/same.sh", "v/new.sh'
+  # Each word stands only in the arguments of its own pass.
+  for mark in 'resolved.tsv parse' '_type.txt literals' 'all_literals.tsv pairs' 'stdir= types' '_type.txt wildcards' 'glob_map.tsv match'; do
+    cat > "$dir/awk" <<SH
+#!/bin/bash
+all="\$*"
+case "$mark" in
+  *parse)     [[ "\$all" == *'if (\$1 in sprint) printf'* ]] && exit 2 ;;
+  *literals)  [[ "\$all" == *'if (\$2 == "L") printf'* ]] && exit 2 ;;
+  *pairs)     [[ "\$all" == *realpath_paired.tsv*all_literals.tsv* ]] && exit 2 ;;
+  *types)     [[ "\$all" == *'stdir='* ]] && exit 2 ;;
+  *wildcards) [[ "\$all" == *'fname in sid'* ]] && exit 2 ;;
+  *match)     [[ "\$all" == *glob_match.tsv*glob_to_regex* ]] && exit 2 ;;
+esac
+exec "$real" "\$@"
+SH
+    chmod +x "$dir/awk"
+    PATH="$dir:$PATH" run bash "$IC_SCRIPT" --candidate sprint-900
+    printf '# %s: exit %s\n%s\n' "$mark" "$status" "$output"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"FAIL indeterminate: "*" list failed"* ]]
+    [[ "$output" != *"$_PASS_CD"* ]]
+  done
+}
+
+@test "two files of one awk pass are told apart by name" {
+  [ -s "$IC_SCRIPT" ]
+  # NR == FNR also holds for the second file when the first one is empty.
+  ! sed 's/^[[:space:]]*#.*//' "$IC_SCRIPT" | grep -nE 'F?NR[[:space:]]*[!=]=[[:space:]]*F?NR' || false
+}

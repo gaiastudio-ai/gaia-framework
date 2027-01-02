@@ -142,6 +142,11 @@ shell_escape() {
   # Emit a single-quoted shell-safe literal. Embedded ' → '\''.
   local s="$1"
   local escaped
+  # Nothing to escape (and no line end that the substitution below drops).
+  case "$s" in
+    *\'*|*$'\n'*) ;;
+    *) printf "'%s'" "$s"; return 0 ;;
+  esac
   escaped=$(printf '%s' "$s" | sed "s/'/'\\\\''/g")
   printf "'%s'" "$escaped"
 }
@@ -151,6 +156,40 @@ json_escape() {
   s=${s//\\/\\\\}
   s=${s//\"/\\\"}
   printf '%s' "$s"
+}
+
+# The text of the config files, read once. The merge_* functions look here
+# first and start no program for a section that the file does not have.
+_SHARED_TEXT=""
+_LOCAL_TEXT=""
+
+_load_config_texts() {
+  # A file that cannot be read keeps an empty text: then the parsers run and
+  # report it. Ask first: a failed $(< file) ends the shell under set -e.
+  if [ "$SHARED_EXISTS" -eq 1 ] && [ -r "$SHARED_PATH" ]; then
+    { _SHARED_TEXT=$'\n'"$(< "$SHARED_PATH")"; } 2>/dev/null
+  fi
+  if [ "$LOCAL_EXISTS" -eq 1 ] && [ -r "$LOCAL_PATH" ]; then
+    { _LOCAL_TEXT=$'\n'"$(< "$LOCAL_PATH")"; } 2>/dev/null
+  fi
+}
+
+_shared_may_have() {
+  # _shared_may_have <key> — false only when the shared file is absent, or
+  # was loaded and no line of it begins with <key>. "True" proves nothing:
+  # the caller then parses the file.
+  [ "$SHARED_EXISTS" -eq 1 ] || return 1
+  [ -n "$_SHARED_TEXT" ] || return 0
+  case "$_SHARED_TEXT" in *$'\n'"$1"*) return 0 ;; esac
+  return 1
+}
+
+_local_may_have() {
+  # The same for the machine-local file.
+  [ "$LOCAL_EXISTS" -eq 1 ] || return 1
+  [ -n "$_LOCAL_TEXT" ] || return 0
+  case "$_LOCAL_TEXT" in *$'\n'"$1"*) return 0 ;; esac
+  return 1
 }
 
 parse_yaml_key() {
@@ -804,12 +843,14 @@ fi
 # local defines it. Implemented as sequential reads because bash 3.2 has no
 # associative arrays and the resolver's key surface is small & fixed.
 
+_load_config_texts
+
 merge_key() {
   local key="$1" v=""
-  if [ "$SHARED_EXISTS" -eq 1 ]; then
+  if _shared_may_have "$key"; then
     v=$(parse_yaml_key "$SHARED_PATH" "$key")
   fi
-  if [ "$LOCAL_EXISTS" -eq 1 ]; then
+  if _local_may_have "$key"; then
     local lv
     lv=$(parse_yaml_key "$LOCAL_PATH" "$key")
     [ -n "$lv" ] && v="$lv"
@@ -822,10 +863,10 @@ merge_nested_key() {
   # same precedence rule as merge_key. Uses parse_yaml_nested_key so a
   # `parent:` block with `child: value` resolves correctly.
   local parent="$1" child="$2" v=""
-  if [ "$SHARED_EXISTS" -eq 1 ]; then
+  if _shared_may_have "$parent"; then
     v=$(parse_yaml_nested_key "$SHARED_PATH" "$parent" "$child")
   fi
-  if [ "$LOCAL_EXISTS" -eq 1 ]; then
+  if _local_may_have "$parent"; then
     local lv
     lv=$(parse_yaml_nested_key "$LOCAL_PATH" "$parent" "$child")
     [ -n "$lv" ] && v="$lv"
@@ -872,7 +913,7 @@ v_sizing_map_M=""
 v_sizing_map_L=""
 v_sizing_map_XL=""
 SIZING_MAP_PROJECT_SET=0
-if [ "$SHARED_EXISTS" -eq 1 ]; then
+if _shared_may_have sizing_map; then
   v_sizing_map_S=$(parse_yaml_nested_key  "$SHARED_PATH" sizing_map S)
   v_sizing_map_M=$(parse_yaml_nested_key  "$SHARED_PATH" sizing_map M)
   v_sizing_map_L=$(parse_yaml_nested_key  "$SHARED_PATH" sizing_map L)
@@ -898,10 +939,10 @@ fi
 merge_doubly_nested_key() {
   # merge_doubly_nested_key <grandparent> <parent> <child>
   local grandparent="$1" parent="$2" child="$3" v=""
-  if [ "$SHARED_EXISTS" -eq 1 ]; then
+  if _shared_may_have "$grandparent"; then
     v=$(parse_yaml_doubly_nested_key "$SHARED_PATH" "$grandparent" "$parent" "$child")
   fi
-  if [ "$LOCAL_EXISTS" -eq 1 ]; then
+  if _local_may_have "$grandparent"; then
     local lv
     lv=$(parse_yaml_doubly_nested_key "$LOCAL_PATH" "$grandparent" "$parent" "$child")
     [ -n "$lv" ] && v="$lv"
@@ -985,10 +1026,10 @@ v_brownfield_defectdojo_engagement_id=$(merge_nested_key brownfield defectdojo_e
 # brownfield.deterministic_tools etc.
 _merge_3deep() {
   local a="$1" b="$2" c="$3" v=""
-  if [ "$SHARED_EXISTS" -eq 1 ]; then
+  if _shared_may_have "$a"; then
     v=$(parse_yaml_3deep "$SHARED_PATH" "$a" "$b" "$c")
   fi
-  if [ "$LOCAL_EXISTS" -eq 1 ]; then
+  if _local_may_have "$a"; then
     local lv
     lv=$(parse_yaml_3deep "$LOCAL_PATH" "$a" "$b" "$c")
     [ -n "$lv" ] && v="$lv"
@@ -1046,10 +1087,10 @@ esac
 merge_inline_list() {
   # merge_inline_list <key> — top-level inline-list, project > global precedence.
   local key="$1" v=""
-  if [ "$SHARED_EXISTS" -eq 1 ]; then
+  if _shared_may_have "$key"; then
     v=$(parse_yaml_inline_list "$SHARED_PATH" "$key")
   fi
-  if [ "$LOCAL_EXISTS" -eq 1 ]; then
+  if _local_may_have "$key"; then
     local lv
     lv=$(parse_yaml_inline_list "$LOCAL_PATH" "$key")
     [ -n "$lv" ] && v="$lv"
@@ -1060,10 +1101,10 @@ merge_inline_list() {
 merge_nested_inline_list() {
   # merge_nested_inline_list <parent> <child>
   local parent="$1" child="$2" v=""
-  if [ "$SHARED_EXISTS" -eq 1 ]; then
+  if _shared_may_have "$parent"; then
     v=$(parse_yaml_nested_inline_list "$SHARED_PATH" "$parent" "$child")
   fi
-  if [ "$LOCAL_EXISTS" -eq 1 ]; then
+  if _local_may_have "$parent"; then
     local lv
     lv=$(parse_yaml_nested_inline_list "$LOCAL_PATH" "$parent" "$child")
     [ -n "$lv" ] && v="$lv"
@@ -1754,7 +1795,9 @@ fi
 # ---------- Emit ----------
 
 emit_pair_shell() {
-  printf '%s=%s\n' "$1" "$(shell_escape "$2")"
+  printf '%s=' "$1"
+  shell_escape "$2"
+  printf '\n'
 }
 
 # When --all is set, capture the full shell-eval body to a buffer so we can
