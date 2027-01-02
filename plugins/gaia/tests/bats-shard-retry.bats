@@ -628,6 +628,15 @@ _broken_run() {
   grep -qF '::warning title=Repeated test file shaky.bats::' <<< "$output"
 }
 
+@test "a file that broke off alone is named, and the report is not called missing" {
+  _mock_broken "$GOOD_BROKEN$SHAKY_GREEN"
+  _broken_run
+  [ "$status" -eq 1 ] || { echo "exit $status"; echo "$output"; false; }
+  [ "$(wc -l < "$TEST_TMP/runs")" -eq 1 ]
+  [[ "$output" == *"good.bats broke off: 1 of 3 tests ended"* ]] || { echo "$output"; false; }
+  [[ "$stderr" == *"names no failed file"* ]] || { echo "$stderr"; false; }
+}
+
 @test "a planned file without a result fails the shard, although another file is green in the second run" {
   _mock_broken "$SHAKY_RED"
   _broken_run

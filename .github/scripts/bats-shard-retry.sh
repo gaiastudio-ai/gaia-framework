@@ -225,11 +225,13 @@ fi
 # A blind retry-all doubles the CI wall-clock for no benefit. Log a warning
 # and exit with the first-pass status so the failure is visible immediately.
 if [ ${#FAILED_FILES[@]} -eq 0 ]; then
-  printf 'bats-shard-retry.sh: no JUnit report found — cannot identify failed files; skipping retry\n' >&2
+  reason="No JUnit XML report available — cannot identify which files failed."
+  [ -z "$JUNIT" ] || [ ! -f "$JUNIT/report.xml" ] || reason="The JUnit XML report names no failed file."
+  printf 'bats-shard-retry.sh: %s — skipping retry\n' "${reason%.}" >&2
   _log_summary ""
   _log_summary "### Shard retry skipped"
   _log_summary ""
-  _log_summary "No JUnit XML report available — cannot identify which files failed."
+  _log_summary "$reason"
   _log_summary "Exiting with the first-pass status ($first_exit)."
   exit "$first_exit"
 fi
