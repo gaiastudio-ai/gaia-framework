@@ -224,7 +224,7 @@ _locked() {
 }
 
 @test "the real run without a session variable shuts its live teammate down when it ends" {
-  local repo yaml out sess farm path
+  local repo yaml out sess farm path rc
   repo="$(_mk_repo "$FX/repo")"
   farm="$(_path_without ps)"
   [ -x "$farm/git" ] && [ ! -e "$farm/ps" ]
@@ -232,13 +232,55 @@ _locked() {
   # The second time there is no ps command, as in a small container.
   for path in "$PATH" "$farm"; do
     yaml="$(_mk_yaml "$FX/sprint.yaml" "E900-S1:1:Alpha feature")"  # lint-pack:allow leaked-identifiers — made-up key
-    out="$(PATH="$path" "$BASH" "$ORCH" run --repo "$repo" --yaml "$yaml" --slots 2 2>&1)" || true
+    rc=0
+    out="$(PATH="$path" "$BASH" "$ORCH" run --repo "$repo" --yaml "$yaml" --slots 2 2>&1)" || rc=$?
+    [ "$rc" -eq 0 ] || { printf 'run rc=%s, PATH=%s:\n%s\n' "$rc" "$path" "$out" >&2; return 1; }
     _has "$out" "dispatch story=E900-S1"  # lint-pack:allow leaked-identifiers — made-up key
     sess="$(sed -n 's/^session=//p' <<<"$out")"
     [ -d "$sess/registry" ] || { printf 'no registry folder under "%s":\n%s\n' "$sess" "$out" >&2; return 1; }
     [ -z "$(find "$sess/registry" -type f)" ] || {
-      printf 'still registered, PATH=%s:\n' "$path" >&2; find "$sess/registry" -type f >&2; return 1; }
+      printf 'still registered, PATH=%s:\n%s\n' "$path" "$out" >&2; find "$sess/registry" -type f >&2; return 1; }
   done
+}
+
+# _run_with_failing <functions> <command>... — one real run without a session
+# variable in which the named commands fail while one of the functions (names
+# with a | between them) is active. Sets OUT, RC and SESS.
+_run_with_failing() {
+  local where="$1" repo yaml c
+  shift
+  {
+    printf '_fails() { case " ${FUNCNAME[*]} " in\n'
+    printf '  *" %s "*) printf "%%s\\n" "$1" >> "%s/failed"; return 0 ;;\n' "${where//|/ \"*|*\" }" "$FX"
+    printf '  esac; return 1; }\n'
+    for c in "$@"; do printf '%s() { if _fails %s; then return 1; fi; command %s "$@"; }\n' "$c" "$c" "$c"; done
+  } > "$FX/failing.sh"
+  repo="$(_mk_repo "$FX/repo")"
+  yaml="$(_mk_yaml "$FX/sprint.yaml" "K1:1:Alpha feature")"
+  RC=0
+  OUT="$(BASH_ENV="$FX/failing.sh" "$BASH" "$ORCH" run --repo "$repo" --yaml "$yaml" --slots 2 2>&1)" || RC=$?
+  _has "$OUT" "dispatch story=K1"
+  [ -s "$FX/failed" ] || { printf 'no command failed, the test proves nothing\n' >&2; return 1; }
+  SESS="$(sed -n 's/^session=//p' <<<"$OUT")"
+  [ -d "$SESS/registry" ]
+}
+
+@test "helper commands that fail while the real run ends do not leave its teammate registered" {
+  _run_with_failing "_ppo_run_kill_children|ppo_shutdown_live_teammates" cat tr wc sed basename head
+  [ ! -e "$SESS/registry/tm-bash-dev-K1" ] || {
+    printf 'still registered, rc=%s, failed: %s\n%s\n' "$RC" "$(sort "$FX/failed" | uniq -c)" "$OUT" >&2; return 1; }
+  [ "$RC" -eq 0 ]
+}
+
+@test "a teammate that the end of the run could not shut down is named" {
+  _run_with_failing "shutdown_teammate" rm
+  [ -f "$SESS/registry/tm-bash-dev-K1" ]
+  _has "$OUT" "event=teammate_left handle=tm-bash-dev-K1"
+}
+
+@test "a teammate whose record could not be written is named" {
+  _run_with_failing "_ppo_handle_track" mkdir
+  _has "$OUT" "event=teammate_untracked handle=tm-bash-dev-K1"
 }
 
 # ---------------------------------------------------------------------------

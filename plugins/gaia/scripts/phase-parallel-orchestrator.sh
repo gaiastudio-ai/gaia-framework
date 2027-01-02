@@ -1146,8 +1146,10 @@ _ppo_handle_track() {
   local handle="${1:-}" d
   [ -n "$handle" ] || return 0
   d="$(_ppo_live_dir)"
-  mkdir -p "$d" 2>/dev/null || return 0
-  printf 'owner:%s\n' "$$" > "${d}/${handle}" 2>/dev/null || true
+  if ! mkdir -p "$d" 2>/dev/null || ! printf 'owner:%s\n' "$$" 2>/dev/null > "${d}/${handle}"; then
+    _ppo_log "event=teammate_untracked handle=${handle} — its record could not be written, so the end of this run will not shut it down"
+  fi
+  return 0
 }
 
 # _ppo_handle_untrack <handle> — this run finished with the handle through the
@@ -1191,11 +1193,16 @@ ppo_shutdown_live_teammates() {
   command -v shutdown_teammate >/dev/null 2>&1 || return 0
   for f in "$d"/*; do
     [ -f "$f" ] || continue
-    handle="$(basename "$f")"
-    owner="$(sed -n 's/^owner://p;q' "$f" 2>/dev/null)"
+    # Shell builtins only: a helper command that fails here would leave the
+    # teammate registered.
+    handle="${f##*/}"
+    owner=""
+    IFS= read -r owner 2>/dev/null < "$f" || true
     case "$owner" in
-      "$$")
+      "owner:$$")
         shutdown_teammate "$handle" >/dev/null 2>&1 || true
+        [ ! -f "$(_ppo_session_fallback)/registry/$handle" ] \
+          || _ppo_log "event=teammate_left handle=${handle} — the shutdown failed, its registry entry is still there"
         rm -f "$f" 2>/dev/null || true
         ;;
     esac
@@ -2180,6 +2187,10 @@ ppo_run_sprint() {
     *) return 0 ;;
   esac
 
+  # Settle the session directory once, so the cleanup at the end does not have
+  # to read the breadcrumb again.
+  _ppo_export_session_dir
+
   # Teammate shutdown runs BEFORE reservation release: a killed run's live
   # teammates hold real registry entries against the shared ceiling, the
   # same class of leak a reservation is, but on the library's own registry
@@ -2196,8 +2207,8 @@ ppo_run_sprint() {
   # return, including this exit call re-triggering it) runs the SAME cleanup
   # a second time, which is fine -- shutdown_teammate/release_reservations
   # are idempotent on an already-cleared entry.
-  trap '_ppo_run_kill_children; ppo_shutdown_live_teammates; ppo_release_reservations; exit 0' INT TERM
-  trap '_ppo_run_kill_children; ppo_shutdown_live_teammates; ppo_release_reservations' EXIT
+  trap '_ppo_run_cleanup; exit 0' INT TERM
+  trap '_ppo_run_cleanup' EXIT
   : > "$(_ppo_engine_dir)/run-pids" 2>/dev/null || true
   : > "$(_ppo_engine_dir)/run-pgids" 2>/dev/null || true
 
@@ -2549,6 +2560,18 @@ _ppo_run_pgid_owned() {
   return 0
 }
 
+# _ppo_run_cleanup — everything a `run` has to undo when it ends, called only
+# from its traps. Under errexit a single failed helper command would end the
+# trap without a message and leave the teammates registered, so errexit is off
+# from here on: every step runs, whatever happened in the one before.
+_ppo_run_cleanup() {
+  set +e
+  _ppo_run_kill_children
+  ppo_shutdown_live_teammates
+  ppo_release_reservations
+  return 0
+}
+
 # _ppo_run_kill_children — terminate every background hook invocation THIS
 # `run` call spawned (ppo/run-pids), with a short bound, before the trap
 # moves on to teammate/reservation cleanup. `run`+hook is the only place in
@@ -2580,8 +2603,7 @@ _ppo_run_pgid_owned() {
 _ppo_run_kill_children() {
   local f pid self_pid self_pgid line valid_pgids
   self_pid=$$
-  # Without ps this must not end the trap: no group is then signalled, but the
-  # teammates still have to be shut down.
+  # Without ps no group is signalled; the teammates are still shut down.
   self_pgid="$(ps -o pgid= -p "$self_pid" 2>/dev/null | tr -d ' ')" || self_pgid=""
   f="$(_ppo_engine_dir)/run-pgids"
   if [ -f "$f" ]; then
