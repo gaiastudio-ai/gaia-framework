@@ -90,6 +90,19 @@ _provide_flock() {
   export PATH="$FX/flock-bin:$PATH"
 }
 
+# _provide_timeout — the run starts a dispatch hook through the timeout command.
+# macOS ships none, and the hook would then fail before it starts. The real one
+# is used when there is one; otherwise a stand-in without a limit, so a test that
+# needs it must end its hook itself. The stand-in opens no process group of its
+# own: only a run with the real one shows that the whole group is stopped.
+_provide_timeout() {
+  command -v timeout >/dev/null 2>&1 && return 0
+  mkdir -p "$FX/timeout-bin"
+  printf '#!/bin/sh\nshift\nexec "$@"\n' > "$FX/timeout-bin/timeout"
+  chmod +x "$FX/timeout-bin/timeout"
+  export PATH="$FX/timeout-bin:$PATH"
+}
+
 # _path_without <command> — print a folder with every other command of PATH.
 _path_without() {
   local farm="$FX/no-$1" dir
@@ -285,6 +298,7 @@ _run_with_failing() {
 
 @test "a run stopped by INT or TERM while a hook works ends with 0 and leaves no teammate" {
   local repo yaml sig
+  _provide_timeout
   repo="$(_mk_repo "$FX/repo")"
   printf '#!/bin/sh\n: > "%s/working"\nexec sleep 60\n' "$FX" > "$FX/hook.sh"
   chmod +x "$FX/hook.sh"
