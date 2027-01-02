@@ -19,6 +19,7 @@ load 'test_helper.bash'
 
 setup() {
   common_setup
+  export MEMORY_PATH="$TEST_TMP/.gaia/memory"
   PLUGIN_ROOT="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"
 }
 

@@ -47,6 +47,7 @@ _gen() {
   FINALIZE="$PLUGIN_ROOT/skills/gaia-readiness-check/scripts/finalize.sh"
   [ -f "$FINALIZE" ]
   run env READINESS_ARTIFACT="$REPORT" CHECKPOINT_PATH="$TEST_TMP/.gaia/memory/checkpoints" \
+    MEMORY_PATH="$TEST_TMP/.gaia/memory" \
     bash "$FINALIZE"
   # finalize may exit non-zero for unrelated env reasons, but SV-17/SV-19 must
   # NOT appear in any FAIL/violation lines.
