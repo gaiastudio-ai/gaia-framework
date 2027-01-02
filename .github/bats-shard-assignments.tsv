@@ -450,6 +450,7 @@
 4	e77-s16-plugin-trace-chain.bats	1
 4	file-list-diff-check-units.bats	1
 4	file-list-diff-check.bats	3
+4	file-list-test-lines.bats	52
 4	gaia-config-sprint-review.bats	4
 4	gaia-help-state-detection.bats	1
 4	gaia-publish-skeleton.bats	14

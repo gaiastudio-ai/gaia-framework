@@ -9,6 +9,10 @@ The format is based on [Keep a Changelog](https:/keepachangelog.com/en/1.1.0).
 
 - (ci) A shard fails when a test changes the checkout, also when the test puts everything back. A test file that passes only in its second run is shown as a warning of the run with its first error. A shard also fails when a test file broke off before all its tests ended, even if another file was repeated and passed.
 
+### Changed
+
+- (qa-tests, test-automate) A refused listed test now names the line of the story file it stands in and the form to write, so the author can find and correct it in one step; a listed .bats file that is in the commit but missing on disk now stops the run instead of being left out
+
 ### Fixed
 
 - (rubrics) The rubric loader no longer writes a temporary file into the plugin's own folder, so it also works when that folder is read-only.
