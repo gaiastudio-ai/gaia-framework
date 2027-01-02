@@ -567,6 +567,8 @@ _messages() { jq -r '.[].message' <<< "$1"; }
       _register
       [ "$(_entries)" -eq 2 ] || { echo "$name $profile: $(_entries) entries: $found"; return 1; }
       [ "$(yq '.entries[].defect' "$REG" | sort -u | wc -l)" -eq 2 ] || { echo "$name $profile: the texts are equal: $found"; return 1; }
+      # A number would mean that the adapter lost what tells them apart.
+      ! grep -q 'of equal findings' "$REG" || { echo "$name $profile: the findings are equal: $found"; return 1; }
       _resolve RF-1 "looked at"
       _register
       [ "$(_state RF-2)" = "open" ]
