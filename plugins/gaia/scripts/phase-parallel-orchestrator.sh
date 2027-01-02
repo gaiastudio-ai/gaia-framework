@@ -736,9 +736,86 @@ _ppo_worktree_is_dirty() {
   [ -n "$st" ]
 }
 
+# _ppo_holds_repo <dir> <other> — return 0 when <dir> is <other> or a folder
+# above it, by resolved paths, or when <dir> cannot be resolved.
+_ppo_holds_repo() {
+  local dir="" other=""
+  dir="$(CDPATH='' cd -- "${1:-}" 2>/dev/null && pwd -P)" || return 0
+  other="$(CDPATH='' cd -- "${2:-}" 2>/dev/null && pwd -P)" || return 1
+  case "${other}/" in "${dir%/}/"*) return 0 ;; esac
+  return 1
+}
+
+# _ppo_remove_worktree <repo> <worktree> <label> — the only way this script
+# removes a worktree. Removed is a linked worktree with nothing to lose, and
+# only by git itself: no --force, and no deletion by hand when git refuses.
+# Everything else stays and is named in an event that carries <label>:
+#   main     the main repository, the one the run works in, or a folder that
+#            has one of them inside it
+#   locked   locked by a person, another tool or a run that is still alive
+#   dirty    changed or untracked files, or a status that cannot be read
+#   ignored  ignored files such as .env; git would delete them without a word
+#   refused  git did not remove it; its message is in the event
+_ppo_remove_worktree() {
+  local repo="${1:-}" wt="${2:-}" label="${3:-}"
+  local list="" line="" current="" main="" top="" listed=0 locked="" pid="" st="" err=""
+  [ -n "$repo" ] && [ -n "$wt" ] && [ -d "$wt" ] || return 0
+
+  list="$(git -C "$repo" worktree list --porcelain 2>/dev/null)" || list=""
+  while IFS= read -r line; do
+    case "$line" in
+      "worktree "*)
+        current="${line#worktree }"
+        [ -n "$main" ] || main="$current"
+        [ "$current" != "$wt" ] || listed=1
+        ;;
+      "locked"*) [ "$current" != "$wt" ] || locked="${line}" ;;
+    esac
+  done <<EOF
+$list
+EOF
+  top="$(git -C "$repo" rev-parse --show-toplevel 2>/dev/null)" || top="$repo"
+
+  # The first entry of the list is the main one. A linked worktree has a .git
+  # file, never a folder.
+  if [ "$wt" = "$main" ] || [ -L "$wt" ] || [ -d "$wt/.git" ] \
+    || _ppo_holds_repo "$wt" "$main" || _ppo_holds_repo "$wt" "$top"; then
+    _ppo_emit "event=worktree_preserved_main ${label} path=${wt}"
+    return 0
+  fi
+
+  if [ -n "$locked" ]; then
+    locked="${locked#locked}"
+    locked="${locked# }"
+    pid="$(_sw_pid_from_reason "$locked" 2>/dev/null)" || pid=""
+    if [ -z "$pid" ] || { [ "$pid" != "$$" ] && _sw_pid_alive "$pid"; }; then
+      _ppo_emit "event=worktree_preserved_locked ${label} path=${wt} reason=${locked:-none given}"
+      return 0
+    fi
+  fi
+
+  if [ "$listed" -ne 1 ] || _ppo_worktree_is_dirty "$wt"; then
+    _ppo_emit "event=worktree_preserved_dirty ${label} path=${wt}"
+    return 0
+  fi
+  st="$(git -C "$wt" status --porcelain --untracked-files=normal --ignored 2>/dev/null)" || st="unreadable"
+  if [ -n "$st" ]; then
+    _ppo_emit "event=worktree_preserved_ignored ${label} path=${wt}"
+    return 0
+  fi
+
+  [ -z "$locked" ] || git -C "$repo" worktree unlock "$wt" >/dev/null 2>&1 || true
+  if ! err="$(git -C "$repo" -c status.showUntrackedFiles=normal worktree remove "$wt" 2>&1)"; then
+    [ -z "$locked" ] || git -C "$repo" worktree lock --reason "$locked" "$wt" >/dev/null 2>&1 || true
+    _ppo_emit "event=worktree_preserved_refused ${label} path=${wt} reason=$(printf '%s' "$err" | tr '\n' ' ')"
+  fi
+  return 0
+}
+
 # _ppo_prune_bogus_slug_worktrees <repo> — remove any worktree whose branch
 # matches the bogus feat/<KEY>-slug pattern left by the pre-fix orchestrator.
-# A worktree holding uncommitted work is kept and reported instead.
+# The list holds the main repository too; _ppo_remove_worktree decides what may
+# go, and names what stays.
 _ppo_prune_bogus_slug_worktrees() {
   local repo="${1:-}"
   [ -n "$repo" ] || return 0
@@ -755,11 +832,8 @@ _ppo_prune_bogus_slug_worktrees() {
         ;;
       "")
         if [ -n "$branch" ] && [ -n "$wt_path" ] && [ -d "$wt_path" ]; then
-          if _ppo_is_bogus_slug_branch "$branch" && _ppo_worktree_is_dirty "$wt_path"; then
-            _ppo_emit "event=worktree_preserved_dirty branch=${branch} path=${wt_path}"
-          elif _ppo_is_bogus_slug_branch "$branch"; then
-            git -C "$repo" worktree unlock "$wt_path" 2>/dev/null || true
-            git -C "$repo" worktree remove --force "$wt_path" 2>/dev/null || rm -rf "$wt_path" 2>/dev/null || true
+          if _ppo_is_bogus_slug_branch "$branch"; then
+            _ppo_remove_worktree "$repo" "$wt_path" "branch=${branch}"
           fi
         fi
         wt_path=""
@@ -1541,7 +1615,7 @@ _ppo_next_locked() {
 
           # Clean up orphaned worktree -- only when this admission created it
           # (its marker, read before the scratch dir is cleared below) and it
-          # holds no uncommitted work. Anything else is left exactly as it was.
+          # holds nothing to lose. Anything else is left exactly as it was.
           if [ -n "$wt" ] && [ -d "$wt" ]; then
             local marked=0
             [ -f "$scratch/created-by-admission" ] \
@@ -1549,11 +1623,8 @@ _ppo_next_locked() {
               && marked=1
             if [ "$marked" -ne 1 ]; then
               _ppo_emit "event=worktree_preserved_preexisting story=${key} path=${wt} reason=no-admission-marker"
-            elif _ppo_worktree_is_dirty "$wt"; then
-              _ppo_emit "event=worktree_preserved_dirty story=${key} path=${wt}"
             else
-              git -C "$repo" worktree unlock "$wt" 2>/dev/null || true
-              git -C "$repo" worktree remove --force "$wt" 2>/dev/null || rm -rf "$wt" 2>/dev/null || true
+              _ppo_remove_worktree "$repo" "$wt" "story=${key}"
               git -C "$repo" worktree prune 2>/dev/null || true
             fi
           fi

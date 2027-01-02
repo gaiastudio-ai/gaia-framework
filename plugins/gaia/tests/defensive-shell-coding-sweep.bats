@@ -258,21 +258,18 @@ setup() {
 @test "phase-parallel-orchestrator: admission-failure cleanup uses git -C repo" {
   local ppo="$SCRIPTS_DIR/phase-parallel-orchestrator.sh"
   [ -f "$ppo" ] || skip "phase-parallel-orchestrator.sh not found"
-  local in_cleanup=0 found_unlock=0 found_remove=0 found_prune=0
-  while IFS= read -r line; do
-    case "$line" in *"Clean up orphaned worktree"*) in_cleanup=1 ;; esac
-    if [ "$in_cleanup" = "1" ]; then
-      case "$line" in
-        *"git -C"*worktree*unlock*) found_unlock=1 ;;
-        *"git -C"*worktree*remove*) found_remove=1 ;;
-        *"git -C"*worktree*prune*)  found_prune=1 ;;
-        *"Clean up the slot"*) break ;;
-      esac
-    fi
-  done < "$ppo"
-  [ "$found_unlock" = "1" ] || { echo "FAIL: unlock missing -C"; return 1; }
-  [ "$found_remove" = "1" ] || { echo "FAIL: remove missing -C"; return 1; }
-  [ "$found_prune" = "1" ]  || { echo "FAIL: prune missing -C"; return 1; }
+  local verb lines
+  # Every command the script runs on a worktree names the repository.
+  for verb in unlock remove prune; do
+    lines="$(grep -E "git .*worktree $verb" "$ppo" | grep -vE "^[[:space:]]*(#|printf )")" \
+      || { echo "FAIL: no worktree $verb found"; return 1; }
+    lines="$(grep -vF 'git -C "$repo" ' <<<"$lines" || true)"
+    [ -z "$lines" ] || { echo "FAIL: $verb missing -C: $lines"; return 1; }
+  done
+  # The clean-up hands that repository to the function that removes.
+  sed -n '/Clean up orphaned worktree/,/Clean up the slot/p' "$ppo" \
+    | grep -qF '_ppo_remove_worktree "$repo" "$wt"' \
+    || { echo "FAIL: the clean-up does not pass the repository"; return 1; }
 }
 
 @test "phase-parallel-orchestrator: prune targets repo not cwd (behavioural)" {
