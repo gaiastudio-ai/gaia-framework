@@ -809,7 +809,7 @@ acme/other 2.0.0'
 }
 
 @test "lock file packages: a link to nowhere as the only lock file of a story is named and not clean" {
-  local version name
+  local version name named
   for version in 1.7.4 2.8.1; do
     echo "$version" > "$ST/version"
     for name in package-lock.json app/uv.lock app/requirements-dev.txt; do
@@ -820,8 +820,8 @@ acme/other 2.0.0'
       same "$ERC" 2 "$version, $name: exit code of the evidence run"
       has "$EERR" "lock files not scanned: $name: a link that leads to no file" "$version, $name: reason"
       has "$EERR" "$name: this link leads to no file. Put the real lock file there" "$version, $name: way out"
-      same "$(jq -c '[.complete, .adapters[0].state, .adapters[0].scan.lockfiles_expected]' "$M")" \
-        "[false,\"ran_and_errored\",[\"$name\"]]" "$version, $name: manifest"
+      named="$(jq -r '[.complete, .adapters[0].state] + .adapters[0].scan.lockfiles_expected | join(" ")' "$M")"
+      same "$named" "false ran_and_errored $name" "$version, $name: manifest"
     done
     # In a circle, to a folder, and the link itself as the changed file.
     rm -rf "${REPO:?}"/*; mkdir "$REPO/dir"
