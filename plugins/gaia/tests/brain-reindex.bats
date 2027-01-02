@@ -48,6 +48,7 @@ setup() {
   cp -R "$FIX/memory"    "$PROJ/.gaia/memory"
 
   export CLAUDE_PROJECT_ROOT="$PROJ"
+  export MEMORY_PATH="$PROJ/.gaia/memory"
   KNOW="$PROJ/.gaia/knowledge"
   MANIFEST="$KNOW/brain-index.yaml"
   MOC="$KNOW/brain-index.md"
