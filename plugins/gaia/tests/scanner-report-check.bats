@@ -2,8 +2,9 @@
 # scanner-report-check.bats — a scanner that crashed or left no readable
 # report is an error, never a clean result.
 #
-# Covers the shared report check, the six adapters that use it (osv-scanner,
-# gitleaks, pa11y-a11y, semgrep, checkov, owasp-dependency-check), the error
+# Covers the shared report check, five adapters that use it (osv-scanner,
+# gitleaks, pa11y-a11y, semgrep, owasp-dependency-check), checkov, which is not
+# supported and starts nothing, the error
 # record in the evidence manifest, osv-scanner's second try and its lock file
 # list, the review packet and scanner-evidence-status.sh.
 #
@@ -13,9 +14,9 @@
 bats_require_minimum_version 1.5.0
 load 'test_helper.bash'
 
-ALL_ADAPTERS="osv-scanner gitleaks pa11y-a11y semgrep checkov owasp-dependency-check"
+ALL_ADAPTERS="osv-scanner gitleaks pa11y-a11y semgrep owasp-dependency-check"
 # pa11y-a11y has no container mode.
-CONTAINER_ADAPTERS="osv-scanner gitleaks semgrep checkov owasp-dependency-check"
+CONTAINER_ADAPTERS="osv-scanner gitleaks semgrep owasp-dependency-check"
 TAB="$(printf '\t')"
 
 oops() { printf 'FAIL: %s\n' "$*" >&2; return 1; }
@@ -81,7 +82,7 @@ setup() {
   mkdir -p "$AD"
   ln -s "$REAL_SCRIPTS/lib" "$W/scripts/lib"
   local a prov
-  for a in $ALL_ADAPTERS; do
+  for a in $ALL_ADAPTERS checkov; do
     [ -f "$REAL_SCRIPTS/adapters/$a/run.sh" ] || oops "adapter script missing: $a"
     mkdir -p "$AD/$a"
     cp "$REAL_SCRIPTS/adapters/$a/run.sh" "$AD/$a/run.sh"
@@ -489,8 +490,6 @@ _state() { printf '%s\n' "$SOUT" | cut -f2; }
   _set semgrep 0 '[]';                _adapter semgrep;     _must_fail "semgrep with a list"
   _set gitleaks 0 '{"results":[]}';   _adapter gitleaks;    _must_fail "gitleaks with an object"
   _set pa11y-a11y 0 '{"issues":[]}';  _adapter pa11y-a11y;  _must_fail "pa11y with an object"
-  _set checkov 0 '[]';                _adapter checkov;     _must_fail "checkov with an empty list"
-  _set checkov 0 '[{"a":1}]';         _adapter checkov;     _must_fail "checkov with unknown entries"
   _set owasp-dependency-check 0 '[]'; _adapter owasp-dependency-check; _must_fail "owasp-dependency-check with a list"
 }
 
@@ -521,12 +520,9 @@ semgrep|{"results":[null]}
 semgrep|{"results":[{"check_id":"r"}]}
 semgrep|{"results":[{"check_id":"r","path":"p","start":{"line":1},"extra":{"message":"m"}}]}
 semgrep|{"results":[{"check_id":"r","path":"p","start":{},"extra":{"severity":"ERROR","message":"m"}}]}
-checkov|{"results":{"failed_checks":[null]}}
-checkov|{"results":{"failed_checks":[{"check_id":"CKV_1"}]}}
-checkov|[{"results":{"failed_checks":[{"a":1}]}}]
 pa11y-a11y|[null]
 REPORTS
-  same "$n" 22 "reports tried"
+  same "$n" 19 "reports tried"
 }
 
 @test "scanner report check: a report without the fields that a tool may leave out is valid" {
@@ -537,7 +533,6 @@ REPORTS
   done <<'REPORTS'
 osv-scanner|{"results":[{"source":{"path":"/x","type":"lockfile"},"packages":[{"package":{"name":""},"vulnerabilities":null},{"package":{"name":"p"},"vulnerabilities":[{"id":"GO-1"}]}]}]}
 owasp-dependency-check|{"dependencies":[{"isVirtual":false,"fileName":"a.jar"},{"fileName":"b.jar","vulnerabilities":null}]}
-checkov|{"results":{"failed_checks":[{"check_id":"CKV_1","check_name":"n","severity":null,"file_path":"/m.tf"}]}}
 REPORTS
 }
 
@@ -545,7 +540,6 @@ REPORTS
   _set osv-scanner 1 '{"results":["x"]}'; _adapter osv-scanner; _must_fail "osv-scanner"
   _set semgrep 0 '{"results":["x"]}';     _adapter semgrep;     _must_fail "semgrep"
   _set gitleaks 1 '["x"]';                _adapter gitleaks;    _must_fail "gitleaks"
-  _set checkov 0 '{"results":{"failed_checks":["x"]}}'; _adapter checkov; _must_fail "checkov"
   local bad rc
   for bad in '["x"]' '[1]' '[null]' '[[]]' '[{}]' '[{"code":1,"type":"error","message":"m"}]' \
              '[{"code":"c","type":"error"}]' '[{"code":"c","message":"m"}]' \
@@ -774,7 +768,7 @@ _osv_calls() { wc -l < "$ST/osv-scanner.calls" | tr -d ' '; }
   same "$(_osv_calls)" 1 "number of scans"
   same "$(jq -r '.adapters[0].scan.call_analysis' "$M")" default "call analysis"
   same "$(jq -c '.adapters[0].scan.first_failure' "$M")" null "first failure"
-  same "$(jq -r '.findings[0].message' "$STORY/scanner-evidence/once/osv-scanner.json")" "bad merge" "message"
+  same "$(jq -r '.findings[0].message' "$STORY/scanner-evidence/once/osv-scanner.json")" "bad merge in /x/package-lock.json" "message"
   _packet once
   same "$PRC" 0 "packet: $PLOG"
   lacks "$PTEXT" "without call analysis" "packet of a normal scan"
@@ -1261,7 +1255,7 @@ read python - x.txt"
   same "$(_scanned)" "a/package-lock.json" "osv-scanner"
   printf 'src/app.py\nb/last.py' > "$LIST"
   local a
-  for a in gitleaks semgrep checkov; do
+  for a in gitleaks semgrep; do
     _set "$a" 0 "$(_clean_report "$a")"
     _adapter "$a"
     same "$ARC" 0 "$a: exit code: $AERR"
@@ -1950,12 +1944,11 @@ _refused_list() {
     _adapter "$a"
     same "$ARC" 0 "$a: exit code: $AERR"
     case "$a" in
-      osv-scanner) want='[{"id":"GHSA-1","package":"lodash","lockfile":"/x/package-lock.json","severity":"high","message":"bad merge","source":"osv-scanner"}]'; raw="$(cat "$ST/osv-scanner.sent")" ;;
+      osv-scanner) want='[{"id":"GHSA-1","package":"lodash","version":"4.17.0","lockfile":"/x/package-lock.json","severity":"high","message":"bad merge in /x/package-lock.json","source":"osv-scanner"}]'; raw="$(cat "$ST/osv-scanner.sent")" ;;
       semgrep) want='[{"id":"r1","severity":"high","message":"r1: bad at src/app.py:1","path":"src/app.py","line":1,"end_line":1,"source":"semgrep"}]' ;;
-      gitleaks) want='[{"id":"generic-key","severity":"high","message":"generic-key in src/app.py (redacted)","source":"gitleaks"}]' ;;
+      gitleaks) want='[{"id":"generic-key","severity":"high","message":"generic-key in src/app.py:1 (redacted)","source":"gitleaks"}]' ;;
       pa11y-a11y) want='[]' ;;
-      checkov) want='[{"id":"CKV_1","severity":"high","message":"CKV_1: open in /m.tf","source":"checkov"}]' ;;
-      owasp-dependency-check) want='[{"file":"a.jar","line":0,"severity":"error","rule":"CVE-1","message":"d","blocking":true,"cwe":"CWE-1"}]'; raw="" ;;
+      owasp-dependency-check) want='[{"file":"a.jar","line":0,"severity":"error","rule":"CVE-1","message":"d","package":"","blocking":true,"cwe":"CWE-1"}]'; raw="" ;;
     esac
     same "$(printf '%s' "$FRAG" | jq -c '.findings')" "$want" "$a: findings"
     same "$(printf '%s' "$FRAG" | jq -r '.status')" passed "$a: status"
@@ -1972,7 +1965,6 @@ _big_report() {
     semgrep) many="$many | .results |= (.[0] as \$v | [\$n[] | . as \$i | \$v | .start.line = \$i | .extra.lines = \$t])" ;;
     gitleaks) many="$many | .[0] as \$v | [\$n[] | . as \$i | \$v | .StartLine = \$i | .Description = \$t]" ;;
     pa11y-a11y) many="$many | .[0] as \$v | [\$n[] | . as \$i | \$v | .context = \"\(\$i) \(\$t)\"]" ;;
-    checkov) many="$many | .results.failed_checks |= (.[0] as \$v | [\$n[] | . as \$i | \$v | .check_id = \"CKV_\(\$i)\" | .guideline = \$t])" ;;
     owasp-dependency-check) many="$many | .dependencies[0].vulnerabilities |= (.[0] as \$v | [\$n[] | . as \$i | \$v | .name = \"CVE-\(\$i)\" | .description = \$t])" ;;
   esac
   _findings_report "$1" | jq "$many"
@@ -2090,17 +2082,148 @@ _big_report() {
   done
 }
 
-@test "scanner report check: a checkov report for several file types is valid" {
-  local one; one="$(_findings_report checkov)"
-  _set checkov 0 "[$one,$one]"
+@test "scanner report check: checkov is a failed scan that says why, and nothing is started" {
+  local mode how
+  _touch infra/main.tf .checkov.yaml
+  printf 'infra/main.tf\n' > "$LIST"
+  for mode in native container; do
+    _set checkov 0 "$(_clean_report checkov)"
+    for how in docker podman python3 pip3; do
+      [ ! -e "$W/bin/$how" ] || mv "$W/bin/$how" "$W/$how.kept"
+      printf '#!/bin/sh\necho "%s $*" >> "%s"\n' "$how" "$W/others.calls" > "$W/bin/$how"; chmod +x "$W/bin/$how"
+    done
+    _adapter checkov "$mode"
+    for how in docker podman python3 pip3; do
+      rm "$W/bin/$how"
+      [ ! -e "$W/$how.kept" ] || mv "$W/$how.kept" "$W/bin/$how"
+    done
+    [ ! -e "$W/others.calls" ] || oops "$mode: started: $(cat "$W/others.calls")"
+    _must_fail "checkov, $mode"
+    has "$AERR" "checkov is not supported in this version" "$mode: reason"
+    same "$(printf '%s' "$FRAG" | jq -c .findings)" "[]" "$mode: findings"
+    [ ! -e "$ST/checkov.calls" ] || oops "$mode: checkov was started"
+  done
+  # The whole way: named, with a way out that fits, and nothing in the register.
+  for how in there missing; do
+    [ "$how" = there ] || rm "$W/bin/checkov"
+    _collect "ck-$how" checkov
+    same "$ERC" 2 "$how: exit code of the evidence run"
+    same "$(jq -r .complete "$M")" false "$how: complete"
+    has "$EERR" "remediation: checkov is not supported in this version: take it out" "$how: way out"
+    case "$EERR" in *"install checkov"*) oops "$how: says to install checkov" ;; esac
+    [ ! -e "$ST/checkov.calls" ] || oops "$how: checkov was started"
+    [ ! -e "$STORY/reviews/findings-register-$KEY.yaml" ] || oops "$how: the register was written"
+    [ "$how" = missing ] || same "$(jq -c '.adapters[0].error' "$M")" \
+      '{"exit_code":null,"detail":"checkov is not supported in this version, nothing was scanned"}' "error in the manifest"
+  done
+  # Without files there is nothing to scan, as with every adapter.
+  : > "$LIST"
   _adapter checkov
-  same "$ARC" 0 "exit code: $AERR"
-  same "$(printf '%s' "$FRAG" | jq '.findings | length')" 2 "findings"
+  same "$ARC $(printf '%s' "$FRAG" | jq -r .status)" "0 not_applicable" "empty list"
+}
+
+# _verdict_of: the verdict of the security review from the register alone.
+_verdict_of() { "$REAL_SCRIPTS/verdict-resolver.sh" --register "$STORY/reviews/findings-register-$KEY.yaml" --gate security-review; }
+
+@test "scanner report check: evidence and entries of an older version approve nothing, in whatever state they are" {
+  local reg="$STORY/reviews/findings-register-$KEY.yaml" w="$REAL_SCRIPTS/review-common/register-write.sh" commit left
+  _set semgrep 0 "$(_findings_report semgrep)"
+  for commit in same next; do
+    for left in complete incomplete stopped missing damaged; do
+      rm -rf "${STORY:?}/scanner-evidence" "$reg"
+      _collect old semgrep
+      # As an older version leaves it: version 1, and a key without the commit.
+      # The entry is resolved.
+      rm "$reg"
+      "$w" add --story "$KEY" --defect "r1: bad at src/app.py:1" --type security --severity high \
+        --gate security-review --evidence e --dedup-key "scanner:old:$(jq -r '.adapters[0].sha256' "$M"):r1" > /dev/null
+      "$w" set-disposition --story "$KEY" --id RF-1 --disposition resolved --reason "repaired" > /dev/null
+      same "$(_verdict_of)" APPROVE "$commit, $left: before"
+      [ "$commit" = same ] || git -C "$REPO" -c user.email=a@b -c user.name=a commit -q --allow-empty -m next
+      # It was called on this commit too, and that is what it left.
+      jq -c --arg h "$(git -C "$REPO" rev-parse HEAD)" '.version = 1 | .head_sha = $h' "$M" > "$W/old.json"
+      case "$left" in
+        complete)   cp "$W/old.json" "$M" ;;
+        incomplete) jq -c '.complete = false' "$W/old.json" > "$M" ;;
+        stopped)    jq -c '.complete = false | .adapters = []' "$W/old.json" > "$M" ;;
+        missing)    rm "$M" ;;
+        damaged)    printf '{"version":1,' > "$M" ;;
+      esac
+      : > "$ST/semgrep.calls"
+      _collect old semgrep
+      same "$ERC" 0 "$commit, $left: exit code: $EERR"
+      [ -s "$ST/semgrep.calls" ] || oops "$commit, $left: not scanned again"
+      same "$(yq '[.entries[].disposition] | join(" ")' "$reg")" "resolved open" "$commit, $left: entries"
+      same "$(_verdict_of)" REQUEST_CHANGES "$commit, $left: verdict"
+    done
+  done
+}
+
+@test "scanner report check: only complete evidence of this version, story, run and commit is used again" {
+  local change reg="$STORY/reviews/findings-register-$KEY.yaml"
+  _set semgrep 0 "$(_findings_report semgrep)"
+  _collect one semgrep
+  cp "$M" "$W/good.json"
+  "$REAL_SCRIPTS/review-common/register-write.sh" set-disposition --story "$KEY" --id RF-1 --disposition resolved --reason "looked at" > /dev/null
+  : > "$ST/semgrep.calls"
+  _collect one semgrep
+  [ ! -s "$ST/semgrep.calls" ] || oops "good evidence was scanned again"
+  same "$(yq '[.entries[].disposition] | join(" ")' "$reg")" resolved "the same evidence: entry"
+  for change in '.version = 1' '.version = 3' 'del(.version)' '.complete = false' '.complete = "true"' \
+    '.story = "another"' '.run_id = "other"' '.head_sha = "abc"' '.head_sha = ""'; do
+    jq -c "$change" "$W/good.json" > "$M"
+    : > "$ST/semgrep.calls"
+    _collect one semgrep
+    [ -s "$ST/semgrep.calls" ] || oops "used again: $change"
+    same "$(jq -c '[.version, .complete, .run_id]' "$M")" '[2,true,"one"]' "$change: new evidence"
+    # The finding was resolved, but by what this evidence no longer proves.
+    same "$(yq '[.entries[].disposition] | join(" ")' "$reg")" open "$change: entry"
+    "$REAL_SCRIPTS/review-common/register-write.sh" set-disposition --story "$KEY" --id RF-1 --disposition resolved --reason "looked at" > /dev/null
+  done
+  # A result file that was changed later, but can still be read.
+  jq -c '.findings = []' "$STORY/scanner-evidence/one/semgrep.json" > "$W/f"; cp "$W/f" "$STORY/scanner-evidence/one/semgrep.json"
+  : > "$ST/semgrep.calls"
+  _collect one semgrep
+  [ -s "$ST/semgrep.calls" ] || oops "a changed result file was used again"
+  same "$(jq '.findings | length' "$STORY/scanner-evidence/one/semgrep.json")" 1 "changed result file: new evidence"
+}
+
+@test "scanner report check: entries that a run could not write any more are written by the next call" {
+  local reg="$STORY/reviews/findings-register-$KEY.yaml"
+  _set semgrep 0 "$(_findings_report semgrep | jq -c '.results += [.results[0] | .start.line = 2 | .end.line = 2]')"
+  _collect cut semgrep
+  "$REAL_SCRIPTS/review-common/register-write.sh" set-disposition --story "$KEY" --id RF-1 --disposition resolved --reason "looked at" > /dev/null
+  # Ended after the first entry; the evidence says complete already.
+  yq -i 'del(.entries[1])' "$reg"
+  same "$(_verdict_of)" APPROVE "after the cut"
+  : > "$ST/semgrep.calls"
+  _collect cut semgrep
+  same "$ERC" 0 "exit code: $EERR"
+  [ ! -s "$ST/semgrep.calls" ] || oops "good evidence was scanned again"
+  same "$(yq '[.entries[].disposition] | join(" ")' "$reg")" "resolved open" "entries"
+  same "$(_verdict_of)" REQUEST_CHANGES "verdict"
+  # A register that cannot be read stops the run, and the evidence is not
+  # complete any more.
+  printf 'entries: [\n' > "$reg"
+  _collect cut semgrep
+  same "$ERC $(jq -r .complete "$M")" "2 false" "damaged register"
+}
+
+@test "scanner report check: the shape of a checkov report is known" {
+  local one rep; one="$(_findings_report checkov)"
+  # shellcheck source=/dev/null
+  . "$CHECK_LIB"
+  for rep in "$one" "[$one,$one]" "$(_clean_report checkov)"; do
+    printf '%s' "$rep" > "$W/rep"; scanner_report_valid checkov "$W/rep" || oops "refused: $rep"
+  done
+  for rep in '' '[]' '[{"a":1}]' '{"results":{"failed_checks":[null]}}' '{"results":{"failed_checks":[{"check_id":"CKV_1"}]}}'; do
+    printf '%s' "$rep" > "$W/rep"; ! scanner_report_valid checkov "$W/rep" || oops "taken: $rep"
+  done
 }
 
 @test "scanner report check: a missing tool keeps its own exit code" {
   local a p d full="$PATH"
-  for a in osv-scanner gitleaks semgrep checkov; do
+  for a in osv-scanner gitleaks semgrep; do
     # Only the folders without the tool stay on the PATH.
     p=""
     while IFS= read -r d; do
@@ -2117,11 +2240,15 @@ _big_report() {
 # --- Old evidence and missing evidence ---
 
 @test "scanner report check: old evidence of a crashed scan is not used again" {
-  _old_evidence "$KEY" again "$OLD_CRASH"
-  _set osv-scanner 0 "$(_clean_report osv-scanner)"
-  _collect again osv-scanner
-  [ -s "$ST/osv-scanner.calls" ] || oops "the crashed scan was taken as evidence again"
-  same "$ERC" 0 "exit code: $EERR"
+  local version m="$STORY/scanner-evidence/again/evidence-manifest.json"
+  for version in 1 2; do
+    _old_evidence "$KEY" again "$OLD_CRASH"
+    jq -c --argjson v "$version" '.version = $v' "$m" > "$W/m" && cp "$W/m" "$m"
+    _set osv-scanner 0 "$(_clean_report osv-scanner)"
+    _collect again osv-scanner
+    [ -s "$ST/osv-scanner.calls" ] || oops "version $version: the crashed scan was taken as evidence again"
+    same "$ERC" 0 "version $version: exit code: $EERR"
+  done
   # Evidence of a real scan is used again.
   : > "$ST/osv-scanner.calls"
   _collect again osv-scanner
