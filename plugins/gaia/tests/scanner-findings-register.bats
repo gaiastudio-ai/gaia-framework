@@ -515,14 +515,16 @@ _messages() { jq -r '.[].message' <<< "$1"; }
 
 @test "two findings that differ only in place, version or package have two entries, with every adapter that gives findings" {
   local cve='"vulnerabilities":[{"name":"r1","description":"bad"}]' osv='"vulnerabilities":[{"id":"r1","summary":"bad"}]' ck='"check_id":"r1","check_name":"bad","file_path":"/m.tf"' sg='"check_id":"r1","extra":{"severity":"ERROR","message":"bad"}'
-  local name code report profile found n=0
+  local files name code report profile found n=0
   while IFS='|' read -r name code report; do
     [ -n "$name" ] || continue
     case "$name" in cppcheck) report="$(eval "$report")" ;; esac
     for profile in subprocess container; do
       rm -f "$REG"
       # In the container semgrep needs a rule file.
-      found="$(CONFIG="$([ "$name" != semgrep ] || echo rules.yml)" _adapter "$name" "$report" "$code" "$profile" package-lock.json $(case "$report" in *web/*) echo web/package-lock.json ;; esac))" || return 1
+      files=(package-lock.json)
+      [[ "$report" != *web/* ]] || files+=(web/package-lock.json)
+      found="$(CONFIG="$([ "$name" != semgrep ] || echo rules.yml)" _adapter "$name" "$report" "$code" "$profile" "${files[@]}")" || return 1
       _evidence run-1 c1 "$name" "$found"
       _register
       [ "$(_entries)" -eq 2 ] || { echo "$name $profile: $(_entries) entries: $found"; return 1; }
