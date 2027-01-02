@@ -97,7 +97,7 @@ _lock_json_packages() {
     def npm_packages:
       ([to_entries[] | select(.key | contains("node_modules/") | not) | .value
         | (.dependencies, .devDependencies, .optionalDependencies, .peerDependencies) // {}
-        | to_entries[] | select(.value | type == "string" and test("^(file|link):")) | {key: .key, value: true}]
+        | to_entries[] | select(.value | type == "string" and test("^((file|link):|[.]{1,2}(/|$)|~?/)")) | {key: .key, value: true}]
         | from_entries) as $near
       | to_entries[] | .key as $k | .value
       | if type != "object" then u($k)
@@ -125,7 +125,11 @@ _lock_json_packages() {
       else nested end
     elif $format == "composer.lock" then
       ((.packages // []) + (."packages-dev" // []))[]
-      | entry(.name; .version; .dist.type? == "path" or ((.version | type == "string") and (.version | test("^dev-|-dev$"))))
+      # Composer writes the spelling of the author, and the database has small
+      # letters. With a capital the package is not in the report and looked up
+      # again.
+      | (.name | if type == "string" then ascii_downcase else . end) as $n
+      | entry($n; .version; .dist.type? == "path" or ((.version | type == "string") and (.version | test("^dev-|-dev$"))))
     elif $format == "Pipfile.lock" then
       to_entries[] | select(.key != "_meta") | .value | to_entries[] | .key as $k | .value
       | (any(("git", "hg", "svn", "bzr", "path", "file", "ref", "editable") as $f | has($f); .)) as $away
@@ -232,6 +236,23 @@ _lock_yaml_packages() {
       if (away) elsewhere(n)
       if (v != "") published(n, v)
     }
+    # A line of a part that says what each folder of the project depends on. A
+    # folder stands only there: "<name>: link:<folder>", or the same as the
+    # version below the name. Packages of the workspace are the project itself.
+    function link_line(s,   d, v, up) {
+      match(s, /^ */); d = RLENGTH
+      while (level && at_indent[level] >= d) level--
+      if (!pair(substr(s, d + 1))) return
+      at_indent[++level] = d; above[level] = k
+      if (rest == "") return
+      v = scalar(rest); up = above[level - 1]
+      if (up == "specifiers") wanted[k] = v
+      else if (up ~ /^(d|devD|optionalD)ependencies$/) link(k, v, wanted[k])
+      else if (level > 2 && above[level - 2] ~ /^(d|devD|optionalD)ependencies$/) {
+        if (k == "specifier") wanted[up] = v; else if (k == "version") link(up, v, wanted[up])
+      }
+    }
+    function link(name, v, specifier) { if (v ~ /^link:/ && specifier !~ /^workspace:/) elsewhere(name) }
     function field(s) {
       if (s ~ /^-([ \t]|$)/) return
       if (!pair(s) || k !~ /^[A-Za-z_][A-Za-z0-9_.-]*$/) { unclear(key ": " s); return }
@@ -258,6 +279,10 @@ _lock_yaml_packages() {
       s = (c == "\"" ? substr(t, 2, length(t) - 2) : t)
       if (open[depth] == "{" && !value) { if (c != "\"") unclear(t); at[depth] = s; return }
       if (depth == 1 && at[1] == "lockfileVersion") { layout = int(s + 0); if (layout != 13) unclear(t, "lockfileVersion is not known") }
+      if (at[depth - 2] ~ /^(d|devD|optionalD)ependencies$/ && at[1] != "packages" && at[1] != "snapshots") {
+        if (at[depth] == "specifier") wanted[at[depth - 1]] = s
+        else if (at[depth] == "version") link(at[depth - 1], s, wanted[at[depth - 1]])
+      }
       if (at[1] == "packages") {
         if (depth == 1 && c != "{") unclear(t)
         if (depth == 2) {
@@ -284,7 +309,7 @@ _lock_yaml_packages() {
     /^---([ \t]|$)/ || /^\.\.\.([ \t]|$)/ {
       if (json == 1) unclear("", "the file ends inside a value")
       json = 0
-      finish(); inside = layout = top = 0
+      finish(); inside = layout = top = links = 0
       # Content behind the mark.
       if ($0 !~ /^(---|\.\.\.)[ \t]*(#.*)?$/) unclear($0)
       next
@@ -296,17 +321,21 @@ _lock_yaml_packages() {
     }
     json { json_line($0); next }
     /^[^ \t]/ {
-      finish(); inside = indent = 0
+      finish(); inside = indent = links = 0
       if ($0 ~ /^[{][ \t]*[}][ \t]*$/) next
       if (!pair($0)) { unclear($0); next }
       top = 1
       if (k == "lockfileVersion") { layout = scalar(rest) + 0 }
+      if (format == "pnpm-lock.yaml" && rest == "" && k ~ /^(importers|specifiers|(d|devD|optionalD)ependencies)$/) {
+        links = level = 1; at_indent[1] = 0; above[1] = k
+      }
       if (k != "packages") next
       if (rest != "") unclear($0)
       else if (!nothing) { inside = 1; if (format == "pnpm-lock.yaml" && !layout) unclear("", "lockfileVersion is missing") }
       next
     }
     !top { unclear($0); next }
+    links { link_line($0); next }
     !inside { next }
     {
       match($0, /^ */); depth = RLENGTH
@@ -590,6 +619,94 @@ _lock_go_packages() {
     }'
 }
 
+# lock_file_declared <format> <file>: what a file says that it needs, for the two
+# formats that are not counted. osv-scanner 2 passes over some of it without a
+# word. One line each, fields separated by a tab:
+#   D <name>   a dependency of the project itself
+#   O <name>   pom.xml: one below dependencyManagement, a profile or a plugin
+#   A          requirements.txt: a line with an address or a folder and no name
+#   R          requirements.txt: it includes another file
+#   ?          the file is not one that can be read here
+# Properties of a pom.xml are filled in only when the file itself sets them.
+# Nothing at all means that the file names no package.
+lock_file_declared() {
+  case "$1" in
+    pom.xml) _lock_pom_declared < "$2" ;;
+    requirements.txt) _lock_requirements_declared < "$2" ;;
+    *) printf '?\n' ;;
+  esac
+}
+
+_lock_pom_declared() {
+  LC_ALL=C awk '
+    function filled(s,   i, j, key, rounds) {
+      while (++rounds <= 20 && (i = index(s, "${")) && (j = index(substr(s, i), "}"))) {
+        key = substr(s, i + 2, j - 3)
+        sub(/^pom\./, "project.", key)
+        if (!(key in value)) break
+        s = substr(s, 1, i - 1) value[key] substr(s, i + j)
+      }
+      return s
+    }
+    BEGIN { RS = "<" }
+    comment { if (index($0, "-->")) comment = 0; next }
+    /^!--/ { if (!index($0, "-->")) comment = 1; next }
+    /^[!?]/ || !/^\/?[A-Za-z_]/ { next }
+    {
+      i = index($0, ">"); tag = i ? substr($0, 1, i - 1) : $0; text = i ? substr($0, i + 1) : ""
+      closing = sub(/^\//, "", tag); empty = (tag ~ /\/$/)
+      sub(/[ \t\r\n\/].*$/, "", tag); sub(/^.*:/, "", tag)
+      gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", text)
+    }
+    closing {
+      if (path ~ /\/dependency$/) { count++; place[count] = path; group[count] = g; name[count] = a }
+      sub(/\/[^\/]*$/, "", path); next
+    }
+    { path = path "/" tag }
+    path == "/project" { project = 1 }
+    path ~ /\/dependency$/ { g = a = "" }
+    path ~ /\/dependency\/groupId$/ { g = text }
+    path ~ /\/dependency\/artifactId$/ { a = text }
+    path ~ /^\/project\/properties\/[^\/]+$/ { value[tag] = text }
+    path ~ /^\/project\/(groupId|artifactId|version)$/ { value["project." tag] = text }
+    path ~ /^\/project\/parent\/(groupId|version)$/ { value["project.parent." tag] = text; if (!(("project." tag) in value)) value["project." tag] = text }
+    empty { sub(/\/[^\/]*$/, "", path) }
+    END {
+      if (!project) print "?"
+      for (i = 1; i <= count; i++)
+        print (place[i] == "/project/dependencies/dependency" ? "D" : "O") "\t" filled(group[i]) ":" filled(name[i])
+    }'
+}
+
+_lock_requirements_declared() {
+  LC_ALL=C awk '
+    { sub(/\r$/, ""); line = line $0 }
+    line ~ /\\$/ { sub(/\\$/, "", line); next }
+    { show(line); line = "" }
+    END { show(line) }
+    function show(s) {
+      sub(/(^|[ \t])#.*$/, "", s); gsub(/^[ \t]+|[ \t]+$/, "", s)
+      if (s == "") return
+      if (s ~ /^(-r|--requirement)/) { print "R"; return }
+      if (s ~ /^(-e|--editable)/) { print "A"; return }
+      if (s ~ /^-/) return
+      if (match(s, /^[A-Za-z0-9][A-Za-z0-9._-]*/) && substr(s, RLENGTH + 1) ~ /^[ \t]*($|[]=<>!~;@,([])/) print "D\t" substr(s, 1, RLENGTH)
+      else print "A"
+    }'
+}
+
+# lock_file_passed_over <format> <declared> <report packages>: the D and O lines
+# whose name is not in the report, and the A lines.
+lock_file_passed_over() {
+  { awk '{ print "S\t" $0 }' < "$3"; cat < "$2"; } | LC_ALL=C awk -F '\t' -v format="$1" '
+    function id(name) {
+      if (format == "requirements.txt") { name = tolower(name); gsub(/[-_.]+/, "-", name) }
+      return name
+    }
+    $1 == "S" { shown[id($2)]; next }
+    $1 == "A" || (($1 == "D" || $1 == "O") && !(id($2) in shown) && !seen[$0]++)'
+}
+
 # lock_file_missing <format> <packages> <report packages>
 # Prints the lines of <packages> (see above) that the report does not show: a
 # package with a version that is not in it, and every unclear entry. Each line
@@ -617,7 +734,7 @@ lock_file_supplement() {
   case "$1" in
     package-lock.json|yarn.lock|pnpm-lock.yaml) format=package-lock.json ;;
     poetry.lock|pdm.lock|Pipfile.lock) format=poetry.lock ;;
-    renv.lock|mix.lock) format="$1" ;;
+    renv.lock|mix.lock|Cargo.lock|composer.lock) format="$1" ;;
     *) return 0 ;;
   esac
   file="$3/$format"
@@ -630,9 +747,16 @@ lock_file_supplement() {
   [ -s "$file.list" ] || return 0
   if [ "$format" = "poetry.lock" ]; then
     awk -F '\t' '{ printf "[[package]]\nname = \"%s\"\nversion = \"%s\"\n\n", $1, $2 }' < "$file.list" > "$file"
+  elif [ "$format" = "Cargo.lock" ]; then
+    # osv-scanner 2 leaves out a crate without a source, 1.7.4 does not.
+    awk -F '\t' '{ printf "[[package]]\nname = \"%s\"\nversion = \"%s\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n", $1, $2 }' < "$file.list" > "$file"
   elif [ "$format" = "mix.lock" ]; then
+    # osv-scanner 2 passes over an entry whose checksum is missing or short.
     awk -F '\t' 'BEGIN { print "%{" } END { print "}" }
-      { printf "  \"%s\": {:hex, :%s, \"%s\", \"\", [:mix], [], \"hexpm\", \"\"},\n", $1, $1, $2 }' < "$file.list" > "$file"
+      { printf "  \"%s\": {:hex, :%s, \"%s\", \"%064d\", [:mix], [], \"hexpm\", \"\"},\n", $1, $1, $2, 0 }' < "$file.list" > "$file"
+  elif [ "$format" = "composer.lock" ]; then
+    jq -R -n '{packages: [inputs
+      | split("\t") | {name: .[0], version: .[1]}]}' < "$file.list" > "$file"
   elif [ "$format" = "renv.lock" ]; then
     jq -R -n '{Packages: ([inputs | split("\t")] | to_entries
       | map({key: "\(.key)", value: {Package: .value[0], Version: .value[1], Source: "Repository", Repository: "CRAN"}})
