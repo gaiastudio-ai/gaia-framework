@@ -673,6 +673,7 @@ scripts-core	no-leaked-ids-in-changed-files.bats
 scripts-core	observability-hardening.bats
 scripts-core	orchestration-warning-wiring.bats
 scripts-core	orchestration-warning.bats
+scripts-core	phase-parallel-orchestrator-worktree-removal.bats
 scripts-core	plugin-cache-recovery.bats
 scripts-core	pre-warm-script.bats
 scripts-core	probe-verdict-resolver-integration.bats
