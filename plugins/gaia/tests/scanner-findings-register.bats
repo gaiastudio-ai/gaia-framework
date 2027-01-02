@@ -374,7 +374,11 @@ _adapter() {
   : > "$TEST_TMP/list"
   for file in "$@"; do
     mkdir -p "$(dirname "$TEST_TMP/code/$file")"
-    printf 'x\n' > "$TEST_TMP/code/$file"
+    # A lock file without packages, so none is missing in the report.
+    case "$file" in
+      *package-lock.json) printf '{"lockfileVersion":3,"packages":{}}\n' ;;
+      *) printf 'x\n' ;;
+    esac > "$TEST_TMP/code/$file"
     printf '%s\n' "$file" >> "$TEST_TMP/list"
   done
   printf '%s' "$report" > "$TEST_TMP/report.json"
@@ -560,7 +564,7 @@ REPORTS
   local found report
   report="WARNING: image <none> is for another platform
 $(_cpp "$(_at /workspace/a.c 3)" "$(_at /workspace/workspace/a.c 3)" "$(_at /opt/workspace/a.h 3)")"
-  report="${report/<results/note \"<b\" <results}"
+  report="${report/<results/note \"<b\" </error> <results}"
   found="$(_adapter cppcheck "$report" 0)"
   [ "$(_messages "$found")" = $'Null pointer dereference: p at /workspace/a.c:3\nNull pointer dereference: p at /workspace/workspace/a.c:3\nNull pointer dereference: p at /opt/workspace/a.h:3' ] || { echo "$found"; return 1; }
   found="$(_adapter cppcheck "$report" 0 container a.c -b.c)"
@@ -626,6 +630,11 @@ $(_cpp "$(_at /workspace/a.c 3)" "$(_at /workspace/workspace/a.c 3)" "$(_at /opt
   _evidence run-1 c1 osv-scanner "$found"
   _register
   _is_text "bad in package-lock.json [package lodash 4.17.1]"; _is_text "bad in web/package-lock.json [package lodash 4.17.20]"
+  # Evidence whose text does not name the lock file: the entry still does, and only its own.
+  rm -f "$REG"
+  _evidence run-1 c1 osv-scanner '[{"id":"GHSA-1","package":"a","message":"bad","lockfile":"one/go.mod"},{"id":"GHSA-1","package":"a","message":"bad","lockfile":"t\u202ewo/go.mod"},{"id":"GHSA-1","package":"a","message":"bad"}]'
+  _register
+  [ "$(yq -o=json '.entries' "$REG" | jq -r '.[] | .evidence | if type == "array" then .[] else . end' | grep 'osv-scanner finding')" = $'scanner-first evidence: osv-scanner finding GHSA-1 in one/go.mod\nscanner-first evidence: osv-scanner finding GHSA-1 in t?wo/go.mod\nscanner-first evidence: osv-scanner finding GHSA-1' ] || { cat "$REG"; return 1; }
 }
 
 @test "findings that differ only in severity or in the last line have their own entries" {

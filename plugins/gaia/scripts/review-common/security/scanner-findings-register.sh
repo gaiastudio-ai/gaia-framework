@@ -215,6 +215,9 @@ while [ "$i" -lt "$adapter_count" ]; do
 
     # Build the evidence string with the scanner source.
     evidence_text="scanner-first evidence: ${adapter_name} finding ${f_label}"
+    # The lock file, also from evidence whose message does not name it.
+    f_file="$(printf '%s\n' "$finding" | jq -r '.finding.lockfile // "" | tostring | gsub("[\\p{C}\\p{Zl}\\p{Zp}]"; "?")')"
+    [ -z "$f_file" ] || evidence_text="$evidence_text in $f_file"
 
     _rw_rc=0
     "$REGISTER_WRITE" add \

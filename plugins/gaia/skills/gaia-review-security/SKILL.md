@@ -111,6 +111,9 @@ scripts/review-common/security/scanner-evidence.sh \
   file of another kind beside it, such as `package-lock.json` or `pom.xml`, does
   not stand in for it. The message says which exported lock file to
   put beside it; pass that on, and do not suggest another provider instead.
+  The run is incomplete as well when packages of a lock file are not in the
+  report of osv-scanner, or when the file holds an entry that cannot be read;
+  the message names the file, their number and up to three of them.
   The run also stops, before any scanner starts, when a listed file does not
   exist: a scanner would leave it out without a message. The message names the
   files.
@@ -156,6 +159,23 @@ with the commit under review. The states are `scanned`, `scanned without call an
   `requirements/dev.txt` or the lock files of Terraform, Helm and Nix.
 - When the detail says `scanned, 0 packages: <files>`, name those files too: the
   scanner read them and found nothing in them to check.
+- The packages of each lock file are counted and compared with the report of
+  osv-scanner. The comparison is made for lock files as a package tool wrote
+  them. It does not find a file that somebody changed to hide a package. Look at
+  changes of lock files in the review. Pass on what the detail says about it:
+  - `packages looked up from a list of their own: <file> (<n>)`: these packages
+    came from a second scan. Their findings count like all others.
+  - `packages not counted: <files>`: nobody compared the packages of these files
+    (`requirements.txt`, `pom.xml`). Do not write that all of them were checked.
+  - `packages from a folder, an address or a code repository, or without a version, not checked for certain: <file>: <names>`:
+    these do not come from a package registry, or the file gives no version for
+    them (`no version in the file` stands behind the name). One with a version
+    is looked up by its name and version, which may belong to another package;
+    one without is not looked up at all. Do not write that they were checked.
+  - `packages missing in the report: <file>: ...`: this file was not scanned
+    completely. For a lock file of the story the run is incomplete.
+  - `packages of the lock files not counted (evidence of an older version)`: run
+    the security review again when the commit holds lock files.
 - When the detail says `N findings filtered by <file>`, a filter file of the
   project (`osv-scanner.toml`) took findings out. They are not in the evidence.
   Say so in the report, and check the file and its reasons when the story
@@ -229,17 +249,58 @@ feeds the Step 5 verdict resolver. Each scanner is a pure evidence collector
 — it produces structured findings, not verdicts, and its output
 follows the canonical `analysis-results.json` schema.
 
+Run this block from the project root, as it is written. `{target}` stands for
+the paths captured in Step 1, each in single quotes, `{story_key}` for the story
+key (leave it empty when the review has no story), `{model}` for the model of
+this review. Never use double quotes for a path: the shell would run a command
+that stands in a file name. A single quote in a name is written as `'\''`.
+When the paths come from a diff, leave deleted files out
+(`git diff --name-only --diff-filter=d ...`): a path that does not exist makes
+the check `errored`.
+
 ```bash
-# Run from the project root, passing the target paths captured in Step 1.
-${CLAUDE_PLUGIN_ROOT}/scripts/review-common/security/pii-detector.sh <target>
-${CLAUDE_PLUGIN_ROOT}/scripts/review-common/security/data-handling-lint.sh <target>
-${CLAUDE_PLUGIN_ROOT}/scripts/review-common/security/retention-policy-check.sh <target>
+# privacy-checks
+_story_key="{story_key}"
+_scanners="${CLAUDE_PLUGIN_ROOT}/scripts/review-common/security"
+if [ -n "$_story_key" ]; then
+  _review_dir="${PROJECT_ROOT:-.}/.gaia/state/review/security-review/$_story_key"
+  mkdir -p "$_review_dir"
+else
+  # No story: a folder outside the project, and a fixed placeholder key that
+  # only this document has. Never write it to a story or a register.
+  _review_dir="$(mktemp -d "${TMPDIR:-/tmp}/gaia-security-review.XXXXXX")"
+  _story_key="E0""-S0"
+fi
+# One check for each scanner, whatever its exit code is. An errored check is
+# kept; anything but one valid check of that scanner becomes an errored one.
+privacy_check() {
+  local _name="${1:-}" _out _rc=0
+  _out="$("$_scanners/$_name.sh" {target})" || _rc=$?
+  printf '%s' "$_out" | jq -ces --arg name "$_name" --argjson rc "$_rc" '
+    if length == 1 and (.[0] | type) == "object" and .[0].name == $name
+       and (.[0].status == "errored" or ($rc == 0 and (.[0].status == "passed" or .[0].status == "failed")))
+    then .[0] else error("no valid check") end' 2>/dev/null \
+  || jq -cn --arg name "$_name" --arg rc "$_rc" \
+    '{name: $name, status: "errored", error_reason: ($name + " gave no valid check (exit " + $rc + ")"), findings: []}'
+}
+{
+  privacy_check pii-detector
+  privacy_check data-handling-lint
+  privacy_check retention-policy-check
+} | jq -s --arg key "$_story_key" --arg model "{model}" '{schema_version: "1.0", story_key: $key,
+  skill: "gaia-review-security", model: $model, model_temperature: 0, checks: .}' \
+  > "$_review_dir/analysis-results.json" \
+  && echo "analysis document: $_review_dir/analysis-results.json" \
+  || { echo "the analysis document could not be written: $_review_dir/analysis-results.json" >&2; exit 1; }
 ```
 
-Each script emits a single `checks[]` fragment to stdout. The Phase 3C
-aggregator (parent-context shell) merges the three fragments into the parent
-`analysis-results.json` `checks` array under categories `privacy-pii`,
-`privacy-data-handling`, and `privacy-retention`.
+Each script emits a single `checks[]` fragment to stdout, and the block puts the
+three fragments into the `checks` array of one `analysis-results.json`, under
+categories `privacy-pii`, `privacy-data-handling`, and `privacy-retention`. The
+last line names the document. Step 6c gives it to the verdict resolver, with and
+without a story key. Never repair, replace or leave out an `errored` check by
+hand. When the block names no document and ends with exit 1, stop the review and
+say so: a document that lies there is the one of an earlier review.
 
 #### `pii-detector.sh` (privacy-pii)
 
@@ -247,6 +308,19 @@ Detects hardcoded PII patterns: `email`, `ssn`, `credit-card` (Luhn-plausible),
 `phone` (E.164 + NANP), `ip-address` (IPv4/IPv6). Severity is **Critical** for
 non-test source files, **Medium** for files matching test markers (`*.test.*`,
 `*.spec.*`, `*_test.*`, `__tests__/...`).
+
+The check is `errored` and the exit code is 2 when a rule could not run, or when
+a path does not exist or could not be read to its end, also when a file is
+removed or changed during the scan. The `error_reason` names the rule or the
+path, and the findings of everything else are still in the check. The verdict is
+then BLOCKED, never a clean result.
+
+A folder is read with all its source files, also when it is given as a link. What
+is not read in it on purpose is named by a finding `not-scanned` (medium, not
+blocking), and the status is then `failed`, not `passed`: a link that leads out
+of the folder or to nothing, and a pipe or a device with the name of a source
+file. Name these findings in the report. To have the content read, give the
+folder the link leads to as a path of its own.
 
 #### `data-handling-lint.sh` (privacy-data-handling)
 
@@ -264,16 +338,19 @@ Severity is **Medium**.
 
 #### Regime-aware loading (AC4)
 
-`pii-detector.sh` reads `compliance.regimes` from one of:
-
-1. The environment variable `GAIA_COMPLIANCE_REGIMES` (comma-separated keys).
-2. The optional helper `resolve-config.sh` (overridable via `GAIA_RESOLVE_CONFIG`).
-
-For each declared regime `<key>`, the scanner loads
+For each regime `<key>` in the environment variable `GAIA_COMPLIANCE_REGIMES`
+(comma-separated keys), the scanner loads
 `<plugin_root>/rubrics/regimes/<key>.json` and extends the base PII pattern
 list with the entries under `privacy.patterns`. The shipped `gdpr.json`
-adds `iban` (and `eu-national-id-de`). When neither the env var nor the
-helper is available, **base patterns only** — no error, graceful degrade.
+adds `iban` (and `eu-national-id-de`).
+
+A declared regime that was **not** used is named by a finding `regime-not-used`
+(medium, not blocking), and the status is then `failed`, not `passed`. That
+happens for a regime with privacy patterns that only `compliance.regimes` in the
+project configuration declares, and for a declared regime without a regime file.
+When it cannot be read whether a regime is declared, the check is `errored`.
+Without a configuration, without a regime, or with a regime that has no privacy
+patterns, nothing is added.
 
 Regime loading is purely additive: a regime cannot suppress a base pattern.
 
@@ -303,8 +380,9 @@ root and emits a single `analysis-results.json`-shaped check fragment under the
   `severity:"warning"` finding (`Dependency audit unavailable -- {reason}`).
   The helper ALWAYS exits 0 on detection paths so an infrastructure failure
   in the sub-routine NEVER cascades as a parent BLOCKED verdict.
-- **Evidence merging (AC4):** the parent context merges the fragment into its
-  `checks[]` array under the `dependency_audit` category. Severity
+- **Evidence merging (AC4):** the parent context merges the fragment into the
+  findings of the report under the `dependency_audit` category. Do not add it to
+  the document of Step 3b: an audit that is unavailable must not block. Severity
   classifications then flow through the parent's resolved rubric layer
   (base + regime + domain + project) at the verdict-resolver
   step — sub-routine findings inherit the parent's rubric thresholds.
@@ -374,6 +452,7 @@ The report contains:
 - **Threat-model status** — one-line note: "Threat model: loaded ({N} threats extracted)" or "Threat model: not present".
 - **OWASP findings table** — columns: OWASP category (1–10), location (file:line or component), severity (critical / high / medium / low), finding description, remediation recommendation, **`Related Threat`** (only when threat-model context was loaded — column omitted entirely otherwise).
 - **Secrets scan results** — list of any hardcoded tokens / keys / credentials, with file:line, detection rationale, redacted sample, and live-secret classification flag where applicable. Live-secret findings appear **first**, ranked critical.
+- **Privacy scan results** — the status of each of the three checks of Step 3b and its findings. For an `errored` check give its `error_reason` and say that the scan is not complete. Name every `regime-not-used` finding with its regime, and say that the patterns of this regime were not checked.
 - **Auth pattern review** — authentication, authorization, token lifecycle, privilege escalation findings.
 - **Remediation recommendations** — prioritised action list, critical first (live-secrets at the top by construction).
 
@@ -497,15 +576,33 @@ ${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh add \
   --owasp-category "{owasp_category}" --impact "{impact_description}" ...
 ${CLAUDE_PLUGIN_ROOT}/scripts/review-common/register-write.sh record-run \
   --story {story_key} --run-id {run_id} --gate security-review --outcome completed
-${CLAUDE_PLUGIN_ROOT}/scripts/verdict-resolver.sh \
-  --register {register_path} --gate security-review
 ```
 
-The resolver resolves verdict from the register (no `--analysis-results` needed for this gate). `--gate security-review` scopes the register rule to the findings this gate raised or rated; another gate's open blocker does not fail this gate. The verdict is `verdict-resolver.sh`'s output (APPROVE | REQUEST_CHANGES | BLOCKED). The LLM MUST NOT compute or override it.
+```bash
+# verdict-with-story
+${CLAUDE_PLUGIN_ROOT}/scripts/verdict-resolver.sh \
+  --register "{register_path}" --gate security-review \
+  --analysis-results "{analysis_document}"
+```
+
+`{analysis_document}` is the path that the block of Step 3b printed. Always pass it: an `errored` privacy check is only in this document, and the register alone would hide it. The resolver answers BLOCKED for an `errored` check and resolves everything else from the register. `--gate security-review` scopes the register rule to the findings this gate raised or rated; another gate's open blocker does not fail this gate. The verdict is `verdict-resolver.sh`'s output (APPROVE | REQUEST_CHANGES | BLOCKED). The LLM MUST NOT compute or override it.
 
 **Resolver authority (register path).** The Review Gate verdict is the resolver's stdout, mapped mechanically: APPROVE → PASSED; REQUEST_CHANGES → FAILED; BLOCKED → FAILED. Never replace it with a verdict from your own reading of the findings, even when you believe the resolver is wrong. Report the disagreement in the review report and write the mapped verdict unchanged.
 
-**Legacy path.** Without a story key (and therefore no register) the reviewer maps findings to PASSED/FAILED per the shared blocker definition.
+**Legacy path.** Without a story key there is no register. The same resolver gives the verdict, from the document of Step 3b and the findings of this review, rated per the shared blocker definition; a blocker has severity `critical`. `{llm_findings}` stands for the findings as JSON objects, separated by commas, or for nothing:
+
+```bash
+# verdict-without-story
+_document="{analysis_document}"
+cat > "$(dirname "$_document")/llm-findings.json" <<'FINDINGS_EOF'
+{"findings": [{llm_findings}]}
+FINDINGS_EOF
+${CLAUDE_PLUGIN_ROOT}/scripts/verdict-resolver.sh \
+  --analysis-results "$_document" \
+  --llm-findings "$(dirname "$_document")/llm-findings.json"
+```
+
+Report this verdict with the same mapping as above. No Review Gate row is written without a story.
 
 Invoke the shared `review-gate.sh` script to update the story's `Security Review` row with the story worktree's HEAD SHA and the absolute report path. When `--worktree <path>` was passed by the orchestrator, `STORY_WORKTREE_PATH` is set to that value. When running standalone (no `--worktree`), resolve the worktree deterministically: (1) the dev-story checkpoint `worktree_path` for this story key, (2) the `git worktree list --porcelain` entry on a branch of the story, (3) refuse with a clear message. A branch belongs to the story when it is `feat/`, `feature/`, `fix/`, `hotfix/` or `bugfix/`, then the story key in any letter case, then `-` or the end of the name; `review-order.sh check-worktree` applies that one rule to every worktree, given or found, so a branch of another story (a longer or shorter key) or a branch that names no story is refused. A merged story with no worktree passes `--commit <sha>` instead of `--worktree`: `review-order.sh commit-checkout` refuses a commit that is not on the integration branch (the first promotion-chain branch), otherwise prints an unchanged, detached checkout of that commit, the row is bound to that commit, and the checkout is removed after the row is recorded. A checkout that the review changed is refused and kept. If `STORY_WORKTREE_PATH` is unset, empty, or does not resolve to a valid commit after resolution, the gate write MUST fail explicitly — never fall back silently to the current working directory or `PROJECT_PATH`:
 

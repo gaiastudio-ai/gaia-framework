@@ -440,7 +440,7 @@ file-list-diff-check.bats	3
 findings-register.bats	116
 fix-cycle-cap.bats	102
 fixture-analyzer.bats	1
-flakiness-analyzer.bats	1
+flakiness-analyzer.bats	2
 forbidden-sentinel-scan.bats	9
 framework-version.bats	1
 frontmatter-lib.bats	1
@@ -533,6 +533,7 @@ listed-bats-file-executed.bats	137
 load-stack-persona-units.bats	2
 load-stack-persona.bats	4
 load-taxonomy.bats	1
+lock-file-packages.bats	30
 lock-helper.bats	197
 lock-review-gate-ledger.bats	3
 lock-sprint-state.bats	44
@@ -604,8 +605,8 @@ phase-parallel-orchestrator-admission-cleanup.bats	4
 phase-parallel-orchestrator-next-fix.bats	21
 phase-parallel-orchestrator.bats	152
 phase-persistence.bats	7
-phase3a-test-review-integration.bats	2
-pii-detector.bats	1
+phase3a-test-review-integration.bats	22
+pii-detector.bats	10
 pixel-diff-ac1-capture-and-diff.bats	1
 pixel-diff-ac2-thresholds-and-masking.bats	1
 pixel-diff-ac3-baseline-approval.bats	1
@@ -645,7 +646,7 @@ qa-tests-test-ac-map.bats	13
 quality-gates.bats	8
 reconcile-cross-stack.bats	2
 reconcile-stale-graph.bats	2
-regime-loading.bats	1
+regime-loading.bats	4
 register-carry-gate.bats	91
 regression-rule-gate.bats	13
 release-commit-range.bats	1
@@ -703,7 +704,7 @@ scanner-findings-register.bats	47
 scanner-pins.bats	9
 scanner-report-check.bats	96
 schema-awareness-check.bats	1
-security-privacy-integration.bats	1
+security-privacy-integration.bats	5
 selective-test-driver.bats	2
 selective-tests-workflow-wiring.bats	1
 setup-root-resolution.bats	2
