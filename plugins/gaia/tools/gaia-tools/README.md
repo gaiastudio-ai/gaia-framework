@@ -22,10 +22,13 @@ When `brownfield.tools.runner: docker` is set in `project-config.yaml`, the brow
 | `gitleaks`    | 1    | 8.18.4     | any (secrets)        |
 | `vulture`     | 1    | 2.13       | python (dead-code)   |
 | `pip-audit`   | 1    | 2.7.3      | python (CVE)         |
-| `cyclonedx-bom` | 1  | 4.4.3      | python (SBOM)        |
+| `cyclonedx-py` | 1   | 4.4.3      | python (SBOM)        |
 | `cdxgen`      | 1    | 10.11.0    | any (Node SBOM)      |
 | `yamllint`    | 1    | 1.35.1     | yaml workflows       |
 | `yq` (Mike Farah) | — | 4.44.1   | core                 |
+| `sarif` (Sarif.Multitool) | — | 5.0.2 | SARIF merge     |
+
+The first column is the name to call. `cyclonedx-py` comes from the pip package `cyclonedx-bom`.
 
 The image version (`0.1.0`) and DB date (`2026-05-30`) are stamped into image labels and surfaced via `gaia-tools --bom`.
 
