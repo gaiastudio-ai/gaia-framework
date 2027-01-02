@@ -257,6 +257,7 @@ core	e85-s13-reconciler-writes-framework-version.bats
 core	embedded-dev-wiring.bats
 core	evidence-judgment-parity.bats
 core	expected-report-vocabulary.bats
+core	file-list-test-lines.bats
 core	findings-register.bats
 core	fix-cycle-cap.bats
 core	framework-version.bats
@@ -396,6 +397,7 @@ core	run-with-coverage.bats
 core	sbom-completeness-check.bats
 core	scaffold-story-ampersand-escape.bats
 core	scanner-evidence.bats
+core	scanner-findings-register.bats
 core	scanner-report-check.bats
 core	scripts/review-common/qa/qa-bridge-integration.bats
 core	scripts/review-common/qa/qa-execution-evidence.bats

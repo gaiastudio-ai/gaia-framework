@@ -193,7 +193,7 @@ The script emits a single line of JSON: `{"skip":[...],"run":[...]}`. If `--forc
    evidence) — print the script's message naming each scanner, its state,
    and the remediation hint. On exit 0 with complete evidence, scanner
    findings are automatically written to the findings register (idempotent,
-   keyed by run id + fragment hash + finding id). A later call from the
+   one entry for each finding of a run, commit and scanner). A later call from the
    security gate for the same run-id and head SHA reuses the complete
    evidence without re-running any scanner or duplicating register entries.
 

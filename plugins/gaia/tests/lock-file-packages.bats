@@ -1081,7 +1081,7 @@ X
   _evidence_again
   same "$(wc -l < "$ST/calls")" "$before" "complete evidence is used again"
   lacks "$(bash "$STATUS_CMD")" "not counted" "new evidence"
-  jq -c '.adapters[0].scan |= del(.lockfiles_not_counted, .lockfiles_scanned_twice, .lockfiles_incomplete, .packages_without_version)' \
+  jq -c '.version = 1 | .adapters[0].scan |= del(.lockfiles_not_counted, .lockfiles_scanned_twice, .lockfiles_incomplete, .packages_without_version)' \
     "$M" > "$W/old.json"
   cp "$W/old.json" "$M"
   has "$(bash "$STATUS_CMD")" "packages of the lock files not counted (evidence of an older version)" "older evidence"
@@ -1173,15 +1173,15 @@ X
   same "$(_scan lockfiles_scanned_twice)" "Pipfile.lock (1)" "scanned twice"
 }
 
-@test "lock file packages: the register names every lock file of a finding" {
+@test "lock file packages: a finding in two lock files has two entries, and each names its own" {
   printf '{"_meta":{},"default":{"weak":{"version":"==1"}}}' | _file one/Pipfile.lock 'weak 1'
   printf '{"_meta":{},"default":{"weak":{"version":"==2"}}}' | _file "$(printf 'two\342\200\256/Pipfile.lock')" 'weak 2'
   printf 'GEM\n  specs:\n    sick (1.0)\n' | _file three/Gemfile.lock 'sick 1.0'
   printf 'weak\nsick\n' > "$ST/bad"
   _collect r1
   same "$ERC" 0 "exit code: $EERR"
-  has "$(cat "$STORY"/*/*.yaml)" "finding ID-weak in one/Pipfile.lock, two?/Pipfile.lock" "evidence of the entry"
-  lacks "$(cat "$STORY"/*/*.yaml)" "two?/Pipfile.lock, " "no other file"
+  has "$(cat "$STORY"/*/*.yaml)" "finding ID-weak in one/Pipfile.lock'" "evidence of the first entry"
+  has "$(cat "$STORY"/*/*.yaml)" "finding ID-weak in two?/Pipfile.lock'" "evidence of the second entry"
   has "$(cat "$STORY"/*/*.yaml)" "finding ID-sick in three/Gemfile.lock" "evidence of the other entry"
   lacks "$(cat "$STORY"/*/*.yaml)" "finding ID-sick in one" "no other file"
 }
@@ -1358,7 +1358,7 @@ SH
   lacks "$AERR" "e 1.0" "a fourth name"
 }
 
-@test "lock file packages: a register entry names ten lock files of twelve, and the number of the rest" {
+@test "lock file packages: a finding in twelve lock files has twelve entries" {
   local i
   for i in 01 02 03 04 05 06 07 08 09 10 11 12; do
     printf '{"_meta":{},"default":{"weak":{"version":"==1"}}}' | _file "d$i/Pipfile.lock" 'weak 1'
@@ -1366,8 +1366,8 @@ SH
   echo weak > "$ST/bad"
   _collect r1
   same "$ERC" 0 "exit code: $EERR"
-  has "$(cat "$STORY"/*/*.yaml)" "d10/Pipfile.lock, and 2 more" "ten files and the rest"
-  lacks "$(cat "$STORY"/*/*.yaml)" "d11/Pipfile.lock" "the eleventh file"
+  for i in 01 10 11 12; do has "$(cat "$STORY"/*/*.yaml)" "finding ID-weak in d$i/Pipfile.lock'" "entry of d$i"; done
+  same "$(cat "$STORY"/*/*.yaml | grep -c 'finding ID-weak in ')" 12 "entries"
 }
 
 @test "lock file packages: findings that a filter file took out of both scans are added up" {
