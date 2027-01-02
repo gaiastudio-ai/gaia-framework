@@ -91,11 +91,15 @@ scripts/review-common/security/scanner-evidence.sh \
 
 - **Exit 0 (complete or turned off):** read the `evidence-manifest.json` and
   each fragment before proceeding. Scanner findings are automatically added
-  to the findings register (keyed by run id, fragment hash, and finding id
-  for idempotent re-runs). Only hits on lines the story added or changed
-  (against the merge base) are registered; hits on older lines of the same
-  files stay in the fragment with `in_diff: false` and do not block the
-  story. The scanner evidence is mandatory input for the
+  to the findings register (one entry for each finding of a run, commit
+  and scanner; the same evidence again changes no entry, while a new scan opens
+  the resolved entry of a finding that is still there). File names and
+  messages are written as the scanner gives them, so a secret in a file name or
+  in a quoted line of code reaches the register. Of semgrep only hits on lines
+  the story added or changed (against the merge base) are registered; hits on
+  older lines of the same files stay in the fragment with `in_diff: false` and
+  do not block the story. The other scanners are not limited to changed lines:
+  each of their findings is registered. The scanner evidence is mandatory input for the
   review: cite scanner findings in the report, and never contradict a
   scanner finding without stating why.
 - **Exit 2 (incomplete):** HALT — do not proceed with LLM judgment. Print
@@ -115,6 +119,10 @@ scripts/review-common/security/scanner-evidence.sh \
   The run also stops, before any scanner starts, when a listed file does not
   exist: a scanner would leave it out without a message. The message names the
   files.
+  checkov is not supported in this version: a project that names it under
+  `tools:` gets a failed scan here when the change holds a `.tf`, `.yaml`,
+  `.yml` or `.json` file, and "not applicable" when it holds none. Pass on the message, which says to
+  take it out or to name another scanner; do not suggest to install it.
 - **Exit 1 (caller/config error):** HALT — surface the error.
 
 When the manifest says `enabled: false` (the operator set
@@ -452,7 +460,7 @@ When `--evidence-dir` points at a scanner-evidence run directory that contains
 a complete osv-scanner fragment, the sub-routine reads every (package, advisory)
 pair from that fragment and drops any dep-audit finding whose `.package` and
 `.id` fields both match an osv entry. An advisory that affects a different
-package is kept. This prevents the same advisory for the same package from
+package, or a different `.version` when both name one, is kept. This prevents the same advisory for the same package from
 appearing twice in the report while preserving distinct-package findings.
 
 The "Dependency Audit" subsection MUST appear in the Step 5 report whenever

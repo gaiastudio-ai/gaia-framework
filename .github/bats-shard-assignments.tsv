@@ -872,6 +872,7 @@
 7	review-gate-resolver-authority.bats	6
 7	review-gate-sprint-scope.bats	1
 7	scaffold-story-ampersand-escape.bats	1
+7	scanner-findings-register.bats	47
 7	skill-md-claude-skill-dir-anti-pattern.bats	1
 7	sprint-close-sentinel-unconditional.bats	2
 7	sprint-review-changed-suites.bats	13
