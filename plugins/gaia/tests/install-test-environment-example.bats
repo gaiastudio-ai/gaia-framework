@@ -25,6 +25,8 @@ setup() {
   # explicitly create config/ before invoking to exercise the legacy branch.
   TARGET_FILE="${TARGET_DIR}/.gaia/config/test-environment.yaml.example"
   LEGACY_TARGET_FILE="${TARGET_DIR}/config/test-environment.yaml.example"
+  # The helper writes a second copy below the current folder.
+  cd "$TARGET_DIR"
 }
 
 teardown() {
@@ -91,18 +93,16 @@ teardown() {
 
 # AC4 — fail-fast when template source is missing (validate_source equivalent)
 @test "install helper exits non-zero with clear error when template source is missing" {
-  # Move the template aside temporarily
-  TEMPLATE_BACKUP="${TEMPLATE}.bats-backup-$$"
-  mv "${TEMPLATE}" "${TEMPLATE_BACKUP}"
+  # A plugin folder of its own without the template; the real one stays.
+  PLUGIN_COPY="${BATS_TEST_TMPDIR}/plugin"
+  mkdir -p "${PLUGIN_COPY}/templates"
+  cp -R "${PLUGIN_ROOT}/gaia/scripts" "${PLUGIN_COPY}/scripts"
 
-  run "${HELPER}" --target "${TARGET_DIR}"
+  run "${PLUGIN_COPY}/scripts/install-test-environment-example.sh" --target "${TARGET_DIR}"
   STATUS_CODE=$status
   OUTPUT="$output"
 
-  # Restore template before any assertion can fail
-  mv "${TEMPLATE_BACKUP}" "${TEMPLATE}"
-
-  [ "${STATUS_CODE}" -ne 0 ]
+  [ "${STATUS_CODE}" -eq 1 ]
   [[ "${OUTPUT}" == *"test-environment.yaml.example"* ]]
 }
 

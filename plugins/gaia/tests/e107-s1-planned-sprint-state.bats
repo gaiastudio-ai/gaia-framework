@@ -22,6 +22,9 @@ setup() {
   TEST_TMP="$BATS_TEST_TMPDIR/e107s1-$$"
   mkdir -p "$TEST_TMP"
   export SPRINT_STATUS_YAML="$TEST_TMP/sprint-status.yaml"
+  export MEMORY_PATH="$TEST_TMP/.gaia/memory"
+  # The script writes the sprint plan below the current folder.
+  cd "$TEST_TMP"
 }
 teardown() { rm -rf "$TEST_TMP" 2>/dev/null || true; }
 

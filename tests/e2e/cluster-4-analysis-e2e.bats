@@ -286,7 +286,6 @@ run_finalize() {
 @test "AC5: generate-report.sh produces a markdown report" {
   local report_script="$REPO_ROOT/tests/e2e/generate-report.sh"
   [ -f "$report_script" ]
-  chmod +x "$report_script"
   run bash "$report_script" "$REPORT_DIR/report.md" "$REPO_ROOT"
   [ "$status" -eq 0 ]
   [ -f "$REPORT_DIR/report.md" ]

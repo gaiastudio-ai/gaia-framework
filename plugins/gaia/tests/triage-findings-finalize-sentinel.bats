@@ -19,6 +19,7 @@ setup() {
   mkdir -p "$MEM_ROOT/validator-sidecar" "$MEM_ROOT/checkpoints"
   export MEM_ROOT
   export CHECKPOINT_PATH="$MEM_ROOT/checkpoints"
+  export MEMORY_PATH="$MEM_ROOT"
 }
 
 teardown() {
