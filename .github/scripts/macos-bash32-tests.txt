@@ -98,6 +98,7 @@ plugins/gaia/tests/no-leaked-ids-in-changed-files.bats
 plugins/gaia/tests/path-migration-completion.bats
 plugins/gaia/tests/path-migration-guard.bats
 plugins/gaia/tests/phase-exit-gate.bats
+plugins/gaia/tests/phase-parallel-orchestrator-admission-cleanup.bats
 plugins/gaia/tests/phase-persistence.bats
 plugins/gaia/tests/phase3a-test-review-integration.bats
 plugins/gaia/tests/pii-detector.bats

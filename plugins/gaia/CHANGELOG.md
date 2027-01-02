@@ -5,6 +5,10 @@ The format is based on [Keep a Changelog](https:/keepachangelog.com/en/1.1.0).
 
 ## [Unreleased]
 
+### Fixed
+
+- (run-sprint) The parallel orchestrator no longer removes a worktree with new files in it when the git setting `status.showUntrackedFiles=no` hides them. When a run ends, its teammates are shut down also if a helper command fails on the way or `ps` is missing. A teammate is named in a message when its shutdown fails or when its record could not be written. A run that is stopped by Ctrl-C or `TERM` while a story is being worked on now ends with exit code 0, as it already did between stories; before, that was 1
+
 ## [1.232.2] — 2027-01-02
 
 Known limits of this version: <https://gaiastudio-ai.github.io/gaia-framework/troubleshooting.html#known-limits>

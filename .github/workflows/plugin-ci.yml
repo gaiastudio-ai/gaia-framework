@@ -1347,6 +1347,7 @@ jobs:
           14  -       plugins/gaia/tests/no-leaked-ids-in-changed-files.bats
           13  -       tests/skills/bash32-portability-lint.bats
           13  -       plugins/gaia/tests/regime-loading.bats
+          12  -       plugins/gaia/tests/phase-parallel-orchestrator-admission-cleanup.bats
           11  -       plugins/gaia/tests/cluster-1/resolve-config-batch-cache.bats
           11  -       plugins/gaia/tests/test-review-evidence-contract.bats
           9   -       plugins/gaia/tests/cluster-7/generate-frontmatter.bats
