@@ -10,7 +10,7 @@ setup() {
   REPO_ROOT="$(cd "$BATS_TEST_DIRNAME/../../.." && pwd)"
   WATCH="$REPO_ROOT/.github/scripts/checkout-watch.py"
   [ -f "$WATCH" ] || { echo "missing: $WATCH"; return 1; }
-  [ "$(uname -s)" = Linux ] || skip "the guard needs inotify (Linux)"
+  [ "$(uname -s)" = Linux ] || skip "the guard needs inotify (Linux)"  # lint-pack:allow-skip
   SMALL="$TEST_TMP/checkout"
   mkdir -p "$SMALL/scripts" "$SMALL/empty"
   echo one > "$SMALL/scripts/tool.sh"
@@ -114,7 +114,7 @@ _named() {
 }
 
 @test "guard: what cannot be watched is an error and the command does not start" {
-  [ "$(id -u)" -ne 0 ] || skip "root may read every folder"
+  [ "$(id -u)" -ne 0 ] || skip "root may read every folder"  # lint-pack:allow-skip
   chmod 000 "$SMALL/empty"
   _watch 'touch "$ROOT/started"'
   chmod 755 "$SMALL/empty"
@@ -130,7 +130,7 @@ _named() {
 @test "guard: events that the kernel dropped are an error" {
   # The guard is stopped while more changes happen than the kernel keeps.
   local most; most="$(cat /proc/sys/fs/inotify/max_queued_events)"
-  [ "$most" -le 100000 ] || skip "this kernel keeps $most events"
+  [ "$most" -le 100000 ] || skip "this kernel keeps $most events"  # lint-pack:allow-skip
   printf 'flood*\tmade by the test\n' > "$TEST_TMP/allow"; ALLOW="$TEST_TMP/allow"
   _watch "kill -STOP \$PPID; python3 -I -c '
 import os
