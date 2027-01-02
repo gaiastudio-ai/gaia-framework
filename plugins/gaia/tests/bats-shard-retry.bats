@@ -671,6 +671,18 @@ _broken_run() {
   [[ "$output" != *"passed in the second"* ]]
 }
 
+@test "a file twice in the report and a second report that cannot be read fail the shard" {
+  _mock_broken "$GOOD$GOOD$SHAKY_RED"
+  _broken_run
+  [ "$status" -eq 1 ] || { echo "exit $status"; echo "$output"; false; }
+  [[ "$output" == *"good.bats stands 2 times in the report"* ]] || { echo "$output"; false; }
+  rm "$TEST_TMP/runs"
+  _mock_broken "$GOOD$SHAKY_RED" '<testsuite'
+  _broken_run
+  [ "$status" -eq 1 ] || { echo "exit $status"; echo "$output"; false; }
+  [[ "$output" == *"the report of the second run could not be compared"* ]] || { echo "$output"; false; }
+}
+
 @test "a plan that cannot be read fails the shard, a file without a planned test does not" {
   _mock_broken "$SHAKY_RED"
   echo 0 > "$TEST_TMP/plan-good.bats"
