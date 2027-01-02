@@ -1081,7 +1081,7 @@ X
   _evidence_again
   same "$(wc -l < "$ST/calls")" "$before" "complete evidence is used again"
   lacks "$(bash "$STATUS_CMD")" "not counted" "new evidence"
-  jq -c '.adapters[0].scan |= del(.lockfiles_not_counted, .lockfiles_scanned_twice, .lockfiles_incomplete, .packages_without_version)' \
+  jq -c '.version = 1 | .adapters[0].scan |= del(.lockfiles_not_counted, .lockfiles_scanned_twice, .lockfiles_incomplete, .packages_without_version)' \
     "$M" > "$W/old.json"
   cp "$W/old.json" "$M"
   has "$(bash "$STATUS_CMD")" "packages of the lock files not counted (evidence of an older version)" "older evidence"

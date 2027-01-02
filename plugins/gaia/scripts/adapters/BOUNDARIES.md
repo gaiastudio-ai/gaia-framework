@@ -98,8 +98,8 @@ Using the helper, a typical adapter `contract.bats` is ~50 lines and contains ex
 | [`semgrep`](semgrep/) | sast | `.py .js .ts .tsx .jsx .go .java .rb .php .kt .swift .dart` | no | shipped |
 | [`gitleaks`](gitleaks/) | secret-scan | (project-scope) | yes | shipped |
 | [`osv-scanner`](osv-scanner/) | dep-audit | (project-scope) | yes | shipped |
-| [`checkov`](checkov/) | sast | `.tf .yaml .yml .json` | no | not supported in this version: a configured checkov ends as a failed scan |
-| [`cppcheck`](cppcheck/) | sast | `.c .h .cpp .cc .cxx .c++ .C .hpp .hh .hxx .ipp .tpp .txx` | no | shipped |
+| [`checkov`](checkov/) | sast | `.tf .yaml .yml .json` | no | not supported in this version: a configured checkov ends as a failed scan when the change holds such a file |
+| [`cppcheck`](cppcheck/) | sast | `.c .h .cpp .cc .cxx .c++ .C .hpp .hh .hxx .ipp .tpp .txx .CPP .CC .CXX .C++ .H .HPP .HH .HXX` | no | shipped |
 | [`radon`](radon/) | linter | `.py` | no | shipped |
 | [`gocyclo`](gocyclo/) | linter | `.go` | no | shipped |
 | [`eslint-plugin-sonarjs`](eslint-plugin-sonarjs/) | linter | `.ts .tsx .js .jsx` | no | shipped |

@@ -11,14 +11,19 @@
 # when it was resolved. The hash of the whole fragment is no part of the rule,
 # because a tool may write the name of a temporary folder into its report.
 # Findings that are equal within one scan are counted, and each has its own
-# entry that names its number.
+# entry that names its number. Entries of older versions name no commit, so they
+# never stand for a finding here; they stay in the register as they are.
+#
+# With --new-scan the evidence comes from a scan that was just made, and not
+# from evidence that is used again. Then a resolved entry does not count: its
+# finding is still there, so the entry is opened again.
 #
 # A finding marked in_diff: false lies on a line the story did not add or
 # change; it stays in the fragment as evidence but is not registered against
 # the story.
 #
 # Usage:
-#   scanner-findings-register.sh --story <key> --manifest <path>
+#   scanner-findings-register.sh --story <key> --manifest <path> [--new-scan]
 #
 # Exit codes:
 #   0 — findings registered (or no findings to register)
@@ -36,13 +41,15 @@ die() { printf 'scanner-findings-register: %s\n' "$*" >&2; exit 1; }
 
 STORY_KEY=""
 MANIFEST_PATH=""
+NEW_SCAN=false
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --story)    STORY_KEY="$2"; shift 2 ;;
     --manifest) MANIFEST_PATH="$2"; shift 2 ;;
+    --new-scan) NEW_SCAN=true; shift ;;
     -h|--help)
-      echo "Usage: scanner-findings-register.sh --story <key> --manifest <path>"
+      echo "Usage: scanner-findings-register.sh --story <key> --manifest <path> [--new-scan]"
       exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
@@ -67,7 +74,6 @@ fi
 run_id="$(jq -r '.run_id // ""' "$MANIFEST_PATH")"
 head_sha="$(jq -r '.head_sha // ""' "$MANIFEST_PATH")"
 evidence_dir="$(dirname "$MANIFEST_PATH")"
-older_entries="$(jq '.older_entries != false' "$MANIFEST_PATH")"
 
 # Map scanner severity to register severity.
 _map_severity() {
@@ -81,6 +87,7 @@ _map_severity() {
 
 added=0
 present=0
+reopened=0
 pre_existing=0
 
 # sha256 of stdin.
@@ -88,25 +95,25 @@ _sha256() {
   if command -v shasum >/dev/null 2>&1; then shasum -a 256; else sha256sum; fi | awk '{print $1}'
 }
 
-# The entries that are there already, as one JSON object: key -> text.
+# The entries that are there already, as one JSON object: key ->
+# whether the entry still counts.
 known='{}'
 _load_known() {
   local register
   register="$("$RESOLVE_PATH" --key "$STORY_KEY" --type findings-register)" \
     || die "the path of the findings register of $STORY_KEY cannot be found"
   [ -f "$register" ] || return 0
-  known="$(yq -o=json -I=0 '[.entries[] | {"key": .dedup_key, "text": .defect}]' "$register" 2>/dev/null \
-    | jq -c 'map(select((.key | type) == "string" and .key != "") | {key: .key, value: .text}) | from_entries')" \
+  known="$(yq -o=json -I=0 '[.entries[] | {"key": .dedup_key, "state": .disposition}]' "$register" 2>/dev/null \
+    | jq -c --argjson new "$NEW_SCAN" 'map(select((.key | type) == "string" and .key != "")
+      | {key, value: (($new and .state == "resolved") | not)}) | from_entries')" \
     || die "the findings register cannot be read: $register"
   [ -n "$known" ] || die "the findings register cannot be read: $register"
 }
 _load_known
 
-# _is_known KEY [TEXT] — an entry with this key (and this text) is there.
-_is_known() {
-  printf '%s\n' "$known" | jq -e --arg k "$1" --arg t "${2-}" --argjson any "$([ "$#" -eq 1 ] && echo true || echo false)" \
-    'has($k) and ($any or .[$k] == $t)' >/dev/null
-}
+# _known KEY — true: an entry with this key is there; false: it is there, but
+# it was resolved before this scan; null: there is none.
+_known() { printf '%s\n' "$known" | jq --arg k "$1" '.[$k]'; }
 
 # The findings of osv-scanner, for cross-adapter dedup: when another adapter
 # reports the same advisory for the same package, that copy is skipped. An
@@ -123,28 +130,18 @@ _osv_frag="$(jq -r '[.adapters[] | select(.name == "osv-scanner" and .state == "
 # the place can stand at its end; the key is made of the whole finding, so two
 # long texts stay apart.
 #
-# Older versions gave all findings with one id in one fragment one entry, with
-# the text of the first. old_owner marks that first finding (and its equals):
-# the old entry counts for it and for no other. It is read from the whole list,
-# so it does not change with what is registered or left out by now. An old entry
-# does not name its commit, so it counts only as long as the manifest does not
-# say that the run has gone on to another one (older_entries: false).
-#
 # Findings that are equal in everything are numbered in number: two files can
 # have names that a tool writes in the same way.
 _FINDINGS_QUERY='
   def text: if type == "string" then . elif . == null then "" else tostring end;
   def line: gsub("[\\x00-\\x1f\\x7f]+"; " ");
-  def old_id: .id // "unknown" | text;
   def said: del(.in_diff);
   def same_text: said | to_entries | sort_by(.key) | tojson;
   def long: length > 20000;
   def short: if long then .[0:15000] + " [... shortened, \(length) characters ...] " + .[-5000:] else . end;
   def pair: [(.package | text), (.id | text)] | tojson;
   (reduce ($osv[0].findings // [])[] as $o ({}; .[$o | pair] += [$o.version | text])) as $osv_versions |
-  (reduce (.findings[] | select(.in_diff != false)) as $f ({};
-     ($f | old_id) as $k | if has($k) then . else .[$k] = ($f | said) end)) as $first
-  | (reduce (.findings | to_entries[] | select(.value.in_diff != false)) as $e ({seen: {}, number: {}};
+  (reduce (.findings | to_entries[] | select(.value.in_diff != false)) as $e ({seen: {}, number: {}};
      ($e.value | same_text) as $k | .seen[$k] += 1 | .number["\($e.key)"] = .seen[$k]) | .number) as $numbers
   | .findings | to_entries[] | ($numbers["\(.key)"] // 1) as $number | .value
   | (.message | text) as $msg | (.package | text) as $pkg
@@ -152,8 +149,7 @@ _FINDINGS_QUERY='
   | ([.path, .file | text | select(. != "")] | first // "") as $file
   | (if $file == "" then "" elif (.line | type) == "number" and .line > 0
      then "\($file):\(.line)" else $file end) as $place
-  | {finding: ., number: $number, old_id: old_id,
-     old_owner: ($older and $number == 1 and $first[old_id] == said and (old_id | long | not) and ($msg | long | not)),
+  | {finding: ., number: $number,
      osv_dup: ((.id | text) as $id | $tool != "osv-scanner" and $id != "" and $id != "unknown"
                and ($osv_versions[pair] // [] | any(. == "" or $version == "" or . == $version))),
      severity: (.severity // "medium" | text), in_diff: (.in_diff != false),
@@ -164,8 +160,7 @@ _FINDINGS_QUERY='
       + (if $place == "" or .message == $place or (.message | endswith(" at " + $place)) then "" else " at " + $place end)
       + ([if $pkg == "" then empty else "package", $pkg end, if $version == "" then empty elif $pkg == "" then "version", $version else $version end]
          | if length == 0 then "" else " [" + (join(" ") | short) + "]" end)
-      + (if .number > 1 then " (number \(.number) of equal findings)" else "" end)
-  | .old_id |= short | .message |= short'
+      + (if .number > 1 then " (number \(.number) of equal findings)" else "" end)'
 
 # Iterate over adapters that are available and have a fragment.
 adapter_count="$(jq '.adapters | length' "$MANIFEST_PATH")"
@@ -187,15 +182,12 @@ while [ "$i" -lt "$adapter_count" ]; do
   # Read findings from the fragment.
   finding_count="$(jq '.findings | length' "$frag_path" 2>/dev/null)" || finding_count=0
   [ "$finding_count" -gt 0 ] || { i=$((i + 1)); continue; }
-  findings="$(jq -c --arg tool "$adapter_name" --argjson older "$older_entries" --slurpfile osv "$_osv_frag_path" "$_FINDINGS_QUERY" "$frag_path")" \
+  findings="$(jq -c --arg tool "$adapter_name" --slurpfile osv "$_osv_frag_path" "$_FINDINGS_QUERY" "$frag_path")" \
     || die "the findings of $adapter_name cannot be read: $frag_path"
 
   while IFS= read -r finding; do
     [ -n "$finding" ] || continue
-    f_id="$(printf '%s\n' "$finding" | jq -r '.old_id')"
-    f_old_owner="$(printf '%s\n' "$finding" | jq -r '.old_owner')"
     f_sev="$(printf '%s\n' "$finding" | jq -r '.severity')"
-    f_msg="$(printf '%s\n' "$finding" | jq -r '.message')"
     f_text="$(printf '%s\n' "$finding" | jq -r '.text')"
     f_label="$(printf '%s\n' "$finding" | jq -r '.label')"
 
@@ -221,9 +213,8 @@ while [ "$i" -lt "$adapter_count" ]; do
     f_number="$(printf '%s\n' "$finding" | jq -r '.number')"
     [ "$f_number" -eq 1 ] || dedup="$dedup:$f_number"
 
-    # The entry of an older version counts for its own finding only.
-    if _is_known "$dedup" || { [ "$f_old_owner" = "true" ] \
-         && _is_known "scanner:${run_id}:${frag_sha}:${f_id}" "$f_msg"; }; then
+    f_known="$(_known "$dedup")"
+    if [ "$f_known" = "true" ]; then
       present=$((present + 1))
       continue
     fi
@@ -248,8 +239,14 @@ while [ "$i" -lt "$adapter_count" ]; do
       exit 1
     fi
 
-    added=$((added + 1))
-    known="$(printf '%s\n' "$known" | jq -c --arg k "$dedup" --arg t "$f_text" '.[$k] = $t')"
+    # The writer opens a resolved entry with the same key again.
+    if [ "$f_known" = "false" ]; then
+      present=$((present + 1))
+      reopened=$((reopened + 1))
+    else
+      added=$((added + 1))
+    fi
+    known="$(printf '%s\n' "$known" | jq -c --arg k "$dedup" '.[$k] = true')"
   done <<< "$findings"
 
   i=$((i + 1))
@@ -260,7 +257,8 @@ if [ "$pre_existing" -gt 0 ]; then
 fi
 
 if [ $((added + present)) -gt 0 ]; then
-  printf 'scanner-findings-register: added %d finding(s) to register for %s, %d already there\n' "$added" "$STORY_KEY" "$present" >&2
+  printf 'scanner-findings-register: added %d finding(s) to register for %s, %d already there%s\n' "$added" "$STORY_KEY" "$present" \
+    "$([ "$reopened" -eq 0 ] || printf ', %d of them opened again' "$reopened")" >&2
 fi
 
 exit 0

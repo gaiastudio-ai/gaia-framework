@@ -127,7 +127,7 @@ teardown() {
   local manifest_path; manifest_path="$(echo "$output" | tail -1)"
   [ -f "$manifest_path" ]
 
-  jq -e '.version == 1' "$manifest_path"
+  jq -e '.version == 2' "$manifest_path"
   jq -e '.story == "E999-S1"' "$manifest_path"
   jq -e '.run_id == "r1"' "$manifest_path"
   jq -e '.enabled == true' "$manifest_path"

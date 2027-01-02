@@ -148,21 +148,6 @@ _verdict() {
   [ "$(_verdict)" = "REQUEST_CHANGES" ]
 }
 
-@test "an entry of an older version counts for the finding it names, the others get their own" {
-  _evidence run-1 c1 semgrep "[$(_sg a.py 130),$(_sg a.py 358)]"
-  # Older versions gave all findings of one rule in one result file one entry.
-  "$WRITE" add --story "$KEY" --defect "r1: bad at a.py:130" --type security --severity high --gate security-review \
-    --evidence "scanner-first evidence: semgrep finding r1" --dedup-key "scanner:run-1:$(_sha "$EV/semgrep.json"):r1"
-  _resolve RF-1 "a test value"
-  _register
-  [ "$(_entries)" -eq 2 ]
-  [ "$(_state RF-1)" = "resolved" ]
-  [ "$(_state "$(_id_of a.py:358)")" = "open" ]
-  _register
-  [ "$(_entries)" -eq 2 ]
-  _counts 0 2
-}
-
 # _old_entry TOOL ID TEXT — the entry an older version wrote: one for all
 # findings with this id in the result file, with the text of the first.
 _old_entry() {
@@ -170,95 +155,58 @@ _old_entry() {
     --evidence "scanner-first evidence: $1 finding $2" --dedup-key "scanner:run-1:$(_sha "$EV/$1.json"):$2"
 }
 
-@test "an entry of an older version counts for one finding only, also when the texts are equal" {
-  local pair found
-  # The tool says the same of both; only the package, the file or the rule
-  # differs. Behind the bar: the id in the key of the old entry.
-  for pair in '[{"id":"GHSA-1","package":"alpha"},{"id":"GHSA-1","package":"beta"}]|GHSA-1' \
-    '[{"file":"a.jar","line":0,"rule":"CVE-1"},{"file":"b.jar","line":0,"rule":"CVE-1"}]|unknown' \
-    '[{"file":"a.jar","line":0,"rule":"CVE-1"},{"file":"a.jar","line":0,"rule":"CVE-2"}]|unknown'; do
-    rm -f "$REG"
-    found="${pair%|*}"
-    found="$(printf '%s' "$found" | jq -c 'map(. + {severity:"high",message:"bad"})')"
-    _evidence run-1 c1 tool "$found"
-    _old_entry tool "${pair##*|}" bad
-    _resolve RF-1 "the first is not shipped"
-    _register
-    _counts 1 1
-    [ "$(_entries)" -eq 2 ]
-    [ "$(_state RF-1)" = "resolved" ]
-    [ "$(_state RF-2)" = "open" ]
-    [ "$(_verdict)" = "REQUEST_CHANGES" ]
-    _register
-    _counts 0 2
-    [ "$(_entries)" -eq 2 ]
+@test "an entry of an older version stays as it is and stands for no finding" {
+  local row found id text commit old n
+  # Behind the bars: the id in the key of the old entry and its text.
+  for row in "[$(_sg a.py 130)]|r1|r1: bad at a.py:130" \
+    "[$(_sg a.py 130),$(_sg a.py 358)]|r1|r1: bad at a.py:130" \
+    "[$(_sg a.py 130),$(_sg a.py 130)]|r1|r1: bad at a.py:130" \
+    '[{"id":"GHSA-1","package":"alpha","severity":"high","message":"bad"},{"id":"GHSA-1","package":"beta","severity":"high","message":"bad"}]|GHSA-1|bad' \
+    '[{"file":"a.jar","line":0,"rule":"CVE-1","severity":"high","message":"bad"}]|unknown|bad'; do
+    IFS='|' read -r found id text <<< "$row"
+    n="$(jq length <<< "$found")"
+    # Without a commit the key begins like an old one.
+    for commit in c1 ""; do
+      rm -f "$REG"
+      _evidence run-1 "$commit" tool "$found"
+      _old_entry tool "$id" "$text"
+      _resolve RF-1 "looked at"
+      old="$(yq -o=json '.entries[0]' "$REG")"
+      _register
+      _counts "$n" 0
+      [ "$(_entries)" -eq $((n + 1)) ]
+      [ "$(yq -o=json '.entries[0]' "$REG")" = "$old" ]
+      [ "$(yq '[.entries[] | select(.disposition == "open")] | length' "$REG")" -eq "$n" ]
+      [ "$(_verdict)" = "REQUEST_CHANGES" ]
+      _register
+      _counts 0 "$n"
+    done
   done
 }
 
-@test "an entry of an older version stays with the same finding after a run that was cut off" {
-  local a='{"id":"GHSA-1","package":"alpha","severity":"high","message":"bad"}' b='{"id":"GHSA-1","package":"beta","severity":"high","message":"bad"}' key
-  # The first finding has an entry of its own too, as a run that was cut off
-  # could leave it; the old one is not free for beta.
-  _evidence run-1 c1 osv-scanner "[$a]"
+@test "a new scan opens the resolved entry of a finding that is still there, and only that" {
+  _evidence run-1 c1 semgrep "[$(_sg a.py 130),$(_sg a.py 358),$(_sg b.py 1)]"
   _register
-  _resolve RF-1 "not shipped"
-  key="$(yq '.entries[0].dedup_key' "$REG")"
-  _evidence run-1 c1 osv-scanner "[$a,$b]"
-  _old_entry osv-scanner GHSA-1 bad
-  _resolve RF-2 "not shipped"
-  _register
-  _counts 1 1
-  [ "$(yq '.entries[0].dedup_key' "$REG")" = "$key" ]
-  [ "$(_state "$(_id_of beta)")" = "open" ]
-  # The old one counts for one of two equal findings.
-  rm -f "$REG"
-  _evidence run-1 c1 osv-scanner "[$a,$a]"
-  _old_entry osv-scanner GHSA-1 bad
-  _resolve RF-1 "not shipped"
-  _register
-  _counts 1 1
-  [ "$(_verdict)" = "REQUEST_CHANGES" ]
+  _resolve RF-1 "looked at"
+  # The third finding is gone in the new scan, and a fourth one is new.
+  _resolve RF-3 "repaired"
+  _evidence run-1 c1 semgrep "[$(_sg a.py 130),$(_sg a.py 358),$(_sg c.py 1)]"
+  run "$REGISTER" --story "$KEY" --manifest "$EV/evidence-manifest.json" --new-scan
+  [ "$status" -eq 0 ]
+  _counts 1 2
+  [[ "$output" == *"2 already there, 1 of them opened again"* ]] || false
+  [ "$(yq '[.entries[].disposition] | join(" ")' "$REG")" = "open open resolved open" ]
 }
 
-@test "an entry of an older version does not count when the run has gone on to another commit" {
-  _evidence run-1 c2 semgrep "[$(_sg a.py 130)]"
+@test "an open entry of an older version keeps the review from approving" {
+  _evidence run-1 c1 semgrep "[$(_sg a.py 130)]"
   _old_entry semgrep r1 "r1: bad at a.py:130"
-  _resolve RF-1 "repaired"
-  jq -c '.older_entries = true' "$EV/evidence-manifest.json" > "$EV/m" && cp "$EV/m" "$EV/evidence-manifest.json"
   _register
-  _counts 0 1
-  jq -c '.older_entries = false' "$EV/m" > "$EV/evidence-manifest.json"
-  _register
-  _counts 1 0
-  [ "$(_state RF-2)" = "open" ]
+  _resolve RF-2 "looked at"
+  [ "$(_state RF-1)" = "open" ]
   [ "$(_verdict)" = "REQUEST_CHANGES" ]
-}
-
-@test "an entry of an older version does not pass to the next finding when its own is left out now" {
-  local a='{"id":"GHSA-1","package":"alpha","severity":"high","message":"bad"}' b='{"id":"GHSA-1","package":"beta","severity":"high","message":"bad"}'
-  _evidence run-1 c1 dep-audit "[$a,$b]" osv-scanner "[$a]"
-  _old_entry dep-audit GHSA-1 bad
-  _resolve RF-1 "alpha is not shipped"
-  _register
-  # alpha comes from osv-scanner now, and beta was never looked at.
-  _has "[package alpha]"; _has "[package beta]"
-  [ "$(_entries)" -eq 3 ]
-  # The other way round: the entry was written for beta, because osv-scanner had
-  # alpha. Without osv-scanner it does not count for alpha.
-  rm -f "$REG"
-  _evidence run-1 c1 dep-audit "[$a,${b/bad/worse}]"
-  _old_entry dep-audit GHSA-1 worse
-  _register
-  _has "bad [package alpha]"
-}
-
-@test "an entry of an older version is not taken for a finding outside the story change" {
-  _evidence run-1 c1 semgrep "[$(_sg a.py 130 | jq -c '.in_diff = false | .message = "bad"'),$(_sg a.py 358 | jq -c '.message = "bad"'),$(_sg b.py 1 | jq -c '.message = "bad"')]"
-  _old_entry semgrep r1 bad
-  _register
-  _counts 1 1
-  [[ "$output" == *"skipped 1 pre-existing finding(s)"* ]] || false
-  _has "b.py:1"
+  _resolve RF-1 "looked at"
+  [ "$(_verdict)" = "APPROVE" ]
 }
 
 @test "a finding with only a text of several lines is registered once" {
@@ -647,10 +595,10 @@ $(_cpp "$(_at /workspace/a.c 3)" "$(_at /workspace/workspace/a.c 3)" "$(_at /opt
   local found profile root more
   for profile in subprocess container; do
     root="$TEST_TMP/code"; more="$root/d.cpp"; [ "$profile" = subprocess ] || { root=/workspace; more=d.cpp; }
-    found="$(_adapter cppcheck "$(_cpp "$(_at "$root/src/a.c" 3)")" 0 "$profile" README.md std.cfg src/a.c run.sh b.hh c.yaml x.C "$more" notc)"
+    found="$(_adapter cppcheck "$(_cpp "$(_at "$root/src/a.c" 3)")" 0 "$profile" README.md std.cfg src/a.c run.sh b.hh c.yaml x.C y.CPP z.H "$more" notc)"
     # With the std.cfg of the project the stand-in finds nothing.
     [ "$(_messages "$found")" = "Null pointer dereference: p at src/a.c:3" ] || { echo "$profile: $found"; return 1; }
-    [ "$(grep -v '^-' "$TEST_TMP/asked" | tr '\n' ' ')" = "$root/src/a.c $root/b.hh $root/x.C $root/d.cpp " ] || { cat "$TEST_TMP/asked"; return 1; }
+    [ "$(grep -v '^-' "$TEST_TMP/asked" | tr '\n' ' ')" = "$root/src/a.c $root/b.hh $root/x.C $root/y.CPP $root/z.H $root/d.cpp " ] || { cat "$TEST_TMP/asked"; return 1; }
     rm -f "$TEST_TMP/asked"
     [ "$(_adapter cppcheck "$(_cpp)" 0 "$profile" README.md run.sh)" = "[]" ]
     [ "$(jq -r .status "$TEST_TMP/out.json")" = "not_applicable" ]

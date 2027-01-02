@@ -92,7 +92,8 @@ scripts/review-common/security/scanner-evidence.sh \
 - **Exit 0 (complete or turned off):** read the `evidence-manifest.json` and
   each fragment before proceeding. Scanner findings are automatically added
   to the findings register (one entry for each finding of a run, commit
-  and scanner; the same evidence again changes no entry). File names and
+  and scanner; the same evidence again changes no entry, while a new scan opens
+  the resolved entry of a finding that is still there). File names and
   messages are written as the scanner gives them, so a secret in a file name or
   in a quoted line of code reaches the register. Of semgrep only hits on lines
   the story added or changed (against the merge base) are registered; hits on
@@ -119,7 +120,8 @@ scripts/review-common/security/scanner-evidence.sh \
   exist: a scanner would leave it out without a message. The message names the
   files.
   checkov is not supported in this version: a project that names it under
-  `tools:` always gets a failed scan here. Pass on the message, which says to
+  `tools:` gets a failed scan here when the change holds a `.tf`, `.yaml`,
+  `.yml` or `.json` file, and "not applicable" when it holds none. Pass on the message, which says to
   take it out or to name another scanner; do not suggest to install it.
 - **Exit 1 (caller/config error):** HALT — surface the error.
 

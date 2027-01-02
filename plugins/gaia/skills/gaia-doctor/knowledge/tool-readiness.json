@@ -389,7 +389,7 @@
         "linux": "pip3 install checkov",
         "docker": "docker run --rm gaia-tools checkov --version"
       },
-      "notes": "Not supported by the security review in this version: a project that names it under tools: in project-config.yaml gets a failed scan. Not in the default set."
+      "notes": "Not supported by the security review in this version: a project that names it under tools: in project-config.yaml gets a failed scan when a change holds a .tf, .yaml, .yml or .json file. Not in the default set."
     },
     "cppcheck": {
       "name": "cppcheck",

@@ -4,6 +4,6 @@
   "version-range": ">=2.0",
   "runtime-profile": "subprocess",
   "default-timeout-seconds": 300,
-  "file-extensions": [".c", ".h", ".cpp", ".cc", ".cxx", ".c++", ".C", ".hpp", ".hh", ".hxx", ".ipp", ".tpp", ".txx"],
+  "file-extensions": [".c", ".h", ".cpp", ".cc", ".cxx", ".c++", ".C", ".hpp", ".hh", ".hxx", ".ipp", ".tpp", ".txx", ".CPP", ".CC", ".CXX", ".C++", ".H", ".HPP", ".HH", ".HXX"],
   "description": "Cppcheck static-analysis scanner for C and C++ source files."
 }

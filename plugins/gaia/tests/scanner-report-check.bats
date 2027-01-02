@@ -2088,7 +2088,16 @@ _big_report() {
   printf 'infra/main.tf\n' > "$LIST"
   for mode in native container; do
     _set checkov 0 "$(_clean_report checkov)"
+    for how in docker podman python3 pip3; do
+      [ ! -e "$W/bin/$how" ] || mv "$W/bin/$how" "$W/$how.kept"
+      printf '#!/bin/sh\necho "%s $*" >> "%s"\n' "$how" "$W/others.calls" > "$W/bin/$how"; chmod +x "$W/bin/$how"
+    done
     _adapter checkov "$mode"
+    for how in docker podman python3 pip3; do
+      rm "$W/bin/$how"
+      [ ! -e "$W/$how.kept" ] || mv "$W/$how.kept" "$W/bin/$how"
+    done
+    [ ! -e "$W/others.calls" ] || oops "$mode: started: $(cat "$W/others.calls")"
     _must_fail "checkov, $mode"
     has "$AERR" "checkov is not supported in this version" "$mode: reason"
     same "$(printf '%s' "$FRAG" | jq -c .findings)" "[]" "$mode: findings"
@@ -2113,32 +2122,91 @@ _big_report() {
   same "$ARC $(printf '%s' "$FRAG" | jq -r .status)" "0 not_applicable" "empty list"
 }
 
-@test "scanner report check: an entry of an older version does not count for another commit of the same run" {
-  local reg="$STORY/reviews/findings-register-$KEY.yaml" d="$STORY/scanner-evidence/same" again
+# _verdict_of: the verdict of the security review from the register alone.
+_verdict_of() { "$REAL_SCRIPTS/verdict-resolver.sh" --register "$STORY/reviews/findings-register-$KEY.yaml" --gate security-review; }
+
+@test "scanner report check: evidence and entries of an older version approve nothing, in whatever state they are" {
+  local reg="$STORY/reviews/findings-register-$KEY.yaml" w="$REAL_SCRIPTS/review-common/register-write.sh" commit left
   _set semgrep 0 "$(_findings_report semgrep)"
-  _collect same semgrep
-  # As an older version leaves it: no note in the manifest, a key without the
-  # commit, and here the entry is resolved.
-  jq -c 'del(.older_entries)' "$M" > "$W/old.json"
-  rm "$reg"
-  "$REAL_SCRIPTS/review-common/register-write.sh" add --story "$KEY" --defect "r1: bad at src/app.py:1" --type security --severity high \
-    --gate security-review --evidence e --dedup-key "scanner:same:$(jq -r '.adapters[0].sha256' "$M"):r1" > /dev/null
-  "$REAL_SCRIPTS/review-common/register-write.sh" set-disposition --story "$KEY" --id RF-1 --disposition resolved --reason "repaired" > /dev/null
-  # The same commit is scanned once more: nothing new.
-  jq -c '.complete = false' "$W/old.json" > "$M"
-  _collect same semgrep
-  same "$(jq -r .older_entries "$M")" true "same commit: note"
-  same "$(yq '.entries | length' "$reg")" 1 "same commit: entries"
-  cp "$W/old.json" "$M"
-  # A run that stops on the new commit before it scans must not lose the note.
-  git -C "$REPO" -c user.email=a@b -c user.name=a commit -q --allow-empty -m next
-  printf 'gone.py\n' > "$W/list2"; again="$LIST"; LIST="$W/list2"
-  _collect same semgrep
-  same "$ERC $(jq -r .older_entries "$M")" "2 false" "stopped: note"
-  LIST="$again"
-  _collect same semgrep
-  same "$ERC $(jq -r .older_entries "$M")" "0 false" "new commit: note"
-  same "$(yq '[.entries[].disposition] | join(" ")' "$reg")" "resolved open" "new commit: entries"
+  for commit in same next; do
+    for left in complete incomplete stopped missing damaged; do
+      rm -rf "${STORY:?}/scanner-evidence" "$reg"
+      _collect old semgrep
+      # As an older version leaves it: version 1, and a key without the commit.
+      # The entry is resolved.
+      rm "$reg"
+      "$w" add --story "$KEY" --defect "r1: bad at src/app.py:1" --type security --severity high \
+        --gate security-review --evidence e --dedup-key "scanner:old:$(jq -r '.adapters[0].sha256' "$M"):r1" > /dev/null
+      "$w" set-disposition --story "$KEY" --id RF-1 --disposition resolved --reason "repaired" > /dev/null
+      same "$(_verdict_of)" APPROVE "$commit, $left: before"
+      [ "$commit" = same ] || git -C "$REPO" -c user.email=a@b -c user.name=a commit -q --allow-empty -m next
+      # It was called on this commit too, and that is what it left.
+      jq -c --arg h "$(git -C "$REPO" rev-parse HEAD)" '.version = 1 | .head_sha = $h' "$M" > "$W/old.json"
+      case "$left" in
+        complete)   cp "$W/old.json" "$M" ;;
+        incomplete) jq -c '.complete = false' "$W/old.json" > "$M" ;;
+        stopped)    jq -c '.complete = false | .adapters = []' "$W/old.json" > "$M" ;;
+        missing)    rm "$M" ;;
+        damaged)    printf '{"version":1,' > "$M" ;;
+      esac
+      : > "$ST/semgrep.calls"
+      _collect old semgrep
+      same "$ERC" 0 "$commit, $left: exit code: $EERR"
+      [ -s "$ST/semgrep.calls" ] || oops "$commit, $left: not scanned again"
+      same "$(yq '[.entries[].disposition] | join(" ")' "$reg")" "resolved open" "$commit, $left: entries"
+      same "$(_verdict_of)" REQUEST_CHANGES "$commit, $left: verdict"
+    done
+  done
+}
+
+@test "scanner report check: only complete evidence of this version, story, run and commit is used again" {
+  local change reg="$STORY/reviews/findings-register-$KEY.yaml"
+  _set semgrep 0 "$(_findings_report semgrep)"
+  _collect one semgrep
+  cp "$M" "$W/good.json"
+  "$REAL_SCRIPTS/review-common/register-write.sh" set-disposition --story "$KEY" --id RF-1 --disposition resolved --reason "looked at" > /dev/null
+  : > "$ST/semgrep.calls"
+  _collect one semgrep
+  [ ! -s "$ST/semgrep.calls" ] || oops "good evidence was scanned again"
+  same "$(yq '[.entries[].disposition] | join(" ")' "$reg")" resolved "the same evidence: entry"
+  for change in '.version = 1' '.version = 3' 'del(.version)' '.complete = false' '.complete = "true"' \
+    '.story = "another"' '.run_id = "other"' '.head_sha = "abc"' '.head_sha = ""'; do
+    jq -c "$change" "$W/good.json" > "$M"
+    : > "$ST/semgrep.calls"
+    _collect one semgrep
+    [ -s "$ST/semgrep.calls" ] || oops "used again: $change"
+    same "$(jq -c '[.version, .complete, .run_id]' "$M")" '[2,true,"one"]' "$change: new evidence"
+    # The finding was resolved, but by what this evidence no longer proves.
+    same "$(yq '[.entries[].disposition] | join(" ")' "$reg")" open "$change: entry"
+    "$REAL_SCRIPTS/review-common/register-write.sh" set-disposition --story "$KEY" --id RF-1 --disposition resolved --reason "looked at" > /dev/null
+  done
+  # A result file that was changed later, but can still be read.
+  jq -c '.findings = []' "$STORY/scanner-evidence/one/semgrep.json" > "$W/f"; cp "$W/f" "$STORY/scanner-evidence/one/semgrep.json"
+  : > "$ST/semgrep.calls"
+  _collect one semgrep
+  [ -s "$ST/semgrep.calls" ] || oops "a changed result file was used again"
+  same "$(jq '.findings | length' "$STORY/scanner-evidence/one/semgrep.json")" 1 "changed result file: new evidence"
+}
+
+@test "scanner report check: entries that a run could not write any more are written by the next call" {
+  local reg="$STORY/reviews/findings-register-$KEY.yaml"
+  _set semgrep 0 "$(_findings_report semgrep | jq -c '.results += [.results[0] | .start.line = 2 | .end.line = 2]')"
+  _collect cut semgrep
+  "$REAL_SCRIPTS/review-common/register-write.sh" set-disposition --story "$KEY" --id RF-1 --disposition resolved --reason "looked at" > /dev/null
+  # Ended after the first entry; the evidence says complete already.
+  yq -i 'del(.entries[1])' "$reg"
+  same "$(_verdict_of)" APPROVE "after the cut"
+  : > "$ST/semgrep.calls"
+  _collect cut semgrep
+  same "$ERC" 0 "exit code: $EERR"
+  [ ! -s "$ST/semgrep.calls" ] || oops "good evidence was scanned again"
+  same "$(yq '[.entries[].disposition] | join(" ")' "$reg")" "resolved open" "entries"
+  same "$(_verdict_of)" REQUEST_CHANGES "verdict"
+  # A register that cannot be read stops the run, and the evidence is not
+  # complete any more.
+  printf 'entries: [\n' > "$reg"
+  _collect cut semgrep
+  same "$ERC $(jq -r .complete "$M")" "2 false" "damaged register"
 }
 
 @test "scanner report check: the shape of a checkov report is known" {
@@ -2172,11 +2240,15 @@ _big_report() {
 # --- Old evidence and missing evidence ---
 
 @test "scanner report check: old evidence of a crashed scan is not used again" {
-  _old_evidence "$KEY" again "$OLD_CRASH"
-  _set osv-scanner 0 "$(_clean_report osv-scanner)"
-  _collect again osv-scanner
-  [ -s "$ST/osv-scanner.calls" ] || oops "the crashed scan was taken as evidence again"
-  same "$ERC" 0 "exit code: $EERR"
+  local version m="$STORY/scanner-evidence/again/evidence-manifest.json"
+  for version in 1 2; do
+    _old_evidence "$KEY" again "$OLD_CRASH"
+    jq -c --argjson v "$version" '.version = $v' "$m" > "$W/m" && cp "$W/m" "$m"
+    _set osv-scanner 0 "$(_clean_report osv-scanner)"
+    _collect again osv-scanner
+    [ -s "$ST/osv-scanner.calls" ] || oops "version $version: the crashed scan was taken as evidence again"
+    same "$ERC" 0 "version $version: exit code: $EERR"
+  done
   # Evidence of a real scan is used again.
   : > "$ST/osv-scanner.calls"
   _collect again osv-scanner
