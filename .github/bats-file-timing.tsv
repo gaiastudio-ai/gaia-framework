@@ -604,6 +604,7 @@ phase-derivation.bats	7
 phase-exit-gate.bats	1
 phase-parallel-orchestrator-admission-cleanup.bats	4
 phase-parallel-orchestrator-next-fix.bats	22
+phase-parallel-orchestrator-worktree-removal.bats	4
 phase-parallel-orchestrator.bats	186
 phase-persistence.bats	8
 phase3a-test-review-integration.bats	33

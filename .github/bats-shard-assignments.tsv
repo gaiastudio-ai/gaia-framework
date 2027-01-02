@@ -855,6 +855,7 @@
 7	path-migration-completion.bats	1
 7	phase-parallel-orchestrator-admission-cleanup.bats	4
 7	phase-parallel-orchestrator-next-fix.bats	22
+7	phase-parallel-orchestrator-worktree-removal.bats	4
 7	phase-parallel-orchestrator.bats	186
 7	phase-persistence.bats	8
 7	pixel-diff-ac4-no-baseline-unverified.bats	1
