@@ -124,9 +124,10 @@ fi
 # ---------------------------------------------------------------------------
 # Build the osv-scanner (package, advisory) pair set for cross-source dedup.
 # When --evidence-dir points at a scanner-evidence run directory that contains
-# a complete osv-scanner fragment, load its (package:id) pairs. A dep-audit
-# finding is dropped only when both its package name AND advisory ID match an
-# osv entry — an advisory that affects a different package is kept.
+# a complete osv-scanner fragment, load its findings. A dep-audit finding is
+# dropped only when both its package name AND advisory ID match an osv entry —
+# an advisory that affects a different package, or a different version when both
+# name one, is kept.
 # ---------------------------------------------------------------------------
 _osv_pairs=""
 if [ -n "$EVIDENCE_DIR" ] && [ -f "$EVIDENCE_DIR/evidence-manifest.json" ]; then
@@ -136,7 +137,7 @@ if [ -n "$EVIDENCE_DIR" ] && [ -f "$EVIDENCE_DIR/evidence-manifest.json" ]; then
     | .fragment
   ' "$EVIDENCE_DIR/evidence-manifest.json" 2>/dev/null)" || _osv_frag=""
   if [ -n "$_osv_frag" ] && [ -f "$EVIDENCE_DIR/$_osv_frag" ]; then
-    _osv_pairs="$(jq -r '.findings[] | ((.package // "") + ":" + (.id // ""))' "$EVIDENCE_DIR/$_osv_frag" 2>/dev/null | sort -u)" || _osv_pairs=""
+    _osv_pairs="$(jq -c '[.findings[] | {package: (.package // ""), id: (.id // ""), version: (.version // "")}] | select(length > 0)' "$EVIDENCE_DIR/$_osv_frag" 2>/dev/null)" || _osv_pairs=""
   fi
 fi
 
@@ -154,9 +155,10 @@ _raw_findings="${GAIA_DEP_AUDIT_FINDINGS:-[]}"
 if [ "$_raw_findings" != "[]" ] && [ -n "$_osv_pairs" ]; then
   # The pairs can be longer than one argument may be.
   _deduped="$(printf '%s' "$_raw_findings" \
-    | jq -c --rawfile pairs <(printf '%s' "$_osv_pairs") '
-    ($pairs | split("\n") | map(select(. != ""))) as $osv
-    | [ .[] | select(((.package // "") + ":" + .id) as $key | $osv | index($key) | not) ]
+    | jq -c --slurpfile osv <(printf '%s' "$_osv_pairs") '
+    [ .[] | . as $f | select(any($osv[0][];
+        .package == ($f.package // "") and .id == $f.id
+        and (.version == "" or ($f.version // "") == "" or .version == $f.version)) | not) ]
   ' 2>/dev/null)" || _deduped="$_raw_findings"
 else
   _deduped="$_raw_findings"

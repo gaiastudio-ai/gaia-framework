@@ -646,8 +646,18 @@ listed_story_tests() {
         continue ;;
     esac
     # A path outside the tree is never an object of its commit.
-    if [ "$(git -C "$tree" cat-file -t "HEAD:$rel" 2>/dev/null)" != "blob" ] || [ ! -f "$tree/$rel" ] || [ -L "$tree/$rel" ]; then
-      LISTED_TESTS_ERROR="listed test $src is not a file of the code tree's current commit; correct the path in the File List (written from the top of the repository)"
+    if [ "$(git -C "$tree" cat-file -t "HEAD:$rel" 2>/dev/null)" != "blob" ]; then
+      LISTED_TESTS_ERROR=commit
+    elif [ ! -e "$tree/$rel" ] && [ ! -L "$tree/$rel" ]; then
+      LISTED_TESTS_ERROR=disk
+    elif [ ! -f "$tree/$rel" ] || [ -L "$tree/$rel" ]; then
+      LISTED_TESTS_ERROR=commit
+    fi
+    if [ "$LISTED_TESTS_ERROR" = disk ]; then
+      LISTED_TESTS_ERROR="$(_gone_from_disk "$rel" .bats)"
+      return 1
+    elif [ -n "$LISTED_TESTS_ERROR" ]; then
+      LISTED_TESTS_ERROR="listed test $src is not a file of the code tree's current commit$(_listed_location "$STORY_FILE" "${src#"${tree}"/}" ".bats" "$(_listed_way_out "written from the top of the repository")")"
       return 1
     fi
     case "
@@ -905,8 +915,18 @@ run_bridge() {
 
 # ---------- listed test files: one resolver for the run and for the gate ----------
 
-# _listed_mentions STORY [ENDING] — print every mention of a path that ends with
-# ENDING (default .bats) in the File List section, one per line:
+# The form to write and the way out, used by every refusal that names a story line.
+# shellcheck disable=SC2016 # backticks are literal text in the example, not a command
+_LISTED_FORM='write one test per line, its path in backquotes and a note behind it: - `tests/add.bats` (run, not changed)'
+_LISTED_WAY_RESTORE='restore the file in the checkout, or commit its deletion'
+
+# _listed_way_out BRACKET — the way-out sentence with the given bracket word.
+_listed_way_out() {
+  printf '%s' "correct the path in the File List ($1) and give the test its own line, or remove the mention when it is no test of this story"
+}
+
+# _listed_mentions STORY [ENDING [lines]] — print every mention of a path
+# that ends with ENDING (default .bats) in the File List section, one per line:
 #   PATH<tab>e|r<tab>path  a path or a bare file name
 #   SPAN<tab>e|r<tab>text  a backticked text with spaces: a name or a command
 #   GLOB<tab>e|r<tab>text  a pattern with "*"; "e" when it is the entry itself,
@@ -919,8 +939,18 @@ run_bridge() {
 # Every line of the section counts, in any form: bullet, checkbox, arrow, table
 # row, link, sub-heading or plain text. A "#" line inside a code block does not
 # end the section.
+#
+# With a third argument (any value, conventionally "lines") each output line
+# gets NR<tab> in front: the line number of the story file that produced it.
+# Without the third argument the output has no line numbers.
 _listed_mentions() {
-  LC_ALL=C awk -v E="${2-.bats}" '
+  LC_ALL=C awk -v E="${2-.bats}" -v lines="${3+1}" '
+    # emit: all output goes through here.  When lines is set, each output
+    # line gets NR<tab> in front.
+    function emit(line) {
+      if (lines) print raw_nr "\t" line
+      else       print line
+    }
     function ends(s) { return length(s) >= length(E) && substr(s, length(s) - length(E) + 1) == E }
     # Is s a text of several words that ends with a name?
     function phrase(s) {
@@ -961,25 +991,25 @@ _listed_mentions() {
       flag = role()
       if (index(base, "*") > 0) {
         tail = base; sub(/^.*\*/, "", tail)
-        if (code || tail == E) { print "GLOB\t" flag "\t" base; return }
+        if (code || tail == E) { emit("GLOB\t" flag "\t" base); return }
         # Outside backticks "*" can also be bold or italic text.
         lead = base; sub(/\*.*$/, "", lead)
         if (lead ~ /[A-Za-z0-9_.\/-]$/ || (after !~ /^[._-]*\*/ && index(tail, "/") == 0)) {
-          print "PATH\t" flag "\t" base; return
+          emit("PATH\t" flag "\t" base); return
         }
         base = tail
       }
       base = unbracket(base)
       if (!code && after ~ /^[.-]*_/) sub(/^_+/, "", base)
-      if (base != E) { print "PATH\t" flag "\t" base; return }
-      if (alone) { print "WORD"; return }
+      if (base != E) { emit("PATH\t" flag "\t" base); return }
+      if (alone) { emit("WORD"); return }
       # The rest of a name such as "x(1).bats": the whole word is the name.
       sub(/[^A-Za-z0-9]+$/, "", word)
-      print "PATH\t" flag "\t" word
+      emit("PATH\t" flag "\t" word)
     }
     function mentions(text, code,    n, m, i, j, k, c, base, t, w, part, piece, alone) {
       if (!code) gsub(/\]\(/, " ", text)     # link: its text and its target
-      if (E == "" && code && text ~ /[()]/ && index(text, "/")) print "PATH\t" role() "\t" text
+      if (E == "" && code && text ~ /[()]/ && index(text, "/")) emit("PATH\t" role() "\t" text)
       n = split(text, part, /[ \t]+/)
       for (i = 1; i <= n; i++) {
         w = part[i]
@@ -991,7 +1021,7 @@ _listed_mentions() {
             t = piece[j]; gsub(/\001/, ",", t); sub(/[.:]+$/, "", t)
             # Outside backticks "**" beside a letter is bold text.
             if (!code && t ~ /^[*]+[A-Za-z0-9]|[A-Za-z0-9][*][*]$/) gsub(/^[*]+|[*]+$/, "", t)
-            if (t != "" && (code || t !~ /^[*]+$/) && (code || t ~ /\// || before !~ /[A-Za-z]/)) print "PATH\t" role() "\t" t
+            if (t != "" && (code || t !~ /^[*]+$/) && (code || t ~ /\// || before !~ /[A-Za-z]/)) emit("PATH\t" role() "\t" t)
           }
         } else if (index(w, E) > 0) {
           # The comma in "test_{a,b}.py" parts no names.
@@ -1022,7 +1052,7 @@ _listed_mentions() {
         last = w
       }
     }
-    { sub(/\r$/, "") }
+    { raw_nr = NR; sub(/\r$/, "") }
     # "x.{py,pyi}" names a .py file too.
     E == ".py" { gsub(/\.[{]([a-z]+,)*py(,[a-z]+)*[}]/, "&\002.py") }
     lvl > 0 && /^[ \t]*(```|~~~)/ { fence = !fence }
@@ -1051,13 +1081,13 @@ _listed_mentions() {
         span = substr(rest, 1, j - 1)
         rest = substr(rest, j + 1)
         if (phrase(span)) {
-          print "SPAN\t" role() "\t" span
+          emit("SPAN\t" role() "\t" span)
           before = before " " span; last = span; named = 1
         } else mentions(span, 1)
       }
       mentions(rest, 0)
     }
-    END { if (!found) print "NONE" }
+    END { if (!found) emit("NONE") }
   ' "$1"
 }
 
@@ -1188,6 +1218,80 @@ _count_files_named() {
       END { print n + 0 }'
 }
 
+# _listed_location STORY ENTRY ENDING WAY_OUT — the line/form/way-out suffix for a
+# refusal.  Looks up ENTRY in the File List of STORY with ENDING (the ending that
+# found it; empty when the entry has no ending).  Prints:
+#   ; it stands in line N of the story file; <form>; <way_out>
+# N is the first line that names the file, in any spelling.  The text of the line is
+# never shown: it can hold a secret or characters that steer the terminal.  Without a
+# line that names the entry the line part is left out.  WAY_OUT is appended as it is.
+_listed_location() {
+  local _ll_entry="$2" _ll_ending="${3-}" _ll_way="$4" _ll_nr="" _ll_all _ll_row _ll_rnr _ll_kind
+  local _ll_tab=$'\t' _ll_word _ll_words _ll_entry_id="" _ll_id
+  _ll_all="$(_listed_mentions "$1" "$_ll_ending" lines)" || true
+  while IFS= read -r _ll_row; do
+    _ll_rnr="${_ll_row%%"$_ll_tab"*}"; _ll_row="${_ll_row#*"$_ll_tab"}"
+    _ll_kind="${_ll_row%%"$_ll_tab"*}"; _ll_row="${_ll_row#*"$_ll_tab"}"
+    case "$_ll_kind" in PATH|SPAN|GLOB) _ll_row="${_ll_row#*"$_ll_tab"}" ;; *) continue ;; esac
+    if _names_entry "$_ll_row"; then
+      _ll_nr="$_ll_rnr"; break
+    fi
+    # As in resolve_listed_files: the words count only when the whole text is no file.
+    [ "$_ll_kind" = "SPAN" ] || continue
+    IFS=$' \t' read -r -a _ll_words <<<"$_ll_row"
+    for _ll_word in "${_ll_words[@]}"; do
+      _names_entry "$_ll_word" || continue
+      _file_id "$_ll_row"
+      case "$_ll_id" in known*) break ;; esac
+      _ll_nr="$_ll_rnr"; break 2
+    done
+  done <<EOF
+$_ll_all
+EOF
+  [ -z "$_ll_nr" ] || printf '; it stands in line %s of the story file' "$_ll_nr"
+  printf '; %s' "$_LISTED_FORM${_ll_way:+; $_ll_way}"
+}
+
+# _names_entry PATH — does PATH name the file of _listed_location's entry? Two spellings
+# of one file have the same file name, so git is asked only for those.
+_names_entry() {
+  [ "$1" != "$_ll_entry" ] || return 0
+  [ "${1##*/}" = "${_ll_entry##*/}" ] || return 1
+  if [ -z "$_ll_entry_id" ]; then
+    _file_id "$_ll_entry"
+    _ll_entry_id="$_ll_id"
+  fi
+  _file_id "$1"
+  # A bare name may stand for a listed file in another folder, so a missing file is
+  # named only where the list has its path.
+  case "${1%"${1##*/}"}:$_ll_id" in :known*|?*:*) ;; *) return 1 ;; esac
+  [ "$_ll_id" = "$_ll_entry_id" ]
+}
+
+# _file_id PATH — set _ll_id to a text that is the same for every spelling of one file.
+# The project folder in front of a path counts only when the config names one, as in the
+# resolver; the folder name of the checkout says nothing.
+_file_id() {
+  local _rb_tree="${_rb_tree:-${_project_path-}}" _rb_commit="${_rb_commit:-${_run_commit-}}"
+  local _rb_prefix="${_rb_prefix:-${_product_prefix-}}" _rb_inner="${_rb_inner-}" _RB_REL _RB_STATE _RB_WHY
+  if [ -z "$_rb_inner" ] && [ -n "$_rb_commit" ]; then
+    _rb_inner="$(git -C "$_rb_tree" rev-parse --show-prefix 2>/dev/null)" || true
+    _rb_inner="${_rb_inner%/}"
+  fi
+  _resolve_listed_path "$1"
+  case "$_RB_STATE" in
+    present|deleted) _ll_id="known $_RB_REL" ;;
+    *) _ll_id="unknown $(_canonical_rel "${1#"$_rb_tree"/}")" || _ll_id="as written $1" ;;
+  esac
+}
+
+# _gone_from_disk REL ENDING — the refusal of a listed file that the reviewed commit has
+# and the checkout has not.
+_gone_from_disk() {
+  printf 'listed test %s is in the reviewed commit but not on disk%s' "$1" \
+    "$(_listed_location "$STORY_FILE" "$1" "$2" "$_LISTED_WAY_RESTORE")"
+}
+
 # _emit_listed LINE — print a line of the listing once. Uses _rb_seen.
 _emit_listed() {
   case "$_RB_NL$_rb_seen" in *"$_RB_NL$1$_RB_NL"*) return 0 ;; esac
@@ -1198,18 +1302,20 @@ _emit_listed() {
 # _refuse_listed PATH e|r — print the refusal of a path that _resolve_listed_path did
 # not find, with the reason and an honest way out. In a remark only a .bats file is refused.
 _refuse_listed() {
-  local where
+  local where _rl_loc
   if [ "$2" = "r" ] && [ "$_rb_ending" != .bats ]; then
     _emit_listed "NOTICE:$1 in the File List is in a remark, not found, and was passed over"
     return 0
   fi
   if where="$(_elsewhere_in_repository "$1")"; then
-    _emit_listed "REFUSED:$1: this file lies in another folder of the repository ($where), outside the project folder $_rb_inner, and the check covers only the project folder; when the story changed it, keep the entry and review from the top of the repository (evidence with --code-tree and gate with --repo set to it, File List paths written from there), or record verdict=UNVERIFIED"
+    _rl_loc="$(_listed_location "$_rb_story" "$1" "$_rb_ending" "")"
+    _emit_listed "REFUSED:$1: this file lies in another folder of the repository ($where), outside the project folder $_rb_inner, and the check covers only the project folder; when the story changed it, keep the entry and review from the top of the repository (evidence with --code-tree and gate with --repo set to it, File List paths written from there), or record verdict=UNVERIFIED$_rl_loc"
     return 0
   fi
   where="written from the top of the repository"
   [ -n "$_rb_commit" ] || where="relative to the project folder"
-  _emit_listed "REFUSED:$1: $_RB_WHY; correct the path in the File List ($where), or remove the mention when it names no file of this story"
+  _rl_loc="$(_listed_location "$_rb_story" "$1" "$_rb_ending" "$(_listed_way_out "$where")")"
+  _emit_listed "REFUSED:$1: $_RB_WHY$_rl_loc"
 }
 
 # _list_mention PATH e|r — resolve one mention and print its line. A bare file
@@ -2896,8 +3002,14 @@ collect_other_tests() {
           _read_config "${path%%: *}" || OTHER_TESTS_ERROR="$PICK_WHY"
           return 1 ;;
         *)
+          if [ -n "$_run_commit" ] && [ ! -e "$line" ] && [ ! -L "$line" ]; then
+            OTHER_TESTS_ERROR="$(_gone_from_disk "${line#"$_project_path"/}" "$ending")"
+            return 1
+          fi
           if [ -z "$_run_commit" ] || [ ! -f "$line" ] || [ -L "$line" ]; then
-            OTHER_TESTS_ERROR="listed test $line is not a file of the code tree's current commit"
+            local _cot_rel="${line#"$_project_path"/}" _cot_loc
+            _cot_loc="$(_listed_location "$STORY_FILE" "$_cot_rel" "$ending" "$(_listed_way_out "written from the top of the repository")")"
+            OTHER_TESTS_ERROR="listed test $line is not a file of the code tree's current commit$_cot_loc"
             return 1
           fi
           OTHER_TESTS="$OTHER_TESTS$line"$'\n' ;;
@@ -3905,16 +4017,23 @@ EOF
 $_file_list
 EOF
       while IFS= read -r _line; do
+        _in_commit=true
         case "$_line" in
           '') continue ;;
           DELETED:*) info "listed test was deleted, not run: ${_line#DELETED:}"; continue ;;
           REFUSED:*)
+            _in_commit=false
             _why="${_line#REFUSED:}"; _line="${_why%%: *}"
             # A file that is only not in the commit yet runs when it is on disk.
             if [ "$REQUIRE_SCOPE" = "true" ] && [ "$LISTED_ONLY" = "false" ] && [ ! -f "$_line" ] && [ ! -f "$_project_path/$_line" ]; then
               refuse_unscoped "listed test $_why"
             fi ;;
         esac
+        # A resolved path that is not on disk: the file is in the commit but gone from
+        # the checkout. With a relative project_path it is relative too.
+        if [ "$REQUIRE_SCOPE:$LISTED_ONLY:$_in_commit" = true:false:true ] && [ ! -f "$_line" ]; then
+          refuse_unscoped "$(_gone_from_disk "${_line#"$_project_path"/}" .bats)"
+        fi
         _files+=("$_line")
         case "$_line" in /*) ;; *) _line="$_project_path/$_line" ;; esac
         _listed_paths="$_listed_paths$_line"$'\n'
@@ -3995,7 +4114,7 @@ while IFS= read -r _line; do
   [ -n "$_line" ] || continue
   case "$_line" in *[*?\{]*) _kind="a pattern" ;; *) _kind="a test without its ending" ;; esac
   { [ -z "$OTHER_TESTS" ] && [ "$_kind" = "a pattern" ] && ! _names_tests "$_line"; } \
-    || refuse_unscoped "listed entry $_line is $_kind, not a file name; list every file it stands for"
+    || refuse_unscoped "listed entry $_line is $_kind, not a file name; list every file it stands for$(_listed_location "$STORY_FILE" "$_line" "" "")"
   LISTED_PATTERNS="${LISTED_PATTERNS:-}, $_line (a pattern)"
 done <<<"$(sort -u <<<"${LISTED_GLOBS:-}")"
 if [ -n "$OTHER_TESTS" ]; then

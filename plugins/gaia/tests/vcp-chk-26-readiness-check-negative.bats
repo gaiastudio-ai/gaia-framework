@@ -18,7 +18,7 @@ setup() {
   common_setup
   export CHECKPOINT_PATH="$TEST_TMP/_memory/checkpoints"
   mkdir -p "$CHECKPOINT_PATH"
-  export LIFECYCLE_EVENTS_LOG="$TEST_TMP/_memory/lifecycle-events.ndjson"
+  export MEMORY_PATH="$TEST_TMP/_memory"
   # Seed a self-contained PROJECT_ROOT with the upstream artifacts
   # the fixtures reference — so the PRD/arch/test-plan presence checks
   # pass on the positive path and the 3-missing fixture fails ONLY on

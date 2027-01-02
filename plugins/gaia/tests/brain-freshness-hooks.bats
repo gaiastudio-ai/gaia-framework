@@ -45,6 +45,7 @@ setup() {
   mkdir -p "$PROJ/.gaia/artifacts/planning-artifacts/epics"
   export CLAUDE_PROJECT_ROOT="$PROJ"
   export PROJECT_PATH="$PROJ"
+  export MEMORY_PATH="$PROJ/.gaia/memory"
   MANIFEST="$PROJ/.gaia/knowledge/brain-index.yaml"
 
   # Minimal sprint-status.yaml so transition-story-status.sh can function.
@@ -165,7 +166,7 @@ YAML
 }
 
 teardown() {
-  unset CLAUDE_PROJECT_ROOT PROJECT_PATH SPRINT_STATUS_YAML EPICS_AND_STORIES
+  unset CLAUDE_PROJECT_ROOT PROJECT_PATH MEMORY_PATH SPRINT_STATUS_YAML EPICS_AND_STORIES
   unset STORY_FILE STORY_INDEX_YAML
   common_teardown
 }

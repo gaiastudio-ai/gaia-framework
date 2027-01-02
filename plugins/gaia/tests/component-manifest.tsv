@@ -99,6 +99,7 @@ core	bridge-toggle-step-5-summary.bats
 core	build-manifest-cards.bats
 core	changelog-retirement.bats
 core	check-status-discipline.bats
+core	checkout-watch.bats
 core	checkpoint.bats
 core	ci-existing-files-kept.bats
 core	ci-fast-feedback-cap.bats
@@ -256,6 +257,7 @@ core	e85-s13-reconciler-writes-framework-version.bats
 core	embedded-dev-wiring.bats
 core	evidence-judgment-parity.bats
 core	expected-report-vocabulary.bats
+core	file-list-test-lines.bats
 core	findings-register.bats
 core	fix-cycle-cap.bats
 core	framework-version.bats
@@ -395,6 +397,7 @@ core	run-with-coverage.bats
 core	sbom-completeness-check.bats
 core	scaffold-story-ampersand-escape.bats
 core	scanner-evidence.bats
+core	scanner-findings-register.bats
 core	scanner-report-check.bats
 core	scripts/review-common/qa/qa-bridge-integration.bats
 core	scripts/review-common/qa/qa-execution-evidence.bats
@@ -672,6 +675,7 @@ scripts-core	no-leaked-ids-in-changed-files.bats
 scripts-core	observability-hardening.bats
 scripts-core	orchestration-warning-wiring.bats
 scripts-core	orchestration-warning.bats
+scripts-core	phase-parallel-orchestrator-worktree-removal.bats
 scripts-core	plugin-cache-recovery.bats
 scripts-core	pre-warm-script.bats
 scripts-core	probe-verdict-resolver-integration.bats

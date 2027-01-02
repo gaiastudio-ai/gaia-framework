@@ -4,34 +4,31 @@
 # Contract: run --input <file-list> --config <adapter-config> --output <fragment.json>
 #               --runtime-profile {subprocess|container|network} --timeout {seconds}
 #
-# Runs checkov in soft-fail mode against the files in the list and maps
-# its JSON output into a deterministic analysis-results fragment.
+# checkov is not supported in this version. The adapter starts nothing, neither
+# the tool nor a container, and ends as a failed scan, so a project that has
+# checkov configured is told and never gets a clean result. Without files there
+# is nothing to scan, and the result is "not applicable" as with every adapter.
 #
 # Exit codes:
-#   0   — scan completed (findings may be present; soft-fail mode)
-#   1   — scanner errored (infrastructure failure, not "checks failed")
-#   127 — checkov not found on PATH
+#   0   — no files in the file list
+#   1   — everything else: checkov is not supported
 
 set -euo pipefail
 LC_ALL=C
 export LC_ALL
 
 INPUT=""
-CONFIG=""
 OUTPUT=""
-RUNTIME_PROFILE="subprocess"
-TIMEOUT=300
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --input) INPUT="$2"; shift 2 ;;
-    --config) CONFIG="$2"; shift 2 ;;
     --output) OUTPUT="$2"; shift 2 ;;
-    --runtime-profile) RUNTIME_PROFILE="$2"; shift 2 ;;
-    --timeout) TIMEOUT="$2"; shift 2 ;;
+    # Part of the contract, without a meaning here.
+    --config|--runtime-profile|--timeout) shift 2 ;;
     -h|--help)
       cat <<EOF
-adapters/checkov/run.sh — contract entry for Checkov.
+adapters/checkov/run.sh — contract entry for Checkov (not supported in this version).
 Usage:
   run.sh --input <file-list> [--config <path>] [--output <path>]
          [--runtime-profile subprocess|container|network] [--timeout <seconds>]
@@ -41,7 +38,7 @@ EOF
   esac
 done
 
-# Shared check: did the scanner finish and leave a valid report?
+# Shared check: hands the reason of a failed scan to the evidence.
 _check_lib="$(cd "$(dirname "$0")" && pwd)/../../lib/scanner-report-check.sh"
 [ -r "$_check_lib" ] || _check_lib="${GAIA_SCANNER_REPORT_LIB:-}"
 [ -r "$_check_lib" ] || { echo "run.sh: scanner-report-check.sh not found" >&2; exit 1; }
@@ -51,99 +48,16 @@ _check_lib="$(cd "$(dirname "$0")" && pwd)/../../lib/scanner-report-check.sh"
 [ -n "$INPUT" ] || { echo "run.sh: --input required" >&2; exit 1; }
 [ -r "$INPUT" ] || { echo "run.sh: input file not readable: $INPUT" >&2; exit 1; }
 
-# Read targets from the file-list line by line (bash 3.2 compat).
-TARGETS=()
-while IFS= read -r _line || [ -n "$_line" ]; do
-  [ -z "$_line" ] || TARGETS+=("$_line")
-done < "$INPUT"
-
-if [ "${#TARGETS[@]}" -eq 0 ]; then
-  fragment="$(jq -nc '{name:"checkov",status:"not_applicable",reason:"no files in file list",findings:[]}')"
-  if [ -n "$OUTPUT" ]; then printf '%s\n' "$fragment" > "$OUTPUT"; else printf '%s\n' "$fragment"; fi
-  exit 0
-fi
-
-_run_native() {
-  if ! command -v checkov >/dev/null 2>&1; then
-    echo "checkov not found on PATH" >&2
-    return 127
-  fi
-  local args=(--soft-fail --output json --no-guide --download-external-modules false)
-  for t in "${TARGETS[@]}"; do
-    args+=(-f "$t")
-  done
-  checkov "${args[@]}"
-}
-
-_run_docker() {
-  local image="${GAIA_TOOLS_IMAGE:-ghcr.io/gaiastudio-ai/gaia-tools:latest}"
-  local args=(checkov --soft-fail --output json --no-guide --download-external-modules false)
-  for t in "${TARGETS[@]}"; do
-    args+=(-f "/workspace/$t")
-  done
-  local code_root; code_root="$(pwd)"
-  docker run --rm --network=none \
-    -v "${code_root}:/workspace:ro" \
-    "$image" "${args[@]}"
-}
-
-REPORT_TMP="$(mktemp -t checkov-report-XXXXXX)"
-ERR_TMP="$(mktemp -t checkov-err-XXXXXX)"
-trap 'rm -f "$REPORT_TMP" "$ERR_TMP" 2>/dev/null || true' EXIT
-
-rc=0
-case "$RUNTIME_PROFILE" in
-  container) _run_docker > "$REPORT_TMP" 2> "$ERR_TMP" || rc=$? ;;
-  *)         _run_native > "$REPORT_TMP" 2> "$ERR_TMP" || rc=$? ;;
-esac
-# Exit 0 without a valid report is a failed scan, not a clean one.
-scanner_judge checkov "$rc" "$REPORT_TMP" || true
-problem="$SCANNER_PROBLEM"
-raw="$(cat "$REPORT_TMP")"
-
-to_map="$raw"
-[ "$SCANNER_NO_REPORT" = "false" ] || to_map=""
-
-# Map checkov JSON into findings[].
-findings="$(printf '%s' "$to_map" | jq -c '
-  def map_sev: if . == "CRITICAL" then "critical"
-               elif . == "HIGH" then "high"
-               elif . == "MEDIUM" then "medium"
-               else "low" end;
-  [
-    (if type == "array" then .[] else . end) |
-    (.results.failed_checks // [])[] |
-    {
-      id: (.check_id // "unknown"),
-      severity: ((.severity // "MEDIUM") | map_sev),
-      message: (.check_id + ": " + (.name // "check failed") + " in " + (.file_path // "unknown")),
-      source: "checkov"
-    }
-  ]
-' 2>/dev/null)" || findings=""
-if [ -z "$findings" ]; then
-  findings="[]"
-  [ -n "$problem" ] || problem="exit $rc, the findings in the report cannot be read"
-fi
-
-detail=""
-exit_rc=0
-if [ -n "$problem" ]; then
-  detail="$(scanner_detail "$problem" "$ERR_TMP")"
-  exit_rc="$rc"
-  [ "$exit_rc" -ne 0 ] || exit_rc=1
+exit_rc=1
+detail="checkov is not supported in this version, nothing was scanned"
+if ! grep -q . "$INPUT"; then
+  exit_rc=0
+  fragment='{"name":"checkov","status":"not_applicable","reason":"no files in file list","findings":[]}'
+else
   echo "run.sh: checkov: $detail" >&2
+  scanner_record null "$detail"
+  fragment="$(jq -nc --arg err "$detail" '{name:"checkov",status:"errored",findings:[],raw:"",error_detail:$err}')"
 fi
-scanner_record "$rc" "$detail"
-
-fragment="$(scanner_jq -nc \
-  --arg name "checkov" \
-  --argjson findings "$findings" \
-  --arg raw "$raw" \
-  --argjson rc "$exit_rc" \
-  --arg err "$detail" \
-  '{name: $name, status: (if $rc == 0 then "passed" else "errored" end), findings: $findings, raw: $raw}
-   + (if $err == "" then {} else {error_detail: $err} end)')"
 
 if [ -n "$OUTPUT" ]; then
   printf '%s\n' "$fragment" > "$OUTPUT"

@@ -165,10 +165,10 @@
       "min_version": null,
       "install": {
         "macos": "brew install osv-scanner",
-        "linux": "go install github.com/google/osv-scanner/cmd/osv-scanner@latest",
+        "linux": "CGO_ENABLED=0 go install github.com/google/osv-scanner/v2/cmd/osv-scanner@latest",
         "docker": "docker pull ghcr.io/google/osv-scanner:latest"
       },
-      "notes": "Tier 1 cross-stack CVE scanner \u2014 single static binary, no native toolchain."
+      "notes": "Tier 1 cross-stack CVE scanner \u2014 single static binary, no native toolchain. Versions 1.7.4 and 2.x work. The Linux command needs the Go version that osv-scanner asks for (1.27.3 for 2.8.1); without Go, download the binary from https://github.com/google/osv-scanner/releases."
     },
     "cdxgen": {
       "name": "cdxgen",
@@ -389,7 +389,7 @@
         "linux": "pip3 install checkov",
         "docker": "docker run --rm gaia-tools checkov --version"
       },
-      "notes": "Runs only when explicitly configured under tools: in project-config.yaml. Not in the default set."
+      "notes": "Not supported by the security review in this version: a project that names it under tools: in project-config.yaml gets a failed scan when a change holds a .tf, .yaml, .yml or .json file. Not in the default set."
     },
     "cppcheck": {
       "name": "cppcheck",

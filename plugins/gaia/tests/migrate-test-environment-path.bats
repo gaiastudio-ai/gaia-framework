@@ -17,6 +17,8 @@ setup() {
   LEGACY="${TARGET_DIR}/docs/test-artifacts/test-environment.yaml"
   CANONICAL="${TARGET_DIR}/config/test-environment.yaml"
   SENTINEL="${TARGET_DIR}/.gaia/memory/.test-environment-path-migrated"
+  # The helper writes a second copy below the current folder.
+  cd "${TARGET_DIR}"
 }
 
 teardown() {

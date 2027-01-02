@@ -12,6 +12,9 @@
 #     Fields: version, story, run_id, head_sha, enabled, complete,
 #             adapters[{name, category, state, failure_kind, skip_reason,
 #                       fragment, sha256, error, scan}]
+#     version: how the evidence was made (2). Only complete evidence of this
+#             version, story, run and commit is used again; anything else is
+#             scanned again. Raise it when older evidence must not count.
 #     error:  null, or {exit_code, detail} of a failed scan: the exit code of
 #             the tool (null when unknown) and the last part of its error
 #             output.
@@ -30,7 +33,14 @@
 #             lockfiles_not_supported are those that another file stands in
 #             for. "off" means that
 #             the first try failed and the report comes from a second one
-#             without call analysis.
+#             without call analysis. With osv-scanner 2.x there is also
+#             filter_files: the filter files of the project that were read;
+#             packages_not_looked_up: packages that it passed over. One without
+#             a fixed version, one of an SBOM and an entry of a pom.xml, a
+#             requirements.txt or a .NET project file is only named, any other
+#             makes the run incomplete; packages_taken_out: packages of a lock file that a
+#             filter file took out; packages_of_the_project: its own packages, for which
+#             there is nothing to look up. Each only when there are any.
 #             error also stands beside adapters when the run stopped before
 #             any scanner was started: no diff base, or a listed file that
 #             does not exist.
@@ -53,6 +63,7 @@ LC_ALL=C
 export LC_ALL
 
 SCRIPT_NAME="scanner-evidence.sh"
+EVIDENCE_VERSION=2
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # Navigate to the plugin scripts root: review-common/security -> scripts
 PLUGIN_SCRIPTS="$(cd "$SCRIPT_DIR/../.." && pwd)"
@@ -150,7 +161,7 @@ fi
 if [ "$scanner_first_enabled" = "false" ]; then
   mkdir -p "$EVIDENCE_DIR"
   manifest="$(jq -nc \
-    --argjson version 1 \
+    --argjson version "$EVIDENCE_VERSION" \
     --arg story "$STORY_KEY" \
     --arg run_id "$RUN_ID" \
     --arg head_sha "" \
@@ -172,24 +183,20 @@ if command -v git >/dev/null 2>&1 && [ -d "$REPO_PATH/.git" ] || git -C "$REPO_P
 fi
 
 # ---------------------------------------------------------------------------
-# Check for reusable evidence: same run-id, matching head_sha, all
-# fragment hashes verify, and every adapter has a valid fragment.
+# Check for reusable evidence: complete, made by this version for this story,
+# run and commit, all fragment hashes verify, and every adapter has a valid
+# fragment.
 # ---------------------------------------------------------------------------
 _check_reusable() {
   local manifest_file="$EVIDENCE_DIR/evidence-manifest.json"
   [ -f "$manifest_file" ] || return 1
-  local m_sha; m_sha="$(jq -r '.head_sha // ""' "$manifest_file" 2>/dev/null)" || return 1
-  [ "$m_sha" = "$head_sha" ] && [ -n "$head_sha" ] || return 1
-  local m_complete; m_complete="$(jq -r '.complete // false' "$manifest_file" 2>/dev/null)" || return 1
-  [ "$m_complete" = "true" ] || return 1
+  [ -n "$head_sha" ] || return 1
+  jq -e --argjson v "$EVIDENCE_VERSION" --arg s "$STORY_KEY" --arg r "$RUN_ID" --arg h "$head_sha" \
+    '.version == $v and .complete == true and .story == $s and .run_id == $r and .head_sha == $h' \
+    "$manifest_file" >/dev/null 2>&1 || return 1
   # The same scanners as configured now.
   local m_set; m_set="$(jq -r '.adapters[].name' "$manifest_file" 2>/dev/null | sort)" || return 1
   [ "$m_set" = "$(printf '%s\n' "${_scanner_set[@]}" | sort)" ] || return 1
-  # An older version did not record which lock files were scanned, so a folder
-  # that it left out is not noticed; the same when the packages of the lock
-  # files were not counted. Scan again.
-  ! jq -e '.adapters[] | select(.name == "osv-scanner" and .state == "available" and .scan.lockfiles_not_counted? == null)' \
-    "$manifest_file" >/dev/null 2>&1 || return 1
   # Verify every fragment hash.
   local frag_name frag_sha256 frag_state
   while IFS=$'\t' read -r frag_name frag_sha256 frag_state; do
@@ -198,7 +205,7 @@ _check_reusable() {
     [ -f "$frag_path" ] || return 1
     local actual_sha; actual_sha="$(shasum -a 256 "$frag_path" | awk '{print $1}')"
     [ "$actual_sha" = "$frag_sha256" ] || return 1
-    # Older versions recorded a crashed scan as passed. Scan that again.
+    # A passed scan without a readable report is none. Scan that again.
     [ "$frag_state" = "available" ] || continue
     scanner_fragment_proven "${frag_name%.json}" "$frag_path" || return 1
   done < <(jq -r '.adapters[] | select(.fragment != null) | [.fragment, .sha256, .state] | @tsv' "$manifest_file" 2>/dev/null)
@@ -256,9 +263,28 @@ if [ "${#_scanner_set[@]}" -eq 0 ]; then
   _scanner_set=(semgrep osv-scanner)
 fi
 
+# _register_findings [--new-scan]: give every finding of the evidence its entry in the
+# findings register; one that is there already stays as it is, but after a
+# new scan a resolved one is opened again. A finding that never reaches the register would be invisible to the verdict resolver, so a
+# failure marks the evidence incomplete and it is not used again.
+_register_findings() {
+  local script="$SCRIPT_DIR/scanner-findings-register.sh" manifest="$EVIDENCE_DIR/evidence-manifest.json" rc=0 tmp
+  [ -x "$script" ] || return 0
+  "$script" --story "$STORY_KEY" --manifest "$manifest" "$@" || rc=$?
+  [ "$rc" -ne 0 ] || return 0
+  printf '%s: findings register write failed (rc=%d) — marking run incomplete\n' "$SCRIPT_NAME" "$rc" >&2
+  tmp="$(mktemp "$manifest.XXXXXX")"
+  jq -c '.complete = false' "$manifest" > "$tmp"
+  mv "$tmp" "$manifest"
+  return 1
+}
+
 if _check_reusable; then
+  # The run before may have been ended while it wrote the entries.
+  _rc=0
+  _register_findings || _rc=2
   printf '%s\n' "$EVIDENCE_DIR/evidence-manifest.json"
-  exit 0
+  exit "$_rc"
 fi
 
 # Custom adapter root (for the loop below).
@@ -293,7 +319,7 @@ _stop_incomplete() {
   local manifest tmp
   mkdir -p "$EVIDENCE_DIR"
   manifest="$(scanner_jq -nc \
-    --argjson version 1 \
+    --argjson version "$EVIDENCE_VERSION" \
     --arg story "$STORY_KEY" \
     --arg run_id "$RUN_ID" \
     --arg head_sha "$head_sha" \
@@ -638,13 +664,22 @@ for _adapter_name in "${_scanner_set[@]}"; do
       fi
       printf '\n' >&2
       _remedies="$(jq -r '.scan.remedies? // [] | .[]' "$_record" 2>/dev/null)" || _remedies=""
-      if [ -n "$_remedies" ]; then
+      if [ "$_adapter_dir" = "$BUILTIN_ADAPTERS/checkov" ]; then
+        printf '  remediation: checkov is not supported in this version: take it out of tools.<category>.provider or name another scanner there\n' >&2
+      elif [ -n "$_remedies" ]; then
         printf '%s\n' "$_remedies" | sed 's/^/  remediation: /' >&2
       else
         printf '  remediation: install %s, set brownfield.tools.runner: docker, change tools.<category>.provider, or turn scanner-first off with review.scanner_first_enabled: false\n' "$_adapter_name" >&2
       fi
       ;;
   esac
+
+  # The run goes on, but it must not look like a full scan.
+  if [ "$_state" = "available" ]; then
+    _passed_over="$(jq -c --arg n "$_adapter_name" '{name: $n, state: "available", scan: .scan?}' "$_record" \
+      | scanner_scan_notes | grep '^[0-9]* packages\{0,1\} not looked up: ' || true)"
+    [ -z "$_passed_over" ] || printf '%s: adapter %s: %s\n' "$SCRIPT_NAME" "$_adapter_name" "$_passed_over" >&2
+  fi
 
   # Append to adapters array.
   adapters_json="$(printf '%s' "$adapters_json" | scanner_jq -c \
@@ -690,7 +725,7 @@ if [ -n "$_se_parse_errors" ]; then
 fi
 
 manifest="$(scanner_jq -nc \
-  --argjson version 1 \
+  --argjson version "$EVIDENCE_VERSION" \
   --arg story "$STORY_KEY" \
   --arg run_id "$RUN_ID" \
   --arg head_sha "$head_sha" \
@@ -709,24 +744,10 @@ mv "$_tmp" "$EVIDENCE_DIR/evidence-manifest.json"
 # ---------------------------------------------------------------------------
 # Write scanner findings to the findings register.
 # Only when the evidence is complete — incomplete scans keep their HALT and
-# do not pollute the register with partial data. A register write failure
-# marks the run incomplete: a finding that never reaches the register would
-# be invisible to the verdict resolver, which is fail-open.
+# do not pollute the register with partial data.
 # ---------------------------------------------------------------------------
-_findings_register="$SCRIPT_DIR/scanner-findings-register.sh"
-if [ "$complete_bool" = "true" ] && [ -x "$_findings_register" ]; then
-  _reg_rc=0
-  "$_findings_register" --story "$STORY_KEY" --manifest "$EVIDENCE_DIR/evidence-manifest.json" || _reg_rc=$?
-  if [ "$_reg_rc" -ne 0 ]; then
-    printf '%s: findings register write failed (rc=%d) — marking run incomplete\n' "$SCRIPT_NAME" "$_reg_rc" >&2
-    exit_code=2
-    # Rewrite the manifest with complete=false so the reuse path does not
-    # skip the register step on a re-run with the same run id.
-    manifest="$(jq -c '.complete = false' "$EVIDENCE_DIR/evidence-manifest.json")"
-    _tmp="$(mktemp "$EVIDENCE_DIR/evidence-manifest.json.XXXXXX")"
-    printf '%s\n' "$manifest" > "$_tmp"
-    mv "$_tmp" "$EVIDENCE_DIR/evidence-manifest.json"
-  fi
+if [ "$complete_bool" = "true" ]; then
+  _register_findings --new-scan || exit_code=2
 fi
 
 printf '%s\n' "$EVIDENCE_DIR/evidence-manifest.json"
