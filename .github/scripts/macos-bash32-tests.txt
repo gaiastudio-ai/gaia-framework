@@ -121,6 +121,7 @@ plugins/gaia/tests/review-report-rounds.bats
 plugins/gaia/tests/safe-grep-log.bats
 plugins/gaia/tests/scan-stranded-ready.bats
 plugins/gaia/tests/scanner-evidence.bats
+plugins/gaia/tests/scanner-findings-register.bats
 plugins/gaia/tests/scanner-report-check.bats
 plugins/gaia/tests/schema-awareness-check.bats
 plugins/gaia/tests/shell-idioms.bats

@@ -703,6 +703,7 @@ sbom-completeness-check.bats	1
 scaffold-story-ampersand-escape.bats	1
 scan-stranded-ready.bats	3
 scanner-evidence.bats	29
+scanner-findings-register.bats	47
 scanner-pins.bats	8
 scanner-report-check.bats	173
 schema-awareness-check.bats	1

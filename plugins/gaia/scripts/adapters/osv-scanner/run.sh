@@ -1064,23 +1064,28 @@ to_map="$raw"
 
 # Map osv-scanner JSON into findings[]. Each finding carries the
 # affected package name so cross-source dedup can match on (package, id)
-# rather than advisory id alone, and the lock file that holds the package.
+# rather than advisory id alone, and the version and the lock file, because one
+# advisory can hit two versions and two folders. The lock file is no "path": that
+# would leave the finding out when the story did not change its line.
 findings="$(printf '%s' "$to_map" | jq -c --arg ca "$call_analysis" \
   --arg root "$_root" --arg cwd "$_cwd/" --arg phys "$(pwd -P)/" '
   [(.results // [])[]
-   | (.source.path | ltrimstr($root) | ltrimstr($cwd) | ltrimstr($phys) | ltrimstr("./")) as $path
+   | ((.source.path // "") | ltrimstr($root) | ltrimstr($cwd) | ltrimstr($phys) | ltrimstr("./")) as $path
+   | ($path | gsub("[\\p{C}\\p{Zl}\\p{Zp}]"; "?")) as $file
    | (.packages // [])[] | . as $pkg |
    ($pkg.vulnerabilities // [])[] |
    {
      id: (.id // "unknown"),
      package: ($pkg.package.name // ""),
+     version: ([$pkg.package.version, $pkg.package.commit | select(type == "string" and . != "")] | first // ""),
      lockfile: $path,
      severity: (if (.database_specific.severity // "MODERATE") == "CRITICAL" then "critical"
                 elif (.database_specific.severity // "MODERATE") == "HIGH" then "high"
                 elif (.database_specific.severity // "MODERATE") == "MODERATE" then "medium"
                 else "low" end),
      message: ((.summary // .id // "vulnerability detected")
-               + (if $ca == "off" then " [scanned without call analysis: may be in code that is never called]" else "" end)),
+               + (if $ca == "off" then " [scanned without call analysis: may be in code that is never called]" else "" end)
+               + (if $file == "" then "" else " in " + $file end)),
      source: "osv-scanner"
    }]
 ' 2>/dev/null)" || findings=""
