@@ -199,6 +199,11 @@ scanner_scan_notes() {
       "lock files scanned: not recorded",
       "packages of the lock files not counted (evidence of an older version)"
     else .scan |
+      # First, so that nobody takes the scan for a complete one.
+      (if ((.packages_not_looked_up // []) | length) > 0 then
+         "\(.packages_not_looked_up | length) package\(if (.packages_not_looked_up | length) == 1 then "" else "s" end) not looked up: "
+         + (.packages_not_looked_up | (.[:10] | join(", ")) + (if length > 10 then " and \(length - 10) more" else "" end))
+       else empty end),
       (if .call_analysis == "off" then
          "scanned without call analysis (second try): findings may be in code that is never called"
        else empty end),
@@ -210,6 +215,17 @@ scanner_scan_notes() {
        else empty end),
       (if .filtered != null then
          "\(.filtered.count) finding\(if .filtered.count == 1 then "" else "s" end) filtered by \(.filtered.by)"
+       else empty end),
+      (if .filter_files != null then
+         "filter file in use: \(.filter_files) (osv-scanner 2 can leave out packages and findings by it without a number)"
+       else empty end),
+      (if ((.packages_taken_out // []) | length) > 0 then
+         "packages taken out by a filter file, not looked up: " + (.packages_taken_out
+           | (.[:10] | join(", ")) + (if length > 10 then " and \(length - 10) more" else "" end))
+       else empty end),
+      (if ((.packages_of_the_project // []) | length) > 0 then
+         "packages of the project itself, not looked up: " + (.packages_of_the_project
+           | (.[:10] | join(", ")) + (if length > 10 then " and \(length - 10) more" else "" end))
        else empty end),
       (if ((.lockfiles_not_supported // []) | length) > 0 then
          "files the scanner does not read: " + (.lockfiles_not_supported | join(", "))

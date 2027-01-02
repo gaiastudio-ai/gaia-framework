@@ -132,7 +132,8 @@ ${CLAUDE_PLUGIN_ROOT}/scripts/review-common/security/scanner-evidence-status.sh 
 and write it into the report as `Scanner evidence: <state>`, with the detail
 when there is one. The detail ends with the commit that was scanned; compare it
 with the commit under review. The states are `scanned`, `scanned without call analysis`,
-`skipped: <reason>`, `turned off`, `failed scan` and `no evidence`.
+`skipped: <reason>`, `turned off`, `failed scan` and `no evidence`. The first two
+can end with `, <N> packages not looked up`; see below.
 
 - **`no evidence` or `failed scan` is never clean.** Do not write that the
   dependencies or the code were scanned, and do not describe the scan as
@@ -165,19 +166,67 @@ with the commit under review. The states are `scanned`, `scanned without call an
     came from a second scan. Their findings count like all others.
   - `packages not counted: <files>`: nobody compared the packages of these files
     (`requirements.txt`, `pom.xml`). Do not write that all of them were checked.
+    What 2.x passed over in them is named with the packages that were not looked
+    up.
   - `packages from a folder, an address or a code repository, or without a version, not checked for certain: <file>: <names>`:
     these do not come from a package registry, or the file gives no version for
-    them (`no version in the file` stands behind the name). One with a version
-    is looked up by its name and version, which may belong to another package;
-    one without is not looked up at all. Do not write that they were checked.
+    them (`no version in the file` stands behind the name). They are not checked
+    for certain: some are not looked up, such as an R package from GitHub or a
+    `config_requires` of conan, others are looked up by name and version, for
+    example in a `pubspec.lock`, and that may be another package. The detail names
+    most of them, but not all: not every lock file marks them. Do not write that
+    they were checked.
   - `packages missing in the report: <file>: ...`: this file was not scanned
-    completely. For a lock file of the story the run is incomplete.
+    completely. For a lock file of the story the run is incomplete. A file
+    further down can also be `a link to a file that is missing or outside the
+    project, not read`; 1.7.4 reads a file outside the project, and its findings
+    count. When a link that leads to no file is the only lock file in the folders
+    of the story, the run is incomplete and names it. With 2.x the line can also name a part that was passed over and does
+    not stop the run: dependencies of a `pom.xml` below `dependencyManagement`,
+    profiles or plugins (`not looked up for this file: <number>`), or an entry of
+    a .NET project without `Include`. Look at that part in the review.
   - `packages of the lock files not counted (evidence of an older version)`: run
     the security review again when the commit holds lock files.
 - When the detail says `N findings filtered by <file>`, a filter file of the
   project (`osv-scanner.toml`) took findings out. They are not in the evidence.
   Say so in the report, and check the file and its reasons when the story
   changed it.
+- When the detail says `filter file in use: <file>`, osv-scanner 2.x read a
+  filter file of the project. With `PackageOverrides` it can leave out whole
+  packages or their findings. Read the file and say in the report what it leaves
+  out. Packages of a lock file that it took out are named:
+  `packages taken out by a filter file, not looked up: <names>`. The run stops
+  only when no other package of that lock file is in the report.
+- osv-scanner 1.7.4 and 2.x both work; another major version stops the run and
+  is named. With both, packages are looked up at osv.dev only. Packages
+  that a `pom.xml` brings in through its dependencies are not looked up: 2.x
+  could do it, but would send the names to deps.dev, so the review turns it off.
+  Versions 1.8 and 1.9 do it and ask deps.dev; the review does not change that.
+  2.x does not report findings in the Go version that a `go.mod` names.
+- osv-scanner 2.x does not look up a package without a fixed version, such as a
+  plain `flask` in a `requirements.txt` or a .NET version such as `12.*`. It also
+  passes over a Maven dependency with a value that its own `pom.xml` does not set
+  (for example a version from the parent), a line of a `requirements.txt` with a
+  variable, an address or a folder, a .NET entry whose name is a variable, and a
+  package of an SBOM of a kind that osv.dev does not know. The run goes on, but the scan is **not
+  complete** for these packages: the state ends with `, <N> packages not looked
+  up`, and the detail begins with `<N> packages not looked up: <names>` (the
+  first 10; all of them are in `packages_not_looked_up` of the manifest). Write
+  both into the report, never write that all dependencies were scanned, and
+  advise to give each one a version (in a `requirements.txt` with `==`).
+- 2.x passes over other things too and only writes a message. Then the run stops
+  and names it: `packages not looked up: <package> in <file>` for a package with
+  a commit of less than 40 characters or without a name, and `left something out or could not read it: <message>` for
+  the rest, such as a file that a `requirements.txt` includes and that does not
+  exist. A message that is not known here stops the run too when it holds a word
+  such as `skip`, `cannot`, `failed`, `missing` or `invalid`. Versions 2.0 to 2.2
+  give only the number of these packages, no name and no reason, so there the run
+  stops for a package without a fixed version as well. 1.7.4 looks up a
+  package without a version as if it had one, so there such a run does not stop.
+- When the detail says `packages of the project itself, not looked up: <names>`,
+  these are folders that a `go.mod` puts in place of a module, or linked npm
+  packages. Say so in the report, and check whether one of them is a changed
+  copy of a public package: nobody looked that one up.
 
 ### Step 2 — OWASP Top 10 Scan
 
