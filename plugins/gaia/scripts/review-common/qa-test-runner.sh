@@ -1266,6 +1266,8 @@ _names_entry() {
 }
 
 # _file_id PATH — set _ll_id to a text that is the same for every spelling of one file.
+# The project folder in front of a path counts only when the config names one, as in the
+# resolver; the folder name of the checkout says nothing.
 _file_id() {
   local _rb_tree="${_rb_tree:-${_project_path-}}" _rb_commit="${_rb_commit:-${_run_commit-}}"
   local _rb_prefix="${_rb_prefix:-${_product_prefix-}}" _rb_inner="${_rb_inner-}" _RB_REL _RB_STATE _RB_WHY
@@ -1273,7 +1275,6 @@ _file_id() {
     _rb_inner="$(git -C "$_rb_tree" rev-parse --show-prefix 2>/dev/null)" || true
     _rb_inner="${_rb_inner%/}"
   fi
-  [ -n "$_rb_prefix" ] || _rb_prefix="${_rb_tree##*/}"
   _resolve_listed_path "$1"
   case "$_RB_STATE" in
     present|deleted) _ll_id="known $_RB_REL" ;;

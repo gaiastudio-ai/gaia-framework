@@ -38,7 +38,7 @@ teardown_file() { _litter_check_after; }
 # Override setup: clone the shared repo so each test has its own state.
 setup() {
   common_setup
-  unset REVIEW_GATE_PROOF_OF_EXECUTION
+  unset REVIEW_GATE_PROOF_OF_EXECUTION GAIA_SHARED_CONFIG
   CHECK="$SCRIPTS_DIR/../skills/gaia-test-automate/scripts/subcmd-check-merged.sh"
   RUNNER="$SCRIPTS_DIR/review-common/qa-test-runner.sh"
   GATE="$SCRIPTS_DIR/review-gate.sh"
@@ -768,6 +768,13 @@ YAML
   _says_where 12 './tests/new.bats'
 }
 
+# _commit_all <message>: everything in the tree is in the reviewed commit.
+_commit_all() {
+  git -C "$TREE" add -A
+  git -C "$TREE" commit -qm "$1"
+  HEAD_X="$(git -C "$TREE" rev-parse HEAD)"
+}
+
 # _gone: a test of the commit that the checkout has lost.
 _gone() {
   cp "$TREE/tests/zz.bats" "$TREE/tests/gone.bats"
@@ -804,6 +811,35 @@ _gone() {
   _story '- `tests/gone.bats`' '- `tree/tests/gone.bats`'
   _qa
   _says_where 11 'tests/gone.bats' gone
+}
+
+@test "without a project folder in the config, its name in front is another path: the refused line is named" {
+  cp "$TREE/tests/good.bats" "$TREE/tests/b.bats"
+  _commit_all b
+  local folder
+  for folder in '' 'project_path: .' 'project_path: ./'; do
+    _config
+    sed -i.bak "s|^project_path: .*|$folder|" "$CONFIG"
+    # The checkout itself lies in a folder "tree".
+    _story '- `tests/b.bats`' '- `tree/tests/b.bats`'
+    _refused_in_line 12 'tree/tests/b.bats' || { printf 'with "%s"\n' "$folder" >&2; return 1; }
+    _qa --listed-tests-only
+    [ "$status" -eq 3 ] || { printf 'listed only: exit %s\n%s\n' "$status" "$output" >&2; return 1; }
+    _says_where 12 'tree/tests/b.bats' || return 1
+  done
+}
+
+@test "a bats pattern as the entry itself is refused and names the line" {
+  _story_with '- `tests/z*.bats`'
+  _refused_in_line 12 'tests/z*.bats' pattern
+}
+
+@test "a missing test of another runner as the entry itself is refused and names the line" {
+  local file
+  for file in tests/test_nowhere.py tests/nowhere.test.ts calc/nowhere_test.go; do
+    _story_with "- \`$file\`"
+    _refused_in_line 12 "$file" || { printf 'for %s\n' "$file" >&2; return 1; }
+  done
 }
 
 @test "a file whose name holds blanks does not stand for its last word" {
@@ -858,7 +894,7 @@ _gone() {
   export PATH="$TEST_TMP/py/bin:$PATH"
   [ -z "${BATS_SAVED_PATH:-}" ] || export BATS_SAVED_PATH="$TEST_TMP/py/bin:$BATS_SAVED_PATH"
   _py_file tests/test_gone.py 'pass test_one'
-  printf 'test("one", () => {});\n' > "$TREE/tests/gone.test.ts"
+  printf 'test("one", () => { expect(Math.max(1, 2)).toBe(2); });\n' > "$TREE/tests/gone.test.ts"
   _commit_then_remove tests/test_gone.py
   rm "$TREE/tests/gone.test.ts"
   local file
