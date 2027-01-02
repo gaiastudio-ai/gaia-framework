@@ -99,6 +99,7 @@ core	bridge-toggle-step-5-summary.bats
 core	build-manifest-cards.bats
 core	changelog-retirement.bats
 core	check-status-discipline.bats
+core	checkout-watch.bats
 core	checkpoint.bats
 core	ci-existing-files-kept.bats
 core	ci-fast-feedback-cap.bats
@@ -300,6 +301,7 @@ core	lifecycle-immutability.bats
 core	lint-bats-script-refs.bats
 core	lint-pack.bats
 core	listed-bats-file-executed.bats
+core	lock-file-packages.bats
 core	lock-helper.bats
 core	lock-review-gate-ledger.bats
 core	lock-sprint-state.bats
@@ -334,6 +336,7 @@ core	phase-derivation.bats
 core	phase-parallel-orchestrator-admission-cleanup.bats
 core	phase-parallel-orchestrator-next-fix.bats
 core	phase-parallel-orchestrator.bats
+core	phase3a-test-review-integration.bats
 core	pixel-diff-ac1-capture-and-diff.bats
 core	pixel-diff-unit.bats
 core	placeholder-test-detector.bats
@@ -400,6 +403,7 @@ core	scripts/review-common/qa/qa-tc-generation.bats
 core	scripts/review-common/qa/qa-tc-generator.bats
 core	scripts/review-common/qa/qa-test-runner.bats
 core	scripts/review-common/qa/qa-verdict-integration.bats
+core	security-privacy-integration.bats
 core	selective-tests-workflow-wiring.bats
 core	sister-skills-shard-prd-fallback.bats
 core	sister-skills-strategy-test-artifact-fallback.bats
@@ -825,14 +829,12 @@ scripts-review-common	fixture-analyzer.bats
 scripts-review-common	flakiness-analyzer.bats
 scripts-review-common	gating-flip-guard.bats
 scripts-review-common	grace-window.bats
-scripts-review-common	phase3a-test-review-integration.bats
 scripts-review-common	pii-detector.bats
 scripts-review-common	probe-state-to-check-status.bats
 scripts-review-common	regime-loading.bats
 scripts-review-common	retention-policy-check.bats
 scripts-review-common	review-all-skip-rule.bats
 scripts-review-common	scripts/review-common/action/coverage-delta.bats
-scripts-review-common	security-privacy-integration.bats
 scripts-review-common	smell-detector.bats
 scripts-review-common	tag-conformance-detector.bats
 scripts-review-common	utility-subroutine-wiring.bats

@@ -10,6 +10,10 @@
 #   scanned without call analysis  the same, but osv-scanner needed a second
 #                                  try that cannot tell whether vulnerable code
 #                                  is ever called
+#   ..., <N> packages not looked up
+#                                  added to these two: osv-scanner passed over
+#                                  packages without a fixed version; the detail
+#                                  begins with their names
 #   skipped: <reason>              no scanner had anything to scan
 #   turned off                     scanner-first evidence is off in the config
 #   failed scan                    a scanner is missing, crashed or left no
@@ -102,7 +106,7 @@ _newest_manifest() {
 
 # _judge <manifest>: print "<state>" or "<state><tab><detail>".
 _judge() {
-  local m="$1" dir count i a name state frag text failed="" skipped="" notes="" scanned=false no_calls=false
+  local m="$1" dir count i a name state frag text failed="" skipped="" notes="" scanned=false no_calls=false missed=0
   dir="${m%/*}"
   if ! jq -e 'type == "object"' "$m" >/dev/null 2>&1; then
     printf 'failed scan\tthe evidence manifest is not readable\n'
@@ -131,6 +135,7 @@ _judge() {
         else
           scanned=true
           if printf '%s' "$a" | jq -e '.scan.call_analysis? == "off"' >/dev/null; then no_calls=true; fi
+          missed=$((missed + $(printf '%s' "$a" | jq '.scan.packages_not_looked_up? // [] | length')))
           text="$(printf '%s' "$a" | scanner_scan_notes | tr '\t\n' '  ' | sed 's/ $//')"
           [ -z "$text" ] || notes="${notes:+$notes; }$name: $text"
         fi ;;
@@ -145,13 +150,18 @@ _judge() {
   if [ -z "$failed" ] && ! jq -e '.complete == true' "$m" >/dev/null; then
     failed="$(jq -r '.error.detail? // "the evidence is incomplete"' "$m" | tr '\t\n' '  ' | sed 's/ $//')"
   fi
+  case "$missed" in
+    0) missed="" ;;
+    1) missed=", 1 package not looked up" ;;
+    *) missed=", $missed packages not looked up" ;;
+  esac
   if [ -n "$failed" ]; then
     printf 'failed scan\t%s\n' "$failed"
   elif [ "$no_calls" = "true" ]; then
-    printf 'scanned without call analysis\t%s\n' "$notes${skipped:+; $skipped}"
+    printf 'scanned without call analysis%s\t%s\n' "$missed" "$notes${skipped:+; $skipped}"
   elif [ "$scanned" = "true" ]; then
     text="$notes${notes:+${skipped:+; }}$skipped"
-    printf 'scanned%s\n' "${text:+$(printf '\t')$text}"
+    printf 'scanned%s%s\n' "$missed" "${text:+$(printf '\t')$text}"
   elif [ -n "$skipped" ]; then
     # Without the scanner's name when only one reason exists.
     text="$(jq -r '[.adapters[] | .skip_reason // "nothing to scan"] | unique | join("; ")' "$m" | tr '\t\n' '  ' | sed 's/ $//')"

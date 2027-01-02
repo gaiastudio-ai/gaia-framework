@@ -170,15 +170,13 @@ run_finalize() {
   grep -q "lifecycle-event.sh" "$SKILLS_DIR/$SKILL/scripts/finalize.sh"
 }
 
-@test "AC3: setup.sh is executable or can be made executable" {
+@test "AC3: setup.sh is executable" {
   [ -f "$SKILLS_DIR/$SKILL/scripts/setup.sh" ]
-  chmod +x "$SKILLS_DIR/$SKILL/scripts/setup.sh"
   [ -x "$SKILLS_DIR/$SKILL/scripts/setup.sh" ]
 }
 
-@test "AC3: finalize.sh is executable or can be made executable" {
+@test "AC3: finalize.sh is executable" {
   [ -f "$SKILLS_DIR/$SKILL/scripts/finalize.sh" ]
-  chmod +x "$SKILLS_DIR/$SKILL/scripts/finalize.sh"
   [ -x "$SKILLS_DIR/$SKILL/scripts/finalize.sh" ]
 }
 

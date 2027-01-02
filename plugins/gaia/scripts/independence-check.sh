@@ -165,6 +165,26 @@ _ic_resolve_state_file() {
   printf '%s' "$result"
 }
 
+# _ic_sibling_state_file <known_file> <known_id> <sprint_id>
+#   Print the state file of <sprint_id> without a further sprint-state.sh
+#   call, or return 1 when that call is needed. <known_file> is its answer
+#   for <known_id>. When that is a per-sprint file, the file of another
+#   sprint lies beside it. Everything else is left to sprint-state.sh: a
+#   single-file layout, an id or a path it may refuse, a file that is not
+#   there or not readable, and a file with an old "items" block, which it
+#   rewrites.
+_ic_sibling_state_file() {
+  local LC_ALL=C known="$1" known_id="$2" id="$3" file text
+  [ "${known##*/}" = "sprint-status-${known_id}.yaml" ] || return 1
+  case "$id" in ''|[!A-Za-z0-9]*|*[!A-Za-z0-9._-]*) return 1 ;; esac
+  file="${known%/*}/sprint-status-${id}.yaml"
+  [ "${#file}" -le "${GAIA_PATH_MAX:-1024}" ] 2>/dev/null || return 1
+  [ -f "$file" ] && [ -r "$file" ] || return 1
+  { text="$(< "$file")"; } 2>/dev/null
+  case $'\n'"$text" in *$'\n'items*) return 1 ;; esac
+  printf '%s' "$file"
+}
+
 # ---------------------------------------------------------------------------
 # Discover active sprints from per-sprint state files
 # ---------------------------------------------------------------------------
@@ -450,6 +470,10 @@ _ic_resolve_planning_paths() {
 
   printf '%s\t%s' "${planning_dir}/epics-and-stories.md" "${planning_dir}/epics"
 }
+
+# An awk pass over two files tells them apart by name (FILENAME == ARGV[1]),
+# never by NR == FNR: with an empty first file that holds for the second file
+# too, which is then read as the first one, and nothing is left to compare.
 
 # ---------------------------------------------------------------------------
 # Rules (c)/(d) helpers — touch-set overlap and planning-artifact exclusivity
@@ -791,7 +815,7 @@ _ic_resolve_artifact_dirs() {
 _ic_realpath_owner() {
   local rmap="$1" kf="$2" rpath="$3"
   awk -F'\t' -v p="$rpath" '
-    NR==FNR { w[$1]=1; next }
+    FILENAME == ARGV[1] { w[$1]=1; next }
     $2==p && ($3 in w) { print $3; exit }
   ' "$kf" "$rmap"
 }
@@ -927,14 +951,14 @@ _ic_run_rules_cd() {
   # Build list of story files to parse (key<TAB>sprint<TAB>file).
   local parse_input="$tmpdir/parse_input.tsv"
   awk -F'\t' '
-    NR == FNR { sprint[$1] = $2; next }
+    FILENAME == ARGV[1] { sprint[$1] = $2; next }
     { if ($1 in sprint) printf "%s\t%s\t%s\n", $1, sprint[$1], $2 }
-  ' "$membership_f" "$resolved_f" > "$parse_input"
+  ' "$membership_f" "$resolved_f" > "$parse_input" || _ic_die "story list failed"
 
   # Check all keys have resolved files.
   local missing_key
   missing_key="$(awk -F'\t' '
-    NR == FNR { has[$1] = 1; next }
+    FILENAME == ARGV[1] { has[$1] = 1; next }
     !($1 in has) { print $1; exit }
   ' "$resolved_f" "$membership_f")"
   if [ -n "$missing_key" ]; then
@@ -988,10 +1012,10 @@ _ic_run_rules_cd() {
           local _md5_raw="$tmpdir/md5_raw.txt"
           printf '%s\n' "$_md5_out" > "$_md5_raw"
           if command -v md5 >/dev/null 2>&1; then
-            awk -F'\t' 'NR==FNR { hash[NR]=$0; next } { printf "%s\t%s\n", $0, hash[FNR] }' \
+            awk -F'\t' 'FILENAME == ARGV[1] { hash[NR]=$0; next } { printf "%s\t%s\n", $0, hash[FNR] }' \
               "$_md5_raw" "$parse_input" > "$_md5_map" 2>/dev/null || : > "$_md5_map"
           else
-            awk 'NR==FNR { split($0,a," "); hash[NR]=a[1]; next } { printf "%s\t%s\n", $0, hash[FNR] }' \
+            awk 'FILENAME == ARGV[1] { split($0,a," "); hash[NR]=a[1]; next } { printf "%s\t%s\n", $0, hash[FNR] }' \
               "$_md5_raw" "$parse_input" > "$_md5_map" 2>/dev/null || : > "$_md5_map"
           fi
         fi
@@ -1175,7 +1199,7 @@ _ic_run_rules_cd() {
       local _fresh_md5="$tmpdir/fresh_md5.tsv"
       : > "$_fresh_md5"
       if [ -s "$_md5_map" ]; then
-        awk -F'\t' 'NR==FNR { want[$1]=1; next } $1 in want' "$uncached_input" "$_md5_map" > "$_fresh_md5" 2>/dev/null || : > "$_fresh_md5"
+        awk -F'\t' 'FILENAME == ARGV[1] { want[$1]=1; next } $1 in want' "$uncached_input" "$_md5_map" > "$_fresh_md5" 2>/dev/null || : > "$_fresh_md5"
       fi
 
       # Write entries: only when before-cksum == after-cksum.
@@ -1248,7 +1272,7 @@ _ic_run_rules_cd() {
     local _all_data="$tmpdir/_all_data.tsv"
     cat "$cached_parsed" "$fresh_parsed" > "$_all_data"
     awk -F'\t' '
-      NR==FNR { data[$1] = data[$1] $0 "\n"; next }
+      FILENAME == ARGV[1] { data[$1] = data[$1] $0 "\n"; next }
       { if ($1 in data) { printf "%s", data[$1]; delete data[$1] } }
     ' "$_all_data" "$parse_input" > "$all_parsed" 2>/dev/null || cp "$_all_data" "$all_parsed"
   else
@@ -1290,7 +1314,7 @@ _ic_run_rules_cd() {
     -v meta_file="$tmpdir/ts_meta.tsv" \
     -v pr_prefix="${_IC_PROJECT_ROOT%/}/" \
   '
-    NR == FNR {
+    FILENAME == ARGV[1] {
       # parse_input: key<TAB>sprint<TAB>file
       sprint[$1] = $2
       sfile[$1] = $3
@@ -1466,17 +1490,19 @@ _ic_run_rules_cd() {
   _ic_rpr="$(realpath "${_IC_PROJECT_ROOT}" 2>/dev/null)" || _ic_rpr="${_IC_PROJECT_ROOT}"
 
   # Collect all literal paths from all stories in a single awk pass.
+  # Without any story there is no type file to read.
   local all_literals="$tmpdir/all_literals.tsv"
-  awk -F'\t' '
-    NR == FNR { sid[$1] = $2; next }
-    FILENAME != ARGV[1] {
+  : > "$all_literals"
+  [ ! -s "$tmpdir/ts_meta.tsv" ] || awk -F'\t' '
+    FILENAME == ARGV[1] { sid[$1] = $2; next }
+    {
       # Reading type files. Get the story key from the filename.
       fname = FILENAME
       sub(/.*\//, "", fname)     # strip directory
       sub(/_type\.txt$/, "", fname) # strip suffix
       if ($2 == "L") printf "%s\t%s\t%s\n", $1, fname, sid[fname]
     }
-  ' "$tmpdir/ts_meta.tsv" "$ts_dir"/*_type.txt > "$all_literals" 2>/dev/null || : > "$all_literals"
+  ' "$tmpdir/ts_meta.tsv" "$ts_dir"/*_type.txt > "$all_literals" || _ic_die "path list failed"
 
   # Build list of existing files for batch realpath.
   local existing_files="$tmpdir/existing_files.txt"
@@ -1508,7 +1534,7 @@ _ic_run_rules_cd() {
       local _rp_raw="$tmpdir/rp_raw.txt"
       printf '%s\n' "$_rp_out" > "$_rp_raw"
       local _rp_awk_rc=0
-      awk -F'\t' 'NR==FNR { rp[NR]=$0; next } { print $2 "\t" rp[FNR] }' \
+      awk -F'\t' 'FILENAME == ARGV[1] { rp[NR]=$0; next } { print $2 "\t" rp[FNR] }' \
         "$_rp_raw" "$existing_files" > "$tmpdir/realpath_paired.tsv" || _rp_awk_rc=$?
       if [ "$_rp_awk_rc" -ne 0 ]; then
         printf 'FAIL indeterminate: realpath join failed (awk exit %d)\n' "$_rp_awk_rc"
@@ -1540,7 +1566,7 @@ _ic_run_rules_cd() {
   awk -F'\t' -v rpr="$_ic_rpr" -v rdir="$resolved_dir" -v rmapf="$realpath_map" \
               -v spdir="$sprint_paths_dir" '
     # Load realpath pairs: original<TAB>resolved
-    NR == FNR {
+    FILENAME == ARGV[1] {
       rp[$1] = $2
       next
     }
@@ -1567,7 +1593,7 @@ _ic_run_rules_cd() {
         print norm >> spf
       }
     }
-  ' "$tmpdir/realpath_paired.tsv" "$all_literals"
+  ' "$tmpdir/realpath_paired.tsv" "$all_literals" || _ic_die "path list failed"
 
   # Build per-sprint type files by reading meta + type files in awk.
   awk -F'\t' -v tsdir="$ts_dir" -v stdir="$sprint_types_dir" '
@@ -1582,7 +1608,7 @@ _ic_run_rules_cd() {
       # Close all output files.
       for (key in sid) close(stdir "/" sid[key] ".txt")
     }
-  ' "$tmpdir/ts_meta.tsv"
+  ' "$tmpdir/ts_meta.tsv" || _ic_die "path list failed"
 
   # Read any warnings.
   if [ -f "$resolved_dir/_warnings.txt" ]; then
@@ -1600,12 +1626,12 @@ _ic_run_rules_cd() {
     # Build a combined glob-to-story mapping from all type files.
     local glob_map="$tmpdir/glob_map.tsv"
     awk -F'\t' '
-      NR == FNR { sid[$1] = $2; next }
-      FILENAME != ARGV[1] {
+      FILENAME == ARGV[1] { sid[$1] = $2; next }
+      {
         fname = FILENAME; sub(/.*\//, "", fname); sub(/_type\.txt$/, "", fname)
         if ($2 == "G" && fname in sid) printf "%s\t%s\t%s\n", $1, fname, sid[fname]
       }
-    ' "$tmpdir/ts_meta.tsv" "$ts_dir"/*_type.txt > "$glob_map" 2>/dev/null || : > "$glob_map"
+    ' "$tmpdir/ts_meta.tsv" "$ts_dir"/*_type.txt > "$glob_map" || _ic_die "wildcard list failed"
 
     # Single awk pass: load globs, convert to regexes, match expanded paths.
     awk -F'\t' -v rdir="$resolved_dir" -v spdir="$sprint_paths_dir" \
@@ -1645,7 +1671,7 @@ _ic_run_rules_cd() {
       }
 
       # Phase 1: load glob patterns and their story/sprint mappings.
-      NR == FNR {
+      FILENAME == ARGV[1] {
         nglobs++
         glob_pattern[nglobs] = $1
         glob_regex[nglobs] = glob_to_regex($1)
@@ -1690,7 +1716,7 @@ _ic_run_rules_cd() {
         }
         close(gmatch_f)
       }
-    ' "$glob_map" "$expanded_file"
+    ' "$glob_map" "$expanded_file" || _ic_die "wildcard list failed"
   fi
 
   # Write glob_match=0 for stories without globs.
@@ -1702,7 +1728,6 @@ _ic_run_rules_cd() {
     return 1
   fi
   # Check for all-zero-match stories in one awk.
-  # FILENAME==ARGV[1] is used because glob_match.tsv can be empty.
   # First occurrence of a key in glob_match decides (not last).
   local _zero_diag=""
   _zero_diag="$(awk -F'\t' '
@@ -1809,11 +1834,11 @@ _ic_run_rules_cd() {
       local cand_reals="$tmpdir/cand_reals_${active_id}.txt"
       local act_reals="$tmpdir/act_reals_${active_id}.txt"
       awk -F'\t' -v cfg="$_ic_config_path" '
-        NR == FNR { want[$1] = 1; next }
+        FILENAME == ARGV[1] { want[$1] = 1; next }
         ($3 in want) && $2 != cfg { print $2 }
       ' "$cand_keys_f" "$realpath_map" | sort -u > "$cand_reals"
       awk -F'\t' -v cfg="$_ic_config_path" '
-        NR == FNR { want[$1] = 1; next }
+        FILENAME == ARGV[1] { want[$1] = 1; next }
         ($3 in want) && $2 != cfg { print $2 }
       ' "$act_keys_f" "$realpath_map" | sort -u > "$act_reals"
       local real_overlap
@@ -2101,7 +2126,8 @@ main() {
   while IFS= read -r aid; do
     [ -n "$aid" ] || continue
     local active_state_file active_keys akey
-    active_state_file="$(_ic_resolve_state_file "$aid")"
+    active_state_file="$(_ic_sibling_state_file "$candidate_state_file" "$_ic_real_candidate" "$aid")" \
+      || active_state_file="$(_ic_resolve_state_file "$aid")"
     active_keys="$(_ic_read_sprint_keys "$active_state_file")"
     while IFS= read -r akey; do
       [ -n "$akey" ] || continue
@@ -2186,7 +2212,7 @@ main() {
   # Build ordered key → path list (one awk).
   local _ordered_kp="$tmpdir/ordered_kp.tsv"
   awk -F'\t' '
-    NR==FNR { order[++n]=$1; next }
+    FILENAME == ARGV[1] { order[++n]=$1; next }
     { path[$1]=$2 }
     END { for (i=1;i<=n;i++) printf "%s\t%s\n", order[i], (order[i] in path ? path[order[i]] : "") }
   ' "$all_keys_file" "$resolved_f" > "$_ordered_kp"

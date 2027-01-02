@@ -99,9 +99,11 @@ jobs:
           docker run --platform linux/amd64 --rm "$IMG" --bom
 
           # Probe each bundled tool reports a version. A probe failure
-          # stops the build — no tool may be silently absent.
+          # fails the run — no tool may be silently absent. Use the names that
+          # gaia-tools-entrypoint.sh knows. spotbugs and sarif have no probe
+          # here; the version check below covers them.
           PROBE_FAIL=0
-          for t in grype syft osv-scanner semgrep checkov cppcheck gitleaks vulture pip-audit cyclonedx-bom cdxgen yamllint yq; do
+          for t in grype syft osv-scanner semgrep checkov cppcheck gitleaks vulture pip-audit cyclonedx-py cdxgen yamllint yq; do
             echo "::group::probe $t"
             if ! docker run --platform linux/amd64 --rm "$IMG" "$t" --version 2>&1; then
               if ! docker run --platform linux/amd64 --rm "$IMG" "$t" version 2>&1; then
@@ -121,10 +123,12 @@ jobs:
           echo "::group::version-pin-check"
           BOM="$(docker run --platform linux/amd64 --rm "$IMG" --bom)"
           MANIFEST="plugins/gaia/tools/gaia-tools/scanner-manifest.json"
-          # Normalise a version string for comparison: strip leading v,
+          # Normalise a version string for comparison: strip leading v and
+          # build data behind a plus sign (sarif reports 5.0.2+<commit>),
           # split on dots, compare as integers, trailing .0 segments ignored.
           _norm_ver() {
             local v="${1#v}"
+            v="${v%%+*}"
             printf '%s' "$v"
           }
           _ver_equal() {

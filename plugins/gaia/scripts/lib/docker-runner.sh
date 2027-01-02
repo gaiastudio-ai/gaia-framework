@@ -107,7 +107,8 @@ docker_runner_pull() {
 # ---------------------------------------------------------------------------
 # Invoke the gaia-tools image with the canonical mount layout. Caller
 # supplies the subcommand (one of: grype, syft, osv-scanner, spotbugs,
-# vulture, pip-audit, cyclonedx-bom, cdxgen, yamllint, yq) and any args.
+# semgrep, checkov, cppcheck, gitleaks, vulture, pip-audit, cyclonedx-py,
+# cdxgen, yamllint, yq, sarif) and any args.
 #
 # Args may reference the in-container paths /workspace (read-only project
 # source) and /out (output sink). The host workspace is taken from

@@ -510,8 +510,11 @@ _check_local_helpers_source_shared() {
 # ---------------------------------------------------------------------------
 
 @test "per-file litter guard catches a static-name file in an arbitrary suite" {
-  cd "$REPO_ROOT"
-  git rev-parse --is-inside-work-tree >/dev/null 2>&1 || skip "not in a git worktree"
+  # A small repository of its own, so the file is never in the real checkout.
+  local scratch="$BATS_TEST_TMPDIR/static-repo"
+  mkdir -p "$scratch/plugins/gaia/tests"
+  cp "$TESTS_DIR/test_helper.bash" "$scratch/plugins/gaia/tests/"
+  git -C "$scratch" init -q
 
   # Prove the per-file mechanism works end-to-end: create a synthetic
   # .bats that loads test_helper and plants a static-named file under
@@ -523,18 +526,15 @@ _check_local_helpers_source_shared() {
   # and plants a static-named litter file — NOT on any known list.
   cat > "$d/litter-producer.bats" <<BATS
 #!/usr/bin/env bats
-load '$TESTS_DIR/test_helper.bash'
+load '$scratch/plugins/gaia/tests/test_helper.bash'
 BATS
   printf '%s "%s" {\n' '@test' 'plant litter' >> "$d/litter-producer.bats"
-  printf '  mkdir -p "%s/tests/fixtures"\n' "$PLUGIN_DIR" >> "$d/litter-producer.bats"
-  printf '  printf "litter\\n" > "%s/tests/fixtures/selftest-perfile-static.md"\n' "$PLUGIN_DIR" >> "$d/litter-producer.bats"
+  printf '  mkdir -p "%s/tests/fixtures"\n' "$scratch/plugins/gaia" >> "$d/litter-producer.bats"
+  printf '  printf "litter\\n" > "%s/tests/fixtures/selftest-perfile-static.md"\n' "$scratch/plugins/gaia" >> "$d/litter-producer.bats"
   printf '}\n' >> "$d/litter-producer.bats"
 
   # Run the synthetic suite with the litter guard enabled.
   run bats "$d/litter-producer.bats"
-
-  # Clean up the planted file regardless of result.
-  rm -f "$PLUGIN_DIR/tests/fixtures/selftest-perfile-static.md"
 
   # The bats run should have failed (teardown_file caught the litter).
   [ "$status" -ne 0 ] || {
