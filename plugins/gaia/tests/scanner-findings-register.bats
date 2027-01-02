@@ -638,8 +638,7 @@ $(_cpp "$(_at /workspace/a.c 3)" "$(_at /workspace/workspace/a.c 3)" "$(_at /opt
 }
 
 @test "findings that differ only in severity or in the last line have their own entries" {
-  local base; base="$(_sg a.py 3)"
-  _evidence run-1 c1 semgrep "[$base,$(jq -c '.severity = "medium"' <<< "$base"),$(jq -c '.end_line = 9' <<< "$base"),$(jq -c '.cwe = "CWE-1"' <<< "$base")]"
+  _evidence run-1 c1 semgrep "$(_sg a.py 3 | jq -c '[., (.severity = "medium"), (.end_line = 9), (.cwe = "CWE-1")]')"
   _register
   _counts 4 0
   [ "$(_entries)" -eq 4 ]
