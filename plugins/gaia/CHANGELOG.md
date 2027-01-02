@@ -5,8 +5,13 @@ The format is based on [Keep a Changelog](https:/keepachangelog.com/en/1.1.0).
 
 ## [Unreleased]
 
+### Added
+
+- (ci) A shard fails when a test changes the checkout, also when the test puts everything back. A test file that passes only in its second run is shown as a warning of the run with its first error. A shard also fails when a test file broke off before all its tests ended, even if another file was repeated and passed.
+
 ### Fixed
 
+- (rubrics) The rubric loader no longer writes a temporary file into the plugin's own folder, so it also works when that folder is read-only.
 - (review-security, doctor) The security review works with osv-scanner 2.x as well as with 1.7.4. Until now it stopped with 2.x, which `brew install osv-scanner` installs, because an option has another name there. Another major version is named and stops the review. 2.x is kept from sending package names to a second service (deps.dev), so packages that a `pom.xml` brings in are still not looked up. A `go.mod` without dependencies counts as scanned with 0 packages, a filter file that 2.x read is always named, and a lookup that broke off makes the evidence incomplete. So does a package or a part of a file that 2.x passes over with only a message, when that message holds a word such as `skip`, `failed` or `invalid`; it is named. That includes a GitHub action or a Terraform module in a component list (SBOM). A package without a fixed version does not stop the review: state, review packet and report name it as not looked up. The same goes for what 2.x passes over in a `pom.xml` (a dependency with a value from the parent), a `requirements.txt` (a line with a variable, an address or a folder) and a .NET project file (an entry whose name is a variable); a file with such entries is no longer called "scanned, 0 packages". A Go project that 2.x cannot load is scanned without call analysis, and the message says when a lock file was left out because it is a link or because of a `.gitignore` above the repository. Packages that a filter file took out of most lock files are named; of others, such as a `uv.lock` or `bun.lock`, only the filter file is. With both versions, a Composer name with a capital is looked up in small letters, a folder that an npm or pnpm project depends on is always named, and a lock file further down that is a link is looked up or named, in a project without git too. A link to nowhere that is the only lock file of a story stops the review and is named; until now the scan was skipped as "no known lock file found". The install hint for Linux names the address of version 2; the old one gave 1.9, which asks deps.dev for a `pom.xml`
 
 ## [1.232.1] — 2027-01-02

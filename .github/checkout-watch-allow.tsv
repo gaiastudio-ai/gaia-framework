@@ -1,0 +1,6 @@
+# Paths that may change in the checkout while the tests of a shard run.
+# <pattern><TAB><reason>, read by .github/scripts/checkout-watch.py
+profiling	the shard step writes its times and reports there
+profiling/*	the shard step writes its times and reports there
+plugins/gaia/tests/zz-probe-dir	the check for leaked test names plants a file there; a change of that test is planned
+plugins/gaia/tests/zz-probe-dir/*	as the line above

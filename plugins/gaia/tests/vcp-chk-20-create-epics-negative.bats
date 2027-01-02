@@ -19,7 +19,7 @@ setup() {
   common_setup
   export CHECKPOINT_PATH="$TEST_TMP/_memory/checkpoints"
   mkdir -p "$CHECKPOINT_PATH"
-  export LIFECYCLE_EVENTS_LOG="$TEST_TMP/_memory/lifecycle-events.ndjson"
+  export MEMORY_PATH="$TEST_TMP/_memory"
   export TEST_PLAN_PATH="$UPSTREAM/test-plan.md"
   export ARCHITECTURE_PATH="$UPSTREAM/architecture.md"
   export PRD_PATH="$UPSTREAM/prd.md"
