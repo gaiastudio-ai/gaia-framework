@@ -2104,7 +2104,8 @@ _big_report() {
     case "$EERR" in *"install checkov"*) oops "$how: says to install checkov" ;; esac
     [ ! -e "$ST/checkov.calls" ] || oops "$how: checkov was started"
     [ ! -e "$STORY/reviews/findings-register-$KEY.yaml" ] || oops "$how: the register was written"
-    [ "$how" = missing ] || has "$(jq -r '.adapters[0].error.detail' "$M")" "not supported" "reason in the manifest"
+    [ "$how" = missing ] || same "$(jq -c '.adapters[0].error' "$M")" \
+      '{"exit_code":null,"detail":"checkov is not supported in this version, nothing was scanned"}' "error in the manifest"
   done
   # Without files there is nothing to scan, as with every adapter.
   : > "$LIST"
