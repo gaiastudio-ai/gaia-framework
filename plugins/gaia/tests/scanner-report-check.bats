@@ -745,7 +745,7 @@ _osv_calls() { wc -l < "$ST/osv-scanner.calls" | tr -d ' '; }
   same "$(_osv_calls)" 1 "number of scans"
   same "$(jq -r '.adapters[0].scan.call_analysis' "$M")" default "call analysis"
   same "$(jq -c '.adapters[0].scan.first_failure' "$M")" null "first failure"
-  same "$(jq -r '.findings[0].message' "$STORY/scanner-evidence/once/osv-scanner.json")" "bad merge" "message"
+  same "$(jq -r '.findings[0].message' "$STORY/scanner-evidence/once/osv-scanner.json")" "bad merge in /x/package-lock.json" "message"
   _packet once
   same "$PRC" 0 "packet: $PLOG"
   lacks "$PTEXT" "without call analysis" "packet of a normal scan"
@@ -1439,12 +1439,12 @@ _refused_list() {
     _adapter "$a"
     same "$ARC" 0 "$a: exit code: $AERR"
     case "$a" in
-      osv-scanner) want='[{"id":"GHSA-1","package":"lodash","lockfile":"/x/package-lock.json","severity":"high","message":"bad merge","source":"osv-scanner"}]'; raw="$(cat "$ST/osv-scanner.sent")" ;;
+      osv-scanner) want='[{"id":"GHSA-1","package":"lodash","version":"4.17.0","lockfile":"/x/package-lock.json","severity":"high","message":"bad merge in /x/package-lock.json","source":"osv-scanner"}]'; raw="$(cat "$ST/osv-scanner.sent")" ;;
       semgrep) want='[{"id":"r1","severity":"high","message":"r1: bad at src/app.py:1","path":"src/app.py","line":1,"end_line":1,"source":"semgrep"}]' ;;
       gitleaks) want='[{"id":"generic-key","severity":"high","message":"generic-key in src/app.py:1 (redacted)","source":"gitleaks"}]' ;;
       pa11y-a11y) want='[]' ;;
       checkov) want='[{"id":"CKV_1","severity":"high","message":"CKV_1: open in /m.tf","source":"checkov"}]' ;;
-      owasp-dependency-check) want='[{"file":"a.jar","line":0,"severity":"error","rule":"CVE-1","message":"d","blocking":true,"cwe":"CWE-1"}]'; raw="" ;;
+      owasp-dependency-check) want='[{"file":"a.jar","line":0,"severity":"error","rule":"CVE-1","message":"d","package":"","blocking":true,"cwe":"CWE-1"}]'; raw="" ;;
     esac
     same "$(printf '%s' "$FRAG" | jq -c '.findings')" "$want" "$a: findings"
     same "$(printf '%s' "$FRAG" | jq -r '.status')" passed "$a: status"

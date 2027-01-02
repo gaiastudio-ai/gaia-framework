@@ -613,11 +613,13 @@ $(_cpp "$(_at /workspace/a.c 3)" "$(_at /workspace/workspace/a.c 3)" "$(_at /opt
 }
 
 @test "checkov names check, full path in the container and resource" {
-  local found report
-  report='{"results":{"failed_checks":[{"check_id":"CKV_1","check_name":"open port","file_path":"/main.tf","repo_file_path":"/b/main.tf","file_abs_path":"/workspace/b/main.tf","file_line_range":[3,9],"resource":"bucket.a"},{"check_id":"CKV_1","check_name":"open port","file_path":"/main.tf","repo_file_path":"/workspace/b/main.tf","file_abs_path":"/workspace/workspace/b/main.tf","file_line_range":[3,9],"resource":"bucket.a"}]}}'
+  local found report short profile
+  report='{"results":{"failed_checks":[{"check_id":"CKV_1","check_name":"open port","file_path":"/main.tf","repo_file_path":"/b/main.tf","file_abs_path":"/workspace/b/main.tf","file_line_range":[3,9],"resource":"bucket.a"},{"check_id":"CKV_1","check_name":"open port","file_path":"/main.tf","repo_file_path":"/workspace/b/main.tf","file_abs_path":"/workspace/workspace/b/main.tf","file_line_range":[3,9],"resource":"bucket.a"},{"check_id":"CKV_2","check_name":"short path","file_path":"/main.tf","file_abs_path":"/workspace/b/main.tf","file_line_range":[3,9]}]}}'
   for profile in subprocess container; do
     found="$(_adapter checkov "$report" 0 "$profile")"
-    [ "$(_messages "$found")" = $'CKV_1: open port in /b/main.tf:3 (bucket.a)\nCKV_1: open port in /workspace/b/main.tf:3 (bucket.a)' ] || { echo "$found"; return 1; }
+    # Without the path in the project only the container knows where the project starts.
+    [ "$profile" = container ] && short=/b/main.tf || short=/main.tf
+    [ "$(_messages "$found")" = $'CKV_1: open port in /b/main.tf:3 (bucket.a)\nCKV_1: open port in /workspace/b/main.tf:3 (bucket.a)\nCKV_2: short path in '"$short:3" ] || { echo "$found"; return 1; }
   done
 }
 
@@ -650,11 +652,11 @@ $(_cpp "$(_at /workspace/a.c 3)" "$(_at /workspace/workspace/a.c 3)" "$(_at /opt
   # The same advisory and package; a line break or a colon joins nothing, another
   # version is kept, and a finding without an id is no copy.
   local copies='[{"id":"GHSA-1","package":"alpha"},{"id":"GHSA-1","package":"alpha","version":"1"}]'
-  local others='[{"id":"no\nGHSA-1","package":"x\nalpha"},{"id":"GHSA-1\nalpha:GHSA-1","package":"alpha"},{"id":"b:GHSA-3","package":"a"},{"id":"GHSA-1","package":"alpha","version":"2"},{"package":""},{"id":"unknown","package":""}]'
+  local others='[{"id":"no\nGHSA-1","package":"x\nalpha"},{"id":"GHSA-1\nalpha:GHSA-1","package":"alpha"},{"id":"b:GHSA-3","package":"a"},{"id":"GHSA-1","package":"alpha","version":"2"},{"package":""},{"id":"unknown","package":""},{"id":"GHSA-3","package":"alpha","version":"1"}]'
   _evidence run-1 c1 osv-scanner '[{"id":"GHSA-1","package":"alpha","version":"1","message":"osv"},{"id":"GHSA-3","package":"a:b","version":"1","message":"osv"},{"id":"unknown","package":"","message":"osv"}]' \
     dep-audit "$(jq -c 'map(.message = "copy")' <<< "$copies")" other-tool "$(jq -c 'to_entries | map(.value + {message:"other \(.key)"})' <<< "$others")"
   _register
-  _counts 9 0
+  _counts 10 0
   run grep -c copy "$REG"
   [ "$output" = "0" ]
   # The dependency sub-routine drops the same ones.
@@ -662,7 +664,7 @@ $(_cpp "$(_at /workspace/a.c 3)" "$(_at /workspace/workspace/a.c 3)" "$(_at /opt
   printf '{}\n' > "$TEST_TMP/project/package.json"
   GAIA_DEP_AUDIT_FINDINGS="$(jq -nc --argjson a "$copies" --argjson b "$others" '$a + $b')" run "$PLUGIN_DIR/scripts/review-common/security/dep-audit-subroutine.sh" --target "$TEST_TMP/project" --evidence-dir "$EV"
   [ "$status" -eq 0 ]
-  [ "$(jq -c '.findings | length' <<< "$output")" = "5" ] || { echo "$output"; return 1; }
+  [ "$(jq -c '.findings | length' <<< "$output")" = "6" ] || { echo "$output"; return 1; }
 }
 
 @test "a very long text is registered in short form and keeps its place" {

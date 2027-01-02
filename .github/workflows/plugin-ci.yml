@@ -1316,7 +1316,7 @@ jobs:
           172 -       plugins/gaia/tests/ci-setup-docs-only.bats
           139 -       plugins/gaia/tests/register-carry-gate.bats
           123 with    plugins/gaia/tests/findings-register.bats
-         110  -       plugins/gaia/tests/scanner-findings-register.bats
+          110 -       plugins/gaia/tests/scanner-findings-register.bats
           104 -       plugins/gaia/tests/test-automate-phase2.bats
           97  -       plugins/gaia/tests/qa-tests-map-integration-ref.bats
           90  -       plugins/gaia/tests/lock-file-packages.bats
