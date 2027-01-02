@@ -328,7 +328,7 @@ YAML
 
 @test "sole-writer mutant: injecting a second writer turns the sweep red" {
   # Plant a mutant: a script that writes to a per-sprint file.
-  local mutant="$BATS_TEST_SCRIPT_DIR/scripts/mutant-writer.sh"
+  local mutant="$TEST_DIR/mutant-writer.sh"
   cat > "$mutant" <<'SH'
 #!/usr/bin/env bash
 printf '' > sprint-status-sprint-900.yaml

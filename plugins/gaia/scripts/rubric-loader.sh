@@ -363,14 +363,14 @@ if [ "$no_project" -eq 0 ]; then
 fi
 
 # --- Schema-validate every layer before merging ---------------------------
+# The messages stay in memory: the rubrics folder belongs to the plugin and may
+# be read-only.
 for layer in "${layers[@]}"; do
-  if ! GAIA_RUBRIC_SCHEMA="$SCHEMA_DEFAULT" "$VALIDATOR" "$layer" >/dev/null 2>"$rubrics_root/.last-validate-err.$$" ; then
+  if ! validate_err="$(GAIA_RUBRIC_SCHEMA="$SCHEMA_DEFAULT" "$VALIDATOR" "$layer" 2>&1 >/dev/null)"; then
     err "BLOCKED: rubric schema validation failed for $layer"
-    cat "$rubrics_root/.last-validate-err.$$" >&2 || true
-    rm -f "$rubrics_root/.last-validate-err.$$"
+    [ -z "$validate_err" ] || printf '%s\n' "$validate_err" >&2
     exit 3
   fi
-  rm -f "$rubrics_root/.last-validate-err.$$"
 done
 
 # --- Merge ---------------------------------------------------------------

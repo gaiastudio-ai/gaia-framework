@@ -11,7 +11,7 @@
 #   docker run --rm gaia-tools spotbugs <args>
 #   docker run --rm gaia-tools vulture <args>
 #   docker run --rm gaia-tools pip-audit <args>
-#   docker run --rm gaia-tools cyclonedx-bom <args>     (Python SBOM)
+#   docker run --rm gaia-tools cyclonedx-py <args>      (Python SBOM)
 #   docker run --rm gaia-tools cdxgen <args>            (Node SBOM)
 #   docker run --rm gaia-tools yamllint <args>
 #   docker run --rm gaia-tools yq <args>

@@ -532,13 +532,14 @@
 5	af-2026-06-03-2-tc-osv-trace.bats	1
 5	assert-protected-jobs.bats	1
 5	atdd-gate.bats	4
-5	bats-shard-retry.bats	2
+5	bats-shard-retry.bats	3
 5	brain-reindex.bats	26
 5	brain-user-docs.bats	1
 5	brownfield-gap-entry-claim-type.bats	2
 5	build-manifest-cards.bats	41
 5	check-deps.bats	3
 5	check-status-discipline.bats	1
+5	checkout-watch.bats	4
 5	classify-commits-shipped.bats	1
 5	concurrent-sprint-lifecycle-scoped.bats	85
 5	concurrent-sprint-touch-set.bats	5

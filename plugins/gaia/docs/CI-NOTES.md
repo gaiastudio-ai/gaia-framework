@@ -41,6 +41,32 @@ when the failure is a signal kill (exit >= 128, indicating a timeout or
 cancellation). The repeat writes its report into the subfolder `retry`, so
 the recorded times are those of the first run, for every file of the shard.
 
+A file that passes only in the second run leaves the shard green, but the run
+shows a warning with the file, its first failed test and the error. Read it:
+the fault is still there, often two tests that get in each other's way.
+
+A file that broke off, because its process or one of its tests was killed,
+leaves no failed test in the report. So after a red first run the script compares
+the ended tests of every file with its plan (`bats --count`, about 10 seconds for
+a shard), and does the same for the second run. If tests are missing, the shard
+fails and an error names the file, also when all repeated files pass.
+
+## Tests leave the checkout unchanged
+
+A shard runs two test files at the same time in one checkout. A test that moves
+a script away, even for some milliseconds, makes the other test fail. So
+`.github/scripts/checkout-watch.py` watches the checkout through the kernel
+while the tests run, and fails the shard when a file or folder is created,
+written, moved or deleted or gets other rights, also when everything is put
+back at once. The message names the path and the test files that ran then.
+
+- A test that needs a changed or missing file works on a copy below
+  `$BATS_TEST_TMPDIR`.
+- Paths that may change stand in `.github/checkout-watch-allow.tsv`, each with
+  its reason.
+- To check a test file before a push (Linux):
+  `.github/scripts/checkout-watch.py --allow .github/checkout-watch-allow.tsv . -- bats <file>`
+
 For the promotion-time full-suite run via `selective-tests.yml`, the
 coverage wrapper (`run-with-coverage.sh`) passes `--report-formatter
 junit` to bats and hands the JUnit output directory to

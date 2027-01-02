@@ -24,7 +24,7 @@ setup() {
   export CHECKPOINT_PATH="$TEST_TMP/_memory/checkpoints"
   mkdir -p "$CHECKPOINT_PATH"
   # Isolate lifecycle-event writes too.
-  export LIFECYCLE_EVENTS_LOG="$TEST_TMP/_memory/lifecycle-events.ndjson"
+  export MEMORY_PATH="$TEST_TMP/_memory"
 }
 
 teardown() { common_teardown; }

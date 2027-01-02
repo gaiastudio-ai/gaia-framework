@@ -37,7 +37,6 @@ teardown_file() {
       -- plugins/gaia/ | LC_ALL=C sort > "$after" 2>/dev/null || true
     local litter
     litter="$(comm -13 "$_AIW_INTEROP_LITTER_SNAP" "$after" \
-      | grep -v '\.last-validate-err\.' \
       | grep -v 'zz-probe-dir/' \
       || true)"
     if [ -n "$litter" ]; then

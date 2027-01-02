@@ -16,6 +16,7 @@ setup() {
   TMPDIR_TEST="$(mktemp -d)"
   YAML="$TMPDIR_TEST/sprint-status.yaml"
   export SPRINT_STATUS_YAML="$YAML"
+  export MEMORY_PATH="$TMPDIR_TEST/.gaia/memory"
 }
 
 teardown() {
