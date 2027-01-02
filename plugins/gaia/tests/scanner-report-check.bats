@@ -68,6 +68,7 @@ setup() {
 
   printf 'x = 1\n' > "$REPO/src/app.py"
   _lock "$REPO"
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
   git -C "$REPO" init -q
   git -C "$REPO" add -A
   git -C "$REPO" -c user.email=a@b -c user.name=a commit -qm init
@@ -125,7 +126,7 @@ _lock() {
     go.mod) printf 'module e.com/m\n' > "$1/$2" ;;
     mix.lock) printf '%%{}\n' > "$1/$2" ;;
     Gemfile.lock|gems.locked) printf 'GEM\n  specs:\n' > "$1/$2" ;;
-    yarn.lock|Cargo.lock|poetry.lock|pdm.lock) printf '# empty\n' > "$1/$2" ;;
+    yarn.lock|Cargo.lock|poetry.lock|pdm.lock|*requirements*.txt) printf '# empty\n' > "$1/$2" ;;
     *) printf '{}\n' > "$1/${2:-package-lock.json}" ;;
   esac
 }
@@ -148,9 +149,16 @@ _no_root_lock() { rm -f "${REPO:?}/package-lock.json"; }
 #   nooption                    osv-scanner does not know the option for the list
 #   slow                        seconds that a scan of a single file takes
 #   reads                       one more file name that osv-scanner reads
+#   version                     what osv-scanner answers to --version (1.7.4 when
+#                               the file is missing, - for no answer), and the
+#                               major version whose options it knows
+#   asked                       one line per question for the version
+#   left_out                    files that are read but not in the report, exit 0
+#   single_said                 error output of a scan of a single file
 # Like the real tool, osv-scanner finds lock files by their name, reads others
 # only with --lockfile <format>:<path>, and leaves no report without any. With
-# --experimental-all-packages its report names every file that has packages.
+# --experimental-all-packages (2.x: --all-packages) its report names every file
+# that has packages. An option of the other version is refused.
 _write_stand_in() {
   { printf '#!/usr/bin/env bash\nS="%s"\n' "$ST"; cat <<'SH'
 tool="${0##*/}"
@@ -175,7 +183,24 @@ if [ "$tool" = docker ]; then
     osv-scanner|gitleaks|semgrep|checkov) tool="$1"; shift ;;
     *) tool=owasp-dependency-check ;;
   esac
-  printf 'docker ' >> "$S/$tool.calls"
+  [ "$*" = --version ] || printf 'docker ' >> "$S/$tool.calls"
+fi
+if [ "$tool" = osv-scanner ]; then
+  version=1.7.4; major=1
+  [ ! -f "$S/version" ] || read -r version major < "$S/version"
+  if [ "$*" = --version ]; then
+    echo asked >> "$S/asked"
+    [ "$version" = - ] || printf 'osv-scanner version: %s\ncommit: n/a\nbuilt at: n/a\n' "$version"
+    exit 0
+  fi
+  for a in "$@"; do
+    case "$major$a" in
+      1--|2--) break ;;
+      2--experimental-all-packages|1--all-packages|1--no-resolve)
+        printf 'refused %s\n' "$*" >> "$S/$tool.calls"
+        echo "flag provided but not defined: ${a#-}" >&2; exit 127 ;;
+    esac
+  done
 fi
 if [ "$tool" = osv-scanner ] && [ -f "$S/nooption" ]; then
   printf '%s\n' "$*" >> "$S/$tool.calls"
@@ -188,8 +213,10 @@ if [ "$tool" = osv-scanner ]; then
     f="${f#*:}"; case "$f" in /workspace/*) f="$ws${f#/workspace}" ;; esac
     [ ! -f "$S/slow" ] || sleep "$(cat "$S/slow")" 3>&-
     [ -f "$f" ] || exit 127
+    [ ! -f "$S/single_said" ] || cat "$S/single_said" >&2
     if [ -f "$S/omit" ] && [ "$(basename "$(dirname "$f")")" = "$(cat "$S/omit")" ]; then exit 127; fi
     if [ -f "$S/zero" ] && grep -qF -f "$S/zero" <<< "$f"; then exit 128; fi
+    if [ -f "$S/left_out" ] && grep -qF -f "$S/left_out" <<< "$f"; then echo '{"results":[]}'; fi
     exit 0 ;;
   esac
 fi
@@ -203,6 +230,8 @@ if [ "$tool" = osv-scanner ]; then
   saw() {
     if [ -f "$S/zero" ] && grep -qF -f "$S/zero" <<< "$1"; then
       printf 'Scanned %s file%s and found 0 packages\n' "$1" "$2" >&2
+    elif [ -f "$S/left_out" ] && grep -qF -f "$S/left_out" <<< "$1"; then
+      :
     else
       printf 'Scanned %s file%s and found 1 package\n' "$1" "$2" >&2
       printf '%s\n' "$1" >> "$seen"
@@ -237,7 +266,7 @@ if [ "$tool" = osv-scanner ]; then
       saw "$f" ""
     done < <(find "$d" -type f | grep -E "/($names)\$" | sort)
   done
-  if [ ! -s "$seen" ] && [ ! -f "$S/omit" ] && [ "$(cat "$p.rc")" = 0 ] && [ "$dirs" = 1 ]; then
+  if [ ! -s "$seen" ] && [ ! -f "$S/omit" ] && [ ! -f "$S/left_out" ] && [ "$(cat "$p.rc")" = 0 ] && [ "$dirs" = 1 ]; then
     echo 'No package sources found, --help for usage information.' >&2
     exit 128
   fi
@@ -254,7 +283,7 @@ fi
 [ "$tool" = owasp-dependency-check ] && report="$out/dependency-check-report.json"
 [ -f "$p.err" ] && cat "$p.err" >&2
 if [ "$tool" = osv-scanner ] && [ -f "$p.out" ]; then
-  if [ -s "$seen" ] && case " $* " in *" --experimental-all-packages "*) true ;; *) false ;; esac \
+  if [ -s "$seen" ] && case " $* " in *" --experimental-all-packages "*|*" --all-packages "*) true ;; *) false ;; esac \
      && jq -s -e 'length == 1 and (.[0] | type == "object" and (.results | type == "array"))' "$p.out" >/dev/null 2>&1; then
     jq -c --rawfile s "$seen" '.results += [$s | split("\n")[] | select(. != "")
       | {source: {path: ., type: "lockfile"}, packages: [{package: {name: "p", version: "1"}}]}]' "$p.out" > "$S/$tool.sent"
@@ -1284,6 +1313,488 @@ read python - x.txt"
   _lock "$REPO/web" requirements.txt
   _collect newer2 osv-scanner
   same "$(jq -c '.adapters[0].scan.lockfiles_not_supported' "$M")" '[]' "not read"
+}
+
+# --- osv-scanner: version 1 and version 2 ---
+
+# _version <text> <major>: the version the stand-in says, and whose options it
+# knows. Nothing was asked or called before.
+_version() { printf '%s %s\n' "$1" "$2" > "$ST/version"; rm -f "$ST/asked" "$ST/osv-scanner.single"; }
+
+@test "scanner report check: osv-scanner 2 scans with its own options and asks no second service" {
+  local mode v
+  _lock "$REPO/none"
+  echo none/ > "$ST/zero"
+  printf 'src/app.py\nnone/package-lock.json\n' > "$LIST"
+  for v in 2.0.0 2.8.1; do
+    for mode in native container; do
+      _version "$v" 2
+      _set osv-scanner 1 "$(_findings_report osv-scanner)"
+      _adapter osv-scanner "$mode"
+      same "$ARC" 0 "$v, $mode: exit code: $AERR"
+      same "$(printf '%s' "$FRAG" | jq -r '.status, .findings[0].id, .findings[0].severity' | tr '\n' ' ')" "passed GHSA-1 high " "$v, $mode: result"
+      same "$(_osv_calls)" 1 "$v, $mode: number of scans"
+      same "$(wc -l < "$ST/asked" | tr -d ' ')" 1 "$v, $mode: questions for the version"
+      has "$(cat "$ST/osv-scanner.calls")" "scan --format json --all-packages --no-resolve --recursive -- " "$v, $mode: scan"
+      has "$(cat "$ST/osv-scanner.single")" "scan --format json --all-packages --no-resolve --lockfile package-lock.json:" "$v, $mode: single scan"
+    done
+  done
+  _version 2.8.1 2
+  _set osv-scanner 0 "$(_clean_report osv-scanner)"
+  _collect two osv-scanner
+  same "$ERC" 0 "exit code of the evidence run: $EERR"
+  same "$(_scanned)" "none/package-lock.json package-lock.json" "scanned"
+}
+
+@test "scanner report check: osv-scanner 2 is tried again without call analysis" {
+  _version 2.8.1 2
+  _osv_crash
+  _second 1 "$(_findings_report osv-scanner)"
+  _collect two-again osv-scanner
+  same "$ERC" 0 "exit code of the evidence run: $EERR"
+  has "$(sed -n 2p "$ST/osv-scanner.calls")" "--all-packages --no-resolve --no-call-analysis=all" "second scan"
+  same "$(wc -l < "$ST/asked" | tr -d ' ')" 1 "questions for the version"
+}
+
+@test "scanner report check: osv-scanner 1 gets the same arguments as before" {
+  local mode root
+  for mode in native container; do
+    root=""; [ "$mode" = native ] || root="docker "
+    _version 1.7.4 1
+    _set osv-scanner 0 "$(_clean_report osv-scanner)"
+    _adapter osv-scanner "$mode"
+    same "$ARC" 0 "$mode: exit code: $AERR"
+    same "$(sed 's| /workspace$| .|' "$ST/osv-scanner.calls")" "${root}scan --format json --experimental-all-packages --recursive -- ." "$mode: calls"
+    same "$(wc -l < "$ST/asked" | tr -d ' ')" 1 "$mode: questions for the version"
+  done
+  printf 'Loaded filter from: %s/osv-scanner.toml\nError running vulnmatch/osvdev enricher: x\n' "$REPO" > "$ST/osv-scanner.err"
+  _collect one osv-scanner
+  same "$ERC" 0 "exit code of the evidence run: $EERR"
+  same "$(jq -c '.adapters[0].scan | has("filter_files")' "$M")" false "no new field"
+}
+
+@test "scanner report check: an osv-scanner of an unknown major version is named and not started" {
+  local v mode
+  for v in 0.9.1 3.0.0 20.1.0; do
+    for mode in native container; do
+      _version "$v" "${v%%.*}"
+      _set osv-scanner 0 "$(_clean_report osv-scanner)"
+      _adapter osv-scanner "$mode"
+      _must_fail "$v, $mode"
+      has "$AERR" "osv-scanner $v is not known here: only 1.x and 2.x are" "$v, $mode: message"
+      [ ! -f "$ST/osv-scanner.calls" ] && [ ! -f "$ST/osv-scanner.single" ] || oops "$v, $mode: a scan was started"
+    done
+    _collect "v$v" osv-scanner
+    same "$ERC" 2 "$v: exit code of the evidence run"
+    has "$(_osv_names)" "osv-scanner $v is not known" "$v: reason in the manifest"
+    same "$(jq -c '.adapters[0].error.exit_code' "$M")" 1 "$v: exit code in the manifest"
+  done
+}
+
+@test "scanner report check: an osv-scanner that does not say its version is never clean by mistake" {
+  _version - 1
+  _set osv-scanner 0 "$(_clean_report osv-scanner)"
+  _adapter osv-scanner
+  same "$ARC" 0 "1.x: exit code: $AERR"
+  _version - 2
+  _set osv-scanner 0 "$(_clean_report osv-scanner)"
+  _adapter osv-scanner
+  _must_fail "2.x"
+  has "$AERR" "not defined: -experimental-all-packages" "2.x: message"
+}
+
+@test "scanner report check: osv-scanner 2 leaves out a go.mod without dependencies, and only that counts" {
+  _no_root_lock
+  _lock "$REPO/go" go.mod
+  printf 'go/go.mod\n' > "$LIST"
+  echo go/go.mod > "$ST/left_out"
+  _version 2.8.1 2
+  _set osv-scanner 0 "$(_clean_report osv-scanner)"
+  _collect gomod osv-scanner
+  same "$ERC" 0 "exit code of the evidence run: $EERR"
+  same "$(jq -c '.adapters[0].scan.lockfiles_without_packages' "$M")" '["go/go.mod"]' "0 packages"
+  # The same answer for a file that holds a package stays an error.
+  _lock "$REPO/web"
+  printf '{"lockfileVersion":3,"packages":{"node_modules/a":{"version":"1.0.0"}}}' > "$REPO/web/package-lock.json"
+  printf 'web/package-lock.json\n' > "$LIST"
+  echo web/package-lock.json > "$ST/left_out"
+  _collect other osv-scanner
+  same "$ERC" 2 "other kind: exit code of the evidence run"
+  has "$(_osv_names)" "not scanned: web/package-lock.json" "other kind: reason"
+  # Without a report the count of the packages decides: here none.
+  printf 'go/go.mod\n' > "$LIST"; echo nothing > "$ST/left_out"; echo go > "$ST/hide"
+  _lock "$REPO/go/sub" go.mod; printf 'go/sub/go.mod\ngo/go.mod\n' > "$LIST"
+  _collect noreport osv-scanner
+  same "$ERC" 0 "no report: exit code of the evidence run: $EERR"
+  printf 'require example.com/a v1.0.0\n' >> "$REPO/go/go.mod"
+  _collect noreport2 osv-scanner
+  same "$ERC" 2 "no report, one package: exit code of the evidence run"
+}
+
+@test "scanner report check: a filter file that osv-scanner 2 read is named also without a number" {
+  local text="filter file in use: b c/osv-scanner.toml, osv-scanner.toml (osv-scanner 2 can leave out packages"
+  _version 2.8.1 2
+  _set osv-scanner 0 "$(_clean_report osv-scanner)"
+  printf 'Loaded filter from: %s/osv-scanner.toml\nLoaded filter from: %s/b c/osv-scanner.toml\nFiltered 2 ignored package/s from the scan.\n' \
+    "$REPO" "$REPO" > "$ST/osv-scanner.err"
+  _collect two-filter osv-scanner
+  same "$ERC" 0 "exit code of the evidence run: $EERR"
+  same "$(jq -r '.adapters[0].scan.filter_files' "$M")" "b c/osv-scanner.toml, osv-scanner.toml" "manifest"
+  _packet two-filter; has "$PTEXT" "$text" "packet"
+  _status --story "$KEY" --run-id two-filter; same "$(_state)" scanned "status"; has "$SOUT" "$text" "status"
+  rm -f "$ST/osv-scanner.err"
+  _collect two-none osv-scanner
+  same "$(jq -c '.adapters[0].scan | has("filter_files")' "$M")" false "no filter file"
+}
+
+@test "scanner report check: a lookup of osv-scanner 2 that broke off is not complete" {
+  # The text of today, the one up to 2.7.0, and the one before 2.5.0.
+  local v text
+  while read -r v text; do
+    _version "$v" 2
+    _set osv-scanner 1 "$(_findings_report osv-scanner)"
+    printf '%s\n' "$text" > "$ST/osv-scanner.err"
+    _collect "broke$v" osv-scanner
+    same "$ERC" 2 "$v: exit code of the evidence run"
+    has "$(_osv_names)" "the lookup of the packages broke off" "$v: reason"
+    has "$(_osv_names)" "$text" "$v: text of the tool"
+  done <<'TEXTS'
+2.8.1 Error running vulnmatch/osvdev enricher: initial query timed out
+2.6.0 Error during extraction: (extracting as vulnmatch/osvdev) initial query timed out
+2.0.0 error when retrieving vulns: context deadline exceeded
+TEXTS
+}
+
+# _packages <file> <package json...>: a report with these packages of a file.
+_packages() {
+  local f="$REPO/$1"; shift
+  printf '%s\n' "$@" | jq -sc --arg f "$f" '{results: [{source: {path: $f, type: "lockfile"}, packages: map({package: .})}]}'
+}
+
+# _said <line...>: the error output of the next scan.
+_said() { printf '%s\n' "$@" > "$ST/osv-scanner.err"; }
+
+LOAD_FAILED="Failed to run code analysis (govulncheck) on 'go.mod' because govulncheck: loading packages:
+main.go:3:8: could not import example.com/y (invalid package name: \"\")
+(the Go toolchain is required)"
+
+@test "scanner report check: osv-scanner 2 is tried again when the call analysis failed and left a report" {
+  local rc report want
+  for rc in 127 1; do
+    _version 2.8.1 2
+    report="$(_clean_report osv-scanner)"; [ "$rc" = 127 ] || report="$(_findings_report osv-scanner)"
+    _set osv-scanner "$rc" "$report"
+    _said "$LOAD_FAILED"
+    _second "$((rc % 127))" "$report"
+    _collect "load$rc" osv-scanner
+    same "$ERC" 0 "$rc: exit code of the evidence run: $EERR"
+    same "$(_osv_calls)" 2 "$rc: number of scans"
+    has "$(sed -n 2p "$ST/osv-scanner.calls")" "--no-call-analysis=all" "$rc: second scan"
+    want="off $rc"
+    same "$(jq -r '.adapters[0].scan | "\(.call_analysis) \(.first_failure.exit_code)"' "$M")" "$want" "$rc: manifest"
+    has "$(jq -r '.adapters[0].scan.first_failure.detail' "$M")" "could not import example.com/y" "$rc: first failure"
+    _status --story "$KEY" --run-id "load$rc"
+    same "$(_state)" "scanned without call analysis" "$rc: status"
+  done
+}
+
+@test "scanner report check: osv-scanner 2 that fails twice with a report is an error, 1.x is not tried again" {
+  _version 2.8.1 2
+  _set osv-scanner 127 "$(_clean_report osv-scanner)"
+  _second 127 "$(_clean_report osv-scanner)"
+  _adapter osv-scanner
+  _must_fail "2.x"
+  same "$(_osv_calls)" 2 "2.x: number of scans"
+  _version 1.7.4 1
+  _set osv-scanner 127 "$(_clean_report osv-scanner)"
+  _second 0 "$(_clean_report osv-scanner)"
+  _adapter osv-scanner
+  _must_fail "1.x"
+  same "$(_osv_calls)" 1 "1.x: number of scans"
+}
+
+@test "scanner report check: packages without a fixed version do not stop osv-scanner 2 and are named everywhere" {
+  local i text names list=()
+  _version 2.8.1 2
+  _set osv-scanner 0 "$(_packages package-lock.json '{"name":"nover","version":"","ecosystem":"PyPI"}')"
+  _said 'Filtered 1 local/unscannable package/s from the scan.'
+  _collect one osv-scanner
+  text="1 package not looked up: nover in package-lock.json (no fixed version)"
+  same "$ERC" 0 "exit code of the evidence run: $EERR"
+  has "$EERR" "adapter osv-scanner: $text" "message of the evidence run"
+  same "$(jq -c '.adapters[0].scan.remedies' "$M")" '[]' "no way out for a failure"
+  _packet one; has "$PTEXT" "state: available
+$text" "packet, right below the state"
+  _status --story "$KEY" --run-id one
+  same "$(_state)" "scanned, 1 package not looked up" "state"
+  has "$(printf '%s\n' "$SOUT" | cut -f3)" "osv-scanner: $text lock files expected" "detail"
+  # Many, also after a second try without call analysis.
+  for i in 10 11 12 13 14 15 16 17 18 19 20; do list+=("{\"name\":\"n$i\",\"version\":\"\"}"); done
+  list+=('{"name":"a\nb\u202e'"$(printf '%0100d' 0)"'","version":""}')
+  _set osv-scanner 0 "$(_packages package-lock.json "${list[@]}")"
+  _said 'Filtered 12 local/unscannable package/s from the scan.'
+  _collect many osv-scanner
+  same "$ERC" 0 "many: exit code of the evidence run: $EERR"
+  _status --story "$KEY" --run-id many
+  same "$(_state)" "scanned, 12 packages not looked up" "many: state"
+  has "$SOUT" "osv-scanner: 12 packages not looked up: a?b?000" "many: odd characters"
+  has "$SOUT" "n18 in package-lock.json (no fixed version) and 2 more" "many: the others"
+  _packet many; has "$PTEXT" "n18 in package-lock.json (no fixed version) and 2 more" "many: packet"
+  same "$(jq '.adapters[0].scan.packages_not_looked_up | length' "$M")" 12 "many: manifest has all"
+  jq '.adapters[0].scan.call_analysis = "off"' "$M" > "$W/off.json"; cp "$W/off.json" "$M"
+  _status --story "$KEY" --run-id many
+  same "$(_state)" "scanned without call analysis, 12 packages not looked up" "second try: state"
+  # Without a name it cannot be named, so it stops.
+  _set osv-scanner 0 "$(_packages package-lock.json '{"name":"","version":""}' '{"name":"unknown","version":"","ecosystem":"Maven"}')"
+  _said
+  _adapter osv-scanner
+  _must_fail "no name"
+  has "$AERR" "packages not looked up: ? in package-lock.json (no name), unknown in package-lock.json (no name)" "no name"
+}
+
+@test "scanner report check: a package that osv-scanner 2 did not look up makes the evidence incomplete" {
+  local report names
+  _version 2.8.1 2
+  report="$(_packages package-lock.json \
+    '{"name":"a/short","version":"6.5.0","ecosystem":"Packagist","purl":"pkg:composer/a/short@6.5.0","commit":"abc1234"}' \
+    '{"name":"nover","version":"","ecosystem":"PyPI","purl":"pkg:npm/nover?source=PUBLIC_REGISTRY"}' \
+    '{"name":"unknown","version":"1","ecosystem":"Maven"}' \
+    '{"name":"full","version":"","ecosystem":"Hex","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}' \
+    '{"name":"good","version":"1.0.0","ecosystem":"npm","purl":"pkg:npm/good@1.0.0?source=PUBLIC_REGISTRY"}')"
+  _set osv-scanner 0 "$report"
+  _said 'Skipping a/short: short commit hash "abc1234" cannot be queried; OSV API requires a full 40-character SHA.' \
+    'Filtered 3 local/unscannable package/s from the scan.'
+  _collect passed-over osv-scanner
+  same "$ERC" 2 "exit code of the evidence run"
+  names="a/short 6.5.0 in package-lock.json (its commit abc1234 is cut short), unknown 1 in package-lock.json (no name)"
+  has "$(_osv_names)" "packages not looked up: $names: " "names and files, no number beside them"
+  names="a/short 6.5.0 in package-lock.json (its commit abc1234 is cut short), nover in package-lock.json (no fixed version), unknown 1 in package-lock.json (no name)"
+  same "$(jq -r '.adapters[0].scan.packages_not_looked_up | join(", ")' "$M")" "$names" "manifest"
+  has "$EERR" "all 40 characters" "way out for a commit"
+  has "$EERR" "in the pom.xml" "way out for a name"
+  lacks "$EERR" "install osv-scanner" "wrong advice"
+  _packet passed-over; has "$PLOG" "packages not looked up: a/short 6.5.0" "packet"
+  _status --story "$KEY" --run-id passed-over
+  same "$(_state)" "failed scan" "status"; has "$SOUT" "packages not looked up: a/short 6.5.0" "status"
+  # 1.x: the same report and text change nothing.
+  _version 1.7.4 1
+  _collect passed-over-1 osv-scanner
+  same "$ERC" 0 "1.x: exit code of the evidence run: $EERR"
+  same "$(jq -c '.adapters[0].scan | has("packages_not_looked_up")' "$M")" false "1.x: no new field"
+}
+
+@test "scanner report check: a long list of packages that were not looked up is cut and shown in plain text" {
+  local i list=()
+  _version 2.8.1 2
+  for i in 10 11 12 13 14 15 16 17 18 19 20; do list+=("{\"name\":\"n$i\",\"version\":\"1\",\"commit\":\"abc\"}"); done
+  list+=('{"name":"a\nb\u202e'"$(printf '%0100d' 0)"'","version":"1","commit":"abc"}')
+  _set osv-scanner 0 "$(_packages package-lock.json "${list[@]}")"
+  _adapter osv-scanner
+  _must_fail "long list"
+  has "$AERR" "packages not looked up: a?b?000" "odd characters"
+  lacks "$AERR" "$(printf '%080d' 0)" "long name"
+  has "$AERR" "n18 1 in package-lock.json (its commit abc is cut short) and 2 more" "number of the others"
+}
+
+@test "scanner report check: packages of the project itself are named and do not stop osv-scanner 2" {
+  local text="packages of the project itself, not looked up: example.com/y 0.0.0 in package-lock.json, lib in package-lock.json"
+  _version 2.8.1 2
+  _set osv-scanner 0 "$(_packages package-lock.json \
+    '{"name":"example.com/y","version":"0.0.0","ecosystem":"Go","purl":"pkg:golang/example.com/y@0.0.0?replace_path=.%2Fy"}' \
+    '{"name":"lib","version":"","ecosystem":"npm","purl":"pkg:npm/lib?source=LOCAL"}')"
+  _said 'Filtered 2 local/unscannable package/s from the scan.'
+  _collect own osv-scanner
+  same "$ERC" 0 "exit code of the evidence run: $EERR"
+  same "$(jq -c '.adapters[0].scan | has("packages_not_looked_up")' "$M")" false "nothing left out"
+  _packet own; has "$PTEXT" "$text" "packet"
+  _status --story "$KEY" --run-id own; same "$(_state)" scanned "status"; has "$SOUT" "$text" "status"
+}
+
+@test "scanner report check: packages that osv-scanner 2 only counts are not clean" {
+  _version 2.0.0 2
+  _set osv-scanner 0 "$(_clean_report osv-scanner)"
+  _said 'Filtered 2 local/unscannable package/s from the scan.' 'Filtered 1 local/unscannable package/s from the scan.'
+  _collect counted osv-scanner
+  same "$ERC" 2 "exit code of the evidence run"
+  has "$(_osv_names)" "packages not looked up: 3 that osv-scanner 2.0.0 does not name" "reason"
+  has "$EERR" "install 2.8.1, which names them" "way out"
+  # One of two is in the report: the other one is still noticed.
+  _set osv-scanner 0 "$(_packages package-lock.json '{"name":"nover","version":""}')"
+  _said 'Filtered 2 local/unscannable package/s from the scan.'
+  _adapter osv-scanner
+  _must_fail "one of two"
+  has "$AERR" "packages not looked up: 1 that osv-scanner 2.0.0 does not name" "one of two"
+}
+
+@test "scanner report check: a message of osv-scanner 2 about something left out is not clean, a harmless one is" {
+  local line
+  while IFS= read -r line; do
+    _version 2.8.1 2
+    _set osv-scanner 0 "$(_clean_report osv-scanner)"
+    _said "$line"
+    _adapter osv-scanner
+    _must_fail "$line"
+    has "$AERR" "osv-scanner left something out or could not read it: $line" "message"
+  done <<'LINES'
+openAndExtractFromFile("x/dev.txt"): open x/dev.txt: no such file or directory
+read x/dev.txt: no such file or directory
+Invalid spec line: ???
+Failed to determine version of x while parsing a yarn.lock
+Error running javascript/packagelockjson extractor: a/package-lock.json: could not extract
+Skipping package with missing name or version: x
+Filtered 1 non container relevant package/s from the scan.
+Error parsing packages.config: EOF
+It cannot be read
+It can't be read
+Unable to go on
+A name is missing
+A malformed entry
+An unresolved entry
+An ambiguous entry
+/r/a/package-lock.json was not scanned because it is excluded by a .gitignore file. Use --no-ignore to scan it.
+A future kind of entry is not supported
+LINES
+  _version 2.8.1 2
+  _set osv-scanner 0 "$(_clean_report osv-scanner)"
+  _said 'Scanning dir failed/skipped' 'Starting filesystem walk for root: /' 'Scanned /r/invalid/package-lock.json file and found 1 package' \
+    'End status: 17 dirs visited, 44 inodes visited, 1 Extract calls, 1ms elapsed, 1ms wall time' \
+    'Loaded filter from: /r/error/osv-scanner.toml' 'Package npm/x/1 has been filtered out because: cannot be reached' \
+    'CVE-1 has been filtered out because: not supported' 'CVE-2 and 1 alias have been filtered out because: x' \
+    'CVE-3 and 2 aliases have been filtered out because: x' 'Filtered 1 ignored package/s from the scan.' \
+    'Filtered 2 vulnerabilities from output' '/r/osv-scanner.toml has unused ignores:' ' - CVE-missing' \
+    'warning: /r/osv-scanner.toml has multiple ignores for CVE-1 - only the first will be used!' \
+    'Skipping call analysis on Go code since Go is not installed.' '/r/osv-scanner.toml has unused overrides:' \
+    "warning: /r/osv-scanner.toml has at least one ignore entry using 'ignoreUntil' which has been deprecated" \
+    'Status: new inodes: 44, 2 missing' 'Ambiguous interpolation match for g:a in r/pom.xml' \
+    'Could not identify line number for package with key {g a 1}' \
+    'Package "x" has non-concrete version "[1,2)" in "r/y.csproj"; emitting empty version'
+  _adapter osv-scanner
+  same "$ARC" 0 "harmless lines: exit code: $AERR"
+  # Four of them: three are shown.
+  _said 'Invalid a' 'Invalid b' 'Invalid c' 'Invalid d'
+  _adapter osv-scanner
+  has "$AERR" "could not read it: Invalid a; Invalid b; Invalid c and 1 more" "number of the others"
+}
+
+@test "scanner report check: entries of a .NET project without a fixed version or a name do not stop osv-scanner 2" {
+  local at
+  at="$(cd "$REPO" && pwd)"; at="${at#/}"
+  echo '<Project/>' > "$REPO/App.csproj"
+  _version 2.8.1 2
+  _set osv-scanner 0 "$(_packages App.csproj '{"name":"Some.Lib","version":"","ecosystem":"NuGet"}' '{"name":"Other","version":"1.0.0","ecosystem":"NuGet"}')"
+  # shellcheck disable=SC2016  # the text of the project
+  _said "Package \"Some.Lib\" has non-concrete version \"\$(X)\" in \"$at/App.csproj\"; emitting empty version" \
+    "Skipping package with missing or unresolved name \"\" in \"$at/App.csproj\"" \
+    "Skipping package with missing or unresolved name \"\" in \"$at/App.csproj\"" \
+    "Skipping package with missing or unresolved name \"\$(Extra)\" in \"$at/sub/B.csproj\"" \
+    'Filtered 1 local/unscannable package/s from the scan.'
+  _collect net osv-scanner
+  same "$ERC" 0 "exit code of the evidence run: $EERR"
+  # shellcheck disable=SC2016
+  same "$(jq -r '.adapters[0].scan.packages_not_looked_up | join("|")' "$M")" \
+    '$(Extra) in sub/B.csproj (its name is a variable)|Some.Lib in App.csproj (no fixed version)' "packages"
+  same "$(jq -r '.adapters[0].scan.lockfiles_incomplete | join("|")' "$M")" \
+    "App.csproj: an entry without Include was passed over, such as a PackageReference with Update; a version in it was not looked up" "an entry without a name, once"
+  _status --story "$KEY" --run-id net; same "$(_state)" "scanned, 2 packages not looked up" "status"
+}
+
+@test "scanner report check: an SBOM in the project does not stop osv-scanner 2, a lock file with the same entry does" {
+  local report entry='{"name":"zlib","version":"1.2.11","ecosystem":""}'
+  _version 2.8.1 2
+  report="$(_packages bom.json "$entry" '{"name":"","version":"1","ecosystem":"npm"}' '{"name":"ok","version":"1","ecosystem":"npm"}')"
+  _set osv-scanner 0 "$(printf '%s' "$report" | jq -c '.results[].source.type = "sbom"')"
+  _said 'Filtered 2 local/unscannable package/s from the scan.'
+  _adapter osv-scanner
+  same "$ARC" 0 "SBOM: exit code: $AERR"
+  GAIA_SCANNER_RECORD_OUT="$W/rec" _adapter osv-scanner
+  same "$(jq -r '.scan.packages_not_looked_up | join("|")' "$W/rec")" "? 1 in bom.json (no name)|zlib 1.2.11 in bom.json (osv.dev has no such kind of package)" "SBOM: named"
+  _set osv-scanner 0 "$report"
+  _said 'Filtered 2 local/unscannable package/s from the scan.'
+  _adapter osv-scanner
+  _must_fail "lock file"
+  has "$AERR" "packages not looked up: ? 1 in bom.json (no name), zlib 1.2.11 in bom.json (osv.dev has no such kind of package)" "lock file"
+}
+
+@test "scanner report check: the advice for a short commit in a bun.lock is not to edit that file" {
+  _version 2.8.1 2
+  _set osv-scanner 0 "$(_packages bun.lock '{"name":"a/b","version":"","commit":"bca26e4"}')"
+  GAIA_SCANNER_RECORD_OUT="$W/rec" _adapter osv-scanner
+  _must_fail "bun.lock"
+  has "$(jq -r '.scan.remedies[]' "$W/rec")" "take the package from the registry" "advice"
+  lacks "$(jq -r '.scan.remedies[]' "$W/rec")" "40 characters" "advice for other files"
+}
+
+@test "scanner report check: text of the project in a message of osv-scanner 2 has no hidden characters" {
+  _version 2.8.1 2
+  _set osv-scanner 0 "$(_clean_report osv-scanner)"
+  _said "Invalid $(printf 'a\033[31mb\342\200\256c')"
+  _adapter osv-scanner
+  _must_fail "hidden characters"
+  has "$AERR" "could not read it: Invalid a?[31mb?c" "cleaned"
+  lacks "$AERR" "$(printf '\033')" "escape"
+}
+
+@test "scanner report check: a single scan of osv-scanner 2 that could not read a part does not count as 0 packages" {
+  _lock "$REPO/none"
+  echo none/ > "$ST/zero"
+  printf 'src/app.py\nnone/package-lock.json\n' > "$LIST"
+  _version 2.8.1 2
+  _set osv-scanner 0 "$(_clean_report osv-scanner)"
+  echo 'Invalid spec line: ???' > "$ST/single_said"
+  _collect part osv-scanner
+  same "$ERC" 2 "exit code of the evidence run"
+  has "$(_osv_names)" "not scanned: none/package-lock.json, osv-scanner left something out or could not read it: Invalid spec line: ???" "reason"
+  # A go.mod that is left out because its packages were passed over.
+  _no_root_lock; rm -f "$ST/zero"
+  _lock "$REPO/go" go.mod; printf 'go/go.mod\n' > "$LIST"; echo go/go.mod > "$ST/left_out"
+  echo 'Filtered 1 local/unscannable package/s from the scan.' > "$ST/single_said"
+  _adapter osv-scanner
+  _must_fail "go.mod"
+  has "$AERR" "not scanned: go/go.mod" "go.mod"
+  # When that is a folder of the project, the count finds it and it is named.
+  printf 'module m\nrequire example.com/a v1.0.0\nreplace example.com/a => ../a\n' > "$REPO/go/go.mod"
+  _adapter osv-scanner
+  same "$ARC" 0 "a folder in place of a module: $AERR"
+}
+
+@test "scanner report check: a linked lock file and a rule above the repository are named as the cause" {
+  local real="$W/real"
+  _no_root_lock
+  _lock "$real"; mkdir -p "$REPO/file" "$REPO/a"
+  ln -s "$real/package-lock.json" "$REPO/file/package-lock.json"
+  ln -s "$real" "$REPO/a/dir"
+  _version 2.8.1 2
+  _set osv-scanner 0 "$(_clean_report osv-scanner)"
+  printf 'file/package-lock.json\n' > "$LIST"; echo file > "$ST/omit"
+  _collect link osv-scanner
+  same "$ERC" 2 "link: exit code of the evidence run"
+  has "$EERR" "file/package-lock.json: this file is a link, and osv-scanner 2 leaves links out" "link"
+  printf 'a/dir/package-lock.json\n' > "$LIST"; echo dir > "$ST/omit"
+  _adapter osv-scanner
+  _must_fail "linked folder"
+  GAIA_SCANNER_RECORD_OUT="$W/rec" _adapter osv-scanner
+  has "$(jq -r '.scan.remedies[]' "$W/rec")" "a/dir/package-lock.json: a/dir is a link" "linked folder"
+  # A rule above the repository; the nearest file with one is named.
+  _lock "$REPO/web"; printf 'web/package-lock.json\n' > "$LIST"; echo web > "$ST/omit"
+  printf '/repo/web/*.json\n' > "$W/.gitignore"
+  _collect above osv-scanner
+  same "$ERC" 2 "above: exit code of the evidence run"
+  has "$EERR" "web/package-lock.json: a rule in $(cd "$W" && pwd -P)/.gitignore, above the repository, covers this file" "above"
+  printf 'other\n' > "$W/.gitignore"
+  _collect above-other osv-scanner
+  lacks "$EERR" "a rule in $(cd "$W" && pwd -P)/" "a rule for something else"
+  # 1.x scans both; nothing new is said there.
+  printf '/repo/web/*.json\n' > "$W/.gitignore"
+  _version 1.7.4 1
+  _collect above-1 osv-scanner
+  lacks "$EERR" "above the repository" "1.x"
+}
+
+@test "scanner report check: the install hints for osv-scanner lead to version 2" {
+  local f="$REAL_SCRIPTS/../skills/gaia-doctor/knowledge/tool-readiness.json"
+  has "$(jq -r '.tools["osv-scanner"].install.linux' "$f")" "go install github.com/google/osv-scanner/v2/cmd/osv-scanner@latest" "Linux"
+  same "$(jq -r '.tools["osv-scanner"].install.macos' "$f")" "brew install osv-scanner" "macOS"
+  has "$(jq -r '.tools["osv-scanner"].notes' "$f")" "1.7.4 and 2.x" "versions"
 }
 
 @test "scanner report check: a lock file without a way out names the switch and what it turns off" {
