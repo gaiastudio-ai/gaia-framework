@@ -196,12 +196,17 @@ can end with `, <N> packages not looked up`; see below.
 - When the detail says `filter file in use: <file>`, osv-scanner 2.x read a
   filter file of the project. With `PackageOverrides` it can leave out whole
   packages or their findings. Read the file and say in the report what it leaves
-  out. Packages of a lock file that it took out are named:
-  `packages taken out by a filter file, not looked up: <names>`. The run stops
-  only when no other package of that lock file is in the report.
+  out. Packages of most lock files that it took out are named:
+  `packages taken out by a filter file, not looked up: <names>`. Of a `uv.lock`
+  or `bun.lock` only the filter file is named and the run goes on, so take the
+  names from the filter file. The run stops only when no other package of that
+  lock file is in the report, and not when another lock file of the same kind
+  stands in for it.
 - osv-scanner 1.7.4 and 2.x both work; another major version stops the run and
-  is named. With both, packages are looked up at osv.dev only. Packages
-  that a `pom.xml` brings in through its dependencies are not looked up: 2.x
+  is named. With both, packages are looked up at osv.dev only. For a Go project
+  the call analysis also runs the Go tool, which asks the configured Go module
+  proxy (`GOPROXY`) for modules. Packages that a `pom.xml` brings in through its
+  dependencies are not looked up: 2.x
   could do it, but would send the names to deps.dev, so the review turns it off.
   Versions 1.8 and 1.9 do it and ask deps.dev; the review does not change that.
   2.x does not report findings in the Go version that a `go.mod` names.
@@ -210,18 +215,24 @@ can end with `, <N> packages not looked up`; see below.
   passes over a Maven dependency with a value that its own `pom.xml` does not set
   (for example a version from the parent), a line of a `requirements.txt` with a
   variable, an address or a folder, a .NET entry whose name is a variable, and a
-  package of an SBOM of a kind that osv.dev does not know. The run goes on, but the scan is **not
-  complete** for these packages: the state ends with `, <N> packages not looked
-  up`, and the detail begins with `<N> packages not looked up: <names>` (the
+  package of an SBOM of a kind that osv.dev does not know. (A package of an SBOM
+  whose address 2.x calls invalid stops the run: a GitHub action,
+  `pkg:githubactions/...`, or a Terraform module, `pkg:terraform/...`.) The run
+  goes on, but the scan is **not complete** for these packages: the state ends
+  with `, <N> packages not looked up`, and the detail begins with `<N> packages not looked up: <names>` (the
   first 10; all of them are in `packages_not_looked_up` of the manifest). Write
   both into the report, never write that all dependencies were scanned, and
   advise to give each one a version (in a `requirements.txt` with `==`).
-- 2.x passes over other things too and only writes a message. Then the run stops
-  and names it: `packages not looked up: <package> in <file>` for a package with
-  a commit of less than 40 characters or without a name, and `left something out or could not read it: <message>` for
+- 2.x passes over other things too and only writes a message. When the adapter
+  recognises it, the run stops and names it:
+  `packages not looked up: <package> in <file>` for a package with a commit of
+  less than 40 characters (a tag such as `v1` in the address of an archive counts
+  as one) or without a name, and
+  `left something out or could not read it: <message>` for
   the rest, such as a file that a `requirements.txt` includes and that does not
   exist. A message that is not known here stops the run too when it holds a word
-  such as `skip`, `cannot`, `failed`, `missing` or `invalid`. Versions 2.0 to 2.2
+  such as `skip`, `cannot`, `failed`, `missing` or `invalid`; one without such a
+  word is not noticed. Versions 2.0 to 2.2
   give only the number of these packages, no name and no reason, so there the run
   stops for a package without a fixed version as well. 1.7.4 looks up a
   package without a version as if it had one, so there such a run does not stop.
