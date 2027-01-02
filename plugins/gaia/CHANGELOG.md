@@ -9,6 +9,10 @@ The format is based on [Keep a Changelog](https:/keepachangelog.com/en/1.1.0).
 
 - (ci) A shard fails when a test changes the checkout, also when the test puts everything back. A test file that passes only in its second run is shown as a warning of the run with its first error. A shard also fails when a test file broke off before all its tests ended, even if another file was repeated and passed.
 
+### Changed
+
+- (qa-tests, test-automate) A refused listed test now names the line of the story file it stands in and the form to write, so the author can find and correct it in one step; a listed .bats file that is in the commit but missing on disk now stops the run instead of being left out
+
 ### Fixed
 
 - (run-sprint) **A parallel run could delete your whole repository.** At its start, `/gaia-run-sprint` in parallel mode clears worktrees that an old version left on branches named `feat/<KEY>-slug`, with the word `slug` itself. It did not leave out the main repository. When that had no uncommitted changes and was on a branch with such a name, for example `feat/K1-slug`, it was deleted together with its `.git` folder, without a message; commits that were not pushed and ignored files were lost. A worktree on such a branch was also deleted when a person had locked it, when it held ignored files such as `.env`, or new files that `status.showUntrackedFiles=no` hides, and when git refused to remove it. After a story that failed to start, the same could happen to the worktree just made for it. Now only a linked worktree with nothing to lose is removed, and only by git. Everything else stays and is named with the reason (`event=worktree_preserved_...`)

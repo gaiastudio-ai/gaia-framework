@@ -438,6 +438,7 @@ execution-mode-b.bats	18
 expected-report-vocabulary.bats	1
 file-list-diff-check-units.bats	1
 file-list-diff-check.bats	3
+file-list-test-lines.bats	52
 findings-register.bats	138
 fix-cycle-cap.bats	101
 fixture-analyzer.bats	1

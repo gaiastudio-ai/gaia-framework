@@ -125,6 +125,15 @@ _run_qa() {
     --code-tree "$TREE"
 }
 
+_run_qa_no_scope() {
+  WORKDIR="$TEST_TMP/run"
+  mkdir -p "$WORKDIR"
+  run --separate-stderr env CLAUDE_PROJECT_ROOT="$ROOT" \
+    bash "$RUNNER" --story-key "$KEY" --workdir "$WORKDIR" --config "$CONFIG" \
+    --context local --story-file "$STORY" \
+    --code-tree "$TREE"
+}
+
 _qa_evidence() { printf '%s/execution-evidence.json' "$WORKDIR"; }
 
 _gate_update() {
@@ -810,7 +819,7 @@ PLAN
   rm "$TREE/tests/phantom.bats"
   _story tests/good.bats tests/phantom.bats
   _config
-  _run_qa
+  _run_qa_no_scope
   [ "$status" -eq 0 ]
   _snapshot_story
   _gate_update "QA Tests" "$(_qa_evidence)"
@@ -818,6 +827,27 @@ PLAN
   _assert_unchanged "QA Tests"
   _assert_story_unchanged
   _err_has "phantom.bats"
+}
+
+@test "listed file in commit but absent on disk, required scope refuses the run" {
+  _make_project
+  _bats_file "$TREE/tests" "good" "  true"
+  _bats_file "$TREE/tests" "phantom" "  true"
+  _commit base
+  rm "$TREE/tests/phantom.bats"
+  _story tests/good.bats tests/phantom.bats
+  _config
+  _run_qa
+  [ "$status" -eq 3 ] || { printf 'exit %s, expected 3\n%s\n' "$status" "$output" >&2; return 1; }
+  local n
+  n="$(grep -nF 'tests/phantom.bats' "$STORY" | head -1)"
+  n="${n%%:*}"
+  _err_has "tests/phantom.bats is in the reviewed commit but not on disk" \
+    || { printf 'missing gone-from-disk message in stderr\n' >&2; return 1; }
+  _err_has "it stands in line $n of the story file" \
+    || { printf 'missing line number in stderr\n' >&2; return 1; }
+  _err_has "restore the file in the checkout, or commit its deletion" \
+    || { printf 'missing way-out in stderr\n' >&2; return 1; }
 }
 
 # ===================================================================
