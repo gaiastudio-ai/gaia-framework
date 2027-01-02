@@ -20,6 +20,7 @@
         </ul>
         <p class="sidebar-section-title">On this page</p>
         <ul>
+          <li><a href="#known-limits">Known limits of this version</a></li>
           <li><a href="#common-halts">Common HALTs</a></li>
           <li><a href="#env-overrides">Environment variable overrides</a></li>
           <li><a href="#path-canonicals">Canonical path cheat-sheet</a></li>
@@ -41,6 +42,91 @@
         <h1>Troubleshooting &amp; common HALTs</h1>
         <p>This page enumerates the most common error / HALT messages produced by GAIA skills, their canonical workarounds or fixes, and the framework environment variables that operators reach for to debug or unblock a run.</p>
       </header>
+
+      <section id="known-limits">
+        <h2>Known limits of version 1.232.1</h2>
+
+        <p>These cases are known in version 1.232.1. Where a repair is planned, it comes with a later version; the changelog of that version names it.</p>
+
+        <h3>Something can be missed without a warning</h3>
+        <ul>
+          <li>When a file list that somebody wrote by hand (<code>--file-list</code>) has no line break after its last line, that last file is not counted when the review decides which scanners to start, so a scanner that was needed only for this file does not run and the scan is still called complete; the list that the review takes from git is not affected. A repair is planned.</li>
+          <li>When a changed file has a lock file in its own folder or the nearest one above, and a lock file of another language lies further up (for example <code>api/package-lock.json</code> below a <code>requirements.txt</code> at the top), only the nearer one is scanned, and the review neither scans nor names the other one. A repair is planned.</li>
+          <li>When a story lists a Python test whose file name holds a comma, a quote, a bracket or one of the signs <code>;</code> <code>|</code> <code>&lt;</code> <code>&gt;</code>, that test may not be run, and the QA review can say PASSED although the test fails. A repair is planned.</li>
+          <li>When a story lists a Python file such as <code>check_login.py</code> that only imports its tests, and the project gives the review no usable pytest command, these tests are not run and the QA review does not say so. A repair is planned.</li>
+          <li>When a story names several <code>.bats</code> files inside one pair of backquotes, separated by a comma or semicolon, or a <code>.bats</code> file with a line number (<code>x.bats:12</code>), a file whose tests were all skipped can be overlooked, and the review can say PASSED without a word about it. A repair is planned.</li>
+          <li>When a story lists a TypeScript or JavaScript test that lies outside a test folder, has no test name such as <code>login.test.ts</code>, and writes its tests only indented or as <code>v.it(...)</code>, <code>/gaia-test-automate --check-merged</code> passes over the file without a word and can say PASSED although its tests fail. A repair is planned.</li>
+          <li>When a vitest test is skipped by a condition that stands in another file, and the test file also holds a fixed <code>.skip</code>, <code>/gaia-test-automate --check-merged</code> can say PASSED although that test did not run; its report still lists the skip. A repair is planned.</li>
+          <li>When a security scan meets a lock file whose name it does not know, for example <code>requirements/dev.txt</code> or the lock files of Terraform, Helm and Nix, it neither scans nor names that file. No repair is planned.</li>
+          <li>When you use OWASP dependency-check, read its report yourself: its ratings are not taken over rightly into the findings of the security review. A repair is planned.</li>
+          <li>When a test plan names several test cases for a new test file, <code>/gaia-test-automate</code> writes only the first one into it, and none when the path of the file holds a brace, a quote or a backslash; such a new file never leads to a PASSED. A repair is planned.</li>
+          <li>Write <code>timeout_seconds</code> of every test tier as a plain whole number above 0 without a leading zero, such as <code>300</code>, with nothing behind it on the line; other values are not checked yet and can make the result of a review incomplete. Read the tests and the test settings of a project that is not yours before you review it on your computer, because a review runs its tests. A repair is planned.</li>
+          <li>Save your source files as UTF-8: the privacy check does not read files in UTF-16 rightly. A repair is planned.</li>
+        </ul>
+
+        <h3>Something is not checked, and the review says so</h3>
+        <ul>
+          <li>When you have set GDPR in the project configuration, look for bank account numbers (IBAN) and tax numbers yourself: the privacy check does not use the GDPR patterns from the configuration, and it names this with the finding <code>regime-not-used</code>. A repair is planned.</li>
+          <li>The security review compares the packages of each lock file with the report of osv-scanner, but not those of a <code>requirements.txt</code> or a <code>pom.xml</code>; the report names these files as "packages not counted", so do not take a PASSED as proof that every package in them was checked. A repair is planned.</li>
+          <li>A review looks up only the packages that are written in the file; a <code>pom.xml</code> names only the packages you ask for directly, not those they bring in. No repair is planned.</li>
+          <li>Packages from a folder, an address or a code repository are not checked for certain: some are not looked up, others are looked up by name and version, which may belong to another package; the report names most of them, but not all. A repair is planned.</li>
+          <li>When a package in a <code>requirements.txt</code> has no fixed version, such as a plain <code>flask</code>, the result for it is not reliable, and the review can block a story for weaknesses that your version does not have; give each package one version with <code>==</code>. No repair is planned.</li>
+          <li>Reviews from before version 1.232.1 did not count the packages: <code>scanner-evidence-status.sh</code> shows which passed security reviews these are, but it cannot tell whether something was missed, so run the security review again for those whose commit has lock files. No repair is planned.</li>
+        </ul>
+
+        <h3>Test plans that you edit or approve</h3>
+        <ul>
+          <li>After you edit a plan by hand or paste text into it, check that the report names every test you listed. A repair is planned.</li>
+          <li>Read the names of the test cases in a plan before you approve it; approve only plans from people you trust. A repair is planned.</li>
+        </ul>
+
+        <h3>The CI document of <code>/gaia-config-ci --docs-only</code></h3>
+        <ul>
+          <li>When you hand over a list of required checks that is not plain names, one on each line, for example names in quotes, lines with <code>- </code> in front or one JSON object per line, a job that is required can be called "non-blocking"; the commands on the skill page make the right form. A repair is planned.</li>
+          <li>When you give a branch as a pattern such as <code>release/*</code>, it is taken as the name of one branch, and a job that is required can be called "non-blocking"; give the names of the branches. A repair is planned.</li>
+          <li>When a rule on GitHub asks for a successful deployment before a merge, or a required job needs another job, the document does not say so and calls the job "non-blocking". A repair is planned.</li>
+          <li>When a job is required on one branch, not required on a second and unknown on a third, the document leaves out the second branch. A repair is planned.</li>
+          <li>When a workflow file holds the same job twice, only the last one is described, and it can be called "blocking" although GitHub may not accept the file. A repair is planned.</li>
+          <li>When a file in the workflow folder is not a workflow but uses a secret, or when a job has a number as its environment, the table of secrets or of deployments leaves it out. A repair is planned.</li>
+          <li>When a job name holds a part such as <code>&lt;linux&gt;</code>, a Markdown viewer may not show that part. A repair is planned.</li>
+          <li>When two stages of your promotion chain use the same branch, or the chain is written as plain names, no document is written, and the message does not say clearly why. A repair is planned.</li>
+          <li>When version 4.0, 4.1, 4.2 or 4.3 of <code>yq</code> is installed, it is refused as too old, and the old version 3.4 is accepted, after which every status is "unknown"; use a newer version 4. A repair is planned.</li>
+          <li>When a workflow file is a link to another file, it is named as not read, and a check that may come from it is "unknown"; before, it was read. No repair is planned.</li>
+          <li>When a repository has about 2000 required checks or more, very large job matrices or many workflows that call each other, no document is written or it takes very long. A repair is planned.</li>
+        </ul>
+
+        <h3>A review stops, or reports too much, although the change is fine</h3>
+        <ul>
+          <li>When osv-scanner cannot look up some packages of a lock file, for example packages of an R project from Bioconductor or from a private repository, the security review stops and names them, and the only way on is <code>review.scanner_first_enabled: false</code>, which turns off every scanner of the project. A repair is planned.</li>
+          <li>When a changed file has letters such as "ü" or "é" in its name and you make the file list with the command on the page of the security review, the privacy check does not find the file and the review is BLOCKED. A repair is planned.</li>
+          <li>When ajv-cli 5 is installed, the security review and the test review can refuse their own correct document, and the review is BLOCKED although nothing is wrong. A repair is planned.</li>
+          <li>When a changed file has a space in its name, the security review also reports findings on old lines of all changed files, shows a warning about it, and serious old findings can block the story. A repair is planned.</li>
+          <li>When a story of an iOS project changes files that belong to a <code>Podfile.lock</code>, <code>Package.resolved</code> or <code>Cartfile.resolved</code>, or a story of a Flutter project changes a file below <code>ios/</code> with its <code>Podfile.lock</code>, the security review stops because no scanner reads these lock files, and the only way on is <code>review.scanner_first_enabled: false</code>, which turns off all scanners of the project; Flutter stories that change only Dart files are not affected. A repair is planned.</li>
+          <li>When osv-scanner 2.x is installed, the security review stops with an error as soon as it has a lock file to scan, and the message names the option <code>--experimental-all-packages</code>; very old versions stop in the same way. Install version 1.7.4, with which this release is tested; the install commands that <code>/gaia-doctor</code> shows for osv-scanner fetch another version. A repair is planned.</li>
+          <li>When a story lies beside a lock file with many packages, the text that every reviewer has to read grows with each package, also when nothing was found (about 275 KB for 1500 packages), so a review takes longer and costs more. A repair is planned.</li>
+          <li>When a test plan is saved with Windows line ends, <code>/gaia-test-automate</code> stops and says that the approval was changed, although only the line ends are different; save the file with plain line ends. A repair is planned.</li>
+          <li>When a test plan holds an emoji that a program wrote as an escape code (<code>\ud83d\ude00</code>), or a source file with a backslash in its name, or when a plan runs a second time in a folder whose name holds a colon and a space, <code>/gaia-test-automate</code> stops although nothing is wrong with the plan. A repair is planned.</li>
+          <li>When another program named <code>yq</code> is installed instead of version 4 of the one from mikefarah, <code>/gaia-test-automate</code> stops and blames the plan instead of the program. A repair is planned.</li>
+        </ul>
+
+        <h3>When GAIA sets up or renews your CI</h3>
+        <ul>
+          <li>When another program holds a CI file open and writes into it in the very moment in which GAIA replaces it after your yes, that write is lost; the version before it is in <code>.gaia-backup/</code>. When GAIA renames a file, this happens only on disks without hard links. A repair is planned.</li>
+          <li>When another program saves a configuration slice in the moment between GAIA's copy and its write, that save is lost. A repair is planned.</li>
+          <li>When <code>CDPATH</code> is exported in your shell and you call the generator by hand with a relative <code>--project-root</code>, the copy can be of another project's file, and your file is replaced. The commands on the skill page are not affected. A repair is planned.</li>
+          <li>When a run is killed, side folders, temporary files or empty overlay files can stay. Your file can then be only in the side folder and in <code>.gaia-backup/</code>, and the next run does not say so. A repair is planned.</li>
+          <li>With one stack, every further <code>/gaia-config-ci</code> says that the pipeline "may hold your changes" and asks, although nothing changed. Nothing is lost when you leave it. A repair is planned.</li>
+          <li>With <code>--regenerate</code>, the answer <code>f</code> also replaces other generated files that you changed, each after a copy; the question does not say so. A repair is planned.</li>
+          <li>When you answer <code>n</code> for GAIA's own <code>selective-tests.yml</code>, two workflows get the same name and the next run stops with "NAME TAKEN". A repair is planned.</li>
+          <li>File rights can change: a rename makes a private file readable for others, a replacement makes a file private. A repair is planned.</li>
+          <li>When <code>.github</code>, <code>.circleci</code> or <code>.gaia-backup</code> is a link to a folder outside the project, new files are made there; nothing that exists is written over. A repair is planned.</li>
+          <li><code>ci-setup.md</code> is written anew without a question. A repair is planned.</li>
+          <li>A workflow name with letters such as "ü" can be passed over, although you gave a decision. A repair is planned.</li>
+          <li><code>.gaia-backup/</code> only grows; GAIA never empties it. A repair is planned.</li>
+          <li>When <code>/gaia-config-ci --regenerate</code> finds a workflow file whose name starts with a dot, such as <code>.ci.yml</code>, it now offers to rename it too, and a run without questions that passed before can stop because of it. No repair is planned.</li>
+          <li>When two workflow files differ only in signs such as <code>a-b.yml</code> and <code>a.b.yml</code>, both get the choice that you make for one of them when <code>/gaia-config-ci --regenerate</code> renames files; nothing is lost. A repair is planned.</li>
+        </ul>
+      </section>
 
       <section id="common-halts">
         <h2>Common HALTs and their workarounds</h2>
