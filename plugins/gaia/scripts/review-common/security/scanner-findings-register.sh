@@ -10,6 +10,8 @@
 # again writes nothing: an entry that is there already is left as it is, also
 # when it was resolved. The hash of the whole fragment is no part of the rule,
 # because a tool may write the name of a temporary folder into its report.
+# Findings that are equal within one scan are counted, and each has its own
+# entry that names its number.
 #
 # A finding marked in_diff: false lies on a line the story did not add or
 # change; it stays in the fragment as evidence but is not registered against
@@ -53,7 +55,7 @@ done
 RESOLVE_PATH="$(cd "$SCRIPT_DIR/../.." && pwd)/resolve-review-report-path.sh"
 
 # Only process enabled, complete manifests.
-enabled="$(jq -r '.enabled // true' "$MANIFEST_PATH")"
+enabled="$(jq -r '.enabled != false' "$MANIFEST_PATH")"
 [ "$enabled" = "true" ] || exit 0
 
 complete="$(jq -r '.complete // false' "$MANIFEST_PATH")"
@@ -65,6 +67,7 @@ fi
 run_id="$(jq -r '.run_id // ""' "$MANIFEST_PATH")"
 head_sha="$(jq -r '.head_sha // ""' "$MANIFEST_PATH")"
 evidence_dir="$(dirname "$MANIFEST_PATH")"
+older_entries="$(jq '.older_entries != false' "$MANIFEST_PATH")"
 
 # Map scanner severity to register severity.
 _map_severity() {
@@ -123,25 +126,34 @@ _osv_frag="$(jq -r '[.adapters[] | select(.name == "osv-scanner" and .state == "
 # Older versions gave all findings with one id in one fragment one entry, with
 # the text of the first. old_owner marks that first finding (and its equals):
 # the old entry counts for it and for no other. It is read from the whole list,
-# so it does not change with what is registered or left out by now.
+# so it does not change with what is registered or left out by now. An old entry
+# does not name its commit, so it counts only as long as the manifest does not
+# say that the run has gone on to another one (older_entries: false).
+#
+# Findings that are equal in everything are numbered in number: two files can
+# have names that a tool writes in the same way.
 _FINDINGS_QUERY='
   def text: if type == "string" then . elif . == null then "" else tostring end;
   def line: gsub("[\\x00-\\x1f\\x7f]+"; " ");
   def old_id: .id // "unknown" | text;
   def said: del(.in_diff);
+  def same_text: said | to_entries | sort_by(.key) | tojson;
   def long: length > 20000;
   def short: if long then .[0:15000] + " [... shortened, \(length) characters ...] " + .[-5000:] else . end;
   def pair: [(.package | text), (.id | text)] | tojson;
   (reduce ($osv[0].findings // [])[] as $o ({}; .[$o | pair] += [$o.version | text])) as $osv_versions |
   (reduce (.findings[] | select(.in_diff != false)) as $f ({};
      ($f | old_id) as $k | if has($k) then . else .[$k] = ($f | said) end)) as $first
-  | .findings[]
+  | (reduce (.findings | to_entries[] | select(.value.in_diff != false)) as $e ({seen: {}, number: {}};
+     ($e.value | same_text) as $k | .seen[$k] += 1 | .number["\($e.key)"] = .seen[$k]) | .number) as $numbers
+  | .findings | to_entries[] | ($numbers["\(.key)"] // 1) as $number | .value
   | (.message | text) as $msg | (.package | text) as $pkg
   | (.version | text) as $version
   | ([.path, .file | text | select(. != "")] | first // "") as $file
   | (if $file == "" then "" elif (.line | type) == "number" and .line > 0
      then "\($file):\(.line)" else $file end) as $place
-  | {finding: ., old_id: old_id, old_owner: ($first[old_id] == said and (old_id | long | not) and ($msg | long | not)),
+  | {finding: ., number: $number, old_id: old_id,
+     old_owner: ($older and $number == 1 and $first[old_id] == said and (old_id | long | not) and ($msg | long | not)),
      osv_dup: ((.id | text) as $id | $tool != "osv-scanner" and $id != "" and $id != "unknown"
                and ($osv_versions[pair] // [] | any(. == "" or $version == "" or . == $version))),
      severity: (.severity // "medium" | text), in_diff: (.in_diff != false),
@@ -152,6 +164,7 @@ _FINDINGS_QUERY='
       + (if $place == "" or .message == $place or (.message | endswith(" at " + $place)) then "" else " at " + $place end)
       + ([if $pkg == "" then empty else "package", $pkg end, if $version == "" then empty elif $pkg == "" then "version", $version else $version end]
          | if length == 0 then "" else " [" + (join(" ") | short) + "]" end)
+      + (if .number > 1 then " (number \(.number) of equal findings)" else "" end)
   | .old_id |= short | .message |= short'
 
 # Iterate over adapters that are available and have a fragment.
@@ -174,7 +187,7 @@ while [ "$i" -lt "$adapter_count" ]; do
   # Read findings from the fragment.
   finding_count="$(jq '.findings | length' "$frag_path" 2>/dev/null)" || finding_count=0
   [ "$finding_count" -gt 0 ] || { i=$((i + 1)); continue; }
-  findings="$(jq -c --arg tool "$adapter_name" --slurpfile osv "$_osv_frag_path" "$_FINDINGS_QUERY" "$frag_path")" \
+  findings="$(jq -c --arg tool "$adapter_name" --argjson older "$older_entries" --slurpfile osv "$_osv_frag_path" "$_FINDINGS_QUERY" "$frag_path")" \
     || die "the findings of $adapter_name cannot be read: $frag_path"
 
   while IFS= read -r finding; do
@@ -205,6 +218,8 @@ while [ "$i" -lt "$adapter_count" ]; do
     f_hash="$(printf '%s\n' "$finding" | jq -cS '.finding | del(.in_diff)' | _sha256)"
     [ "${#f_hash}" -eq 64 ] || die "no sha256 of a finding (shasum or sha256sum is needed)"
     dedup="scanner:${run_id}:${head_sha:-$frag_sha}:${adapter_name}:${f_label}:${f_hash}"
+    f_number="$(printf '%s\n' "$finding" | jq -r '.number')"
+    [ "$f_number" -eq 1 ] || dedup="$dedup:$f_number"
 
     # The entry of an older version counts for its own finding only.
     if _is_known "$dedup" || { [ "$f_old_owner" = "true" ] \

@@ -6,7 +6,9 @@
 #
 # Runs cppcheck against the files in the list and maps its XML output
 # into a deterministic analysis-results fragment. The message of a finding ends
-# with its file and line.
+# with its file and line. Of the list only C and C++ files are scanned, known by
+# the endings in adapter.json. A file of these that cppcheck did not open makes
+# the scan a failed one and is named.
 #
 # Exit codes:
 #   0   — scan completed (findings may be present)
@@ -52,58 +54,65 @@ _check_lib="$(cd "$(dirname "$0")" && pwd)/../../lib/scanner-report-check.sh"
 [ -n "$INPUT" ] || { echo "run.sh: --input required" >&2; exit 1; }
 [ -r "$INPUT" ] || { echo "run.sh: input file not readable: $INPUT" >&2; exit 1; }
 
+# In the container the project lies in /workspace. cppcheck gets full names: it is
+# started in another folder, because it would take a library file (std.cfg) out
+# of the folder it is started in, and with one of the project it can find nothing.
+scan_root="$(pwd)"
+[ "$RUNTIME_PROFILE" != "container" ] || scan_root="/workspace"
+scan_root="${scan_root%/}/"
+
+endings="$(jq -r '.["file-extensions"][]' "$(dirname "$0")/adapter.json")"
+[ -n "$endings" ] || { echo "run.sh: cppcheck: adapter.json names no file endings" >&2; exit 1; }
+
 # Read targets from the file-list line by line (bash 3.2 compat).
 TARGETS=()
-# cppcheck has no "--" to end its options, so a name that starts with a dash gets
-# the folder in front; the report names the file without it.
 while IFS= read -r _line || [ -n "$_line" ]; do
-  case "$_line" in
-    "") ;;
-    -*) TARGETS+=("./$_line") ;;
-    *) TARGETS+=("$_line") ;;
-  esac
+  for _ending in $endings; do
+    case "$_line" in
+      *"$_ending") ;;
+      *) continue ;;
+    esac
+    case "$_line" in
+      /*) TARGETS+=("$_line") ;;
+      *) TARGETS+=("$scan_root${_line#./}") ;;
+    esac
+    break
+  done
 done < "$INPUT"
 
 if [ "${#TARGETS[@]}" -eq 0 ]; then
-  fragment="$(jq -nc '{name:"cppcheck",status:"not_applicable",reason:"no files in file list",findings:[]}')"
+  fragment="$(jq -nc '{name:"cppcheck",status:"not_applicable",reason:"no C or C++ files in file list",findings:[]}')"
   if [ -n "$OUTPUT" ]; then printf '%s\n' "$fragment" > "$OUTPUT"; else printf '%s\n' "$fragment"; fi
   exit 0
 fi
 
-# cppcheck writes its report to stderr and some of its own errors to stdout.
+WORK_TMP="$(mktemp -d -t cppcheck-scan-XXXXXX)"
+trap 'rm -rf "${WORK_TMP:?}" 2>/dev/null || true' EXIT
+mkdir "$WORK_TMP/start"
+
+# cppcheck writes its report to stderr. In stdout stand some of its own errors
+# and a line "Checking <file> ..." for each file it opens.
 _run_native() {
   if ! command -v cppcheck >/dev/null 2>&1; then
     echo "cppcheck not found on PATH" >&2
     return 127
   fi
-  cppcheck --xml --quiet "${TARGETS[@]}"
+  (cd "$WORK_TMP/start" && cppcheck --xml "${TARGETS[@]}")
 }
 
 _run_docker() {
   local image="${GAIA_TOOLS_IMAGE:-ghcr.io/gaiastudio-ai/gaia-tools:latest}"
-  local docker_targets=() t
-  for t in "${TARGETS[@]}"; do
-    docker_targets+=("/workspace/${t#./}")
-  done
   local code_root; code_root="$(pwd)"
-  docker run --rm --network=none \
+  docker run --rm --network=none -w / \
     -v "${code_root}:/workspace:ro" \
-    "$image" cppcheck --xml --quiet "${docker_targets[@]}"
+    "$image" cppcheck --xml "${TARGETS[@]}"
 }
-
-WORK_TMP="$(mktemp -d -t cppcheck-scan-XXXXXX)"
-trap 'rm -rf "${WORK_TMP:?}" 2>/dev/null || true' EXIT
 
 rc=0
 case "$RUNTIME_PROFILE" in
   container) _run_docker > "$WORK_TMP/out" 2> "$WORK_TMP/report" || rc=$? ;;
   *)         _run_native > "$WORK_TMP/out" 2> "$WORK_TMP/report" || rc=$? ;;
 esac
-
-# In the container the project lies in /workspace. Elsewhere a path that starts
-# so belongs to another folder and stays as it is.
-scan_root=""
-[ "$RUNTIME_PROFILE" != "container" ] || scan_root="/workspace/"
 
 # A file name can hold bytes that are no UTF-8. JSON cannot, and two such names
 # would look the same, so each of these bytes is written as \ and three digits.
@@ -117,7 +126,7 @@ jq -Rsj . < "$WORK_TMP/report" 2>/dev/null | cmp -s - "$WORK_TMP/report" || plai
 # before the report, such as a note of docker, is passed over.
 # shellcheck disable=SC2016  # the program is for awk
 _CPPCHECK_READER='
-  BEGIN { for (i = 1; i < 256; i++) code[sprintf("%c", i)] = i }
+  BEGIN { root = ENVIRON["SCAN_ROOT"]; for (i = 1; i < 256; i++) code[sprintf("%c", i)] = i }
   function plain(s,    out, n, name) {
     out = ""
     while ((n = index(s, "&")) > 0) {
@@ -203,7 +212,7 @@ _CPPCHECK_READER='
 '
 problem=""
 findings="[]"
-if awk -v root="$scan_root" -v bytes="$plain_bytes" "$_CPPCHECK_READER" "$WORK_TMP/report" > "$WORK_TMP/list" \
+if SCAN_ROOT="$scan_root" awk -v bytes="$plain_bytes" "$_CPPCHECK_READER" "$WORK_TMP/report" > "$WORK_TMP/list" \
    && findings="$(jq -sc . "$WORK_TMP/list" 2>/dev/null)" && [ -n "$findings" ]; then
   [ "$rc" -eq 0 ] || problem="exit $rc"
 else
@@ -212,11 +221,26 @@ else
   problem="exit $rc, no valid report (the XML is missing, not complete or cannot be read)"
 fi
 
+# cppcheck passes over a name that it cannot open, for example one with a
+# backslash or a link to nowhere, without a message and with exit 0.
+if [ -z "$problem" ]; then
+  printf 'Checking %s ...\n' "${TARGETS[@]}" > "$WORK_TMP/expected"
+  awk 'FILENAME == ARGV[1] { opened[$0]; next } !($0 in opened)' "$WORK_TMP/out" "$WORK_TMP/expected" > "$WORK_TMP/left-out"
+  if [ -s "$WORK_TMP/left-out" ]; then
+    problem="$(SCAN_ROOT="$scan_root" awk '
+      BEGIN { root = ENVIRON["SCAN_ROOT"] }
+      NR > 10 { next }
+      { name = substr($0, 10, length($0) - 13); if (index(name, root) == 1) name = substr(name, length(root) + 1)
+        list = list (NR > 1 ? ", " : "") name }
+      END { print "files not scanned: " NR " (" list (NR > 10 ? ", ..." : "") ")" }' "$WORK_TMP/left-out")"
+  fi
+fi
+
 detail=""
 exit_rc=0
 if [ -n "$problem" ]; then
   # The reason stands in stdout, or in stderr when there is no report.
-  cat "$WORK_TMP/out" > "$WORK_TMP/why"
+  grep -av -e '^Checking .*\.\.\.$' -e '^[0-9]*/[0-9]* files checked ' "$WORK_TMP/out" > "$WORK_TMP/why" || true
   grep -q '<results' "$WORK_TMP/report" || cat "$WORK_TMP/report" >> "$WORK_TMP/why"
   detail="$(scanner_detail "$problem" "$WORK_TMP/why")"
   exit_rc="$rc"

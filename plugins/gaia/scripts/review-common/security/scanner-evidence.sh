@@ -9,9 +9,12 @@
 # Stable interface (breaking changes require a coordination story):
 #   Directory:  {story_dir}/scanner-evidence/{run-id}/
 #   Manifest:   evidence-manifest.json
-#     Fields: version, story, run_id, head_sha, enabled, complete,
+#     Fields: version, story, run_id, head_sha, older_entries, enabled, complete,
 #             adapters[{name, category, state, failure_kind, skip_reason,
 #                       fragment, sha256, error, scan}]
+#     older_entries: false when this run has no evidence of this commit from
+#             before. Register entries of older versions name no commit; those
+#             of the run belong to another one then and do not count.
 #     error:  null, or {exit_code, detail} of a failed scan: the exit code of
 #             the tool (null when unknown) and the last part of its error
 #             output.
@@ -178,6 +181,14 @@ if command -v git >/dev/null 2>&1 && [ -d "$REPO_PATH/.git" ] || git -C "$REPO_P
   head_sha="$(git -C "$REPO_PATH" rev-parse HEAD 2>/dev/null)" || head_sha=""
 fi
 
+# Does the evidence of this run that is there already belong to this commit?
+older_entries="false"
+if [ -n "$head_sha" ] && [ -f "$EVIDENCE_DIR/evidence-manifest.json" ]; then
+  older_entries="$(jq --arg h "$head_sha" '.head_sha == $h and .older_entries != false' \
+    "$EVIDENCE_DIR/evidence-manifest.json" 2>/dev/null)" || older_entries="false"
+  [ "$older_entries" = "true" ] || older_entries="false"
+fi
+
 # ---------------------------------------------------------------------------
 # Check for reusable evidence: same run-id, matching head_sha, all
 # fragment hashes verify, and every adapter has a valid fragment.
@@ -305,7 +316,8 @@ _stop_incomplete() {
     --arg run_id "$RUN_ID" \
     --arg head_sha "$head_sha" \
     --arg detail "$1" \
-    '{version: $version, story: $story, run_id: $run_id, head_sha: $head_sha,
+    --argjson older "$older_entries" \
+    '{version: $version, story: $story, run_id: $run_id, head_sha: $head_sha, older_entries: $older,
       enabled: true, complete: false, error: {exit_code: null, detail: $detail}, adapters: []}')"
   tmp="$(mktemp "$EVIDENCE_DIR/evidence-manifest.json.XXXXXX")"
   printf '%s\n' "$manifest" > "$tmp"
@@ -645,7 +657,9 @@ for _adapter_name in "${_scanner_set[@]}"; do
       fi
       printf '\n' >&2
       _remedies="$(jq -r '.scan.remedies? // [] | .[]' "$_record" 2>/dev/null)" || _remedies=""
-      if [ -n "$_remedies" ]; then
+      if [ "$_adapter_dir" = "$BUILTIN_ADAPTERS/checkov" ]; then
+        printf '  remediation: checkov is not supported in this version: take it out of tools.<category>.provider or name another scanner there\n' >&2
+      elif [ -n "$_remedies" ]; then
         printf '%s\n' "$_remedies" | sed 's/^/  remediation: /' >&2
       else
         printf '  remediation: install %s, set brownfield.tools.runner: docker, change tools.<category>.provider, or turn scanner-first off with review.scanner_first_enabled: false\n' "$_adapter_name" >&2
@@ -712,7 +726,8 @@ manifest="$(scanner_jq -nc \
   --argjson complete "$complete_bool" \
   --argjson adapters "$adapters_json" \
   --argjson skipped_rules "$_skipped_rules_json" \
-  '{version: $version, story: $story, run_id: $run_id, head_sha: $head_sha,
+  --argjson older "$older_entries" \
+  '{version: $version, story: $story, run_id: $run_id, head_sha: $head_sha, older_entries: $older,
     enabled: $enabled, complete: $complete, adapters: $adapters,
     skipped_rules: $skipped_rules}')"
 

@@ -94,10 +94,11 @@ scripts/review-common/security/scanner-evidence.sh \
   to the findings register (one entry for each finding of a run, commit
   and scanner; the same evidence again changes no entry). File names and
   messages are written as the scanner gives them, so a secret in a file name or
-  in a quoted line of code reaches the register. Only hits on lines the story added or changed
-  (against the merge base) are registered; hits on older lines of the same
-  files stay in the fragment with `in_diff: false` and do not block the
-  story. The scanner evidence is mandatory input for the
+  in a quoted line of code reaches the register. Of semgrep only hits on lines
+  the story added or changed (against the merge base) are registered; hits on
+  older lines of the same files stay in the fragment with `in_diff: false` and
+  do not block the story. The other scanners are not limited to changed lines:
+  each of their findings is registered. The scanner evidence is mandatory input for the
   review: cite scanner findings in the report, and never contradict a
   scanner finding without stating why.
 - **Exit 2 (incomplete):** HALT — do not proceed with LLM judgment. Print
@@ -117,6 +118,9 @@ scripts/review-common/security/scanner-evidence.sh \
   The run also stops, before any scanner starts, when a listed file does not
   exist: a scanner would leave it out without a message. The message names the
   files.
+  checkov is not supported in this version: a project that names it under
+  `tools:` always gets a failed scan here. Pass on the message, which says to
+  take it out or to name another scanner; do not suggest to install it.
 - **Exit 1 (caller/config error):** HALT — surface the error.
 
 When the manifest says `enabled: false` (the operator set

@@ -19,7 +19,7 @@ setup() {
   export PROJECT_ROOT="$TEST_TMP" CLAUDE_PROJECT_ROOT="$TEST_TMP" PROJECT_PATH="$TEST_TMP"
   export CLAUDE_PLUGIN_ROOT="$PLUGIN_DIR" GAIA_NO_PROJECT_WALKUP=1
   # A value of the caller must not reach the scripts.
-  unset IMPLEMENTATION_ARTIFACTS ODC_PROJECT_ROOT ODC_DATA_DIR CONFIG GAIA_SCANNER_RECORD_OUT GAIA_SCANNER_REPORT_LIB GAIA_DEP_AUDIT_FINDINGS
+  unset FIRST RAW IMPLEMENTATION_ARTIFACTS ODC_PROJECT_ROOT ODC_DATA_DIR CONFIG GAIA_SCANNER_RECORD_OUT GAIA_SCANNER_REPORT_LIB GAIA_DEP_AUDIT_FINDINGS
   # A missing script fails every test here; nothing is skipped.
   [ -x "$REGISTER" ] && [ -x "$WRITE" ]
 }
@@ -197,24 +197,41 @@ _old_entry() {
 
 @test "an entry of an older version stays with the same finding after a run that was cut off" {
   local a='{"id":"GHSA-1","package":"alpha","severity":"high","message":"bad"}' b='{"id":"GHSA-1","package":"beta","severity":"high","message":"bad"}' key
-  # Equal findings share the old entry. The first has an entry of its own too,
-  # as a run that was cut off could leave it; the old one is not free for beta.
-  _evidence run-1 c1 osv-scanner "[$a,$a]"
+  # The first finding has an entry of its own too, as a run that was cut off
+  # could leave it; the old one is not free for beta.
+  _evidence run-1 c1 osv-scanner "[$a]"
   _register
   _resolve RF-1 "not shipped"
   key="$(yq '.entries[0].dedup_key' "$REG")"
-  _evidence run-1 c1 osv-scanner "[$a,$a,$b]"
+  _evidence run-1 c1 osv-scanner "[$a,$b]"
   _old_entry osv-scanner GHSA-1 bad
   _resolve RF-2 "not shipped"
   _register
-  _counts 1 2
+  _counts 1 1
   [ "$(yq '.entries[0].dedup_key' "$REG")" = "$key" ]
   [ "$(_state "$(_id_of beta)")" = "open" ]
-  # Without that entry the old one counts for both equal findings.
+  # The old one counts for one of two equal findings.
   rm -f "$REG"
+  _evidence run-1 c1 osv-scanner "[$a,$a]"
   _old_entry osv-scanner GHSA-1 bad
+  _resolve RF-1 "not shipped"
   _register
-  _counts 1 2
+  _counts 1 1
+  [ "$(_verdict)" = "REQUEST_CHANGES" ]
+}
+
+@test "an entry of an older version does not count when the run has gone on to another commit" {
+  _evidence run-1 c2 semgrep "[$(_sg a.py 130)]"
+  _old_entry semgrep r1 "r1: bad at a.py:130"
+  _resolve RF-1 "repaired"
+  jq -c '.older_entries = true' "$EV/evidence-manifest.json" > "$EV/m" && cp "$EV/m" "$EV/evidence-manifest.json"
+  _register
+  _counts 0 1
+  jq -c '.older_entries = false' "$EV/m" > "$EV/evidence-manifest.json"
+  _register
+  _counts 1 0
+  [ "$(_state RF-2)" = "open" ]
+  [ "$(_verdict)" = "REQUEST_CHANGES" ]
 }
 
 @test "an entry of an older version does not pass to the next finding when its own is left out now" {
@@ -253,11 +270,38 @@ _old_entry() {
   _is_text $'first line\nsecond: "line"'
 }
 
-@test "two equal findings of one scan share one entry and are counted so" {
-  _evidence run-1 c1 semgrep "[$(_sg a.py 130),$(_sg a.py 130)]"
+@test "two equal findings of one scan have two entries, and the second names its number" {
+  # A tool can write two files in the same way, and then nobody has looked at
+  # the second one.
+  _evidence run-1 c1 semgrep "[$(_sg a.py 130),$(_sg b.py 1),$(_sg a.py 130 | jq -c 'to_entries | reverse | from_entries')]"
   _register
-  _counts 1 1
-  [ "$(_entries)" -eq 1 ]
+  _counts 3 0
+  _is_text "r1: bad at a.py:130"; _is_text "r1: bad at a.py:130 (number 2 of equal findings)"
+  _resolve "$(_id_of a.py:130)" "looked at"; _resolve "$(_id_of b.py:1)" "looked at"
+  cp "$REG" "$TEST_TMP/before.yaml"
+  [ "$(_verdict)" = "REQUEST_CHANGES" ]
+  _register
+  _counts 0 3
+  cmp "$REG" "$TEST_TMP/before.yaml"
+  # One outside the story change is not counted.
+  rm -f "$REG"
+  _evidence run-1 c1 semgrep "[$(_sg a.py 130 | jq -c '.in_diff = false'),$(_sg a.py 130)]"
+  _register
+  _counts 1 0
+  _is_text "r1: bad at a.py:130"
+}
+
+@test "only adapters that ran are registered, and nothing when the scanners are turned off" {
+  _evidence run-1 c1 semgrep "[$(_sg a.py 130)]" other-tool "[$(_sg b.py 1)]"
+  cp "$EV/evidence-manifest.json" "$EV/good"
+  jq -c '.adapters[0].state = "ran_and_errored"' "$EV/good" > "$EV/evidence-manifest.json"
+  _register
+  _counts 1 0
+  _is_text "r1: bad at b.py:1"
+  rm -f "$REG"
+  jq -c '.enabled = false' "$EV/good" > "$EV/evidence-manifest.json"
+  _register
+  [ ! -e "$REG" ]
 }
 
 @test "two findings are one only when tool, rule, file, line and commit are all equal" {
@@ -363,35 +407,45 @@ STUB
 # _adapter NAME REPORT EXIT [PROFILE [FILE]...] — run an adapter with a stand-in
 # tool that leaves this report, and print the findings. SCAN_DIR in the report
 # stands for the folder that gitleaks is told to scan. With the profile
-# "container" a stand-in for docker starts the tool.
+# "container" a stand-in for docker starts the tool. The file named in GONE is
+# listed but not there; cppcheck prints SAYS.
 _adapter() {
   local name="$1" report="$2" code="$3" profile="${4:-subprocess}" file rc=0
   [ "$#" -lt 4 ] || shift
   shift 3
-  [ "$#" -gt 0 ] || set -- conf.py
+  [ "$#" -gt 0 ] || { [ "$name" = cppcheck ] && set -- a.c || set -- conf.py; }
   mkdir -p "$TEST_TMP/bin" "$TEST_TMP/code"
   rm -f "$TEST_TMP/out.json"
   : > "$TEST_TMP/list"
   for file in "$@"; do
+    printf '%s\n' "$file" >> "$TEST_TMP/list"
+    file="${file#"$TEST_TMP/code/"}"
     mkdir -p "$(dirname "$TEST_TMP/code/$file")"
     # A lock file without packages, so none is missing in the report.
     case "$file" in
       *package-lock.json) printf '{"lockfileVersion":3,"packages":{}}\n' ;;
       *) printf 'x\n' ;;
     esac > "$TEST_TMP/code/$file"
-    printf '%s\n' "$file" >> "$TEST_TMP/list"
+    [ "$file" != "${GONE:-}" ] || rm "$TEST_TMP/code/$file"
   done
   printf '%s' "$report" > "$TEST_TMP/report.json"
   cat > "$TEST_TMP/bin/$name" <<STUB
 #!/usr/bin/env bash
 out=""
-# What the real tools refuse, and where cppcheck leaves its report.
-case " \$* " in
-  *" -- "*) [ $name != cppcheck ] || { echo 'cppcheck: error: unrecognized command line option: "--".'; exit 1; } ;;
-  *" --no-guide "*) echo "checkov: error: unrecognized arguments: --no-guide" >&2; exit 2 ;;
-esac
 printf '%s\n' "\$@" > "$TEST_TMP/asked"
-[ $name != cppcheck ] || { cat "$TEST_TMP/report.json" >&2; exit $code; }
+if [ $name = cppcheck ]; then
+  # What the real tool refuses, what it passes over without a message, and where
+  # it leaves its report. A std.cfg in the folder it is started in is used.
+  case " \$* " in *" -- "*) echo 'cppcheck: error: unrecognized command line option: "--".'; exit 1 ;; esac
+  case " \$* " in *" --xml "*) ;; *) echo "plain text" >&2; exit 0 ;; esac
+  [ ! -e std.cfg ] || { echo '<results version="2"><errors></errors></results>' >&2; exit 0; }
+  for a in "\$@"; do
+    f="\$a"; case "\$a" in -*) continue ;; /workspace/*) f="$TEST_TMP/code/\${a#/workspace/}" ;; esac
+    case "\$f" in *'\\'*) ;; *) [ ! -f "\$f" ] || { echo "Checking \$a ..."; echo "Checking \$a: X=1..."; echo "1/1 files checked 100% done"; } ;; esac
+  done
+  ${SAYS:+echo "$SAYS"}
+  cat "$TEST_TMP/report.json" >&2; exit $code
+fi
 while [ "\$#" -gt 0 ]; do case "\$1" in --report-path) out="\$2"; shift ;; --source) src="\$(cd "\$2" 2>/dev/null && pwd || echo "\$2")"; shift ;; esac; shift; done
 if [ -n "\$out" ]; then sed "s#SCAN_DIR#\$src#g" "$TEST_TMP/report.json" > "\$out"; else cat "$TEST_TMP/report.json"; fi
 exit $code
@@ -401,8 +455,11 @@ STUB
   cat > "$TEST_TMP/bin/docker" <<STUB
 #!/usr/bin/env bash
 out=""
+# The image starts a tool in the folder of the project.
+cd "$TEST_TMP/code"
 while [ "\$#" -gt 0 ]; do
   case "\$1" in
+    -w) cd "\$2"; shift ;;
     -v) case "\$2" in *:/out) out="\${2%:/out}" ;; esac; shift ;;
     $name) break ;;
     --scan) cp "$TEST_TMP/report.json" "\$out/dependency-check-report.json"; exit $code ;;
@@ -480,26 +537,6 @@ STUB
   _is_text "bad parser at a/lib.jar"; _is_text "bad parser at src/b/lib.jar"
 }
 
-@test "checkov names the whole path of a file when the report holds it" {
-  local found check='"check_id":"CKV_1","name":"open port","file_path":"/main.tf","file_line_range":[3,9]'
-  local report="{\"results\":{\"failed_checks\":[{$check,\"repo_file_path\":\"/infra/a/main.tf\"},{$check,\"repo_file_path\":\"/workspace/b/main.tf\"},{$check,\"repo_file_path\":null}]}}"
-  found="$(_adapter checkov "$report" 0)"
-  [ "$(jq -r '.[].message' <<< "$found")" = $'CKV_1: open port in /infra/a/main.tf:3\nCKV_1: open port in /workspace/b/main.tf:3\nCKV_1: open port in /main.tf:3' ] || { echo "$found"; return 1; }
-  found="$(_adapter checkov "$report" 0 container)"
-  # Without the full path nothing says what /workspace is here, so it stays.
-  [ "$(jq -r '.[1].message' <<< "$found")" = "CKV_1: open port in /workspace/b/main.tf:3" ] || { echo "$found"; return 1; }
-}
-
-@test "checkov findings name file and line" {
-  local check='{"check_id":"CKV_1","name":"open port","file_path":"/main.tf"' found
-  found="$(_adapter checkov "{\"check_type\":\"terraform\",\"results\":{\"failed_checks\":[$check,\"file_line_range\":[3,9]},$check,\"file_line_range\":[20,28]},$check}]},\"summary\":{\"failed\":3}}" 0)"
-  [ "$(jq -r '.[].message' <<< "$found")" = $'CKV_1: open port in /main.tf:3\nCKV_1: open port in /main.tf:20\nCKV_1: open port in /main.tf' ] || { echo "$found"; return 1; }
-  [ "$(jq -c '[.[] | has("path") or has("line")] | unique' <<< "$found")" = "[false]" ]
-  _evidence run-1 c1 checkov "$found"
-  _register
-  [ "$(_entries)" -eq 3 ]
-}
-
 # _cpp LOCATION... — a cppcheck report: for each text an error nullPointer with
 # these location tags, behind the errors in FIRST.
 _cpp() {
@@ -514,7 +551,7 @@ _at() { printf '<location file="%s" line="%s" column="4" info="Null pointer"/>' 
 _messages() { jq -r '.[].message' <<< "$1"; }
 
 @test "two findings that differ only in place, version or package have two entries, with every adapter that gives findings" {
-  local cve='"vulnerabilities":[{"name":"r1","description":"bad"}]' osv='"vulnerabilities":[{"id":"r1","summary":"bad"}]' ck='"check_id":"r1","check_name":"bad","file_path":"/m.tf"' sg='"check_id":"r1","extra":{"severity":"ERROR","message":"bad"}'
+  local cve='"vulnerabilities":[{"name":"r1","description":"bad"}]' osv='"vulnerabilities":[{"id":"r1","summary":"bad"}]' sg='"check_id":"r1","extra":{"severity":"ERROR","message":"bad"}'
   local files name code report profile found n=0
   while IFS='|' read -r name code report; do
     [ -n "$name" ] || continue
@@ -523,6 +560,7 @@ _messages() { jq -r '.[].message' <<< "$1"; }
       rm -f "$REG"
       # In the container semgrep needs a rule file.
       files=(package-lock.json)
+      [ "$name" != cppcheck ] || files=(src/a.c)
       [[ "$report" != *web/* ]] || files+=(web/package-lock.json)
       found="$(CONFIG="$([ "$name" != semgrep ] || echo rules.yml)" _adapter "$name" "$report" "$code" "$profile" "${files[@]}")" || return 1
       _evidence run-1 c1 "$name" "$found"
@@ -542,12 +580,10 @@ osv-scanner|1|{"results":[{"source":{"path":"package-lock.json"},"packages":[{"p
 osv-scanner|1|{"results":[{"source":{"path":"package-lock.json"},"packages":[{"package":{"name":"","commit":"abc1"},$osv},{"package":{"name":"","commit":"abc2"},$osv}]}]}
 owasp-dependency-check|0|{"dependencies":[{"fileName":"x","filePath":"/src/p","packages":[{"id":"pkg:npm/x@1"}],$cve},{"fileName":"x","filePath":"/src/p","packages":[{"id":"pkg:npm/x@2"}],$cve}]}
 owasp-dependency-check|0|{"dependencies":[{"fileName":"x","filePath":"/src/a/x",$cve},{"fileName":"x","filePath":"/src/b/x",$cve}]}
-checkov|0|{"results":{"failed_checks":[{$ck,"file_line_range":[1,3],"resource":"bucket.a"},{$ck,"file_line_range":[1,3],"resource":"bucket.b"}]}}
-checkov|0|{"results":{"failed_checks":[{$ck,"repo_file_path":"/b/m.tf","file_abs_path":"/workspace/b/m.tf"},{$ck,"repo_file_path":"/workspace/b/m.tf","file_abs_path":"/workspace/workspace/b/m.tf"}]}}
 semgrep|0|{"results":[{$sg,"path":"a.py","start":{"line":3}},{$sg,"path":"a.py","start":{"line":9}}],"errors":[]}
 gitleaks|1|[{"RuleID":"r1","File":"a.py","StartLine":3},{"RuleID":"r1","File":"b.py","StartLine":3}]
 REPORTS
-  [ "$n" -eq 22 ]
+  [ "$n" -eq 18 ]
 }
 
 @test "a cppcheck finding names the first place, with the signs as they are, and keeps its severity" {
@@ -569,7 +605,7 @@ $(_cpp "$(_at /workspace/a.c 3)" "$(_at /workspace/workspace/a.c 3)" "$(_at /opt
   report="${report/<results/note \"<b\" </error> <results}"
   found="$(_adapter cppcheck "$report" 0)"
   [ "$(_messages "$found")" = $'Null pointer dereference: p at /workspace/a.c:3\nNull pointer dereference: p at /workspace/workspace/a.c:3\nNull pointer dereference: p at /opt/workspace/a.h:3' ] || { echo "$found"; return 1; }
-  found="$(_adapter cppcheck "$report" 0 container a.c -b.c)"
+  found="$(_adapter cppcheck "$report" 0 container a.c ./-b.c)"
   [ "$(_messages "$found")" = $'Null pointer dereference: p at a.c:3\nNull pointer dereference: p at workspace/a.c:3\nNull pointer dereference: p at /opt/workspace/a.h:3' ] || { echo "$found"; return 1; }
   grep -qx '/workspace/-b.c' "$TEST_TMP/asked"
 }
@@ -577,7 +613,7 @@ $(_cpp "$(_at /workspace/a.c 3)" "$(_at /workspace/workspace/a.c 3)" "$(_at /opt
 @test "cppcheck gets a name that starts with a dash as a file, and bytes that are no UTF-8 stay apart" {
   local found
   found="$(_adapter cppcheck "$(_cpp "$(_at "$(printf 'b\377.c')" 1)" "$(_at "$(printf 'b\376.c')" 1)")" 0 subprocess -dash.c)"
-  grep -qx './-dash.c' "$TEST_TMP/asked"
+  grep -qxF -- "$TEST_TMP/code/-dash.c" "$TEST_TMP/asked"
   [ "$(_messages "$found")" = $'Null pointer dereference: p at b\\377.c:1\nNull pointer dereference: p at b\\376.c:1' ] || { echo "$found"; return 1; }
   found="$(_adapter cppcheck "$(_cpp "$(_at "$(printf '\303\244.c')" 1)")" 0)"
   [ "$(_messages "$found")" = $'Null pointer dereference: p at \303\244.c:1' ] || { echo "$found"; return 1; }
@@ -605,22 +641,58 @@ $(_cpp "$(_at /workspace/a.c 3)" "$(_at /workspace/workspace/a.c 3)" "$(_at /opt
   [ "$(jq -r '.findings | length' "$TEST_TMP/out.json")" = "1" ]
 }
 
+@test "cppcheck gets only C and C++ files, and no library file of the project" {
+  local found profile root more
+  for profile in subprocess container; do
+    root="$TEST_TMP/code"; more="$root/d.cpp"; [ "$profile" = subprocess ] || { root=/workspace; more=d.cpp; }
+    found="$(_adapter cppcheck "$(_cpp "$(_at "$root/src/a.c" 3)")" 0 "$profile" README.md std.cfg src/a.c run.sh b.hh c.yaml x.C "$more" notc)"
+    # With the std.cfg of the project the stand-in finds nothing.
+    [ "$(_messages "$found")" = "Null pointer dereference: p at src/a.c:3" ] || { echo "$profile: $found"; return 1; }
+    [ "$(grep -v '^-' "$TEST_TMP/asked" | tr '\n' ' ')" = "$root/src/a.c $root/b.hh $root/x.C $root/d.cpp " ] || { cat "$TEST_TMP/asked"; return 1; }
+    rm -f "$TEST_TMP/asked"
+    [ "$(_adapter cppcheck "$(_cpp)" 0 "$profile" README.md run.sh)" = "[]" ]
+    [ "$(jq -r .status "$TEST_TMP/out.json")" = "not_applicable" ]
+    [ ! -e "$TEST_TMP/asked" ]
+  done
+}
+
+@test "a C file that cppcheck did not open makes the scan a failed one and is named" {
+  local profile
+  for profile in subprocess container; do
+    run _adapter cppcheck "$(_cpp)" 0 "$profile" a.c 'sub/back\slash.c'
+    [ "$status" -ne 0 ]
+    [[ "$output" == *'files not scanned: 1 (sub/back\slash.c)'* ]] || { echo "$output"; return 1; }
+    [ "$(jq -r .status "$TEST_TMP/out.json")" = "errored" ]
+    GONE=gone.c run _adapter cppcheck "$(_cpp)" 0 "$profile" a.c gone.c
+    [ "$status" -ne 0 ]
+    [[ "$output" == *'files not scanned: 1 (gone.c)'* ]] || { echo "$output"; return 1; }
+  done
+}
+
+@test "cppcheck: last line without an end, a missing tool, and the reason in the evidence" {
+  local record="$TEST_TMP/record"
+  _adapter cppcheck "$(_cpp)" 0 subprocess a.c b.c
+  printf 'a.c\nb.c' > "$TEST_TMP/list"
+  (cd "$TEST_TMP/code" && PATH="$TEST_TMP/bin:$PATH" bash "$PLUGIN_DIR/scripts/adapters/cppcheck/run.sh" --input "$TEST_TMP/list" --output "$TEST_TMP/out.json")
+  grep -qx "$TEST_TMP/code/b.c" "$TEST_TMP/asked"
+  [ "$(jq -r .raw "$TEST_TMP/out.json")" = "$(_cpp)" ]
+  export GAIA_SCANNER_RECORD_OUT="$record"
+  SAYS="cppcheck: error: no such option" run _adapter cppcheck "" 1
+  [[ "$output" == *"no such option"* ]] || { echo "$output"; return 1; }
+  [[ "$output" != *"Checking "* ]] || { echo "$output"; return 1; }
+  [[ "$(jq -r .error.detail "$record")" == *"no such option"* ]] || { cat "$record"; return 1; }
+  # Only the folders without the tool stay on the PATH.
+  local p="" d rc=0
+  while IFS= read -r d; do [ -x "$d/cppcheck" ] || p="${p:+$p:}$d"; done < <(printf '%s\n' "$PATH" | tr ':' '\n')
+  (cd "$TEST_TMP/code" && PATH="$p" bash "$PLUGIN_DIR/scripts/adapters/cppcheck/run.sh" --input "$TEST_TMP/list" --output "$TEST_TMP/out.json") || rc=$?
+  [ "$rc" -eq 127 ]
+}
+
 @test "a long cppcheck report is read to its end" {
   local found i report
   report="$(_cpp | sed '/<\/errors>/,$d'; for i in $(seq 1 3000); do printf '<error id="r" severity="error" msg="bad text number %s">\n<location file="src/a.c" line="%s"/>\n</error>\n' "$((i % 7))" "$i"; done; printf '</errors>\n</results>\n')"
   found="$(_adapter cppcheck "$report" 0)"
   [ "$(jq 'length, (map(.message) | unique | length)' <<< "$found" | tr '\n' ' ')" = "3000 3000 " ]
-}
-
-@test "checkov names check, full path in the container and resource" {
-  local found report short profile
-  report='{"results":{"failed_checks":[{"check_id":"CKV_1","check_name":"open port","file_path":"/main.tf","repo_file_path":"/b/main.tf","file_abs_path":"/workspace/b/main.tf","file_line_range":[3,9],"resource":"bucket.a"},{"check_id":"CKV_1","check_name":"open port","file_path":"/main.tf","repo_file_path":"/workspace/b/main.tf","file_abs_path":"/workspace/workspace/b/main.tf","file_line_range":[3,9],"resource":"bucket.a"},{"check_id":"CKV_2","check_name":"short path","file_path":"/main.tf","file_abs_path":"/workspace/b/main.tf","file_line_range":[3,9]}]}}'
-  for profile in subprocess container; do
-    found="$(_adapter checkov "$report" 0 "$profile")"
-    # Without the path in the project only the container knows where the project starts.
-    [ "$profile" = container ] && short=/b/main.tf || short=/main.tf
-    [ "$(_messages "$found")" = $'CKV_1: open port in /b/main.tf:3 (bucket.a)\nCKV_1: open port in /workspace/b/main.tf:3 (bucket.a)\nCKV_2: short path in '"$short:3" ] || { echo "$found"; return 1; }
-  done
 }
 
 @test "an osv-scanner finding names version and lock file, as the list has it" {
@@ -646,6 +718,16 @@ $(_cpp "$(_at /workspace/a.c 3)" "$(_at /workspace/workspace/a.c 3)" "$(_at /opt
   _register
   _counts 4 0
   [ "$(_entries)" -eq 4 ]
+}
+
+@test "each severity of semgrep, osv-scanner and cppcheck becomes the one of ours" {
+  local found
+  found="$(_adapter semgrep "$(jq -nc '{errors:[],results:[("ERROR","WARNING","INFO") as $s | {check_id:"r",path:"a.py",start:{line:1},extra:{severity:$s,message:"m"}}]}')" 0)"
+  [ "$(jq -r 'map(.severity) | join(" ")' <<< "$found")" = "high medium low" ] || { echo "$found"; return 1; }
+  found="$(_adapter osv-scanner "$(jq -nc '{results:[{source:{path:"package-lock.json"},packages:[{package:{name:"p",version:"1"},vulnerabilities:[("CRITICAL","HIGH","MODERATE","LOW",null) as $s | {id:"G",summary:"s",database_specific:{severity:$s}}]}]}]}')" 1 subprocess package-lock.json)"
+  [ "$(jq -r 'map(.severity) | join(" ")' <<< "$found")" = "critical high medium low medium" ] || { echo "$found"; return 1; }
+  found="$(_adapter cppcheck "<results version=\"2\"><errors>$(for s in error warning style performance portability information; do printf '<error id="r" severity="%s" msg="m"/>' "$s"; done)</errors></results>" 0)"
+  [ "$(jq -r 'map(.severity) | join(" ")' <<< "$found")" = "high medium low low low low" ] || { echo "$found"; return 1; }
 }
 
 @test "only a real copy of an osv-scanner finding is left out" {
