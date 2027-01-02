@@ -106,6 +106,139 @@ teardown() { common_teardown; }
   [ "$status" -eq 0 ]
 }
 
+# ---------------------------------------------------------------------------
+# The check step of the publish workflow, run without docker or network: a
+# stand-in `docker run` starts the real entry point, and stand-in tools answer
+# with the text that the tools of a published image gave.
+# ---------------------------------------------------------------------------
+
+_tool() {
+  # _tool NAME STATUS-OF---version TEXT : the tool answers TEXT, also to `version`
+  {
+    printf '#!%s\n' "$BASH_BIN"
+    printf 'if [ "$1" = "--version" ] && [ %s -ne 0 ]; then echo "unknown flag: --version" >&2; exit %s; fi\n' "$2" "$2"
+    printf "printf '%%s\\\\n' '%s'\n" "$3"
+  } > "$STUBS/$1"
+  chmod +x "$STUBS/$1"
+}
+
+_image_setup() {
+  ENTRY="$PLUGIN_ROOT/tools/gaia-tools/gaia-tools-entrypoint.sh"
+  WORKFLOW="$PLUGIN_ROOT/../../.github/workflows/gaia-tools-image.yml"
+  [ -f "$ENTRY" ] && [ -f "$WORKFLOW" ] || return 1
+  STUBS="$TEST_TMP/image-bin"
+  mkdir -p "$STUBS"
+  BASH_BIN="$(command -v bash)"
+  local t
+  for t in bash awk cat grep head tr jq; do
+    ln -s "$(command -v "$t")" "$STUBS/$t"
+  done
+  _tool grype 0 'Version: 0.79.5'
+  _tool syft 0 'Version: 1.4.1'
+  _tool osv-scanner 0 'osv-scanner version: 1.7.4'
+  _tool spotbugs 0 'SpotBugs 4.8.4'
+  _tool semgrep 0 '1.90.0'
+  _tool checkov 0 '3.2.262'
+  _tool cppcheck 0 'Cppcheck 2.10'
+  _tool gitleaks 1 '8.18.4'
+  _tool vulture 0 'vulture 2.13'
+  _tool pip-audit 0 'pip-audit 2.7.3'
+  _tool cyclonedx-py 0 '4.4.3'
+  _tool cdxgen 0 '10.11.0'
+  _tool yamllint 0 'yamllint 1.35.1'
+  _tool yq 0 'yq (https://github.com/mikefarah/yq/) version v4.44.1'
+  _tool sarif 0 'Sarif.Multitool 5.0.2+9df646196057115271efd8bc211506deffbc1e36'
+  cat > "$STUBS/docker" <<EOF
+#!$BASH_BIN
+[ "\$1" = pull ] && exit 0
+[ "\$1" = run ] || exit 64
+shift
+while [ "\$1" != test-image ]; do shift; done
+shift
+GAIA_TOOLS_VERSION=test GAIA_TOOLS_DB_DATE=test exec "$BASH_BIN" "$ENTRY" "\$@"
+EOF
+  chmod +x "$STUBS/docker"
+  # The `run:` text of the check step, without its indentation.
+  awk '
+    /^      - name: / { on = ($0 ~ /Smoke-test image/); body = 0; next }
+    on && /^        run: \|/ { body = 1; next }
+    on && body { sub(/^          /, ""); print }
+  ' "$WORKFLOW" | sed 's/^IMG=.*/IMG=test-image/' > "$TEST_TMP/check.sh"
+  grep -q '^IMG=test-image$' "$TEST_TMP/check.sh" && grep -q 'version-pin-check' "$TEST_TMP/check.sh"
+}
+
+_run_check() {
+  cd "$PLUGIN_ROOT/../.." || return 1
+  run env PATH="$STUBS" "$BASH_BIN" -e "$TEST_TMP/check.sh"
+}
+
+@test "ci: image check passes when every bundled tool answers with its pinned version" {
+  _image_setup
+  _run_check
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"::group::probe cyclonedx-py"* ]]
+  [[ "$output" == *"::group::version-pin-check"* ]]
+  [[ "$output" != *"::error::"* ]]
+}
+
+@test "ci: image check fails and names a bundled tool that is missing" {
+  _image_setup
+  rm "$STUBS/semgrep"
+  _run_check
+  echo "$output"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"::error::probe failed: semgrep"* ]]
+  [ "$(grep -c '::error::probe failed' <<<"$output")" -eq 1 ]
+}
+
+@test "ci: image check ignores build data behind a plus sign but not another version" {
+  _image_setup
+  _tool sarif 0 'Sarif.Multitool 5.0.3+9df646196057115271efd8bc211506deffbc1e36'
+  _run_check
+  echo "$output"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Sarif.Multitool version mismatch: manifest=5.0.2, image=5.0.3+9df6"* ]]
+  [ "$(grep -c 'version mismatch' <<<"$output")" -eq 1 ]
+}
+
+@test "image: every place that lists the bundled tools gives the same names" {
+  _image_setup
+  local want got place bad=0
+  # The error message of the entry point is the reference.
+  want="$(env PATH="$STUBS" "$BASH_BIN" "$ENTRY" no-such-tool 2>&1 | sed -n '/valid:/,$p' \
+    | sed 's/.*valid://' | tr '|' '\n' | tr -d ' ' | grep -v '^-' | grep . | sort)" || true
+  [ "$(wc -l <<<"$want")" -ge 15 ]
+  _names() { tr -c 'a-z0-9-' '\n' | grep . | sort; }
+  _place() {
+    case "$1" in
+      help) env PATH="$STUBS" "$BASH_BIN" "$ENTRY" --help | sed -n '/binaries:/,$p' | sed 's/.*binaries://' | _names ;;
+      README) sed -n '/^| Tool /,/^$/p' "$PLUGIN_ROOT/tools/gaia-tools/README.md" | sed -n 's/^| `\([^`]*\)`.*/\1/p' | sort ;;
+      docker-runner) sed -n '/(one of:/,/)/p' "$PLUGIN_ROOT/scripts/lib/docker-runner.sh" | sed 's/.*(one of://; s/).*//' | _names ;;
+      config-brownfield) sed -n '/^The image bundles /,/all pinned/p' "$PLUGIN_ROOT/skills/gaia-config-brownfield/SKILL.md" | sed 's/^The image bundles//; s/, all pinned.*//' | _names ;;
+      # spotbugs and sarif are checked by version, from the manifest.
+      workflow) { sed -n 's/^for t in \(.*\); do$/\1/p' "$TEST_TMP/check.sh" | _names
+                  jq -r '.scanners[].name' "$PLUGIN_ROOT/tools/gaia-tools/scanner-manifest.json" \
+                    | sed 's/^Sarif\.Multitool$/sarif/'; } | sort -u ;;
+    esac
+  }
+  for place in help README docker-runner config-brownfield workflow; do
+    got="$(_place "$place")" || true
+    if [ "$got" != "$want" ]; then
+      echo "$place differs from the entry point:"
+      diff <(echo "$want") <(echo "$got") || true
+      bad=1
+    fi
+  done
+  # The examples at the top of the entry point show only tools that exist.
+  got="$(sed -n 's/^#   docker run --rm gaia-tools \([a-z][a-z-]*\).*/\1/p' "$ENTRY")"
+  [ -n "$got" ]
+  while IFS= read -r place; do
+    grep -qxF -- "$place" <<<"$want" || { echo "example names an unknown tool: $place"; bad=1; }
+  done <<<"$got"
+  [ "$bad" -eq 0 ]
+}
+
 # ===========================================================================
 # Schema: brownfield.tools.runner
 # ===========================================================================
