@@ -657,7 +657,7 @@ listed_story_tests() {
       LISTED_TESTS_ERROR="$(_gone_from_disk "$rel" .bats)"
       return 1
     elif [ -n "$LISTED_TESTS_ERROR" ]; then
-      LISTED_TESTS_ERROR="listed test $src is not a file of the code tree's current commit$(_listed_location "$STORY_FILE" "$rel" ".bats" "$(_listed_way_out "written from the top of the repository")")"
+      LISTED_TESTS_ERROR="listed test $src is not a file of the code tree's current commit$(_listed_location "$STORY_FILE" "${src#"${tree}"/}" ".bats" "$(_listed_way_out "written from the top of the repository")")"
       return 1
     fi
     case "
@@ -1262,6 +1262,9 @@ _names_entry() {
     _ll_entry_id="$_ll_id"
   fi
   _file_id "$1"
+  # A bare name may stand for a listed file in another folder, so a missing file is
+  # named only where the list has its path.
+  case "${1%"${1##*/}"}:$_ll_id" in :known*|?*:*) ;; *) return 1 ;; esac
   [ "$_ll_id" = "$_ll_entry_id" ]
 }
 

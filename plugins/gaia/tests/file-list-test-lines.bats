@@ -829,6 +829,19 @@ _gone() {
   done
 }
 
+@test "a bare name that stands for a listed file is not the missing file in another spelling" {
+  cp "$TREE/tests/good.bats" "$TREE/tests/only.bats"
+  _commit_all only
+  local entry
+  for entry in ./only.bats lib/../only.bats; do
+    _story '- `tests/only.bats`' '- `lib/s.sh` (see only.bats)' "- \`$entry\`"
+    _refused_in_line 13 "$entry" || { printf 'for %s\n' "$entry" >&2; return 1; }
+    _qa --listed-tests-only
+    [ "$status" -eq 3 ] || { printf 'listed only: exit %s\n%s\n' "$status" "$output" >&2; return 1; }
+    _says_where 13 "$entry" || return 1
+  done
+}
+
 @test "a bats pattern as the entry itself is refused and names the line" {
   _story_with '- `tests/z*.bats`'
   _refused_in_line 12 'tests/z*.bats' pattern
